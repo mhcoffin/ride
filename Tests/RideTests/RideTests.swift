@@ -1,4 +1,5 @@
 import XCTest
+import simd
 @testable import Ride
 
 final class RideTests: XCTestCase {
@@ -853,5 +854,467 @@ final class RideTests: XCTestCase {
         XCTAssertGreaterThan(peakPunchWatts, 325.0, "Spinning up to 104 RPM should produce an immediate power surge")
         XCTAssertEqual(controller.drivetrainScale, scaleBeforePunch, accuracy: 0.02, "Cadence surge must NOT corrupt drivetrain calibration")
         XCTAssertGreaterThan(controller.commandedGradePercent, gradeBeforePunch - 0.6, "Controller must not yank resistance away during a 6s summit punch")
+    }
+
+    func testHighResolutionIndexedTerrainMeshAndMultiScaleSlopeDetail() {
+        let shortWorkout = Workout(
+            name: "Terrain Detail Verification",
+            intervals: [
+                WorkoutInterval(name: "Roll", duration: 30, startPowerFraction: 0.65),
+                WorkoutInterval(name: "Pass Climb", duration: 60, startPowerFraction: 1.05),
+                WorkoutInterval(name: "Descent", duration: 30, startPowerFraction: 0.45)
+            ]
+        )
+        let course = CourseGenerator.generate(from: shortWorkout)
+        let alpineTerrain = AlpineHighTerrain.generate(for: course)
+        let hydrology = HydrologyTerrain.generate(for: course)
+        let alpineData = AlpineHighMeshBuilder.buildCourseData(course: course)
+        let forestData = NatureMeshBuilder.buildCourseData(course: course)
+
+        for (label, mesh, minBands) in [
+            ("Alpine High", alpineData.terrainMesh, 50),
+            ("Forest Valley", forestData.terrainMesh, 50)
+        ] {
+            // 1. High-resolution indexed grid invariants
+            XCTAssertGreaterThanOrEqual(mesh.bandCount, minBands, "\(label) should have dense lateral bands across near-field and distant peaks")
+            XCTAssertGreaterThan(mesh.ringCount, 500, "\(label) should resample at crisp physical longitudinal spacing")
+            XCTAssertEqual(mesh.vertices.count, mesh.ringCount * mesh.bandCount * 2)
+            XCTAssertEqual(mesh.indices.count, (mesh.ringCount - 1) * mesh.indicesPerRingStrip)
+            XCTAssertEqual(mesh.indices.count % 3, 0)
+
+            // 2. Ring distances strictly monotonic for binary-search distance-windowed drawing
+            for pair in zip(mesh.ringDistances, mesh.ringDistances.dropFirst()) {
+                XCTAssertLessThan(pair.0, pair.1, "\(label) terrain ring distances must be strictly increasing")
+            }
+
+            // 3. Verify EVERY index is in bounds and sampled vertices have finite upward-oriented normals
+            let vertCount = UInt32(mesh.vertices.count)
+            for idx in mesh.indices {
+                XCTAssertLessThan(idx, vertCount)
+            }
+            for i in stride(from: 0, to: mesh.vertices.count, by: 41) {
+                let v = mesh.vertices[i]
+                XCTAssertTrue(v.position.x.isFinite && v.position.y.isFinite && v.position.z.isFinite)
+                XCTAssertTrue(v.normal.x.isFinite && v.normal.y.isFinite && v.normal.z.isFinite)
+                XCTAssertGreaterThanOrEqual(v.normal.y, 0.0, "\(label) terrain vertex normals should point upward")
+                XCTAssertEqual(v.extra.x, RideMaterialID.terrain.rawValue, accuracy: 0.01)
+            }
+        }
+
+        // 4. Pure stripRange window search edge cases (empty, before-start, past-end, partial & interior overlap)
+        XCTAssertTrue(IndexedTerrainMesh.stripRange(ringDistances: [], minDist: 0, maxDist: 100).isEmpty)
+        XCTAssertTrue(IndexedTerrainMesh.stripRange(ringDistances: [10], minDist: 0, maxDist: 100).isEmpty)
+        let sampleDists: [Float] = [0, 10, 20, 30, 40, 50]
+        XCTAssertTrue(IndexedTerrainMesh.stripRange(ringDistances: sampleDists, minDist: -20, maxDist: -1).isEmpty)
+        XCTAssertTrue(IndexedTerrainMesh.stripRange(ringDistances: sampleDists, minDist: 51, maxDist: 100).isEmpty)
+        XCTAssertTrue(IndexedTerrainMesh.stripRange(ringDistances: sampleDists, minDist: 30, maxDist: 10).isEmpty)
+        XCTAssertEqual(IndexedTerrainMesh.stripRange(ringDistances: sampleDists, minDist: -5, maxDist: 100), 0..<5)
+        XCTAssertEqual(IndexedTerrainMesh.stripRange(ringDistances: sampleDists, minDist: 15, maxDist: 25), 1..<3)
+        XCTAssertEqual(IndexedTerrainMesh.stripRange(ringDistances: sampleDists, minDist: 0, maxDist: 0), 0..<1)
+        XCTAssertEqual(IndexedTerrainMesh.stripRange(ringDistances: sampleDists, minDist: 50, maxDist: 50), 4..<5)
+
+        // 5. Real terrain evaluators keep non-bridge road seams flush and wet channels/tarns cleanly carved below water
+        let nonBridgeSample = course.samples.first {
+            $0.distance > 40.0 && alpineTerrain.bridgeCrossing(at: Float($0.distance), extraMargin: 6.0) == nil
+        } ?? course.sample(atDistance: 40.0)
+        for side: Float in [-1, 1] {
+            let alpineEdge = alpineTerrain.evaluate(sample: nonBridgeSample, side: side, lateralDist: 4.9)
+            XCTAssertEqual(alpineEdge.relH, -0.26, accuracy: 0.02, "Alpine High road edge should stay flush")
+            let forestEdge = hydrology.evaluate(sample: nonBridgeSample, side: side, lateralDist: 5.5)
+            XCTAssertEqual(forestEdge.relH, -0.32, accuracy: 0.02, "Forest Valley road edge should stay flush")
+        }
+        for crossing in alpineTerrain.bridgeCrossings {
+            let s = course.sample(atDistance: Double(crossing.courseDist))
+            let underBed = alpineTerrain.evaluate(sample: s, side: 1.0, lateralDist: 0.0, lateralDir: s.right, allowUnderBridge: true)
+            XCTAssertLessThan(underBed.position.y, crossing.underWaterY - 0.2, "Bridge creek bed must stay cleanly below water")
+        }
+        for tarn in alpineTerrain.tarns {
+            let s = course.sample(atDistance: Double(tarn.courseDist))
+            let centerLat = abs(simd_dot(tarn.center - SIMD2<Float>(s.position.x, s.position.z), tarn.right))
+            let lakePt = alpineTerrain.evaluate(sample: s, side: tarn.side, lateralDist: centerLat)
+            XCTAssertLessThan(lakePt.position.y, tarn.waterY - 0.5, "Tarn center must remain cleanly submerged below water surface")
+        }
+
+        // 6. Non-finite coordinates never trap in TerrainDetailNoise.gradNoise
+        XCTAssertEqual(TerrainDetailNoise.gradNoise(.nan, 10.0), 0.0)
+        XCTAssertEqual(TerrainDetailNoise.gradNoise(.infinity, -.infinity), 0.0)
+        XCTAssertTrue(TerrainDetailNoise.gradNoise(1e12, -1e12).isFinite)
+
+        // 7. Near-field meadow undulation and stronger distant-peak crag/arête variance
+        var nearMin: Float = 1e9, nearMax: Float = -1e9
+        var peakMin: Float = 1e9, peakMax: Float = -1e9
+        var maxPeakRidge: Float = 0, maxPeakCouloir: Float = 0
+        for step in 0..<40 {
+            let z = -Float(step) * 5.0
+            let near = TerrainDetailNoise.evaluateSlopeDetail(
+                worldXZ: SIMD2<Float>(16.0, z),
+                baseRelH: 2.0,
+                absLat: 16.0,
+                drama: 1.1,
+                dryChannelMask: 1.0,
+                roadBlendMask: 1.0
+            )
+            nearMin = min(nearMin, near.heightOffset)
+            nearMax = max(nearMax, near.heightOffset)
+
+            let peak = TerrainDetailNoise.evaluateSlopeDetail(
+                worldXZ: SIMD2<Float>(145.0, z),
+                baseRelH: 48.0,
+                absLat: 145.0,
+                drama: 1.1,
+                dryChannelMask: 1.0,
+                roadBlendMask: 1.0
+            )
+            peakMin = min(peakMin, peak.heightOffset)
+            peakMax = max(peakMax, peak.heightOffset)
+            maxPeakRidge = max(maxPeakRidge, peak.ridgeBoost)
+            maxPeakCouloir = max(maxPeakCouloir, peak.couloirBoost)
+        }
+        XCTAssertGreaterThan(nearMax - nearMin, 0.6, "Near-field slopes should exhibit organic medium/small undulations")
+        XCTAssertLessThan(nearMax - nearMin, 6.0, "Near-field undulations should stay gentle and natural")
+        XCTAssertGreaterThan(peakMax - peakMin, 5.0, "Distant bare peaks should exhibit pronounced crags, arêtes, and couloirs")
+        XCTAssertGreaterThan(maxPeakRidge, 0.4, "Distant peaks should expose crisp convex ridge ribs")
+        XCTAssertGreaterThan(maxPeakCouloir, 0.4, "Distant peaks should carve concave erosion couloirs")
+
+        // 8. Long multi-hour workout (3 hours / ~115 km) stays within ring/memory budget AND keeps
+        //    near-field evaluate() heights flush with the linearly interpolated terrain mesh (zero floating trees/wildlife!)
+        let longWorkout = Workout(
+            name: "3-Hour Endurance",
+            intervals: [
+                WorkoutInterval(name: "Endurance", duration: 10800, startPowerFraction: 0.72)
+            ]
+        )
+        let longCourse = CourseGenerator.generate(from: longWorkout, sampleStep: 1.0)
+        let longAlpineTerrain = AlpineHighTerrain.generate(for: longCourse)
+        let longHydrology = HydrologyTerrain.generate(for: longCourse)
+        let longAlpineMesh = AlpineHighMeshBuilder.buildSmoothAlpineTerrain(course: longCourse, terrain: longAlpineTerrain)
+        let longForestMesh = NatureMeshBuilder.buildSmoothTerrain(course: longCourse, hydrology: longHydrology)
+        XCTAssertLessThanOrEqual(longAlpineMesh.ringCount, 6600, "3-hour Alpine High terrain must stay bounded in ring/memory budget")
+        XCTAssertLessThanOrEqual(longForestMesh.ringCount, 6400, "3-hour Forest Valley terrain must stay bounded in ring/memory budget")
+        XCTAssertLessThan(longAlpineMesh.vertices.count, 800_000, "3-hour Alpine High terrain vertex buffer should stay under ~64 MB (plus ~16 MB indices)")
+        XCTAssertLessThan(longForestMesh.vertices.count, 800_000, "3-hour Forest Valley terrain vertex buffer should stay under ~64 MB (plus ~18 MB indices)")
+
+        for (label, mesh) in [("3h Alpine High", longAlpineMesh), ("3h Forest Valley", longForestMesh)] {
+            for pair in zip(mesh.ringDistances, mesh.ringDistances.dropFirst()) {
+                XCTAssertLessThan(pair.0, pair.1, "\(label) ring distances must be strictly increasing")
+            }
+            for i in stride(from: 0, to: mesh.vertices.count, by: 251) {
+                let n = mesh.vertices[i].normal
+                XCTAssertTrue(n.x.isFinite && n.y.isFinite && n.z.isFinite && n.y >= 0.0, "\(label) normals must stay finite and upward")
+            }
+        }
+
+        // Verify Nyquist band-limiting on multi-hour spacing:
+        // - At 19m ring spacing (3h ride), sub-ring near-field swells & hummocks fade to zero so instances stay flush
+        // - At 6.4m ring spacing (1h ride), 9.5m/11m octaves fade while 22.7m swells remain smooth and bounded
+        for step in 0..<20 {
+            let z = -Float(step) * 7.0
+            let threeHourNear = TerrainDetailNoise.evaluateSlopeDetail(
+                worldXZ: SIMD2<Float>(16.0, z),
+                baseRelH: 2.0,
+                absLat: 16.0,
+                drama: 1.1,
+                dryChannelMask: 1.0,
+                roadBlendMask: 1.0,
+                longitudinalSpacing: 19.0
+            )
+            XCTAssertEqual(threeHourNear.heightOffset, 0.0, accuracy: 1e-5, "Sub-ring near-field detail must fade out at 19m ring spacing")
+        }
+
+        // Compare exact evaluate() against midpoint linear mesh interpolation between adjacent rings on the 3-hour course
+        // on open near-field slopes (excluding carved stream gorges/tarns)
+        let testBand = 10
+        let alpineSideCount = longAlpineMesh.ringCount * longAlpineMesh.bandCount
+        let forestSideCount = longForestMesh.ringCount * longForestMesh.bandCount
+        var maxAlpineMidErr: Float = 0
+        var maxForestMidErr: Float = 0
+        for r in stride(from: 200, to: 1800, by: 80) {
+            // Alpine High right side (sideIdx = 1)
+            let dA = longAlpineMesh.ringDistances[r]
+            let dB = longAlpineMesh.ringDistances[r + 1]
+            let dMid = 0.5 * (dA + dB)
+            if longAlpineTerrain.bridgeCrossing(at: dMid, extraMargin: 60.0) == nil {
+                let v0 = longAlpineMesh.vertices[alpineSideCount + r * longAlpineMesh.bandCount + testBand]
+                let v1 = longAlpineMesh.vertices[alpineSideCount + (r + 1) * longAlpineMesh.bandCount + testBand]
+                let meshMidY = 0.5 * (v0.position.y + v1.position.y)
+                let lat = abs(v0.uv.x)
+                let sMid = longCourse.sample(atDistance: Double(dMid))
+                let evalMid = longAlpineTerrain.evaluate(sample: sMid, side: 1.0, lateralDist: lat)
+                if !evalMid.isUnderwater && evalMid.wetness < 0.05 && evalMid.gullyConcavity < 0.05 {
+                    maxAlpineMidErr = max(maxAlpineMidErr, abs(evalMid.position.y - meshMidY))
+                }
+            }
+
+            // Forest Valley right side (sideIdx = 1)
+            let fdA = longForestMesh.ringDistances[r]
+            let fdB = longForestMesh.ringDistances[r + 1]
+            let fdMid = 0.5 * (fdA + fdB)
+            let fv0 = longForestMesh.vertices[forestSideCount + r * longForestMesh.bandCount + testBand]
+            let fv1 = longForestMesh.vertices[forestSideCount + (r + 1) * longForestMesh.bandCount + testBand]
+            let fMeshMidY = 0.5 * (fv0.position.y + fv1.position.y)
+            let fLat = abs(fv0.uv.x)
+            let fsMid = longCourse.sample(atDistance: Double(fdMid))
+            let fEvalMid = longHydrology.evaluate(sample: fsMid, side: 1.0, lateralDist: fLat)
+            if !fEvalMid.isUnderwater && fEvalMid.wetness < 0.05 && fEvalMid.gullyConcavity < 0.05 {
+                maxForestMidErr = max(maxForestMidErr, abs(fEvalMid.position.y - fMeshMidY))
+            }
+        }
+        XCTAssertLessThan(maxAlpineMidErr, 0.35, "3-hour Alpine High near-field evaluate() must track interpolated mesh closely (no floating trees/wildlife)")
+        XCTAssertLessThan(maxForestMidErr, 0.35, "3-hour Forest Valley near-field evaluate() must track interpolated mesh closely (no floating trees/wildlife)")
+    }
+
+    func testAlpineHighCrownedAsphaltRoadGeometry() {
+        let course = CourseGenerator.generate(from: Workout.arcadeShowcase)
+        let terrain = AlpineHighTerrain.generate(for: course)
+        let data = AlpineHighMeshBuilder.buildCourseData(course: course)
+        let road = data.roadMesh
+
+        // 1. Exact indexed road geometry invariants (7 shared vertices/ring, 36 indices/strip)
+        XCTAssertEqual(road.ringCount, course.samples.count)
+        XCTAssertEqual(road.bandCount, 7)
+        XCTAssertEqual(road.vertices.count, course.samples.count * 7)
+        XCTAssertEqual(road.indicesPerRingStrip, 36)
+        XCTAssertEqual(road.indices.count, (course.samples.count - 1) * 36)
+        for pair in zip(road.ringDistances, road.ringDistances.dropFirst()) {
+            XCTAssertLessThan(pair.0, pair.1, "Road ring distances must be strictly increasing")
+        }
+        let vertLimit = UInt32(road.vertices.count)
+        for idx in road.indices {
+            XCTAssertLessThan(idx, vertLimit)
+        }
+
+        // 2. Verify parabolic drainage crown, flush centerline, shared shoulder-edge seams, and bridge parapet clearance
+        var checkedBridgeRings = 0
+        for r in stride(from: 0, to: road.ringCount, by: 5) {
+            let base = r * 7
+            let s = course.samples[r]
+            let vSL = road.vertices[base + 0]
+            let vL  = road.vertices[base + 1]
+            let vML = road.vertices[base + 2]
+            let vC  = road.vertices[base + 3]
+            let vMR = road.vertices[base + 4]
+            let vR  = road.vertices[base + 5]
+            let vSR = road.vertices[base + 6]
+
+            for v in [vSL, vL, vML, vC, vMR, vR, vSR] {
+                XCTAssertTrue(v.position.x.isFinite && v.position.y.isFinite && v.position.z.isFinite)
+                XCTAssertTrue(v.normal.x.isFinite && v.normal.y.isFinite && v.normal.z.isFinite)
+                XCTAssertGreaterThan(v.normal.y, 0.9, "Road deck and shoulder normals must point strongly upward")
+                XCTAssertEqual(v.extra.x, RideMaterialID.road.rawValue, accuracy: 0.01)
+            }
+
+            // Centerline flush at sample elevation for tire contact; outer edges cambered -0.055m (above bridge parapet base -0.08m)
+            XCTAssertEqual(vC.position.y - s.position.y, 0.0, accuracy: 0.005)
+            XCTAssertEqual(vML.position.y - s.position.y, -0.01375, accuracy: 0.005)
+            XCTAssertEqual(vMR.position.y - s.position.y, -0.01375, accuracy: 0.005)
+            XCTAssertEqual(vL.position.y - s.position.y, -0.055, accuracy: 0.005)
+            XCTAssertEqual(vR.position.y - s.position.y, -0.055, accuracy: 0.005)
+
+            // Verify bridge rings explicitly stay above the -0.08m stone parapet base and carry bridge flag == 1.0
+            if terrain.bridgeCrossing(at: Float(s.distance), extraMargin: 0.4) != nil {
+                checkedBridgeRings += 1
+                XCTAssertEqual(vC.extra.w, 1.0, accuracy: 0.01)
+                XCTAssertGreaterThan(vL.position.y - s.position.y, -0.08, "Bridge road edge must stay above stone parapet base (-0.08m)")
+                XCTAssertGreaterThan(vR.position.y - s.position.y, -0.08, "Bridge road edge must stay above stone parapet base (-0.08m)")
+            }
+        }
+        XCTAssertGreaterThan(checkedBridgeRings, 0, "Should verify bridge road deck rings directly")
+
+        // 2b. Verify bridge strips emit 12 degenerate shoulder placeholders while non-bridge strips emit non-degenerate quads
+        var bridgeStripCount = 0
+        var openStripCount = 0
+        for i in 0..<(road.ringCount - 1) {
+            let midD = 0.5 * (road.ringDistances[i] + road.ringDistances[i + 1])
+            let onBridge = terrain.bridgeCrossing(at: midD, extraMargin: 0.4) != nil
+            let stripStart = i * 36
+            let r0 = UInt32(i * 7)
+            if onBridge {
+                bridgeStripCount += 1
+                for k in 24..<36 {
+                    XCTAssertEqual(road.indices[stripStart + k], r0 + 1, "Bridge strip shoulder placeholders must collapse to r0 + 1")
+                }
+            } else {
+                openStripCount += 1
+                for tri in 0..<12 {
+                    let i0 = road.indices[stripStart + tri * 3 + 0]
+                    let i1 = road.indices[stripStart + tri * 3 + 1]
+                    let i2 = road.indices[stripStart + tri * 3 + 2]
+                    XCTAssertTrue(i0 != i1 && i1 != i2 && i0 != i2, "Non-bridge road strip must not emit degenerate triangles")
+                }
+            }
+        }
+        XCTAssertGreaterThan(bridgeStripCount, 0)
+        XCTAssertGreaterThan(openStripCount, 0)
+
+        // 3. Verify 3-hour endurance workout road memory & windowed draw cost stay compact (~14.4 MB verts + ~3.7 MB indices)
+        let longWorkout = Workout(
+            name: "3-Hour Road Budget",
+            intervals: [WorkoutInterval(name: "Endurance", duration: 10800, startPowerFraction: 0.72)]
+        )
+        let longCourse = CourseGenerator.generate(from: longWorkout, sampleStep: 0.5)
+        let longTerrain = AlpineHighTerrain.generate(for: longCourse)
+        let longRoad = AlpineHighMeshBuilder.buildAlpineRoad(samples: longCourse.samples, terrain: longTerrain)
+        XCTAssertEqual(longRoad.vertices.count, longCourse.samples.count * 7)
+        XCTAssertLessThan(longRoad.vertices.count, 180_000, "3-hour indexed crowned road should stay under ~14.4 MB vertex memory")
+
+        // Verify main-pass distance windowing on the 3-hour road bounds per-frame active rings/vertices tightly
+        let midRideDist = Float(longCourse.totalDistance * 0.5)
+        let win = IndexedTerrainMesh.stripRange(
+            ringDistances: longRoad.ringDistances,
+            minDist: midRideDist - 140.0,
+            maxDist: midRideDist + 1240.0
+        )
+        XCTAssertFalse(win.isEmpty)
+        let activeVerts = (win.count + 1) * longRoad.bandCount
+        XCTAssertLessThan(activeVerts, 4_000, "Windowed main-pass road draw should touch only ~1.5k-2.5k vertices even on a 3-hour ride")
+    }
+
+    func testLayeredGroundCoverMeshesAndCoursePlacement() {
+        let arch = NatureMeshBuilder.buildArchetypes()
+
+        // 1. Fine grass clump: rich multi-tuft blade count + golden seed-head plumes (extra.w == 2.0), compact vertex budget
+        XCTAssertGreaterThan(arch.grassClumpVertices.count, 600)
+        XCTAssertLessThan(arch.grassClumpVertices.count, 1100)
+        let seedPlumeVerts = arch.grassClumpVertices.filter { abs($0.extra.w - 2.0) < 0.01 }
+        XCTAssertGreaterThan(seedPlumeVerts.count, 60, "Grass clump should include waving seed-head plumes")
+
+        // 2. Woody shrub: gnarled woody stems (matID == 6, extra.w == 2.0) + fine shrub foliage sprays (matID == 14)
+        let shrubBarkVerts = arch.shrubVertices.filter {
+            abs($0.extra.x - NatureMaterialID.barkDark.rawValue) < 0.01 && abs($0.extra.w - 2.0) < 0.01
+        }
+        let shrubLeafVerts = arch.shrubVertices.filter {
+            abs($0.extra.x - NatureMaterialID.shrubFoliage.rawValue) < 0.01
+        }
+        XCTAssertGreaterThan(shrubBarkVerts.count, 100, "Woody shrub must include tagged woody stems")
+        XCTAssertGreaterThan(shrubLeafVerts.count, 200, "Woody shrub must include dense small-leaf twig sprays")
+
+        // 3. Low ground cover: spreading heath/juniper fans (matID == 15) interlocked with fine sedge blades (matID == 11)
+        let heathVerts = arch.groundCoverVertices.filter {
+            abs($0.extra.x - NatureMaterialID.groundCover.rawValue) < 0.01
+        }
+        let sedgeVerts = arch.groundCoverVertices.filter {
+            abs($0.extra.x - NatureMaterialID.grassBlade.rawValue) < 0.01
+        }
+        XCTAssertGreaterThan(heathVerts.count, 80)
+        XCTAssertGreaterThan(sedgeVerts.count, 120)
+
+        for v in arch.grassClumpVertices + arch.shrubVertices + arch.groundCoverVertices {
+            XCTAssertTrue(v.position.x.isFinite && v.position.y.isFinite && v.position.z.isFinite)
+            XCTAssertTrue(v.normal.x.isFinite && v.normal.y.isFinite && v.normal.z.isFinite)
+        }
+
+        // 4. Both Alpine High and Forest Valley populate sorted, grounded layered ground cover
+        let course = CourseGenerator.generate(from: Workout.arcadeShowcase)
+        let alpineData = AlpineHighMeshBuilder.buildCourseData(course: course)
+        let forestData = NatureMeshBuilder.buildCourseData(course: course)
+
+        for (label, data) in [("Alpine High", alpineData), ("Forest Valley", forestData)] {
+            XCTAssertGreaterThan(data.grassInstances.count, 1000, "\(label) should have dense fine grass carpet")
+            XCTAssertGreaterThan(data.groundCoverInstances.count, 300, "\(label) should populate low heath/sedge ground cover")
+            XCTAssertGreaterThan(data.shrubInstances.count, 200, "\(label) should populate clustered woody shrubs")
+
+            for list in [data.grassInstances, data.groundCoverInstances, data.shrubInstances] {
+                for pair in zip(list, list.dropFirst()) {
+                    XCTAssertLessThanOrEqual(pair.0.params.w, pair.1.params.w, "\(label) instances must be sorted by courseDistance for binary search")
+                }
+            }
+        }
+
+        // 4b. Verify grounding against actual terrain mesh triangles on both Alpine High AND Forest Valley
+        //     (catches any lateralDir mismatch that would cause floating or buried bushes on curved sections!)
+        func maxTerrainClearanceError(instances: [NatureInstance], mesh: IndexedTerrainMesh) -> Float {
+            var maxAbsErr: Float = 0
+            let sideStride = mesh.ringCount * mesh.bandCount
+            for idx in stride(from: 0, to: instances.count, by: max(1, instances.count / 120)) {
+                let inst = instances[idx]
+                let p = SIMD3<Float>(inst.positionAndScale.x, inst.positionAndScale.y, inst.positionAndScale.z)
+                let d = inst.params.w
+                let strips = IndexedTerrainMesh.stripRange(ringDistances: mesh.ringDistances, minDist: d - 12, maxDist: d + 12)
+                var bestDistSq: Float = .greatestFiniteMagnitude
+                var bestPlaneY: Float = p.y
+                for sideIdx in 0..<2 {
+                    let sBase = sideIdx * sideStride
+                    for r in strips {
+                        let r0 = sBase + r * mesh.bandCount
+                        let r1 = sBase + (r + 1) * mesh.bandCount
+                        for b in 0..<(mesh.bandCount - 1) {
+                            let v00 = mesh.vertices[r0 + b].position
+                            let v01 = mesh.vertices[r0 + b + 1].position
+                            let v10 = mesh.vertices[r1 + b].position
+                            let v11 = mesh.vertices[r1 + b + 1].position
+                            let cx = 0.25 * (v00.x + v01.x + v10.x + v11.x)
+                            let cz = 0.25 * (v00.z + v01.z + v10.z + v11.z)
+                            let dx = p.x - cx
+                            let dz = p.z - cz
+                            let distSq = dx * dx + dz * dz
+                            if distSq < bestDistSq {
+                                bestDistSq = distSq
+                                // Plane height through closest quad centroid using quad normal
+                                let qN = simd_normalize(simd_cross(v11 - v00, v01 - v10))
+                                let cy = 0.25 * (v00.y + v01.y + v10.y + v11.y)
+                                if abs(qN.y) > 0.2 {
+                                    bestPlaneY = cy - (qN.x * dx + qN.z * dz) / qN.y
+                                } else {
+                                    bestPlaneY = cy
+                                }
+                            }
+                        }
+                    }
+                }
+                // Instances are intentionally sunk -0.06..-0.22m into slope; flag any floating (> +0.25m) or deep burial (< -0.55m)
+                let err = p.y - bestPlaneY
+                if err > 0.25 {
+                    maxAbsErr = max(maxAbsErr, err)
+                } else if err < -0.55 {
+                    maxAbsErr = max(maxAbsErr, -err)
+                }
+            }
+            return maxAbsErr
+        }
+
+        XCTAssertEqual(maxTerrainClearanceError(instances: forestData.shrubInstances, mesh: forestData.terrainMesh), 0.0, "Forest Valley shrubs must sit flush on the bent terrain mesh (no floating on curves)")
+        XCTAssertEqual(maxTerrainClearanceError(instances: forestData.groundCoverInstances, mesh: forestData.terrainMesh), 0.0, "Forest Valley ground cover must sit flush on the bent terrain mesh")
+        XCTAssertEqual(maxTerrainClearanceError(instances: alpineData.shrubInstances, mesh: alpineData.terrainMesh), 0.0, "Alpine High shrubs must sit flush on the terrain mesh")
+        XCTAssertEqual(maxTerrainClearanceError(instances: alpineData.groundCoverInstances, mesh: alpineData.terrainMesh), 0.0, "Alpine High ground cover must sit flush on the terrain mesh")
+
+        // 4c. Verify Alpine High bridge clearances in actual 3D world space (no shrubs or ground cover clipping stone parapets/wing-walls)
+        let alpineTerrain = AlpineHighTerrain.generate(for: course)
+        for crossing in alpineTerrain.bridgeCrossings {
+            let bridgeSample = course.sample(atDistance: Double(crossing.courseDist))
+            let searchMinD = crossing.courseDist - crossing.halfSpan - 8.0
+            let searchMaxD = crossing.courseDist + crossing.halfSpan + 8.0
+            for inst in alpineData.shrubInstances where inst.params.w >= searchMinD && inst.params.w <= searchMaxD {
+                let p = SIMD3<Float>(inst.positionAndScale.x, inst.positionAndScale.y, inst.positionAndScale.z)
+                let delta = p - bridgeSample.position
+                let along = abs(simd_dot(delta, bridgeSample.tangent))
+                if along <= crossing.halfSpan + 3.2 {
+                    let lat = abs(simd_dot(delta, bridgeSample.right))
+                    XCTAssertGreaterThan(lat, 8.8, "Shrubs must stay clear of stone bridge parapets and wing walls")
+                }
+            }
+            for inst in alpineData.groundCoverInstances where inst.params.w >= searchMinD && inst.params.w <= searchMaxD {
+                let p = SIMD3<Float>(inst.positionAndScale.x, inst.positionAndScale.y, inst.positionAndScale.z)
+                let delta = p - bridgeSample.position
+                let along = abs(simd_dot(delta, bridgeSample.tangent))
+                if along <= crossing.halfSpan + 2.8 {
+                    let lat = abs(simd_dot(delta, bridgeSample.right))
+                    XCTAssertGreaterThan(lat, 7.8, "Ground cover must stay clear of stone bridge parapets and wing walls")
+                }
+            }
+        }
+
+        // 5. Verify 3-hour endurance ground-cover stays lush (high min density) AND memory-bounded on BOTH biomes
+        let longWorkout = Workout(
+            name: "3-Hour Ground Cover Budget",
+            intervals: [WorkoutInterval(name: "Endurance", duration: 10800, startPowerFraction: 0.72)]
+        )
+        let longCourse = CourseGenerator.generate(from: longWorkout, sampleStep: 2.0)
+        let longAlpine = AlpineHighMeshBuilder.buildCourseData(course: longCourse)
+        let longForest = NatureMeshBuilder.buildCourseData(course: longCourse)
+        for (label, data) in [("Alpine High 3h", longAlpine), ("Forest Valley 3h", longForest)] {
+            let totalGroundInsts = data.grassInstances.count + data.groundCoverInstances.count + data.shrubInstances.count
+            XCTAssertGreaterThan(Double(data.grassInstances.count) / longCourse.totalDistance, 7.5, "\(label) should stay lush even on a 3-hour ride")
+            XCTAssertLessThan(totalGroundInsts, 1_950_000, "\(label) ground cover instance buffers must stay under ~62 MB total")
+        }
     }
 }

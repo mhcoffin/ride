@@ -63,23 +63,33 @@ public struct AlpineHighTerrain {
     public let tarns: [AlpineTarn]
     public let streamSegments: [AlpineStreamSegment]
     public let streamChains: [[(pos: SIMD2<Float>, waterY: Float, halfW: Float, downstreamDist: Float, slope: Float)]]
+    /// Target longitudinal terrain ring spacing (meters), shared with `evaluate` for Nyquist band-limiting.
+    public let longitudinalSpacing: Float
 
     private let bucketOrigin: Float
     private let bucketSize: Float = 40.0
-    private let streamBuckets: [[Int]]
-    private let tarnBuckets: [[Int]]
+    private let bucketCount: Int
+    private let streamBucketOffsets: [Int]
+    private let streamBucketIndices: [Int]
+    private let tarnBucketOffsets: [Int]
+    private let tarnBucketIndices: [Int]
 
     public static func generate(for course: Course) -> AlpineHighTerrain {
         let totalDist = Float(course.totalDistance)
+        let baseRingSpacing = max(Float(2.6), totalDist / 6000.0)
         guard totalDist > 40 else {
             return AlpineHighTerrain(
                 bridgeCrossings: [],
                 tarns: [],
                 streamSegments: [],
                 streamChains: [],
+                longitudinalSpacing: baseRingSpacing,
                 bucketOrigin: -120,
-                streamBuckets: [],
-                tarnBuckets: []
+                bucketCount: 0,
+                streamBucketOffsets: [0],
+                streamBucketIndices: [],
+                tarnBucketOffsets: [0],
+                tarnBucketIndices: []
             )
         }
 
@@ -389,7 +399,7 @@ public struct AlpineHighTerrain {
         }
 
         // -------------------------------------------------------------------------
-        // 4. Spatial Corridor Buckets for O(1) Local Evaluation
+        // 4. Flat CSR Spatial Corridor Buckets for Zero-ARC-Contention Parallel Evaluation
         // -------------------------------------------------------------------------
         let bucketSize: Float = 40.0
         let bucketOrigin: Float = -120.0
@@ -406,14 +416,36 @@ public struct AlpineHighTerrain {
             tBuckets[b].append(idx)
         }
 
+        var sOffsets = [Int](repeating: 0, count: bucketCount + 1)
+        var sIndices: [Int] = []
+        sIndices.reserveCapacity(segments.count)
+        for b in 0..<bucketCount {
+            sOffsets[b] = sIndices.count
+            sIndices.append(contentsOf: sBuckets[b])
+        }
+        sOffsets[bucketCount] = sIndices.count
+
+        var tOffsets = [Int](repeating: 0, count: bucketCount + 1)
+        var tIndices: [Int] = []
+        tIndices.reserveCapacity(tarns.count)
+        for b in 0..<bucketCount {
+            tOffsets[b] = tIndices.count
+            tIndices.append(contentsOf: tBuckets[b])
+        }
+        tOffsets[bucketCount] = tIndices.count
+
         return AlpineHighTerrain(
             bridgeCrossings: crossings,
             tarns: tarns,
             streamSegments: segments,
             streamChains: chains,
+            longitudinalSpacing: baseRingSpacing,
             bucketOrigin: bucketOrigin,
-            streamBuckets: sBuckets,
-            tarnBuckets: tBuckets
+            bucketCount: bucketCount,
+            streamBucketOffsets: sOffsets,
+            streamBucketIndices: sIndices,
+            tarnBucketOffsets: tOffsets,
+            tarnBucketIndices: tIndices
         )
     }
 
@@ -482,7 +514,7 @@ public struct AlpineHighTerrain {
         var carvedY = roadY + macroRel
 
         // 2. Query nearby crossing meltwater stream segments for smooth-min ravine & gorge carving
-        let maxBucket = max(0, streamBuckets.count - 1)
+        let maxBucket = max(0, bucketCount - 1)
         let centerB = max(0, min(maxBucket, Int(floor((courseD - bucketOrigin) / bucketSize))))
         let bMin = max(0, centerB - 5)
         let bMax = min(maxBucket, centerB + 5)
@@ -499,17 +531,23 @@ public struct AlpineHighTerrain {
         var bestStreamHalfW: Float = 3.0
         var bestStreamSpan: Float = 34.0
 
-        if !streamBuckets.isEmpty && bMin <= bMax {
-            for b in bMin...bMax {
-                for segIdx in streamBuckets[b] {
-                    let seg = streamSegments[segIdx]
-                    let (dist, t) = pointToSegmentDistance(p, seg.p0, seg.p1)
-                    if dist < bestStreamDist {
-                        bestStreamDist = dist
-                        bestStreamBedY = seg.bedY0 + (seg.bedY1 - seg.bedY0) * t
-                        bestStreamWaterY = seg.waterY0 + (seg.waterY1 - seg.waterY0) * t
-                        bestStreamHalfW = seg.halfWidth0 + (seg.halfWidth1 - seg.halfWidth0) * t
-                        bestStreamSpan = seg.valleySpan
+        if bucketCount > 0 && bMin <= bMax {
+            let sStart = streamBucketOffsets[bMin]
+            let sEnd = streamBucketOffsets[bMax + 1]
+            if sStart < sEnd {
+                streamBucketIndices.withUnsafeBufferPointer { bPtr in
+                    streamSegments.withUnsafeBufferPointer { sPtr in
+                        for k in sStart..<sEnd {
+                            let seg = sPtr[bPtr[k]]
+                            let (dist, t) = pointToSegmentDistance(p, seg.p0, seg.p1)
+                            if dist < bestStreamDist {
+                                bestStreamDist = dist
+                                bestStreamBedY = seg.bedY0 + (seg.bedY1 - seg.bedY0) * t
+                                bestStreamWaterY = seg.waterY0 + (seg.waterY1 - seg.waterY0) * t
+                                bestStreamHalfW = seg.halfWidth0 + (seg.halfWidth1 - seg.halfWidth0) * t
+                                bestStreamSpan = seg.valleySpan
+                            }
+                        }
                     }
                 }
             }
@@ -548,64 +586,97 @@ public struct AlpineHighTerrain {
         }
 
         // 3. Carve Moraine-Dammed Glacial Tarns (Lakes) with Raised Natural Meadow Rim
-        if !tarnBuckets.isEmpty && bMin <= bMax {
-            for b in bMin...bMax {
-                for tIdx in tarnBuckets[b] {
-                    let tarn = tarns[tIdx]
-                    let rel = p - tarn.center
-                    let u = simd_dot(rel, tarn.forward) / max(1.0, tarn.radiusAlong)
-                    let v = simd_dot(rel, tarn.right) / max(1.0, tarn.radiusAcross)
-                    let baseR = sqrt(u * u + v * v)
-                    if baseR > 1.85 { continue }
+        var tarnDryMask: Float = 1.0
+        if bucketCount > 0 && bMin <= bMax {
+            let tStart = tarnBucketOffsets[bMin]
+            let tEnd = tarnBucketOffsets[bMax + 1]
+            if tStart < tEnd {
+                tarnBucketIndices.withUnsafeBufferPointer { bPtr in
+                    tarns.withUnsafeBufferPointer { tPtr in
+                        for k in tStart..<tEnd {
+                            let tarn = tPtr[bPtr[k]]
+                            let rel = p - tarn.center
+                            let u = simd_dot(rel, tarn.forward) / max(1.0, tarn.radiusAlong)
+                            let v = simd_dot(rel, tarn.right) / max(1.0, tarn.radiusAcross)
+                            let baseR = sqrt(u * u + v * v)
+                            if baseR > 1.85 { continue }
 
-                    // Organic kidney-shaped glacial shoreline perturbation
-                    let ang = atan2(v, u)
-                    let shoreWarp = 0.12 * sin(ang * 2.0 + tarn.seed * 2.1)
-                                  + 0.07 * cos(ang * 3.0 - tarn.seed * 1.3)
-                                  + 0.04 * sin(ang * 5.0 + tarn.seed * 3.7)
-                    let r = baseR / max(0.72, 1.0 + shoreWarp)
+                            // Organic kidney-shaped glacial shoreline perturbation
+                            let ang = atan2(v, u)
+                            let shoreWarp = 0.12 * sin(ang * 2.0 + tarn.seed * 2.1)
+                                          + 0.07 * cos(ang * 3.0 - tarn.seed * 1.3)
+                                          + 0.04 * sin(ang * 5.0 + tarn.seed * 3.7)
+                            let r = baseR / max(0.72, 1.0 + shoreWarp)
 
-                    if r < 1.95 {
-                        // Gentle, sweeping alpine tarn bowl + soft grassy shoreline (zero abrupt walls or cliff steps!)
-                        let bowlT = clamp(r, 0.0, 1.0)
-                        let lakeSurfaceProfile: Float
-                        if r <= 1.0 {
-                            lakeSurfaceProfile = tarn.bedY + (tarn.waterY + 0.28 - tarn.bedY) * pow(bowlT, 2.2)
-                            maxWetness = max(maxWetness, 1.0 - smoothstep(0.84, 1.0, r) * 0.22)
-                            maxSediment = max(maxSediment, 0.90)
-                            if r < 0.97 {
-                                isUnderwater = true
+                            if r < 1.95 {
+                                tarnDryMask = min(tarnDryMask, smoothstep(1.02, 1.40, r))
+                                // Gentle, sweeping alpine tarn bowl + soft grassy shoreline (zero abrupt walls or cliff steps!)
+                                let bowlT = clamp(r, 0.0, 1.0)
+                                let lakeSurfaceProfile: Float
+                                if r <= 1.0 {
+                                    lakeSurfaceProfile = tarn.bedY + (tarn.waterY + 0.28 - tarn.bedY) * pow(bowlT, 2.2)
+                                    maxWetness = max(maxWetness, 1.0 - smoothstep(0.84, 1.0, r) * 0.22)
+                                    maxSediment = max(maxSediment, 0.90)
+                                    if r < 0.97 {
+                                        isUnderwater = true
+                                    }
+                                } else {
+                                    let bankDist = (r - 1.0) * min(tarn.radiusAlong, tarn.radiusAcross)
+                                    lakeSurfaceProfile = tarn.waterY + 0.28 + pow(bankDist, 1.05) * 0.24
+                                    let shoreWet = 1.0 - smoothstep(1.0, 1.24, r)
+                                    maxWetness = max(maxWetness, shoreWet * 0.82)
+                                    maxSediment = max(maxSediment, shoreWet * 0.65)
+                                }
+
+                                let insideLock = 1.0 - smoothstep(0.82, 1.18, r)
+                                let outerFade = 1.0 - smoothstep(1.15, 1.92, r)
+                                // Inside lake, force bed cleanly below water; along outer shore, smoothly blend a gentle meadow rim
+                                let sminLake = smoothMin(carvedY, lakeSurfaceProfile, k: 4.0)
+                                var targetY = sminLake + (lakeSurfaceProfile - sminLake) * insideLock
+                                if r > 0.98 {
+                                    let gentleLip = tarn.waterY + 0.34
+                                    let lipWeight = (1.0 - smoothstep(1.02, 1.48, r)) * 0.72
+                                    targetY = max(targetY, targetY + (gentleLip - targetY) * lipWeight)
+                                }
+                                carvedY = carvedY + (targetY - carvedY) * outerFade
                             }
-                        } else {
-                            let bankDist = (r - 1.0) * min(tarn.radiusAlong, tarn.radiusAcross)
-                            lakeSurfaceProfile = tarn.waterY + 0.28 + pow(bankDist, 1.05) * 0.24
-                            let shoreWet = 1.0 - smoothstep(1.0, 1.24, r)
-                            maxWetness = max(maxWetness, shoreWet * 0.82)
-                            maxSediment = max(maxSediment, shoreWet * 0.65)
                         }
-
-                        let insideLock = 1.0 - smoothstep(0.82, 1.18, r)
-                        let outerFade = 1.0 - smoothstep(1.15, 1.92, r)
-                        // Inside lake, force bed cleanly below water; along outer shore, smoothly blend a gentle meadow rim
-                        let sminLake = smoothMin(carvedY, lakeSurfaceProfile, k: 4.0)
-                        var targetY = sminLake + (lakeSurfaceProfile - sminLake) * insideLock
-                        if r > 0.98 {
-                            let gentleLip = tarn.waterY + 0.34
-                            let lipWeight = (1.0 - smoothstep(1.02, 1.48, r)) * 0.72
-                            targetY = max(targetY, targetY + (gentleLip - targetY) * lipWeight)
-                        }
-                        carvedY = carvedY + (targetY - carvedY) * outerFade
                     }
                 }
             }
         }
 
-        // 4. Stratified Alpine Ridge Exposure (drives granite/snow biome shading)
+        // 4. Multi-Scale Geomorphological Small- & Medium-Level Slope Detail
+        //    (Near-field meadow swells/hummocks + mid-slope outcrops + bare-peak arêtes, couloirs, crags & strata!)
+        let streamDryMask = bestStreamDist < 1e5
+            ? smoothstep(bestStreamHalfW + 0.9, bestStreamHalfW + 6.8, bestStreamDist)
+            : 1.0
+        let wetSafety = 1.0 - smoothstep(0.10, 0.52, maxWetness)
+        let bridgeSafety: Float = allowUnderBridge ? 0.0 : (1.0 - archOpen)
+        let dryChannelMask = min(tarnDryMask, streamDryMask) * wetSafety * bridgeSafety
+        let detailRoadBlend = smoothstep(5.25, 10.6, absLat)
+
+        let slopeDetail = TerrainDetailNoise.evaluateSlopeDetail(
+            worldXZ: p,
+            baseRelH: carvedY - roadY,
+            absLat: absLat,
+            drama: drama,
+            dryChannelMask: dryChannelMask,
+            roadBlendMask: detailRoadBlend,
+            longitudinalSpacing: longitudinalSpacing,
+            alpineStrength: 1.0
+        )
+        carvedY += slopeDetail.heightOffset
+        maxGully = clamp(max(maxGully, slopeDetail.couloirBoost * 0.88), 0.0, 1.0)
+        maxSediment = clamp(max(maxSediment, slopeDetail.screeBoost), 0.0, 1.0)
+
+        // 5. Stratified Alpine Ridge Exposure (drives granite/snow biome shading)
         let latNorm = clamp((absLat - 4.9) / 185.0, 0.0, 1.0)
         let ridgeNoise = ridgedNoise(x: p.x * 0.0085 - side * 3.1, y: p.y * 0.0085)
-        let ridgeExposure = clamp(smoothstep(0.24, 0.85, latNorm) * ridgeNoise * 1.15 * (1.0 - maxGully * 0.75), 0.0, 1.0)
+        let baseRidgeExposure = clamp(smoothstep(0.24, 0.85, latNorm) * ridgeNoise * 1.15 * (1.0 - maxGully * 0.65), 0.0, 1.0)
+        let ridgeExposure = clamp(max(baseRidgeExposure, slopeDetail.ridgeBoost), 0.0, 1.0)
 
-        // 5. Road Corridor Embankment Blend — automatically suppressed under Bridge Arches!
+        // 6. Road Corridor Embankment Blend — automatically suppressed under Bridge Arches!
         let vergeEdgeY = roadY - 0.26
         let baseRoadBlend = smoothstep(4.85, 11.4, absLat)
         let effectiveRoadBlend = allowUnderBridge ? 1.0 : max(baseRoadBlend, archOpen)
@@ -730,11 +801,11 @@ public enum AlpineHighMeshBuilder {
         let terrain = AlpineHighTerrain.generate(for: course)
 
         var worldVerts: [RideVertex] = []
-        worldVerts.reserveCapacity(course.samples.count * 260)
+        worldVerts.reserveCapacity(course.samples.count * 24)
 
         let samples = course.samples
-        buildAlpineRoad(samples: samples, terrain: terrain, into: &worldVerts)
-        buildSmoothAlpineTerrain(samples: samples, terrain: terrain, into: &worldVerts)
+        let roadMesh = buildAlpineRoad(samples: samples, terrain: terrain)
+        let terrainMesh = buildSmoothAlpineTerrain(course: course, terrain: terrain)
         buildUnderBridgeCreekBeds(course: course, terrain: terrain, into: &worldVerts)
         buildStoneArchBridges(course: course, terrain: terrain, into: &worldVerts)
         terrain.buildWaterMeshes(into: &worldVerts)
@@ -747,6 +818,8 @@ public enum AlpineHighMeshBuilder {
         var grass: [NatureInstance] = []
         var lupines: [NatureInstance] = []
         var wildflowers: [NatureInstance] = []
+        var shrubs: [NatureInstance] = []
+        var groundCover: [NatureInstance] = []
 
         populateAlpineInstances(
             course: course,
@@ -755,7 +828,9 @@ public enum AlpineHighMeshBuilder {
             broadleaves: &broadleaves,
             birches: &birches,
             ferns: &ferns,
-            grass: &grass
+            grass: &grass,
+            shrubs: &shrubs,
+            groundCover: &groundCover
         )
 
         NatureMeshBuilder.populateWildflowerAndLupinePatches(
@@ -823,6 +898,8 @@ public enum AlpineHighMeshBuilder {
 
         return NatureCourseData(
             worldVertices: worldVerts,
+            terrainMesh: terrainMesh,
+            roadMesh: roadMesh,
             coniferInstances: conifers,
             broadleafInstances: broadleaves,
             birchInstances: birches,
@@ -830,192 +907,169 @@ public enum AlpineHighMeshBuilder {
             grassInstances: grass,
             lupineInstances: lupines,
             wildflowerInstances: wildflowers,
+            shrubInstances: shrubs,
+            groundCoverInstances: groundCover,
             wildlife: wildlife
         )
     }
 
-    // MARK: - Realistic Mountain-Pass Road (No Border Blocks, No Center Striping)
+    // MARK: - Indexed Crowned Mountain-Pass Road (Compact Memory, Seamless Shoulders & Bridge Decks)
 
-    private static func buildAlpineRoad(
+    static func buildAlpineRoad(
         samples: [CourseSample],
-        terrain: AlpineHighTerrain,
-        into out: inout [RideVertex]
-    ) {
-        guard samples.count >= 2 else { return }
+        terrain: AlpineHighTerrain
+    ) -> IndexedTerrainMesh {
+        let ringCount = samples.count
+        guard ringCount >= 2 else { return .empty }
+
         let halfRoad: Float = 4.35
         let shoulderOuter: Float = 5.35
+        // Realistic ~1.3% parabolic drainage crown: 0.0m at centerline (tires & planted shoe flush),
+        // curving smoothly to -0.055m at outer tarmac edge (stays cleanly above bridge parapet base -0.08m).
+        // 4 crowned deck strips ([-1, -0.5, 0, 0.5, 1]) + 2 shared-edge shoulder strips = 7 vertices/ring (~14.4 MB verts + ~3.7 MB indices for 3h).
+        let crownHeight: Float = 0.055
+        let vertsPerRing = 7 // 0: shoulderL, 1: -1.0, 2: -0.5, 3: 0.0, 4: +0.5, 5: +1.0, 6: shoulderR
+        let deckU: [Float] = [-1.0, -0.5, 0.0, 0.5, 1.0]
+        let roadMat = RideMaterialID.road.rawValue
+        let shoulderDrop = SIMD3<Float>(0, -0.28, 0)
 
-        for i in 0..<(samples.count - 1) {
-            let a = samples[i]
-            let b = samples[i + 1]
-            let distA = Float(a.distance)
-            let distB = Float(b.distance)
-            let midD = 0.5 * (distA + distB)
-            let pA = Float(a.powerFraction)
-            let pB = Float(b.powerFraction)
-            let zoneA = SIMD4<Float>(a.zone.rgb, 1.0)
-            let zoneB = SIMD4<Float>(b.zone.rgb, 1.0)
+        var vertices: [RideVertex] = []
+        vertices.reserveCapacity(ringCount * vertsPerRing)
+        var ringDistances: [Float] = []
+        ringDistances.reserveCapacity(ringCount)
 
+        for i in 0..<ringCount {
+            let s = samples[i]
+            let dist = Float(s.distance)
+            let p = Float(s.powerFraction)
+            let zone = SIMD4<Float>(s.zone.rgb, 1.0)
+            // Per-sample bridge flag allows smooth transition at bridge abutments without abrupt mid-segment cuts
+            let bridgeFlag: Float = terrain.bridgeCrossing(at: dist, extraMargin: 0.4) != nil ? 1.0 : 0.0
+            let deckExtra = SIMD4<Float>(roadMat, 0.0, p, bridgeFlag)
+            let shoulderExtra = SIMD4<Float>(roadMat, -0.28, p, 0.0)
+            ringDistances.append(dist)
+
+            // 0: Left outer gravel shoulder
+            let posSL = s.position - s.right * shoulderOuter + shoulderDrop
+            let normSL = simd_normalize(s.up - s.right * 0.24)
+            vertices.append(RideVertex(position: posSL, normal: normSL, color: zone, uv: SIMD2<Float>(-1.32, dist), extra: shoulderExtra))
+
+            // 1..5: Crowned asphalt deck vertices (sharing edges 1 and 5 seamlessly with the shoulders!)
+            for u in deckU {
+                let yOff = -crownHeight * u * u
+                let pos = s.position + s.right * (u * halfRoad) + s.up * yOff
+                let slope = (2.0 * crownHeight * u) / halfRoad
+                let norm = simd_normalize(s.up + s.right * slope)
+                vertices.append(RideVertex(position: pos, normal: norm, color: zone, uv: SIMD2<Float>(u, dist), extra: deckExtra))
+            }
+
+            // 6: Right outer gravel shoulder
+            let posSR = s.position + s.right * shoulderOuter + shoulderDrop
+            let normSR = simd_normalize(s.up + s.right * 0.24)
+            vertices.append(RideVertex(position: posSR, normal: normSR, color: zone, uv: SIMD2<Float>(1.32, dist), extra: shoulderExtra))
+        }
+
+        // Fixed 36 indices per ring strip (4 deck quads + 2 shoulder quads = 6 quads * 6 indices)
+        // On bridge segments, shoulder quads collapse to degenerate triangles so strip stride stays constant for O(log N) windowing!
+        let indicesPerRingStrip = 36
+        var indices: [UInt32] = []
+        indices.reserveCapacity((ringCount - 1) * indicesPerRingStrip)
+
+        for i in 0..<(ringCount - 1) {
+            let midD = 0.5 * (ringDistances[i] + ringDistances[i + 1])
             let onBridge = terrain.bridgeCrossing(at: midD, extraMargin: 0.4) != nil
-            // extra.w == 1.0 signals clean bridge deck edge (no dirt/grass encroachment on bridge deck)
-            let bridgeFlag: Float = onBridge ? 1.0 : 0.0
+            let r0 = UInt32(i * vertsPerRing)
+            let r1 = UInt32((i + 1) * vertsPerRing)
 
-            let aL = a.position - a.right * halfRoad
-            let aR = a.position + a.right * halfRoad
-            let bL = b.position - b.right * halfRoad
-            let bR = b.position + b.right * halfRoad
+            // 4 crowned asphalt deck quads (local vertex indices 1->2, 2->3, 3->4, 4->5)
+            for sIdx: UInt32 in 1...4 {
+                let a0 = r0 + sIdx
+                let a1 = r0 + sIdx + 1
+                let b0 = r1 + sIdx
+                let b1 = r1 + sIdx + 1
+                indices.append(a0); indices.append(a1); indices.append(b1)
+                indices.append(a0); indices.append(b1); indices.append(b0)
+            }
 
-            addSmoothQuad(
-                aL, aR, bR, bL,
-                n0: a.up, n1: a.up, n2: b.up, n3: b.up,
-                c0: zoneA, c1: zoneA, c2: zoneB, c3: zoneB,
-                uv0: SIMD2<Float>(-1, distA), uv1: SIMD2<Float>(1, distA),
-                uv2: SIMD2<Float>(1, distB), uv3: SIMD2<Float>(-1, distB),
-                e0: SIMD4<Float>(RideMaterialID.road.rawValue, 0, pA, bridgeFlag),
-                e1: SIMD4<Float>(RideMaterialID.road.rawValue, 0, pB, bridgeFlag),
-                into: &out
-            )
-
-            // Soft crushed-granite roadside verge shoulder everywhere EXCEPT across bridge decks
+            // 2 roadside gravel shoulder quads (0->1 left, 5->6 right) omitted cleanly on bridge decks
             if !onBridge {
-                let drop = SIMD3<Float>(0, -0.28, 0)
-                let aSL = a.position - a.right * shoulderOuter + drop
-                let bSL = b.position - b.right * shoulderOuter + drop
-                let nSL = simd_normalize(a.up - a.right * 0.24)
-                addSmoothQuad(
-                    aSL, aL, bL, bSL,
-                    n0: nSL, n1: a.up, n2: b.up, n3: nSL,
-                    c0: zoneA, c1: zoneA, c2: zoneB, c3: zoneB,
-                    uv0: SIMD2<Float>(-1.32, distA), uv1: SIMD2<Float>(-1.0, distA),
-                    uv2: SIMD2<Float>(-1.0, distB), uv3: SIMD2<Float>(-1.32, distB),
-                    e0: SIMD4<Float>(RideMaterialID.road.rawValue, -0.28, pA, 0),
-                    e1: SIMD4<Float>(RideMaterialID.road.rawValue, -0.28, pB, 0),
-                    into: &out
-                )
+                let aSL = r0 + 0, aL = r0 + 1, bL = r1 + 1, bSL = r1 + 0
+                indices.append(aSL); indices.append(aL); indices.append(bL)
+                indices.append(aSL); indices.append(bL); indices.append(bSL)
 
-                let aSR = a.position + a.right * shoulderOuter + drop
-                let bSR = b.position + b.right * shoulderOuter + drop
-                let nSR = simd_normalize(a.up + a.right * 0.24)
-                addSmoothQuad(
-                    aR, aSR, bSR, bR,
-                    n0: a.up, n1: nSR, n2: nSR, n3: b.up,
-                    c0: zoneA, c1: zoneA, c2: zoneB, c3: zoneB,
-                    uv0: SIMD2<Float>(1.0, distA), uv1: SIMD2<Float>(1.32, distA),
-                    uv2: SIMD2<Float>(1.32, distB), uv3: SIMD2<Float>(1.0, distB),
-                    e0: SIMD4<Float>(RideMaterialID.road.rawValue, -0.28, pA, 0),
-                    e1: SIMD4<Float>(RideMaterialID.road.rawValue, -0.28, pB, 0),
-                    into: &out
-                )
+                let aR = r0 + 5, aSR = r0 + 6, bSR = r1 + 6, bR = r1 + 5
+                indices.append(aR); indices.append(aSR); indices.append(bSR)
+                indices.append(aR); indices.append(bSR); indices.append(bR)
+            } else {
+                // Degenerate zero-area placeholders preserve fixed indicesPerRingStrip stride
+                let deg = r0 + 1
+                for _ in 0..<12 {
+                    indices.append(deg)
+                }
             }
         }
+
+        return IndexedTerrainMesh(
+            vertices: vertices,
+            indices: indices,
+            ringDistances: ringDistances,
+            indicesPerRingStrip: indicesPerRingStrip,
+            bandCount: vertsPerRing
+        )
     }
 
-    // MARK: - High-Resolution Smooth Alpine Terrain (Zero Blockiness, Crisp Bridge Gorges)
+    // MARK: - High-Resolution Indexed Smooth Alpine Terrain (Near-Field & Distant Peak Detail)
 
-    private static func buildSmoothAlpineTerrain(
-        samples: [CourseSample],
-        terrain: AlpineHighTerrain,
-        into out: inout [RideVertex]
-    ) {
-        guard samples.count >= 2 else { return }
+    static func buildSmoothAlpineTerrain(
+        course: Course,
+        terrain: AlpineHighTerrain
+    ) -> IndexedTerrainMesh {
+        let totalDist = course.totalDistance
+        guard course.samples.count >= 2, totalDist > 1.0 else { return .empty }
 
-        // Adaptive longitudinal resolution: ~5–8m on open mountain stretches, tightened to every single
-        // sample near every stone-arch bridge crossing so creek gorges carve crisply under the arches!
-        let baseStep = max(1, samples.count / 950)
+        // Uniform physical distance resampling: 2.6m longitudinal rings up to ~15.6 km, scaling smoothly
+        // on multi-hour rides to cap total rings (~6,000–6,400) and keep GPU buffers under ~75 MB total.
+        let baseSpacing: Double = Double(terrain.longitudinalSpacing)
+        // Tighten near stone-arch bridges only when base spacing is fine enough and within ring budget
+        let bridgeSpacing: Double = max(1.8, baseSpacing * 0.65)
+        let bridgeMargin: Float = 16.0
         var ringSamples: [CourseSample] = []
-        var idx = 0
-        while idx < samples.count {
-            let s = samples[idx]
+        ringSamples.reserveCapacity(min(6800, Int(totalDist / baseSpacing) + 256))
+
+        var d: Double = 0.0
+        while d < totalDist {
+            let s = course.sample(atDistance: d)
             ringSamples.append(s)
-            let nearBridge = terrain.bridgeCrossing(at: Float(s.distance), extraMargin: 22.0) != nil
-            idx += nearBridge ? 1 : baseStep
+            let canRefineBridge = ringSamples.count < 6400 && baseSpacing < 6.0
+            let nearBridge = canRefineBridge && terrain.bridgeCrossing(at: Float(d), extraMargin: bridgeMargin) != nil
+            d += nearBridge ? bridgeSpacing : baseSpacing
         }
-        if ringSamples.last?.distance != samples.last?.distance, let last = samples.last {
+        if let last = course.samples.last, (ringSamples.last?.distance ?? -1) < last.distance - 0.1 {
             ringSamples.append(last)
         }
+        guard ringSamples.count >= 2 else { return .empty }
 
-        // 28 dense non-uniform lateral bands from road verge (4.9m) up to soaring 215m alpine peaks
-        // Extra dense between 12m..58m so alpine streams, cascades, and glacial tarn shores carve cleanly!
+        // 58 high-resolution lateral bands from road verge (4.9m) up to 226m alpine peaks:
+        // - Near field (4.9..23.8m): 0.7..2.0m spacing for tactile meadow undulations & banks
+        // - Mid field (26..74m): 2.2..4.7m spacing for streams, tarn shores & hillside outcrops
+        // - Distant peaks (79..226m): ~5.2m spacing all the way to the summit skyline
         let offsets: [Float] = [
-            4.9, 6.2, 7.8, 9.6, 11.8, 14.2, 16.8, 19.6, 22.8, 26.2,
-            30.0, 34.2, 38.8, 43.8, 49.5, 56.0, 63.5, 72.0, 82.0, 93.0,
-            106.0, 120.0, 136.0, 153.0, 172.0, 193.0, 215.0
+            4.9, 5.6, 6.4, 7.3, 8.3, 9.4, 10.6, 11.9, 13.3, 14.8,
+            16.4, 18.1, 19.9, 21.8, 23.8, 26.0, 28.3, 30.8, 33.4, 36.2,
+            39.1, 42.2, 45.5, 49.0, 52.7, 56.6, 60.7, 65.0, 69.5, 74.2,
+            79.0, 84.0, 89.0, 94.0, 99.0, 104.5, 110.0, 115.5, 121.0, 126.5,
+            132.0, 137.5, 143.0, 148.5, 154.0, 159.5, 165.0, 170.5, 176.0, 181.5,
+            187.0, 192.5, 198.0, 203.5, 209.0, 214.5, 220.0, 226.0
         ]
-        let ringCount = ringSamples.count
-        let bandCount = offsets.count
 
-        for side: Float in [-1, 1] {
-            var gridPos = [SIMD3<Float>](repeating: .zero, count: ringCount * bandCount)
-            var gridRelH = [Float](repeating: 0, count: ringCount * bandCount)
-            var gridHydro = [SIMD4<Float>](repeating: .zero, count: ringCount * bandCount)
-
-            for r in 0..<ringCount {
-                let s = ringSamples[r]
-                for b in 0..<bandCount {
-                    let lat = offsets[b]
-                    let effRight = alpineTerrainLateralDir(sampleRight: s.right, lat: lat)
-                    let pt = terrain.evaluate(sample: s, side: side, lateralDist: lat, lateralDir: effRight)
-                    let i = r * bandCount + b
-                    gridPos[i] = pt.position
-                    gridRelH[i] = pt.relH
-                    gridHydro[i] = SIMD4<Float>(pt.wetness, pt.gullyConcavity, pt.sediment, pt.ridgeExposure)
-                }
-            }
-
-            // Smooth central-difference vertex normals (eliminates Low-Poly Alpine's flat blocky facets!)
-            var gridNorm = [SIMD3<Float>](repeating: SIMD3<Float>(0, 1, 0), count: ringCount * bandCount)
-            for r in 0..<ringCount {
-                let rPrev = max(0, r - 1)
-                let rNext = min(ringCount - 1, r + 1)
-                for b in 0..<bandCount {
-                    let bPrev = max(0, b - 1)
-                    let bNext = min(bandCount - 1, b + 1)
-
-                    let pFwd = gridPos[rNext * bandCount + b] - gridPos[rPrev * bandCount + b]
-                    let pLat = gridPos[r * bandCount + bNext] - gridPos[r * bandCount + bPrev]
-                    var n = side > 0 ? simd_cross(pLat, pFwd) : simd_cross(pFwd, pLat)
-                    let len2 = simd_length_squared(n)
-                    if len2 > 1e-10 {
-                        n /= sqrt(len2)
-                        if n.y < 0 { n = -n }
-                    } else {
-                        n = SIMD3<Float>(0, 1, 0)
-                    }
-                    gridNorm[r * bandCount + b] = n
-                }
-            }
-
-            for r in 0..<(ringCount - 1) {
-                let sA = ringSamples[r]
-                let sB = ringSamples[r + 1]
-                let distA = Float(sA.distance)
-                let distB = Float(sB.distance)
-                let pA = Float(sA.powerFraction)
-                let pB = Float(sB.powerFraction)
-
-                for b in 0..<(bandCount - 1) {
-                    let i00 = r * bandCount + b
-                    let i01 = r * bandCount + (b + 1)
-                    let i10 = (r + 1) * bandCount + b
-                    let i11 = (r + 1) * bandCount + (b + 1)
-
-                    let u0 = side * offsets[b]
-                    let u1 = side * offsets[b + 1]
-
-                    let v00 = RideVertex(position: gridPos[i00], normal: gridNorm[i00], color: gridHydro[i00], uv: SIMD2<Float>(u0, distA), extra: SIMD4<Float>(RideMaterialID.terrain.rawValue, gridRelH[i00], pA, 0))
-                    let v01 = RideVertex(position: gridPos[i01], normal: gridNorm[i01], color: gridHydro[i01], uv: SIMD2<Float>(u1, distA), extra: SIMD4<Float>(RideMaterialID.terrain.rawValue, gridRelH[i01], pA, 0))
-                    let v10 = RideVertex(position: gridPos[i10], normal: gridNorm[i10], color: gridHydro[i10], uv: SIMD2<Float>(u0, distB), extra: SIMD4<Float>(RideMaterialID.terrain.rawValue, gridRelH[i10], pB, 0))
-                    let v11 = RideVertex(position: gridPos[i11], normal: gridNorm[i11], color: gridHydro[i11], uv: SIMD2<Float>(u1, distB), extra: SIMD4<Float>(RideMaterialID.terrain.rawValue, gridRelH[i11], pB, 0))
-
-                    if side > 0 {
-                        out.append(v00); out.append(v01); out.append(v11)
-                        out.append(v00); out.append(v11); out.append(v10)
-                    } else {
-                        out.append(v01); out.append(v00); out.append(v10)
-                        out.append(v01); out.append(v10); out.append(v11)
-                    }
-                }
-            }
+        return IndexedTerrainMesh.build(ringSamples: ringSamples, offsets: offsets) { s, side, lat in
+            let effRight = alpineTerrainLateralDir(sampleRight: s.right, lat: lat)
+            let pt = terrain.evaluate(sample: s, side: side, lateralDist: lat, lateralDir: effRight)
+            return (
+                position: pt.position,
+                relH: pt.relH,
+                hydro: SIMD4<Float>(pt.wetness, pt.gullyConcavity, pt.sediment, pt.ridgeExposure)
+            )
         }
     }
 
@@ -1342,50 +1396,60 @@ public enum AlpineHighMeshBuilder {
         broadleaves: inout [NatureInstance],
         birches: inout [NatureInstance],
         ferns: inout [NatureInstance],
-        grass: inout [NatureInstance]
+        grass: inout [NatureInstance],
+        shrubs: inout [NatureInstance],
+        groundCover: inout [NatureInstance]
     ) {
         let totalDist = course.totalDistance
         guard totalDist > 5 else { return }
 
-        // 1. Lush Wind-Swaying Alpine Meadow Grass & Wildflowers (respects bridge decks, streams, tarns & cliffs!)
-        let grassStep: Double = 1.55
-        var d: Double = 1.5
+        // Keep full lush density even on 2.5-hour endurance rides (<= 90 km), scaling gently only beyond 90 km
+        let longCourseScale = max(1.0, totalDist / 90_000.0)
+
+        // 1. Dense Layered Fine Alpine Meadow Grass Carpet (respects bridge decks, streams, tarns & cliffs!)
+        let grassStep: Double = 1.26 * longCourseScale
+        var d: Double = 1.2
         var gSeed: Float = 1.0
         while d < totalDist - 2.0 {
             let baseSample = course.sample(atDistance: d)
-            let nearBridge = terrain.bridgeCrossing(at: Float(d), extraMargin: 2.2) != nil
             for side: Float in [-1, 1] {
-                for slot in 0..<7 {
+                for slot in 0..<9 {
                     let h1 = hash21(gSeed * 1.13 + Float(slot) * 7.3, side * 19.1)
                     let h2 = hash21(gSeed * 2.71 + Float(slot) * 3.7, side * 11.3)
                     let h3 = hash21(gSeed * 4.19 + Float(slot) * 5.1, side * 29.7)
 
+                    // Dense roadside carpet (5.05..8.8m) -> rich meadow (8.4..21.5m) -> feathered mid-slope drifts (20.5..42m)
                     let lat: Float
-                    if slot < 2 {
-                        lat = 5.15 + h1 * 2.6
-                    } else if slot < 5 {
-                        lat = 7.2 + pow(h1, 1.12) * 8.5
+                    let bandScale: Float
+                    if slot < 3 {
+                        lat = 5.05 + h1 * 3.7
+                        bandScale = 0.84
+                    } else if slot < 7 {
+                        lat = 8.4 + pow(h1, 1.12) * 13.0
+                        bandScale = 1.02
                     } else {
-                        lat = 14.5 + h1 * 18.5
+                        lat = 20.5 + h1 * 21.5
+                        bandScale = 1.20
                     }
 
+                    let dJitter = max(0, min(totalDist, d + Double(h2 - 0.5) * grassStep * 0.95))
                     // Keep bridge parapets and stone wing-walls clear of clipping grass
-                    if nearBridge && lat < 7.2 { continue }
+                    let nearBridge = terrain.bridgeCrossing(at: Float(dJitter), extraMargin: 2.5) != nil
+                    if nearBridge && lat < 7.5 { continue }
 
-                    let dJitter = d + Double((h2 - 0.5) * 1.4)
-                    let s = abs(dJitter - d) > 0.35 ? course.sample(atDistance: max(0, min(totalDist, dJitter))) : baseSample
+                    let s = abs(dJitter - d) > 0.35 ? course.sample(atDistance: dJitter) : baseSample
                     let effRight = alpineTerrainLateralDir(sampleRight: s.right, lat: lat)
                     let pt = terrain.evaluate(sample: s, side: side, lateralDist: lat, lateralDir: effRight)
-                    if pt.isUnderwater || pt.wetness > 0.35 || pt.relH > 19.0 { continue }
+                    if pt.isUnderwater || pt.wetness > 0.35 || pt.relH > 20.5 { continue }
 
                     let ptSlope = terrain.evaluate(sample: s, side: side, lateralDist: lat + 1.8, lateralDir: alpineTerrainLateralDir(sampleRight: s.right, lat: lat + 1.8))
                     let slope = abs(ptSlope.position.y - pt.position.y) / 1.8
-                    if slope > 0.44 { continue }
+                    if slope > 0.48 { continue }
 
-                    let vergeScale: Float = lat < 6.2 ? 0.72 : 1.0
-                    let scale = (0.74 + h3 * 0.62) * vergeScale
+                    let vergeScale: Float = lat < 6.2 ? 0.78 : 1.0
+                    let scale = (0.76 + h3 * 0.54) * vergeScale * bandScale
                     grass.append(NatureInstance(
-                        position: pt.position + SIMD3<Float>(0, -0.07 - slope * 0.12, 0),
+                        position: pt.position + SIMD3<Float>(0, -0.05 - slope * 0.12, 0),
                         scale: scale,
                         yaw: h2 * .pi * 2.0,
                         hueShift: (hash21(gSeed * 3.3, Float(slot) * 13.7) - 0.5) * 2.0,
@@ -1398,8 +1462,138 @@ public enum AlpineHighMeshBuilder {
             gSeed += 1.0
         }
 
-        // 2. Alpine Ferns & Hardy Mountain Shrubs (clustered along moist creek draws & rocky edges)
-        let fernStep: Double = 7.0
+        // 1b. Low Spreading Alpine Ground Cover: Mountain Heath, Creeping Juniper & Sedge Tussocks
+        //     Hugs road embankments, steeper cut-banks (up to slope 0.62) & sub-alpine meadows out to 54m!
+        let coverStep: Double = 2.95 * longCourseScale
+        d = 2.0
+        var cSeed: Float = 211.0
+        while d < totalDist - 3.0 {
+            let baseSample = course.sample(atDistance: d)
+            for side: Float in [-1, 1] {
+                for slot in 0..<4 {
+                    let h1 = hash21(cSeed * 1.41 + Float(slot) * 8.3, side * 15.7)
+                    let h2 = hash21(cSeed * 2.93 + Float(slot) * 4.7, side * 21.1)
+                    let h3 = hash21(cSeed * 5.17 + Float(slot) * 6.1, side * 31.3)
+
+                    let lat: Float
+                    if slot == 0 {
+                        lat = 5.45 + h1 * 4.8
+                    } else if slot < 3 {
+                        lat = 9.5 + pow(h1, 1.15) * 19.5
+                    } else {
+                        lat = 27.0 + h1 * 27.0
+                    }
+
+                    let dJitter = max(0, min(totalDist, d + Double(h2 - 0.5) * coverStep * 0.85))
+                    let nearBridge = terrain.bridgeCrossing(at: Float(dJitter), extraMargin: 3.0) != nil
+                    if nearBridge && lat < 8.4 { continue }
+
+                    let s = abs(dJitter - d) > 0.4 ? course.sample(atDistance: dJitter) : baseSample
+                    let effRight = alpineTerrainLateralDir(sampleRight: s.right, lat: lat)
+                    let pt = terrain.evaluate(sample: s, side: side, lateralDist: lat, lateralDir: effRight)
+                    if pt.isUnderwater || pt.wetness > 0.38 || pt.relH > 24.0 { continue }
+
+                    let ptSlope = terrain.evaluate(sample: s, side: side, lateralDist: lat + 1.8, lateralDir: alpineTerrainLateralDir(sampleRight: s.right, lat: lat + 1.8))
+                    let slope = abs(ptSlope.position.y - pt.position.y) / 1.8
+                    if slope > 0.68 { continue }
+
+                    let bankBoost: Float = slope > 0.24 ? 1.14 : 1.0
+                    let scale = (0.74 + h3 * 0.62) * bankBoost
+                    groundCover.append(NatureInstance(
+                        position: pt.position + SIMD3<Float>(0, -0.06 - slope * 0.16, 0),
+                        scale: scale,
+                        yaw: h2 * .pi * 2.0,
+                        hueShift: (hash21(cSeed * 4.7, Float(slot) * 19.3) - 0.5) * 2.0,
+                        swayPhase: h1 * 6.28318,
+                        courseDistance: Float(d)
+                    ))
+                }
+            }
+            d += coverStep
+            cSeed += 1.0
+        }
+
+        // 1c. Multi-Stemmed Woody Alpine Shrubs (Dwarf Juniper, Bilberry & Alpenrose clusters across hills & verges!)
+        let shrubStep: Double = 5.2 * longCourseScale
+        d = 4.0
+        var sSeed: Float = 317.0
+        while d < totalDist - 4.0 {
+            for side: Float in [-1, 1] {
+                let clusterWave = 0.5 + 0.5 * sin(Float(d) * 0.029 + (side > 0 ? 1.1 : 3.7))
+                for slot in 0..<4 {
+                    let hSkip = hash21(sSeed * 1.9 + Float(slot) * 7.7, side * 13.3)
+                    if hSkip < (0.36 - 0.14 * clusterWave) { continue }
+
+                    let h1 = hash21(sSeed * 2.3 + Float(slot) * 11.1, side * 17.9)
+                    let h2 = hash21(sSeed * 3.7 + Float(slot) * 5.3, side * 23.1)
+                    let h3 = hash21(sSeed * 6.1 + Float(slot) * 9.7, side * 37.3)
+
+                    let lat: Float
+                    if slot == 0 {
+                        lat = 7.3 + h1 * 5.6
+                    } else if slot < 3 {
+                        lat = 11.8 + pow(h1, 1.15) * 24.0
+                    } else {
+                        lat = 34.0 + h1 * 34.0
+                    }
+
+                    let dJitter = max(0, min(totalDist, d + Double(h2 - 0.5) * shrubStep * 0.8))
+                    let nearBridge = terrain.bridgeCrossing(at: Float(dJitter), extraMargin: 3.8) != nil
+                    if nearBridge && lat < 9.5 { continue }
+
+                    let s = course.sample(atDistance: dJitter)
+                    let effRight = alpineTerrainLateralDir(sampleRight: s.right, lat: lat)
+                    let pt = terrain.evaluate(sample: s, side: side, lateralDist: lat, lateralDir: effRight)
+                    if pt.isUnderwater || pt.wetness > 0.36 || pt.relH > 24.5 { continue }
+
+                    let ptSlope = terrain.evaluate(sample: s, side: side, lateralDist: lat + 2.0, lateralDir: alpineTerrainLateralDir(sampleRight: s.right, lat: lat + 2.0))
+                    let slope = abs(ptSlope.position.y - pt.position.y) / 2.0
+                    if slope > 0.64 { continue }
+
+                    let roadsideCap: Float = lat < 9.0 ? 0.92 : 1.0
+                    let scale = min(1.35, (0.64 + h3 * 0.58) * (lat > 30.0 ? 1.18 : roadsideCap))
+                    let hueShift = (hash21(sSeed * 5.3, Float(slot) * 27.1) - 0.5) * 2.0
+                    shrubs.append(NatureInstance(
+                        position: pt.position + SIMD3<Float>(0, -0.08 - slope * 0.20, 0),
+                        scale: scale,
+                        yaw: h2 * .pi * 2.0,
+                        hueShift: hueShift,
+                        swayPhase: h1 * 6.28318,
+                        courseDistance: Float(d)
+                    ))
+
+                    // Often tuck a smaller companion bush right beside the primary shrub for organic alpine thickets
+                    if h3 > 0.58 && slot < 3 {
+                        let compLat = lat + (h1 > 0.5 ? 1.15 : -1.05)
+                        let compD = max(0, min(totalDist, dJitter + Double((h3 - 0.72) * 3.0)))
+                        let compBridge = terrain.bridgeCrossing(at: Float(compD), extraMargin: 3.8) != nil
+                        if compLat >= 7.2 && !(compBridge && compLat < 9.5) {
+                            let cs = course.sample(atDistance: compD)
+                            let cpt = terrain.evaluate(sample: cs, side: side, lateralDist: compLat, lateralDir: alpineTerrainLateralDir(sampleRight: cs.right, lat: compLat))
+                            if !cpt.isUnderwater && cpt.wetness <= 0.36 && cpt.relH <= 24.5 {
+                                let cptUp = terrain.evaluate(sample: cs, side: side, lateralDist: compLat + 2.0, lateralDir: alpineTerrainLateralDir(sampleRight: cs.right, lat: compLat + 2.0))
+                                let compSlope = abs(cptUp.position.y - cpt.position.y) / 2.0
+                                if compSlope <= 0.64 {
+                                    shrubs.append(NatureInstance(
+                                        position: cpt.position + SIMD3<Float>(0, -0.08 - compSlope * 0.20, 0),
+                                        scale: scale * (0.56 + h1 * 0.24),
+                                        yaw: (h2 + 0.41) * .pi * 2.0,
+                                        hueShift: max(-1.0, min(1.0, hueShift + (h1 - 0.5) * 0.35)),
+                                        swayPhase: h2 * 6.28318,
+                                        courseDistance: Float(d)
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            d += shrubStep
+            sSeed += 1.0
+        }
+
+        // 2. Alpine Ferns (clustered along moist creek draws & shaded hollows)
+        let fernStep: Double = 7.0 * longCourseScale
         d = 4.5
         var fSeed: Float = 101.0
         while d < totalDist - 4.0 {

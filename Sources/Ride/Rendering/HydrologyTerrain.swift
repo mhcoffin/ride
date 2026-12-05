@@ -43,6 +43,8 @@ public final class HydrologyTerrain: @unchecked Sendable {
     public let mainRiverSegmentCount: Int
     public let tributaryCount: Int
     public let watershedReachCount: Int
+    /// Target longitudinal terrain ring spacing (meters), shared with `evaluate` for Nyquist band-limiting.
+    public let longitudinalSpacing: Float
 
     private struct RiverNode {
         let pos: SIMD2<Float>
@@ -57,7 +59,9 @@ public final class HydrologyTerrain: @unchecked Sendable {
 
     private let bucketSize: Float = 32.0
     private let bucketOrigin: Float
-    private let buckets: [[Int]]
+    private let bucketCount: Int
+    private let bucketOffsets: [Int]
+    private let bucketIndices: [Int]
     private let mainRiverChains: [[RiverNode]]
     private let wetTributaryChains: [[(pos: SIMD2<Float>, waterY: Float, halfW: Float, downstreamDist: Float, slope: Float)]]
 
@@ -66,8 +70,11 @@ public final class HydrologyTerrain: @unchecked Sendable {
         mainRiverSegmentCount: Int,
         tributaryCount: Int,
         watershedReachCount: Int,
+        longitudinalSpacing: Float,
         bucketOrigin: Float,
-        buckets: [[Int]],
+        bucketCount: Int,
+        bucketOffsets: [Int],
+        bucketIndices: [Int],
         mainRiverChains: [[RiverNode]],
         wetTributaryChains: [[(pos: SIMD2<Float>, waterY: Float, halfW: Float, downstreamDist: Float, slope: Float)]]
     ) {
@@ -75,8 +82,11 @@ public final class HydrologyTerrain: @unchecked Sendable {
         self.mainRiverSegmentCount = mainRiverSegmentCount
         self.tributaryCount = tributaryCount
         self.watershedReachCount = watershedReachCount
+        self.longitudinalSpacing = longitudinalSpacing
         self.bucketOrigin = bucketOrigin
-        self.buckets = buckets
+        self.bucketCount = bucketCount
+        self.bucketOffsets = bucketOffsets
+        self.bucketIndices = bucketIndices
         self.mainRiverChains = mainRiverChains
         self.wetTributaryChains = wetTributaryChains
     }
@@ -615,24 +625,37 @@ public final class HydrologyTerrain: @unchecked Sendable {
             rightSeed += 1.0
         }
 
-        // 1D. Build Corridor Spatial Buckets for O(1) Local Segment Queries
+        // 1D. Build Flat CSR Corridor Spatial Buckets for Zero-ARC-Contention Parallel Queries
         let bucketSize: Float = 32.0
         let bucketOrigin: Float = -128.0
         let bucketCount = max(4, Int(ceil((totalDist + 320.0) / bucketSize)) + 2)
-        var buckets = [[Int]](repeating: [], count: bucketCount)
+        var tempBuckets = [[Int]](repeating: [], count: bucketCount)
 
         for (segIdx, seg) in segments.enumerated() {
             let b = max(0, min(bucketCount - 1, Int(floor((seg.courseDistMid - bucketOrigin) / bucketSize))))
-            buckets[b].append(segIdx)
+            tempBuckets[b].append(segIdx)
         }
 
+        var bucketOffsets = [Int](repeating: 0, count: bucketCount + 1)
+        var bucketIndices: [Int] = []
+        bucketIndices.reserveCapacity(segments.count)
+        for b in 0..<bucketCount {
+            bucketOffsets[b] = bucketIndices.count
+            bucketIndices.append(contentsOf: tempBuckets[b])
+        }
+        bucketOffsets[bucketCount] = bucketIndices.count
+
+        let ringSpacing = max(Float(2.8), Float(course.totalDistance) / 6200.0)
         return HydrologyTerrain(
             segments: segments,
             mainRiverSegmentCount: mainSegCount,
             tributaryCount: tributaryCount,
             watershedReachCount: mainChains.count,
+            longitudinalSpacing: ringSpacing,
             bucketOrigin: bucketOrigin,
-            buckets: buckets,
+            bucketCount: bucketCount,
+            bucketOffsets: bucketOffsets,
+            bucketIndices: bucketIndices,
             mainRiverChains: mainChains,
             wetTributaryChains: wetChains
         )
@@ -669,7 +692,7 @@ public final class HydrologyTerrain: @unchecked Sendable {
         let roadY = sample.position.y
 
         // Query nearby corridor buckets (±6 buckets = ±192m along corridor so curved outer ridges never clip a segment)
-        let maxBucket = max(0, buckets.count - 1)
+        let maxBucket = max(0, bucketCount - 1)
         let centerB = max(0, min(maxBucket, Int(floor((courseD - bucketOrigin) / bucketSize))))
         let bMin = max(0, centerB - 6)
         let bMax = min(maxBucket, centerB + 6)
@@ -702,69 +725,75 @@ public final class HydrologyTerrain: @unchecked Sendable {
         var maxSediment: Float = 0.0
         var isUnderwater = false
 
-        if !buckets.isEmpty && bMin <= bMax {
-            for b in bMin...bMax {
-                for segIdx in buckets[b] {
-                    let seg = segments[segIdx]
-                    let (dist, t) = pointToSegmentDistance(p, seg.p0, seg.p1)
-                    let maxDist = seg.valleySpan * 2.2
-                    if dist >= maxDist { continue }
+        if bucketCount > 0 && bMin <= bMax {
+            let idxStart = bucketOffsets[bMin]
+            let idxEnd = bucketOffsets[bMax + 1]
+            if idxStart < idxEnd {
+                bucketIndices.withUnsafeBufferPointer { bPtr in
+                    segments.withUnsafeBufferPointer { sPtr in
+                        for k in idxStart..<idxEnd {
+                            let seg = sPtr[bPtr[k]]
+                            let (dist, t) = pointToSegmentDistance(p, seg.p0, seg.p1)
+                            let maxDist = seg.valleySpan * 2.2
+                            if dist >= maxDist { continue }
 
-                    let chBedY = seg.y0 + (seg.y1 - seg.y0) * t
-                    let chWaterY = seg.waterY0 + (seg.waterY1 - seg.waterY0) * t
-                    let chHalfW = seg.halfWidth0 + (seg.halfWidth1 - seg.halfWidth0) * t
+                            let chBedY = seg.y0 + (seg.y1 - seg.y0) * t
+                            let chWaterY = seg.waterY0 + (seg.waterY1 - seg.waterY0) * t
+                            let chHalfW = seg.halfWidth0 + (seg.halfWidth1 - seg.halfWidth0) * t
 
-                    if seg.order == 3 {
-                        if dist < riverDist {
-                            riverDist = dist
-                            riverHalfW = chHalfW
-                            riverWaterY = chWaterY
-                            riverBedY = chBedY
+                            if seg.order == 3 {
+                                if dist < riverDist {
+                                    riverDist = dist
+                                    riverHalfW = chHalfW
+                                    riverWaterY = chWaterY
+                                    riverBedY = chBedY
+                                }
+                                continue
+                            }
+
+                            // Track nearest two distinct tributary branches for interfluve watershed divide shading
+                            if dist < tribD1 {
+                                if seg.branchID != bestTribBranch {
+                                    tribD2 = tribD1
+                                }
+                                tribD1 = dist
+                                bestTribBranch = seg.branchID
+                            } else if seg.branchID != bestTribBranch && dist < tribD2 {
+                                tribD2 = dist
+                            }
+
+                            // Order 2 & Order 1 fluvial ravine funnel surface
+                            let dBank = max(0, dist - chHalfW)
+                            let valleyWallSlope: Float = seg.order == 2 ? 0.42 : 0.54
+                            let segSurfaceY: Float
+                            if dist < chHalfW {
+                                let u = dist / max(0.25, chHalfW)
+                                let bankRise = max(0.42, (chWaterY - chBedY) + 0.32)
+                                segSurfaceY = chBedY + bankRise * pow(u, 2.0)
+                            } else {
+                                let bankY = seg.isWet ? (chWaterY + 0.32) : (chBedY + 0.28)
+                                segSurfaceY = bankY + pow(dBank, 0.94) * valleyWallSlope
+                            }
+
+                            // Crisp smooth-min ravine incision faded smoothly to zero at maxDist (zero C0 cliff pops!)
+                            let kSmooth: Float = seg.order == 2 ? 4.2 : 3.2
+                            let carveWeight = 1.0 - smoothstep(seg.valleySpan * 1.15, maxDist, dist)
+                            let carvedCand = smoothMin(carvedY, segSurfaceY, k: kSmooth)
+                            carvedY = carvedY + (carvedCand - carvedY) * carveWeight
+
+                            // Hydrological attributes for biome shading & riparian vegetation
+                            if seg.isWet {
+                                let w = max(0, 1.0 - smoothstep(0.0, 4.0, dBank))
+                                maxWetness = max(maxWetness, w)
+                                if dist < chHalfW * 0.96 && carvedY < chWaterY - 0.02 {
+                                    isUnderwater = true
+                                }
+                            }
+                            let g = exp(-pow(dBank / max(5.5, seg.valleySpan * 0.34), 1.5)) * (seg.order == 2 ? 0.92 : 0.78) * carveWeight
+                            maxGully = max(maxGully, g)
+                            maxSediment = max(maxSediment, g * 0.62)
                         }
-                        continue
                     }
-
-                    // Track nearest two distinct tributary branches for interfluve watershed divide shading
-                    if dist < tribD1 {
-                        if seg.branchID != bestTribBranch {
-                            tribD2 = tribD1
-                        }
-                        tribD1 = dist
-                        bestTribBranch = seg.branchID
-                    } else if seg.branchID != bestTribBranch && dist < tribD2 {
-                        tribD2 = dist
-                    }
-
-                    // Order 2 & Order 1 fluvial ravine funnel surface
-                    let dBank = max(0, dist - chHalfW)
-                    let valleyWallSlope: Float = seg.order == 2 ? 0.42 : 0.54
-                    let segSurfaceY: Float
-                    if dist < chHalfW {
-                        let u = dist / max(0.25, chHalfW)
-                        let bankRise = max(0.42, (chWaterY - chBedY) + 0.32)
-                        segSurfaceY = chBedY + bankRise * pow(u, 2.0)
-                    } else {
-                        let bankY = seg.isWet ? (chWaterY + 0.32) : (chBedY + 0.28)
-                        segSurfaceY = bankY + pow(dBank, 0.94) * valleyWallSlope
-                    }
-
-                    // Crisp smooth-min ravine incision faded smoothly to zero at maxDist (zero C0 cliff pops!)
-                    let kSmooth: Float = seg.order == 2 ? 4.2 : 3.2
-                    let carveWeight = 1.0 - smoothstep(seg.valleySpan * 1.15, maxDist, dist)
-                    let carvedCand = smoothMin(carvedY, segSurfaceY, k: kSmooth)
-                    carvedY = carvedY + (carvedCand - carvedY) * carveWeight
-
-                    // Hydrological attributes for biome shading & riparian vegetation
-                    if seg.isWet {
-                        let w = max(0, 1.0 - smoothstep(0.0, 4.0, dBank))
-                        maxWetness = max(maxWetness, w)
-                        if dist < chHalfW * 0.96 && carvedY < chWaterY - 0.02 {
-                            isUnderwater = true
-                        }
-                    }
-                    let g = exp(-pow(dBank / max(5.5, seg.valleySpan * 0.34), 1.5)) * (seg.order == 2 ? 0.92 : 0.78) * carveWeight
-                    maxGully = max(maxGully, g)
-                    maxSediment = max(maxSediment, g * 0.62)
                 }
             }
         }
@@ -806,7 +835,7 @@ public final class HydrologyTerrain: @unchecked Sendable {
             }
         }
 
-        // 2D. Interfluve Watershed Divides & Stratified Rock Ledges on High Slopes
+        // 2D. Interfluve Watershed Divides, Stratified Rock Ledges & Multi-Scale Geomorphological Detail
         // Between adjacent tributaries (tribD1 ≈ tribD2), lift gentle natural alpine spurs
         let divide = tribD2 < 220.0 ? clamp(1.0 - (tribD2 - tribD1) / max(18.0, tribD2 * 0.72), 0.0, 1.0) : 0.35
         let divideCrest = pow(divide, 1.45) * smoothstep(28.0, 95.0, lateralDist) * (1.0 - maxGully * 0.85)
@@ -817,8 +846,29 @@ public final class HydrologyTerrain: @unchecked Sendable {
         let strataMask = smoothstep(18.0, 48.0, preStrataY - roadY) * smoothstep(0.25, 0.75, divideCrest + farLatNorm * 0.45)
         let strataLedge = sin(preStrataY * 0.42 + macroRidge * 2.4) * 0.75 * strataMask
 
-        let hydroY = preStrataY + strataLedge
-        let ridgeExposure = clamp(divideCrest * 0.85 + smoothstep(0.35, 0.95, farLatNorm) * macroRidge * 0.45, 0.0, 1.0)
+        // Layer small- & medium-scale ground slope detail (meadow hummocks, hillside outcrops,
+        // and sharp crags/couloirs/arêtes on bare distant mountain peaks) while keeping riverbeds smooth
+        let riverDryMask = smoothstep(riverHalfW + 1.2, riverHalfW + 7.5, riverDist)
+        let wetSafety = 1.0 - smoothstep(0.10, 0.50, maxWetness)
+        let dryChannelMask = riverDryMask * wetSafety
+        let detailRoadBlend = smoothstep(5.8, 11.8, lateralDist)
+
+        let slopeDetail = TerrainDetailNoise.evaluateSlopeDetail(
+            worldXZ: p,
+            baseRelH: preStrataY - roadY,
+            absLat: lateralDist,
+            drama: drama,
+            dryChannelMask: dryChannelMask,
+            roadBlendMask: detailRoadBlend,
+            longitudinalSpacing: longitudinalSpacing,
+            alpineStrength: 0.94
+        )
+
+        let hydroY = preStrataY + strataLedge + slopeDetail.heightOffset
+        maxGully = clamp(max(maxGully, slopeDetail.couloirBoost * 0.85), 0.0, 1.0)
+        maxSediment = clamp(max(maxSediment, slopeDetail.screeBoost), 0.0, 1.0)
+        let baseRidgeExposure = clamp(divideCrest * 0.85 + smoothstep(0.35, 0.95, farLatNorm) * macroRidge * 0.45, 0.0, 1.0)
+        let ridgeExposure = clamp(max(baseRidgeExposure, slopeDetail.ridgeBoost), 0.0, 1.0)
 
         // 2E. Road Corridor Cut-and-Fill Terrace Blend (5.55m -> 15.0m)
         let vergeEdgeY = roadY - 0.32

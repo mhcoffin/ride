@@ -62,6 +62,10 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private var lupineMeshCount: Int = 0
     private var wildflowerMeshBuffer: MTLBuffer?
     private var wildflowerMeshCount: Int = 0
+    private var shrubMeshBuffer: MTLBuffer?
+    private var shrubMeshCount: Int = 0
+    private var groundCoverMeshBuffer: MTLBuffer?
+    private var groundCoverMeshCount: Int = 0
 
     // Wildlife & prehistoric reusable archetype meshes (uploaded once at startup)
     private var wildlifeMeshes: [WildlifeSpecies: (buffer: MTLBuffer, count: Int)] = [:]
@@ -76,6 +80,14 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private struct NatureWorldBuffers {
         var worldVertexBuffer: MTLBuffer?
         var worldVertexCount: Int = 0
+        var terrainVertexBuffer: MTLBuffer?
+        var terrainIndexBuffer: MTLBuffer?
+        var terrainRingDistances: [Float] = []
+        var terrainIndicesPerRingStrip: Int = 0
+        var roadVertexBuffer: MTLBuffer?
+        var roadIndexBuffer: MTLBuffer?
+        var roadRingDistances: [Float] = []
+        var roadIndicesPerRingStrip: Int = 0
         var coniferInstBuffer: MTLBuffer?
         var coniferDistances: [Float] = []
         var broadleafInstBuffer: MTLBuffer?
@@ -90,6 +102,10 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         var lupineDistances: [Float] = []
         var wildflowerInstBuffer: MTLBuffer?
         var wildflowerDistances: [Float] = []
+        var shrubInstBuffer: MTLBuffer?
+        var shrubDistances: [Float] = []
+        var groundCoverInstBuffer: MTLBuffer?
+        var groundCoverDistances: [Float] = []
         var wildlifeInstances: [WildlifeSpecies: (buffer: MTLBuffer, distances: [Float])] = [:]
         var uploadedCourseVersion: Int = -1
     }
@@ -305,6 +321,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         (grassMeshBuffer, grassMeshCount) = makeVBuf(arch.grassClumpVertices)
         (lupineMeshBuffer, lupineMeshCount) = makeVBuf(arch.lupineVertices)
         (wildflowerMeshBuffer, wildflowerMeshCount) = makeVBuf(arch.wildflowerVertices)
+        (shrubMeshBuffer, shrubMeshCount) = makeVBuf(arch.shrubVertices)
+        (groundCoverMeshBuffer, groundCoverMeshCount) = makeVBuf(arch.groundCoverVertices)
     }
 
     private func makeNatureWorldBuffers(from data: NatureCourseData, version: Int) -> NatureWorldBuffers {
@@ -316,6 +334,34 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 length: out.worldVertexCount * MemoryLayout<RideVertex>.stride,
                 options: .storageModeShared
             )
+        }
+        if !data.terrainMesh.vertices.isEmpty && !data.terrainMesh.indices.isEmpty {
+            out.terrainVertexBuffer = device.makeBuffer(
+                bytes: data.terrainMesh.vertices,
+                length: data.terrainMesh.vertices.count * MemoryLayout<RideVertex>.stride,
+                options: .storageModeShared
+            )
+            out.terrainIndexBuffer = device.makeBuffer(
+                bytes: data.terrainMesh.indices,
+                length: data.terrainMesh.indices.count * MemoryLayout<UInt32>.stride,
+                options: .storageModeShared
+            )
+            out.terrainRingDistances = data.terrainMesh.ringDistances
+            out.terrainIndicesPerRingStrip = data.terrainMesh.indicesPerRingStrip
+        }
+        if !data.roadMesh.vertices.isEmpty && !data.roadMesh.indices.isEmpty {
+            out.roadVertexBuffer = device.makeBuffer(
+                bytes: data.roadMesh.vertices,
+                length: data.roadMesh.vertices.count * MemoryLayout<RideVertex>.stride,
+                options: .storageModeShared
+            )
+            out.roadIndexBuffer = device.makeBuffer(
+                bytes: data.roadMesh.indices,
+                length: data.roadMesh.indices.count * MemoryLayout<UInt32>.stride,
+                options: .storageModeShared
+            )
+            out.roadRingDistances = data.roadMesh.ringDistances
+            out.roadIndicesPerRingStrip = data.roadMesh.indicesPerRingStrip
         }
 
         func makeIBuf(_ instances: [NatureInstance]) -> (MTLBuffer?, [Float]) {
@@ -334,6 +380,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         (out.grassInstBuffer, out.grassDistances) = makeIBuf(data.grassInstances)
         (out.lupineInstBuffer, out.lupineDistances) = makeIBuf(data.lupineInstances)
         (out.wildflowerInstBuffer, out.wildflowerDistances) = makeIBuf(data.wildflowerInstances)
+        (out.shrubInstBuffer, out.shrubDistances) = makeIBuf(data.shrubInstances)
+        (out.groundCoverInstBuffer, out.groundCoverDistances) = makeIBuf(data.groundCoverInstances)
 
         for species in WildlifeSpecies.allCases {
             guard let instances = data.wildlife.instances[species], !instances.isEmpty else { continue }
@@ -756,11 +804,29 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 shadowEnc.setRenderPipelineState(shadowWorldPipeline)
                 if snapshot.style == .forestValley || snapshot.style == .alpineHigh {
                     let buffers = snapshot.style == .alpineHigh ? alpineHighBuffers : forestValleyBuffers
+                    shadowEnc.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
                     if let natBuf = buffers.worldVertexBuffer, buffers.worldVertexCount > 0 {
                         shadowEnc.setVertexBuffer(natBuf, offset: 0, index: 0)
-                        shadowEnc.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
                         shadowEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.worldVertexCount)
                     }
+                    drawIndexedMeshWindow(
+                        encoder: shadowEnc,
+                        vertexBuffer: buffers.terrainVertexBuffer,
+                        indexBuffer: buffers.terrainIndexBuffer,
+                        ringDistances: buffers.terrainRingDistances,
+                        indicesPerRingStrip: buffers.terrainIndicesPerRingStrip,
+                        minDist: riderDist - 120,
+                        maxDist: riderDist + 240
+                    )
+                    drawIndexedMeshWindow(
+                        encoder: shadowEnc,
+                        vertexBuffer: buffers.roadVertexBuffer,
+                        indexBuffer: buffers.roadIndexBuffer,
+                        ringDistances: buffers.roadRingDistances,
+                        indicesPerRingStrip: buffers.roadIndicesPerRingStrip,
+                        minDist: riderDist - 120,
+                        maxDist: riderDist + 240
+                    )
 
                     // Feathered instanced trees & ferns cast crisp alpha-cutout shadows!
                     shadowEnc.setRenderPipelineState(shadowNaturePipeline)
@@ -800,6 +866,15 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                         distances: buffers.fernDistances,
                         minDist: riderDist - 25,
                         maxDist: riderDist + 100
+                    )
+                    drawInstancedWindow(
+                        encoder: shadowEnc,
+                        meshBuffer: shrubMeshBuffer,
+                        meshVertexCount: shrubMeshCount,
+                        instanceBuffer: buffers.shrubInstBuffer,
+                        distances: buffers.shrubDistances,
+                        minDist: riderDist - 35,
+                        maxDist: riderDist + 125
                     )
 
                     // Animated wildlife, dinosaurs & soaring flyers cast real directional sun shadows (per-species density)!
@@ -861,12 +936,30 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
 
         if snapshot.style == .forestValley || snapshot.style == .alpineHigh {
             let buffers = snapshot.style == .alpineHigh ? alpineHighBuffers : forestValleyBuffers
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
             if let natBuf = buffers.worldVertexBuffer, buffers.worldVertexCount > 0 {
                 encoder.setVertexBuffer(natBuf, offset: 0, index: 0)
-                encoder.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
-                encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
                 encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.worldVertexCount)
             }
+            drawIndexedMeshWindow(
+                encoder: encoder,
+                vertexBuffer: buffers.roadVertexBuffer,
+                indexBuffer: buffers.roadIndexBuffer,
+                ringDistances: buffers.roadRingDistances,
+                indicesPerRingStrip: buffers.roadIndicesPerRingStrip,
+                minDist: riderDist - 110,
+                maxDist: riderDist + 1240
+            )
+            drawIndexedMeshWindow(
+                encoder: encoder,
+                vertexBuffer: buffers.terrainVertexBuffer,
+                indexBuffer: buffers.terrainIndexBuffer,
+                ringDistances: buffers.terrainRingDistances,
+                indicesPerRingStrip: buffers.terrainIndicesPerRingStrip,
+                minDist: riderDist - 110,
+                maxDist: riderDist + 1240
+            )
 
             // 2b. Instanced Detailed Forest & Swaying Meadow Pass (distance-culled window for 120fps on any workout length)
             encoder.setRenderPipelineState(naturePipeline)
@@ -905,6 +998,24 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             )
             drawInstancedWindow(
                 encoder: encoder,
+                meshBuffer: shrubMeshBuffer,
+                meshVertexCount: shrubMeshCount,
+                instanceBuffer: buffers.shrubInstBuffer,
+                distances: buffers.shrubDistances,
+                minDist: riderDist - 24,
+                maxDist: riderDist + 360
+            )
+            drawInstancedWindow(
+                encoder: encoder,
+                meshBuffer: groundCoverMeshBuffer,
+                meshVertexCount: groundCoverMeshCount,
+                instanceBuffer: buffers.groundCoverInstBuffer,
+                distances: buffers.groundCoverDistances,
+                minDist: riderDist - 18,
+                maxDist: riderDist + 270
+            )
+            drawInstancedWindow(
+                encoder: encoder,
                 meshBuffer: fernMeshBuffer,
                 meshVertexCount: fernMeshCount,
                 instanceBuffer: buffers.fernInstBuffer,
@@ -919,7 +1030,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 instanceBuffer: buffers.grassInstBuffer,
                 distances: buffers.grassDistances,
                 minDist: riderDist - 14,
-                maxDist: riderDist + 188
+                maxDist: riderDist + 178
             )
             drawInstancedWindow(
                 encoder: encoder,
@@ -995,6 +1106,40 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         }
 
         encoder.endEncoding()
+    }
+
+    private func drawIndexedMeshWindow(
+        encoder: MTLRenderCommandEncoder,
+        vertexBuffer: MTLBuffer?,
+        indexBuffer: MTLBuffer?,
+        ringDistances: [Float],
+        indicesPerRingStrip: Int,
+        minDist: Float,
+        maxDist: Float
+    ) {
+        guard let vBuf = vertexBuffer,
+              let iBuf = indexBuffer,
+              indicesPerRingStrip > 0 else {
+            return
+        }
+
+        let strips = IndexedTerrainMesh.stripRange(
+            ringDistances: ringDistances,
+            minDist: minDist,
+            maxDist: maxDist
+        )
+        guard !strips.isEmpty else { return }
+
+        let indexCount = strips.count * indicesPerRingStrip
+        let indexByteOffset = strips.lowerBound * indicesPerRingStrip * MemoryLayout<UInt32>.stride
+        encoder.setVertexBuffer(vBuf, offset: 0, index: 0)
+        encoder.drawIndexedPrimitives(
+            type: .triangle,
+            indexCount: indexCount,
+            indexType: .uint32,
+            indexBuffer: iBuf,
+            indexBufferOffset: indexByteOffset
+        )
     }
 
     private func drawInstancedWindow(

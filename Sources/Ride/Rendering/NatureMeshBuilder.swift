@@ -22,11 +22,15 @@ public struct NatureArchetypeMeshes {
     public let grassClumpVertices: [RideVertex]
     public let lupineVertices: [RideVertex]
     public let wildflowerVertices: [RideVertex]
+    public let shrubVertices: [RideVertex]
+    public let groundCoverVertices: [RideVertex]
 }
 
-/// Per-course static world mesh + sorted instanced foliage placements for the `Forest Valley` theme.
+/// Per-course static world mesh + high-res indexed terrain + sorted instanced foliage placements.
 public struct NatureCourseData {
     public let worldVertices: [RideVertex]
+    public let terrainMesh: IndexedTerrainMesh
+    public let roadMesh: IndexedTerrainMesh
     public let coniferInstances: [NatureInstance]
     public let broadleafInstances: [NatureInstance]
     public let birchInstances: [NatureInstance]
@@ -34,6 +38,8 @@ public struct NatureCourseData {
     public let grassInstances: [NatureInstance]
     public let lupineInstances: [NatureInstance]
     public let wildflowerInstances: [NatureInstance]
+    public let shrubInstances: [NatureInstance]
+    public let groundCoverInstances: [NatureInstance]
     public let wildlife: WildlifeCourseData
 }
 
@@ -46,6 +52,8 @@ public enum NatureMaterialID: Float {
     case grassBlade = 11.0
     case lupine = 12.0
     case wildflower = 13.0
+    case shrubFoliage = 14.0
+    case groundCover = 15.0
 }
 
 public enum NatureMeshBuilder {
@@ -60,7 +68,9 @@ public enum NatureMeshBuilder {
             fernShrubVertices: buildFernShrubMesh(),
             grassClumpVertices: buildGrassClumpMesh(),
             lupineVertices: buildLupineClusterMesh(),
-            wildflowerVertices: buildWildflowerPatchMesh()
+            wildflowerVertices: buildWildflowerPatchMesh(),
+            shrubVertices: buildWoodyShrubMesh(),
+            groundCoverVertices: buildLowGroundCoverMesh()
         )
     }
 
@@ -70,11 +80,11 @@ public enum NatureMeshBuilder {
         let hydrology = HydrologyTerrain.generate(for: course)
 
         var worldVerts: [RideVertex] = []
-        worldVerts.reserveCapacity(course.samples.count * 240)
+        worldVerts.reserveCapacity(course.samples.count * 48)
 
         let samples = course.samples
         buildNaturalRoad(samples: samples, into: &worldVerts)
-        buildSmoothTerrain(samples: samples, hydrology: hydrology, into: &worldVerts)
+        let terrainMesh = buildSmoothTerrain(course: course, hydrology: hydrology)
         hydrology.buildWaterMeshes(into: &worldVerts)
         buildNaturalRoadsidePosts(samples: samples, into: &worldVerts)
         buildNaturalGates(gates: course.gates, into: &worldVerts)
@@ -86,6 +96,8 @@ public enum NatureMeshBuilder {
         var grass: [NatureInstance] = []
         var lupines: [NatureInstance] = []
         var wildflowers: [NatureInstance] = []
+        var shrubs: [NatureInstance] = []
+        var groundCover: [NatureInstance] = []
 
         populateNatureInstances(
             course: course,
@@ -94,7 +106,9 @@ public enum NatureMeshBuilder {
             broadleaves: &broadleaves,
             birches: &birches,
             ferns: &ferns,
-            grass: &grass
+            grass: &grass,
+            shrubs: &shrubs,
+            groundCover: &groundCover
         )
 
         populateWildflowerAndLupinePatches(
@@ -127,6 +141,8 @@ public enum NatureMeshBuilder {
 
         return NatureCourseData(
             worldVertices: worldVerts,
+            terrainMesh: terrainMesh,
+            roadMesh: .empty,
             coniferInstances: conifers,
             broadleafInstances: broadleaves,
             birchInstances: birches,
@@ -134,6 +150,8 @@ public enum NatureMeshBuilder {
             grassInstances: grass,
             lupineInstances: lupines,
             wildflowerInstances: wildflowers,
+            shrubInstances: shrubs,
+            groundCoverInstances: groundCover,
             wildlife: wildlife
         )
     }
@@ -148,111 +166,55 @@ public enum NatureMeshBuilder {
         return simd_normalize(sampleRight * (1.0 - bendBlend) + SIMD3<Float>(1, 0, 0) * bendBlend)
     }
 
-    private static func buildSmoothTerrain(
-        samples: [CourseSample],
-        hydrology: HydrologyTerrain,
-        into out: inout [RideVertex]
-    ) {
-        guard samples.count >= 2 else { return }
+    static func buildSmoothTerrain(
+        course: Course,
+        hydrology: HydrologyTerrain
+    ) -> IndexedTerrainMesh {
+        let totalDist = course.totalDistance
+        guard course.samples.count >= 2, totalDist > 1.0 else { return .empty }
 
-        // Keep longitudinal resolution crisp (~5–9m) while bounding total vertices on multi-hour rides
-        let step = max(1, samples.count / 1050)
+        // Uniform physical distance resampling: 2.8m longitudinal rings up to ~17.4 km, scaling smoothly
+        // on multi-hour rides to cap total rings (~6,200) and keep GPU buffers under ~80 MB total.
+        let ringSpacing: Double = Double(hydrology.longitudinalSpacing)
         var ringSamples: [CourseSample] = []
-        var idx = 0
-        while idx < samples.count {
-            ringSamples.append(samples[idx])
-            idx += step
+        ringSamples.reserveCapacity(min(6400, Int(totalDist / ringSpacing) + 16))
+
+        var d: Double = 0.0
+        while d < totalDist {
+            ringSamples.append(course.sample(atDistance: d))
+            d += ringSpacing
         }
-        if ringSamples.last?.distance != samples.last?.distance, let last = samples.last {
+        if let last = course.samples.last, (ringSamples.last?.distance ?? -1) < last.distance - 0.1 {
             ringSamples.append(last)
         }
+        guard ringSamples.count >= 2 else { return .empty }
 
-        // 26 non-uniform lateral bands: dense (1.7..5m) across road verge, river channel & floodplain,
-        // expanding smoothly across dendritic tributary ravines up to 245m alpine ridgelines
+        // 60 dense lateral bands from road verge (5.5m) out to 248m alpine ridgelines:
+        // - Near field & riverbanks (5.5..26m): 0.8..2.0m steps
+        // - Valley floodplain & tributary draws (28..80m): 2.3..4.6m steps
+        // - Distant mountain walls & bare alpine peaks (85..248m): ~5.5m steps all the way to the crest!
         let offsets: [Float] = [
-            5.5, 7.2, 9.2, 11.6, 14.5, 17.8, 21.5, 25.5, 29.8, 34.5,
-            39.5, 45.0, 51.5, 59.0, 68.0, 78.0, 90.0, 104.0, 119.0, 136.0,
-            154.0, 172.0, 190.0, 208.0, 226.0, 245.0
+            5.5, 6.3, 7.2, 8.2, 9.3, 10.5, 11.8, 13.2, 14.7, 16.3,
+            18.0, 19.8, 21.7, 23.7, 25.8, 28.1, 30.6, 33.2, 36.0, 39.0,
+            42.2, 45.6, 49.2, 53.0, 57.0, 61.3, 65.8, 70.5, 75.5, 80.7,
+            86.0, 91.5, 97.0, 102.5, 108.0, 113.5, 119.0, 124.5, 130.0, 135.5,
+            141.0, 146.5, 152.0, 157.5, 163.0, 168.5, 174.0, 179.5, 185.0, 190.5,
+            196.0, 201.5, 207.0, 212.5, 218.0, 224.0, 230.0, 236.0, 242.0, 248.0
         ]
-        let ringCount = ringSamples.count
-        let bandCount = offsets.count
 
         // Because the course heading stays bounded within ±33° of -Z, blending outer mountain bands
         // (lat > 38m) smoothly toward the global valley cross-axis (+X) guarantees mathematically
         // monotonic forward progression (z strictly decreasing) with ZERO curve-cusp folding spikes!
-        for side: Float in [-1, 1] {
-            var gridPos = [SIMD3<Float>](repeating: .zero, count: ringCount * bandCount)
-            var gridRelH = [Float](repeating: 0, count: ringCount * bandCount)
-            var gridHydro = [SIMD4<Float>](repeating: .zero, count: ringCount * bandCount)
-
-            for r in 0..<ringCount {
-                let s = ringSamples[r]
-                for b in 0..<bandCount {
-                    let lat = offsets[b]
-                    let effRight = terrainLateralDir(sampleRight: s.right, lat: lat)
-                    let pt = hydrology.evaluate(sample: s, side: side, lateralDist: lat, lateralDir: effRight)
-                    let i = r * bandCount + b
-                    gridPos[i] = pt.position
-                    gridRelH[i] = pt.relH
-                    // Pack hydrology channels into vertex color for Style 3 terrain shader:
-                    // r = wetness, g = gullyConcavity, b = sediment, a = ridgeExposure
-                    gridHydro[i] = SIMD4<Float>(pt.wetness, pt.gullyConcavity, pt.sediment, pt.ridgeExposure)
-                }
-            }
-
-            var gridNorm = [SIMD3<Float>](repeating: SIMD3<Float>(0, 1, 0), count: ringCount * bandCount)
-            for r in 0..<ringCount {
-                let rPrev = max(0, r - 1)
-                let rNext = min(ringCount - 1, r + 1)
-                for b in 0..<bandCount {
-                    let bPrev = max(0, b - 1)
-                    let bNext = min(bandCount - 1, b + 1)
-
-                    let pFwd = gridPos[rNext * bandCount + b] - gridPos[rPrev * bandCount + b]
-                    let pLat = gridPos[r * bandCount + bNext] - gridPos[r * bandCount + bPrev]
-                    var n = side > 0 ? simd_cross(pLat, pFwd) : simd_cross(pFwd, pLat)
-                    let len2 = simd_length_squared(n)
-                    if len2 > 1e-10 {
-                        n /= sqrt(len2)
-                        if n.y < 0 { n = -n }
-                    } else {
-                        n = SIMD3<Float>(0, 1, 0)
-                    }
-                    gridNorm[r * bandCount + b] = n
-                }
-            }
-
-            for r in 0..<(ringCount - 1) {
-                let sA = ringSamples[r]
-                let sB = ringSamples[r + 1]
-                let distA = Float(sA.distance)
-                let distB = Float(sB.distance)
-                let pA = Float(sA.powerFraction)
-                let pB = Float(sB.powerFraction)
-
-                for b in 0..<(bandCount - 1) {
-                    let i00 = r * bandCount + b
-                    let i01 = r * bandCount + (b + 1)
-                    let i10 = (r + 1) * bandCount + b
-                    let i11 = (r + 1) * bandCount + (b + 1)
-
-                    let u0 = side * offsets[b]
-                    let u1 = side * offsets[b + 1]
-
-                    let v00 = RideVertex(position: gridPos[i00], normal: gridNorm[i00], color: gridHydro[i00], uv: SIMD2<Float>(u0, distA), extra: SIMD4<Float>(RideMaterialID.terrain.rawValue, gridRelH[i00], pA, 0))
-                    let v01 = RideVertex(position: gridPos[i01], normal: gridNorm[i01], color: gridHydro[i01], uv: SIMD2<Float>(u1, distA), extra: SIMD4<Float>(RideMaterialID.terrain.rawValue, gridRelH[i01], pA, 0))
-                    let v10 = RideVertex(position: gridPos[i10], normal: gridNorm[i10], color: gridHydro[i10], uv: SIMD2<Float>(u0, distB), extra: SIMD4<Float>(RideMaterialID.terrain.rawValue, gridRelH[i10], pB, 0))
-                    let v11 = RideVertex(position: gridPos[i11], normal: gridNorm[i11], color: gridHydro[i11], uv: SIMD2<Float>(u1, distB), extra: SIMD4<Float>(RideMaterialID.terrain.rawValue, gridRelH[i11], pB, 0))
-
-                    if side > 0 {
-                        out.append(v00); out.append(v01); out.append(v11)
-                        out.append(v00); out.append(v11); out.append(v10)
-                    } else {
-                        out.append(v01); out.append(v00); out.append(v10)
-                        out.append(v01); out.append(v10); out.append(v11)
-                    }
-                }
-            }
+        return IndexedTerrainMesh.build(ringSamples: ringSamples, offsets: offsets) { s, side, lat in
+            let effRight = terrainLateralDir(sampleRight: s.right, lat: lat)
+            let pt = hydrology.evaluate(sample: s, side: side, lateralDist: lat, lateralDir: effRight)
+            // Pack hydrology channels into vertex color for Style 3 terrain shader:
+            // r = wetness, g = gullyConcavity, b = sediment, a = ridgeExposure
+            return (
+                position: pt.position,
+                relH: pt.relH,
+                hydro: SIMD4<Float>(pt.wetness, pt.gullyConcavity, pt.sediment, pt.ridgeExposure)
+            )
         }
     }
 
@@ -405,50 +367,59 @@ public enum NatureMeshBuilder {
         broadleaves: inout [NatureInstance],
         birches: inout [NatureInstance],
         ferns: inout [NatureInstance],
-        grass: inout [NatureInstance]
+        grass: inout [NatureInstance],
+        shrubs: inout [NatureInstance],
+        groundCover: inout [NatureInstance]
     ) {
         let totalDist = course.totalDistance
         guard totalDist > 5 else { return }
 
-        // 1. Lush Overlapping Meadow Grass Carpet (keeps riverbeds & wet cobble bars clean!)
-        let grassStep: Double = 1.65
-        var d: Double = 1.5
+        // Keep full lush density even on 2.5-hour endurance rides (<= 90 km), scaling gently only beyond 90 km
+        let longCourseScale = max(1.0, totalDist / 90_000.0)
+
+        // 1. Dense Layered Fine Meadow Grass Carpet (continuous verge -> lush mid-meadow -> soft tussock transition!)
+        let grassStep: Double = 1.32 * longCourseScale
+        var d: Double = 1.2
         var gSeed: Float = 1.0
         while d < totalDist - 2.0 {
             let baseSample = course.sample(atDistance: d)
             for side: Float in [-1, 1] {
-                for slot in 0..<7 {
+                for slot in 0..<9 {
                     let h1 = hash21(gSeed * 1.13 + Float(slot) * 7.3, side * 19.1)
                     let h2 = hash21(gSeed * 2.71 + Float(slot) * 3.7, side * 11.3)
                     let h3 = hash21(gSeed * 4.19 + Float(slot) * 5.1, side * 29.7)
 
-                    // Dense roadside grass carpet right from road shoulder edge (5.35m..13m) + deeper meadow (13..32m)
+                    // Dense fine carpet from road shoulder edge (5.2..9m), rich meadow (8.5..22m), feathered drifts (21..42m)
                     let lat: Float
-                    if slot < 2 {
-                        lat = 5.35 + h1 * 2.8
-                    } else if slot < 5 {
-                        lat = 7.6 + pow(h1, 1.15) * 8.0
+                    let bandScale: Float
+                    if slot < 3 {
+                        lat = 5.25 + h1 * 3.6
+                        bandScale = 0.84
+                    } else if slot < 7 {
+                        lat = 8.4 + pow(h1, 1.12) * 13.0
+                        bandScale = 1.02
                     } else {
-                        lat = 14.5 + h1 * 17.5
+                        lat = 20.5 + h1 * 21.5
+                        bandScale = 1.20
                     }
 
-                    let dJitter = d + Double((h2 - 0.5) * 1.6)
+                    let dJitter = d + Double(h2 - 0.5) * grassStep * 0.95
                     let s = abs(dJitter - d) > 0.35 ? course.sample(atDistance: max(0, min(totalDist, dJitter))) : baseSample
-                    let pt = hydrology.evaluate(sample: s, side: side, lateralDist: lat)
-                    if pt.isUnderwater || pt.wetness > 0.38 || pt.relH > 20.0 { continue }
+                    let effRight = terrainLateralDir(sampleRight: s.right, lat: lat)
+                    let pt = hydrology.evaluate(sample: s, side: side, lateralDist: lat, lateralDir: effRight)
+                    if pt.isUnderwater || pt.wetness > 0.38 || pt.relH > 22.0 { continue }
 
-                    let ptSlopeCheck = hydrology.evaluate(sample: s, side: side, lateralDist: lat + 1.8)
+                    let ptSlopeCheck = hydrology.evaluate(sample: s, side: side, lateralDist: lat + 1.8, lateralDir: terrainLateralDir(sampleRight: s.right, lat: lat + 1.8))
                     let grassSlope = abs(ptSlopeCheck.position.y - pt.position.y) / 1.8
-                    if grassSlope > 0.44 { continue }
+                    if grassSlope > 0.48 { continue }
 
-                    // Slightly shorter neatly grazed verge right at 5.4m, lush taller meadow grass on damp alluvial flats
-                    let vergeScale: Float = lat < 6.4 ? 0.72 : (1.0 + pt.sediment * 0.14)
-                    let scale = (0.76 + h3 * 0.64) * vergeScale
+                    let vergeScale: Float = lat < 6.3 ? 0.78 : (1.0 + pt.sediment * 0.14)
+                    let scale = (0.78 + h3 * 0.54) * vergeScale * bandScale
                     let yaw = h2 * .pi * 2.0
                     let hueShift = (hash21(gSeed * 3.3, Float(slot) * 13.7) - 0.5) * 2.0
                     let phase = h1 * 6.28318
                     grass.append(NatureInstance(
-                        position: pt.position + SIMD3<Float>(0, -0.07 - grassSlope * 0.12, 0),
+                        position: pt.position + SIMD3<Float>(0, -0.05 - grassSlope * 0.12, 0),
                         scale: scale,
                         yaw: yaw,
                         hueShift: hueShift,
@@ -461,8 +432,132 @@ public enum NatureMeshBuilder {
             gSeed += 1.0
         }
 
-        // 2. Pinnate Woodland Ferns & Riparian Shrubs (flourish along moist riverbanks and shaded gullies)
-        let fernStep: Double = 6.5
+        // 1b. Low Spreading Ground Cover: Woodland Heath, Creeping Juniper & Sedge Tussocks (hugs steep banks & verges!)
+        let coverStep: Double = 3.1 * longCourseScale
+        d = 2.0
+        var cSeed: Float = 211.0
+        while d < totalDist - 3.0 {
+            let baseSample = course.sample(atDistance: d)
+            for side: Float in [-1, 1] {
+                for slot in 0..<4 {
+                    let h1 = hash21(cSeed * 1.41 + Float(slot) * 8.3, side * 15.7)
+                    let h2 = hash21(cSeed * 2.93 + Float(slot) * 4.7, side * 21.1)
+                    let h3 = hash21(cSeed * 5.17 + Float(slot) * 6.1, side * 31.3)
+
+                    let lat: Float
+                    if slot == 0 {
+                        lat = 5.6 + h1 * 4.6
+                    } else if slot < 3 {
+                        lat = 9.5 + pow(h1, 1.15) * 18.5
+                    } else {
+                        lat = 26.0 + h1 * 26.0
+                    }
+
+                    let dJitter = d + Double(h2 - 0.5) * coverStep * 0.85
+                    let s = abs(dJitter - d) > 0.4 ? course.sample(atDistance: max(0, min(totalDist, dJitter))) : baseSample
+                    let effRight = terrainLateralDir(sampleRight: s.right, lat: lat)
+                    let pt = hydrology.evaluate(sample: s, side: side, lateralDist: lat, lateralDir: effRight)
+                    if pt.isUnderwater || pt.wetness > 0.42 || pt.relH > 25.0 { continue }
+
+                    let ptSlopeCheck = hydrology.evaluate(sample: s, side: side, lateralDist: lat + 1.8, lateralDir: terrainLateralDir(sampleRight: s.right, lat: lat + 1.8))
+                    let slope = abs(ptSlopeCheck.position.y - pt.position.y) / 1.8
+                    if slope > 0.66 { continue }
+
+                    // Thrive especially along embankments, slopes, and undulating meadows
+                    let bankBoost: Float = slope > 0.24 ? 1.14 : 1.0
+                    let scale = (0.76 + h3 * 0.62) * bankBoost
+                    groundCover.append(NatureInstance(
+                        position: pt.position + SIMD3<Float>(0, -0.06 - slope * 0.16, 0),
+                        scale: scale,
+                        yaw: h2 * .pi * 2.0,
+                        hueShift: (hash21(cSeed * 4.7, Float(slot) * 19.3) - 0.5) * 2.0,
+                        swayPhase: h1 * 6.28318,
+                        courseDistance: Float(d)
+                    ))
+                }
+            }
+            d += coverStep
+            cSeed += 1.0
+        }
+
+        // 1c. Multi-Stemmed Woody Woodland & Meadow Shrubs (natural clustered bushes across verges & rolling hills!)
+        let shrubStep: Double = 5.4 * longCourseScale
+        d = 4.0
+        var sSeed: Float = 317.0
+        while d < totalDist - 4.0 {
+            for side: Float in [-1, 1] {
+                let clusterWave = 0.5 + 0.5 * sin(Float(d) * 0.031 + (side > 0 ? 1.2 : 3.9))
+                for slot in 0..<4 {
+                    let hSkip = hash21(sSeed * 1.9 + Float(slot) * 7.7, side * 13.3)
+                    if hSkip < (0.34 - 0.14 * clusterWave) { continue }
+
+                    let h1 = hash21(sSeed * 2.3 + Float(slot) * 11.1, side * 17.9)
+                    let h2 = hash21(sSeed * 3.7 + Float(slot) * 5.3, side * 23.1)
+                    let h3 = hash21(sSeed * 6.1 + Float(slot) * 9.7, side * 37.3)
+
+                    let lat: Float
+                    if slot == 0 {
+                        lat = 7.3 + h1 * 5.4
+                    } else if slot < 3 {
+                        lat = 11.8 + pow(h1, 1.15) * 23.0
+                    } else {
+                        lat = 33.0 + h1 * 34.0
+                    }
+
+                    let dJitter = d + Double(h2 - 0.5) * shrubStep * 0.8
+                    let s = course.sample(atDistance: max(0, min(totalDist, dJitter)))
+                    let effRight = terrainLateralDir(sampleRight: s.right, lat: lat)
+                    let pt = hydrology.evaluate(sample: s, side: side, lateralDist: lat, lateralDir: effRight)
+                    if pt.isUnderwater || pt.wetness > 0.44 || pt.relH > 26.0 { continue }
+
+                    let ptSlopeCheck = hydrology.evaluate(sample: s, side: side, lateralDist: lat + 2.0, lateralDir: terrainLateralDir(sampleRight: s.right, lat: lat + 2.0))
+                    let slope = abs(ptSlopeCheck.position.y - pt.position.y) / 2.0
+                    if slope > 0.62 { continue }
+
+                    let roadsideCap: Float = lat < 9.0 ? 0.92 : 1.0
+                    let scale = min(1.35, (0.68 + h3 * 0.58) * (lat > 28.0 ? 1.18 : roadsideCap))
+                    let hueShift = (hash21(sSeed * 5.3, Float(slot) * 27.1) - 0.5) * 2.0
+                    shrubs.append(NatureInstance(
+                        position: pt.position + SIMD3<Float>(0, -0.08 - slope * 0.20, 0),
+                        scale: scale,
+                        yaw: h2 * .pi * 2.0,
+                        hueShift: hueShift,
+                        swayPhase: h1 * 6.28318,
+                        courseDistance: Float(d)
+                    ))
+
+                    // Often tuck a smaller companion bush right beside the primary shrub for natural clustered thickets!
+                    if h3 > 0.56 && slot < 3 {
+                        let compLat = lat + (h1 > 0.5 ? 1.15 : -1.05)
+                        if compLat >= 7.2 {
+                            let compD = max(0, min(totalDist, dJitter + Double((h3 - 0.72) * 3.2)))
+                            let cs = course.sample(atDistance: compD)
+                            let compRight = terrainLateralDir(sampleRight: cs.right, lat: compLat)
+                            let cpt = hydrology.evaluate(sample: cs, side: side, lateralDist: compLat, lateralDir: compRight)
+                            if !cpt.isUnderwater && cpt.wetness <= 0.44 && cpt.relH <= 26.0 {
+                                let cptUp = hydrology.evaluate(sample: cs, side: side, lateralDist: compLat + 2.0, lateralDir: terrainLateralDir(sampleRight: cs.right, lat: compLat + 2.0))
+                                let compSlope = abs(cptUp.position.y - cpt.position.y) / 2.0
+                                if compSlope <= 0.62 {
+                                    shrubs.append(NatureInstance(
+                                        position: cpt.position + SIMD3<Float>(0, -0.08 - compSlope * 0.20, 0),
+                                        scale: scale * (0.58 + h1 * 0.24),
+                                        yaw: (h2 + 0.41) * .pi * 2.0,
+                                        hueShift: max(-1.0, min(1.0, hueShift + (h1 - 0.5) * 0.35)),
+                                        swayPhase: h2 * 6.28318,
+                                        courseDistance: Float(d)
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            d += shrubStep
+            sSeed += 1.0
+        }
+
+        // 2. Pinnate Woodland Ferns (flourish along moist riverbanks, shaded gullies & under trees)
+        let fernStep: Double = 6.5 * longCourseScale
         d = 4.5
         var fSeed: Float = 101.0
         while d < totalDist - 4.0 {
@@ -472,10 +567,10 @@ public enum NatureMeshBuilder {
                     let h1 = hash21(fSeed * 1.7 + Float(slot) * 9.1, side * 17.3)
                     let h2 = hash21(fSeed * 3.1 + Float(slot) * 5.9, side * 23.7)
                     let lat: Float = slot == 2 ? (18.0 + h1 * 28.0) : (6.5 + pow(h1, 1.2) * 20.0)
-                    let pt = hydrology.evaluate(sample: s, side: side, lateralDist: lat)
+                    let pt = hydrology.evaluate(sample: s, side: side, lateralDist: lat, lateralDir: terrainLateralDir(sampleRight: s.right, lat: lat))
                     if pt.isUnderwater || pt.wetness > 0.58 || pt.relH > 24.0 { continue }
 
-                    let ptSlopeCheck = hydrology.evaluate(sample: s, side: side, lateralDist: lat + 2.0)
+                    let ptSlopeCheck = hydrology.evaluate(sample: s, side: side, lateralDist: lat + 2.0, lateralDir: terrainLateralDir(sampleRight: s.right, lat: lat + 2.0))
                     let fernSlope = abs(ptSlopeCheck.position.y - pt.position.y) / 2.0
                     if fernSlope > 0.52 { continue }
 
@@ -1061,39 +1156,42 @@ public enum NatureMeshBuilder {
         return out
     }
 
-    // MARK: - Archetype 4: Pinnate Woodland Ferns & Leafy Roadside Shrub
+    // MARK: - Archetype 4: Layered 16-Frond Pinnate Woodland Fern Rosette
 
     private static func buildFernShrubMesh() -> [RideVertex] {
         var out: [RideVertex] = []
         let fernMat = NatureMaterialID.fernShrub.rawValue
 
-        // 13 gracefully arched 3-segment pinnate fern fronds (serrated botanical leaflets carved in shader via uv!)
-        let frondCount = 13
+        // Two-tiered botanical rosette: 10 arching mature outer fronds + 6 upright young inner fronds
+        let frondCount = 16
         for f in 0..<frondCount {
+            let isInner = f >= 10
+            let tierIdx = isInner ? (f - 10) : f
+            let tierTotal = isInner ? 6 : 10
             let h1 = hash21(Float(f) * 3.1, 17.3)
             let h2 = hash21(Float(f) * 7.7, 29.1)
-            let angle = (Float(f) / Float(frondCount)) * .pi * 2.0 + (h1 - 0.5) * 0.26
+            let angle = (Float(tierIdx) / Float(tierTotal)) * .pi * 2.0 + (isInner ? 0.31 : 0.0) + (h1 - 0.5) * 0.28
             let dir = SIMD3<Float>(cos(angle), 0, sin(angle))
             let perp = SIMD3<Float>(-sin(angle), 0, cos(angle))
 
-            let len: Float = 1.05 + h2 * 0.62
-            let maxH: Float = 0.50 + h1 * 0.44
-            let width: Float = 0.34 + h2 * 0.14
+            let len: Float = isInner ? (0.48 + h2 * 0.28) : (0.90 + h2 * 0.52)
+            let maxH: Float = isInner ? (0.44 + h1 * 0.26) : (0.42 + h1 * 0.34)
+            let width: Float = isInner ? (0.19 + h2 * 0.08) : (0.29 + h2 * 0.12)
 
-            let p0 = SIMD3<Float>(0, 0.0, 0) + dir * 0.04
-            let p1 = dir * (len * 0.34) + SIMD3<Float>(0, maxH * 0.78, 0)
-            let p2 = dir * (len * 0.70) + SIMD3<Float>(0, maxH * 0.96, 0)
-            let p3 = dir * len + SIMD3<Float>(0, maxH * 0.50, 0)
+            let p0 = SIMD3<Float>(0, 0.0, 0) + dir * (isInner ? 0.02 : 0.05)
+            let p1 = dir * (len * 0.32) + SIMD3<Float>(0, maxH * (isInner ? 0.68 : 0.78), 0)
+            let p2 = dir * (len * 0.68) + SIMD3<Float>(0, maxH * (isInner ? 0.98 : 0.95), 0)
+            let p3 = dir * len + SIMD3<Float>(0, maxH * (isInner ? 0.82 : 0.44), 0)
 
-            let w0 = width * 0.38
-            let w1 = width * 0.98
-            let w2 = width * 0.68
-            let w3 = width * 0.16
+            let w0 = width * 0.36
+            let w1 = width * 0.96
+            let w2 = width * 0.66
+            let w3 = width * 0.14
 
-            let tone = 0.85 + h1 * 0.30
-            let cRoot = SIMD4<Float>(0.10 * tone, 0.28 * tone, 0.09 * tone, 1.0)
-            let cMid  = SIMD4<Float>(0.18 * tone, 0.46 * tone, 0.14 * tone, 1.0)
-            let cTip  = SIMD4<Float>(0.30 * tone, 0.58 * tone, 0.18 * tone, 1.0)
+            let tone = (isInner ? 1.00 : 0.84) + h1 * 0.20
+            let cRoot = SIMD4<Float>(0.08 * tone, 0.22 * tone, 0.07 * tone, 1.0)
+            let cMid  = SIMD4<Float>(0.14 * tone, 0.38 * tone, 0.11 * tone, 1.0)
+            let cTip  = SIMD4<Float>(0.24 * tone, 0.49 * tone, 0.15 * tone, 1.0)
 
             let nUp = simd_normalize(SIMD3<Float>(dir.x * 0.22, 0.96, dir.z * 0.22))
             let nL  = simd_normalize(nUp - perp * 0.32)
@@ -1106,12 +1204,12 @@ public enum NatureMeshBuilder {
 
             let v0L = RideVertex(position: p0 - perp * w0, normal: nL, color: cRoot, uv: SIMD2<Float>(0, 0.02), extra: e0)
             let v0R = RideVertex(position: p0 + perp * w0, normal: nR, color: cRoot, uv: SIMD2<Float>(1, 0.02), extra: e0)
-            let v1L = RideVertex(position: p1 - perp * w1 + SIMD3<Float>(0, -0.04, 0), normal: nL, color: cMid, uv: SIMD2<Float>(0, 0.35), extra: e1)
+            let v1L = RideVertex(position: p1 - perp * w1 + SIMD3<Float>(0, -0.03, 0), normal: nL, color: cMid, uv: SIMD2<Float>(0, 0.35), extra: e1)
             let v1C = RideVertex(position: p1 + SIMD3<Float>(0, 0.03, 0), normal: nUp, color: cMid, uv: SIMD2<Float>(0.5, 0.35), extra: e1)
-            let v1R = RideVertex(position: p1 + perp * w1 + SIMD3<Float>(0, -0.04, 0), normal: nR, color: cMid, uv: SIMD2<Float>(1, 0.35), extra: e1)
-            let v2L = RideVertex(position: p2 - perp * w2 + SIMD3<Float>(0, -0.03, 0), normal: nL, color: cMid, uv: SIMD2<Float>(0, 0.72), extra: e2)
+            let v1R = RideVertex(position: p1 + perp * w1 + SIMD3<Float>(0, -0.03, 0), normal: nR, color: cMid, uv: SIMD2<Float>(1, 0.35), extra: e1)
+            let v2L = RideVertex(position: p2 - perp * w2 + SIMD3<Float>(0, -0.025, 0), normal: nL, color: cMid, uv: SIMD2<Float>(0, 0.72), extra: e2)
             let v2C = RideVertex(position: p2 + SIMD3<Float>(0, 0.02, 0), normal: nUp, color: cTip, uv: SIMD2<Float>(0.5, 0.72), extra: e2)
-            let v2R = RideVertex(position: p2 + perp * w2 + SIMD3<Float>(0, -0.03, 0), normal: nR, color: cMid, uv: SIMD2<Float>(1, 0.72), extra: e2)
+            let v2R = RideVertex(position: p2 + perp * w2 + SIMD3<Float>(0, -0.025, 0), normal: nR, color: cMid, uv: SIMD2<Float>(1, 0.72), extra: e2)
             let v3L = RideVertex(position: p3 - perp * w3, normal: nL, color: cTip, uv: SIMD2<Float>(0.35, 1.0), extra: e3)
             let v3R = RideVertex(position: p3 + perp * w3, normal: nR, color: cTip, uv: SIMD2<Float>(0.65, 1.0), extra: e3)
 
@@ -1129,88 +1227,140 @@ public enum NatureMeshBuilder {
             out.append(v2C); out.append(v2R); out.append(v3R)
         }
 
-        // Tuck 4 alpha-cutout leafy meadow shrub sprays beside the ferns (natural leafy bush, not a blob!)
-        let bushCenter = SIMD3<Float>(0.55, 0.55, 0.30)
-        for k in 0..<4 {
-            let a = Float(k) * 1.57 + 0.4
-            let c = bushCenter + SIMD3<Float>(cos(a) * 0.35, Float(k % 2) * 0.16, sin(a) * 0.35)
-            addLeafSprayCrossCard(
-                center: c,
-                size: 0.95,
-                canopyCenter: bushCenter - SIMD3<Float>(0, 0.15, 0),
-                canopyHeightMin: 0.0,
-                canopyHeightMax: 1.1,
-                seed: 88.0 + Float(k) * 7.3,
-                materialID: NatureMaterialID.broadleafFoliage.rawValue,
-                color: SIMD4<Float>(0.20, 0.46, 0.15, 1.0),
-                into: &out
-            )
-        }
-
         return out
     }
 
-    // MARK: - Archetype 5: Dense Lush 24-Blade Swaying 3D Grass & Wildflower Meadow Patch
+    // MARK: - Archetype 5: Fine, Dense Multi-Tuft Wild Meadow Grass (62 Fine Blades + 8 Seed-Head Culms)
 
     private static func buildGrassClumpMesh() -> [RideVertex] {
         var out: [RideVertex] = []
         let grassMat = NatureMaterialID.grassBlade.rawValue
 
-        // 24 varied curved, tapered 3D grass blades (dense short turf underlayer + graceful tall meadow stalks!)
-        let bladeCount = 24
-        for b in 0..<bladeCount {
-            let h1 = hash21(Float(b) * 2.31, 4.71)
-            let h2 = hash21(Float(b) * 5.17, 9.13)
-            let h3 = hash21(Float(b) * 8.43, 13.97)
-            let h4 = hash21(Float(b) * 11.7, 21.3)
+        // 6 organically overlapping tussock centers inside a compact ~1.05m radius patch
+        let tuftCenters: [SIMD3<Float>] = [
+            SIMD3<Float>( 0.00, 0,  0.00),
+            SIMD3<Float>( 0.62, 0,  0.22),
+            SIMD3<Float>(-0.58, 0,  0.34),
+            SIMD3<Float>( 0.24, 0, -0.64),
+            SIMD3<Float>(-0.46, 0, -0.52),
+            SIMD3<Float>( 0.72, 0, -0.38)
+        ]
 
-            // Cluster some blades in tight natural tufts + scatter others across 1.65m patch for seamless carpet
-            let tuftCenterIdx = b % 4
-            let tuftAngle = Float(tuftCenterIdx) * 1.57 + 0.35
-            let tuftRad: Float = tuftCenterIdx == 0 ? 0.15 : 0.85
-            let tuftCenter = SIMD3<Float>(cos(tuftAngle) * tuftRad, 0, sin(tuftAngle) * tuftRad)
-            let rLocal = sqrt(h1) * 0.72
+        // 1. 36 fine under-turf & fescue blades (1.7..2.8 cm wide, 0.14..0.34 m tall, 3 tris each)
+        for b in 0..<36 {
+            let h1 = hash21(Float(b) * 2.13, 3.71)
+            let h2 = hash21(Float(b) * 4.97, 8.23)
+            let h3 = hash21(Float(b) * 7.61, 14.37)
+            let h4 = hash21(Float(b) * 11.29, 22.13)
+
+            let tc = tuftCenters[b % tuftCenters.count]
+            let rLocal = sqrt(h1) * 0.42
             let aLocal = h2 * .pi * 2.0
-            let origin = tuftCenter + SIMD3<Float>(cos(aLocal) * rLocal, 0, sin(aLocal) * rLocal)
+            let origin = tc + SIMD3<Float>(cos(aLocal) * rLocal, 0, sin(aLocal) * rLocal)
+
+            // Radiate gently outward from the tuft hub with organic jitter
+            let radDir = simd_length_squared(origin - tc) > 1e-4 ? simd_normalize(origin - tc) : SIMD3<Float>(cos(aLocal), 0, sin(aLocal))
+            let leanAngle = atan2(radDir.z, radDir.x) + (h3 - 0.5) * 1.45
+            let leanDir = SIMD3<Float>(cos(leanAngle), 0, sin(leanAngle))
+            let sideDir = SIMD3<Float>(-sin(leanAngle), 0, cos(leanAngle))
+
+            let height: Float = 0.14 + h4 * 0.20
+            let baseW: Float = 0.017 + h2 * 0.011
+            let bend: Float = height * (0.32 + h1 * 0.42)
+
+            let p0 = origin
+            let p1 = origin + leanDir * (bend * 0.36) + SIMD3<Float>(0, height * 0.58, 0)
+            let p2 = origin + leanDir * bend + SIMD3<Float>(0, height, 0)
+
+            let w0 = baseW * 0.5
+            let w1 = baseW * 0.28
+
+            // Mix lush meadow green, cool blue-green fescue, and ~15% warm sun-cured dry straw blades
+            let isDry = (b % 7 == 0)
+            let warmMix = isDry ? 1.0 : (h3 * 0.42)
+            let cRoot = isDry
+                ? SIMD4<Float>(0.24, 0.22, 0.11, 1.0)
+                : SIMD4<Float>(0.10 + warmMix * 0.05, 0.24, 0.08, 1.0)
+            let cMid = isDry
+                ? SIMD4<Float>(0.42, 0.38, 0.18, 1.0)
+                : SIMD4<Float>(0.19 + warmMix * 0.13, 0.44 + warmMix * 0.04, 0.12 + (1.0 - warmMix) * 0.03, 1.0)
+            let cTip = isDry
+                ? SIMD4<Float>(0.56, 0.48, 0.24, 1.0)
+                : SIMD4<Float>(0.34 + warmMix * 0.20, 0.58 + warmMix * 0.05, 0.15, 1.0)
+
+            let n0 = simd_normalize(SIMD3<Float>(leanDir.x * 0.24, 0.96, leanDir.z * 0.24))
+            let n1 = simd_normalize(SIMD3<Float>(leanDir.x * 0.46, 0.88, leanDir.z * 0.46))
+
+            let e0 = SIMD4<Float>(grassMat, 0.00, h4, 0.0)
+            let e1 = SIMD4<Float>(grassMat, 0.58, h4, 0.0)
+            let e2 = SIMD4<Float>(grassMat, 1.00, h4, 0.0)
+
+            let v0L = RideVertex(position: p0 - sideDir * w0, normal: n0, color: cRoot, uv: SIMD2<Float>(0, 0), extra: e0)
+            let v0R = RideVertex(position: p0 + sideDir * w0, normal: n0, color: cRoot, uv: SIMD2<Float>(1, 0), extra: e0)
+            let v1L = RideVertex(position: p1 - sideDir * w1, normal: n0, color: cMid, uv: SIMD2<Float>(0, 0.58), extra: e1)
+            let v1R = RideVertex(position: p1 + sideDir * w1, normal: n0, color: cMid, uv: SIMD2<Float>(1, 0.58), extra: e1)
+            let v2  = RideVertex(position: p2, normal: n1, color: cTip, uv: SIMD2<Float>(0.5, 1.0), extra: e2)
+
+            out.append(v0L); out.append(v0R); out.append(v1R)
+            out.append(v0L); out.append(v1R); out.append(v1L)
+            out.append(v1L); out.append(v1R); out.append(v2)
+        }
+
+        // 2. 26 gracefully arching mid & tall meadow fescue/timothy blades (2.1..3.5 cm wide, 0.34..0.60 m tall, 5 tris each)
+        for b in 0..<26 {
+            let h1 = hash21(Float(b) * 3.17 + 41.0, 5.71)
+            let h2 = hash21(Float(b) * 6.43 + 41.0, 11.13)
+            let h3 = hash21(Float(b) * 9.19 + 41.0, 17.97)
+            let h4 = hash21(Float(b) * 13.7 + 41.0, 27.3)
+
+            let tc = tuftCenters[b % tuftCenters.count]
+            let rLocal = sqrt(h1) * 0.46
+            let aLocal = h2 * .pi * 2.0
+            let origin = tc + SIMD3<Float>(cos(aLocal) * rLocal, 0, sin(aLocal) * rLocal)
 
             let leanAngle = h3 * .pi * 2.0
             let leanDir = SIMD3<Float>(cos(leanAngle), 0, sin(leanAngle))
             let sideDir = SIMD3<Float>(-sin(leanAngle), 0, cos(leanAngle))
 
-            // Mix shorter lush turf blades (0.24..0.46m) with graceful arching tall meadow grass (0.48..0.86m)
-            let isTall = (b % 3 == 0)
-            let height: Float = isTall ? (0.48 + h4 * 0.40) : (0.24 + h4 * 0.28)
-            let baseW: Float = isTall ? (0.048 + h2 * 0.032) : (0.052 + h2 * 0.036)
-            let bend: Float = height * (0.28 + h1 * 0.36)
+            let height: Float = 0.34 + h4 * 0.26
+            let baseW: Float = 0.021 + h2 * 0.014
+            let bend: Float = height * (0.34 + h1 * 0.44)
 
             let p0 = origin
-            let p1 = origin + leanDir * (bend * 0.25) + SIMD3<Float>(0, height * 0.42, 0)
-            let p2 = origin + leanDir * (bend * 0.65) + SIMD3<Float>(0, height * 0.78, 0)
-            let p3 = origin + leanDir * bend + SIMD3<Float>(0, height, 0)
+            let p1 = origin + leanDir * (bend * 0.24) + SIMD3<Float>(0, height * 0.44, 0)
+            let p2 = origin + leanDir * (bend * 0.64) + SIMD3<Float>(0, height * 0.82, 0)
+            let p3 = origin + leanDir * bend + SIMD3<Float>(0, height * 0.96, 0)
 
-            let w0 = baseW * 0.5
-            let w1 = baseW * 0.38
-            let w2 = baseW * 0.18
+            let w0 = baseW * 0.50
+            let w1 = baseW * 0.36
+            let w2 = baseW * 0.16
 
-            let warmMix = h3 * 0.48
-            let cRoot = SIMD4<Float>(0.12 + warmMix * 0.05, 0.28, 0.09, 1.0)
-            let cMid  = SIMD4<Float>(0.22 + warmMix * 0.14, 0.48 + warmMix * 0.05, 0.13, 1.0)
-            let cTip  = SIMD4<Float>(0.38 + warmMix * 0.22, 0.62 + warmMix * 0.06, 0.17, 1.0)
+            let isDry = (b % 8 == 3)
+            let warmMix = isDry ? 1.0 : (h3 * 0.50)
+            let cRoot = isDry
+                ? SIMD4<Float>(0.22, 0.21, 0.11, 1.0)
+                : SIMD4<Float>(0.11 + warmMix * 0.04, 0.26, 0.08, 1.0)
+            let cMid = isDry
+                ? SIMD4<Float>(0.44, 0.40, 0.19, 1.0)
+                : SIMD4<Float>(0.21 + warmMix * 0.14, 0.47 + warmMix * 0.05, 0.12, 1.0)
+            let cTip = isDry
+                ? SIMD4<Float>(0.62, 0.54, 0.26, 1.0)
+                : SIMD4<Float>(0.38 + warmMix * 0.22, 0.61 + warmMix * 0.06, 0.16, 1.0)
 
             let n0 = simd_normalize(SIMD3<Float>(leanDir.x * 0.22, 0.97, leanDir.z * 0.22))
-            let n1 = simd_normalize(SIMD3<Float>(leanDir.x * 0.42, 0.90, leanDir.z * 0.42))
+            let n1 = simd_normalize(SIMD3<Float>(leanDir.x * 0.45, 0.89, leanDir.z * 0.45))
 
             let e0 = SIMD4<Float>(grassMat, 0.00, h4, 0.0)
-            let e1 = SIMD4<Float>(grassMat, 0.42, h4, 0.0)
-            let e2 = SIMD4<Float>(grassMat, 0.78, h4, 0.0)
+            let e1 = SIMD4<Float>(grassMat, 0.44, h4, 0.0)
+            let e2 = SIMD4<Float>(grassMat, 0.82, h4, 0.0)
             let e3 = SIMD4<Float>(grassMat, 1.00, h4, 0.0)
 
             let v0L = RideVertex(position: p0 - sideDir * w0, normal: n0, color: cRoot, uv: SIMD2<Float>(0, 0), extra: e0)
             let v0R = RideVertex(position: p0 + sideDir * w0, normal: n0, color: cRoot, uv: SIMD2<Float>(1, 0), extra: e0)
-            let v1L = RideVertex(position: p1 - sideDir * w1, normal: n0, color: cMid, uv: SIMD2<Float>(0, 0.42), extra: e1)
-            let v1R = RideVertex(position: p1 + sideDir * w1, normal: n0, color: cMid, uv: SIMD2<Float>(1, 0.42), extra: e1)
-            let v2L = RideVertex(position: p2 - sideDir * w2, normal: n1, color: cMid, uv: SIMD2<Float>(0, 0.78), extra: e2)
-            let v2R = RideVertex(position: p2 + sideDir * w2, normal: n1, color: cMid, uv: SIMD2<Float>(1, 0.78), extra: e2)
+            let v1L = RideVertex(position: p1 - sideDir * w1, normal: n0, color: cMid, uv: SIMD2<Float>(0, 0.44), extra: e1)
+            let v1R = RideVertex(position: p1 + sideDir * w1, normal: n0, color: cMid, uv: SIMD2<Float>(1, 0.44), extra: e1)
+            let v2L = RideVertex(position: p2 - sideDir * w2, normal: n1, color: cMid, uv: SIMD2<Float>(0, 0.82), extra: e2)
+            let v2R = RideVertex(position: p2 + sideDir * w2, normal: n1, color: cMid, uv: SIMD2<Float>(1, 0.82), extra: e2)
             let v3  = RideVertex(position: p3, normal: n1, color: cTip, uv: SIMD2<Float>(0.5, 1.0), extra: e3)
 
             out.append(v0L); out.append(v0R); out.append(v1R)
@@ -1220,29 +1370,271 @@ public enum NatureMeshBuilder {
             out.append(v2L); out.append(v2R); out.append(v3)
         }
 
-        // Delicate meadow wildflower blossoms (buttercup gold & meadow daisy white)
+        // 3. 8 slender nodding meadow grass seed-head culms (golden-tan oat/timothy panicle plumes!)
+        for cIdx in 0..<8 {
+            let h1 = hash21(Float(cIdx) * 4.71 + 91.0, 6.31)
+            let h2 = hash21(Float(cIdx) * 8.13 + 91.0, 14.9)
+            let h3 = hash21(Float(cIdx) * 11.7 + 91.0, 23.7)
+
+            let tc = tuftCenters[cIdx % tuftCenters.count]
+            let aLocal = h1 * .pi * 2.0
+            let rLocal = 0.08 + h2 * 0.34
+            let origin = tc + SIMD3<Float>(cos(aLocal) * rLocal, 0, sin(aLocal) * rLocal)
+
+            let leanAngle = h3 * .pi * 2.0
+            let leanDir = SIMD3<Float>(cos(leanAngle), 0, sin(leanAngle))
+            let sideDir = SIMD3<Float>(-sin(leanAngle), 0, cos(leanAngle))
+
+            let stemH: Float = 0.46 + h2 * 0.24
+            let leanDist: Float = stemH * (0.28 + h1 * 0.24)
+            let pBase = origin
+            let pNeck = origin + leanDir * (leanDist * 0.68) + SIMD3<Float>(0, stemH * 0.84, 0)
+            let pMid  = origin + leanDir * (leanDist * 0.90) + SIMD3<Float>(0, stemH * 0.96, 0)
+            let pTip  = origin + leanDir * (leanDist * 1.12) + SIMD3<Float>(0, stemH * 0.99, 0)
+
+            let stalkW: Float = 0.0065
+            let stalkCol0 = SIMD4<Float>(0.24, 0.36, 0.13, 1.0)
+            let stalkCol1 = SIMD4<Float>(0.48, 0.48, 0.22, 1.0)
+            let plumeCol0 = SIMD4<Float>(0.68, 0.58, 0.30, 1.0)
+            let plumeCol1 = SIMD4<Float>(0.84, 0.74, 0.44, 1.0)
+            let nStem = simd_normalize(SIMD3<Float>(leanDir.x * 0.25, 0.96, leanDir.z * 0.25))
+
+            // Slender stalk quad
+            let es0 = SIMD4<Float>(grassMat, 0.0, h3, 0.0)
+            let es1 = SIMD4<Float>(grassMat, 0.82, h3, 0.0)
+            let s0L = RideVertex(position: pBase - sideDir * stalkW, normal: nStem, color: stalkCol0, uv: SIMD2<Float>(0, 0), extra: es0)
+            let s0R = RideVertex(position: pBase + sideDir * stalkW, normal: nStem, color: stalkCol0, uv: SIMD2<Float>(1, 0), extra: es0)
+            let s1L = RideVertex(position: pNeck - sideDir * (stalkW * 0.7), normal: nStem, color: stalkCol1, uv: SIMD2<Float>(0, 0.82), extra: es1)
+            let s1R = RideVertex(position: pNeck + sideDir * (stalkW * 0.7), normal: nStem, color: stalkCol1, uv: SIMD2<Float>(1, 0.82), extra: es1)
+            out.append(s0L); out.append(s0R); out.append(s1R)
+            out.append(s0L); out.append(s1R); out.append(s1L)
+
+            // Crossed feathered seed-head plume (extra.w = 2.0 -> warm translucent golden-straw seed head in shader!)
+            let plumeW: Float = 0.022 + h1 * 0.010
+            let ep0 = SIMD4<Float>(grassMat, 0.84, h3, 2.0)
+            let ep1 = SIMD4<Float>(grassMat, 0.94, h3, 2.0)
+            let ep2 = SIMD4<Float>(grassMat, 1.00, h3, 2.0)
+            for plane in 0..<2 {
+                let axis = plane == 0 ? sideDir : simd_normalize(leanDir * 0.7 + sideDir * 0.7)
+                let vN = RideVertex(position: pNeck, normal: nStem, color: plumeCol0, uv: SIMD2<Float>(0.5, 0.0), extra: ep0)
+                let vML = RideVertex(position: pMid - axis * plumeW, normal: nStem, color: plumeCol1, uv: SIMD2<Float>(0.0, 0.55), extra: ep1)
+                let vMR = RideVertex(position: pMid + axis * plumeW, normal: nStem, color: plumeCol1, uv: SIMD2<Float>(1.0, 0.55), extra: ep1)
+                let vT = RideVertex(position: pTip, normal: nStem, color: plumeCol1, uv: SIMD2<Float>(0.5, 1.0), extra: ep2)
+                out.append(vN); out.append(vML); out.append(vMR)
+                out.append(vML); out.append(vT); out.append(vMR)
+            }
+        }
+
+        // 4. Preserve delicate small meadow wildflower blossoms (buttercup gold & meadow daisy white)
         let flowerColors: [SIMD4<Float>] = [
             SIMD4<Float>(0.98, 0.84, 0.22, 1.0),
             SIMD4<Float>(0.98, 0.97, 0.92, 1.0)
         ]
         for f in 0..<2 {
-            let fx: Float = f == 0 ? 0.58 : -0.72
-            let fz: Float = f == 0 ? -0.44 : 0.60
-            let fh: Float = f == 0 ? 0.58 : 0.52
+            let fx: Float = f == 0 ? 0.52 : -0.60
+            let fz: Float = f == 0 ? -0.38 : 0.48
+            let fh: Float = f == 0 ? 0.44 : 0.39
             let center = SIMD3<Float>(fx, fh, fz)
             let fCol = flowerColors[f]
             let fExtra = SIMD4<Float>(grassMat, 0.92, Float(f), 1.0)
-            let r: Float = 0.082
+            let r: Float = 0.068
             let nUp = SIMD3<Float>(0, 1, 0)
             for k in 0..<2 {
                 let rot = Float(k) * (.pi / 3.0)
-                let pA = center + SIMD3<Float>(cos(rot) * r, 0.02, sin(rot) * r)
-                let pB = center + SIMD3<Float>(cos(rot + 2.094) * r, 0.02, sin(rot + 2.094) * r)
-                let pC = center + SIMD3<Float>(cos(rot + 4.188) * r, 0.02, sin(rot + 4.188) * r)
+                let pA = center + SIMD3<Float>(cos(rot) * r, 0.015, sin(rot) * r)
+                let pB = center + SIMD3<Float>(cos(rot + 2.094) * r, 0.015, sin(rot + 2.094) * r)
+                let pC = center + SIMD3<Float>(cos(rot + 4.188) * r, 0.015, sin(rot + 4.188) * r)
                 out.append(RideVertex(position: pA, normal: nUp, color: fCol, uv: SIMD2<Float>(0.5, 1.0), extra: fExtra))
                 out.append(RideVertex(position: pB, normal: nUp, color: fCol, uv: SIMD2<Float>(0.5, 1.0), extra: fExtra))
                 out.append(RideVertex(position: pC, normal: nUp, color: fCol, uv: SIMD2<Float>(0.5, 1.0), extra: fExtra))
             }
+        }
+
+        return out
+    }
+
+    // MARK: - Archetype 8: Multi-Stemmed Woody Alpine & Woodland Shrub (Dwarf Juniper / Bilberry / Alpenrose)
+
+    private static func buildWoodyShrubMesh() -> [RideVertex] {
+        var out: [RideVertex] = []
+        let barkMat = NatureMaterialID.barkDark.rawValue
+        let shrubMat = NatureMaterialID.shrubFoliage.rawValue
+        let barkCol = SIMD4<Float>(0.24, 0.17, 0.12, 1.0)
+        let canopyCenter = SIMD3<Float>(0, 0.34, 0)
+
+        // 1. 7 gnarled radiating woody stems with forked twigs (extra.w = 2.0 -> dissolves at shrub distance!)
+        let stemCount = 7
+        var tipPositions: [SIMD3<Float>] = []
+        tipPositions.reserveCapacity(stemCount * 3)
+
+        for i in 0..<stemCount {
+            let h1 = hash21(Float(i) * 3.7, 11.3)
+            let h2 = hash21(Float(i) * 7.1, 23.9)
+            let h3 = hash21(Float(i) * 11.3, 37.1)
+            let ang = (Float(i) / Float(stemCount)) * .pi * 2.0 + (h1 - 0.5) * 0.42
+            let dir = SIMD3<Float>(cos(ang), 0, sin(ang))
+            let perp = SIMD3<Float>(-sin(ang), 0, cos(ang))
+
+            let base = dir * (0.04 + h2 * 0.08) + SIMD3<Float>(0, -0.08, 0)
+            let midReach: Float = 0.24 + h1 * 0.22
+            let midH: Float = 0.26 + h3 * 0.20
+            let mid = dir * midReach + perp * ((h2 - 0.5) * 0.12) + SIMD3<Float>(0, midH, 0)
+
+            let endReach: Float = midReach + 0.24 + h2 * 0.26
+            let endH: Float = midH + 0.20 + h1 * 0.28
+            let end = dir * endReach + perp * ((h3 - 0.5) * 0.18) + SIMD3<Float>(0, endH, 0)
+
+            addBranchSegment(from: base, to: mid, rStart: 0.026, rEnd: 0.016, sides: 4, materialID: barkMat, color: barkCol, flagW: 2.0, into: &out)
+            addBranchSegment(from: mid, to: end, rStart: 0.016, rEnd: 0.008, sides: 4, materialID: barkMat, color: barkCol, flagW: 2.0, into: &out)
+
+            // Secondary lateral fork off mid-stem
+            let forkSide: Float = (i % 2 == 0) ? 1.0 : -1.0
+            let forkEnd = mid + dir * (0.14 + h3 * 0.16) + perp * (forkSide * (0.18 + h1 * 0.14)) + SIMD3<Float>(0, 0.14 + h2 * 0.18, 0)
+            addBranchSegment(from: mid, to: forkEnd, rStart: 0.013, rEnd: 0.007, sides: 4, materialID: barkMat, color: barkCol, flagW: 2.0, into: &out)
+
+            tipPositions.append(end)
+            tipPositions.append(forkEnd)
+            tipPositions.append(mid + SIMD3<Float>(0, 0.10, 0))
+        }
+
+        // 2. 22 dense fine-leaf shrub twig sprays distributed organically around branch tips & crown dome
+        for (idx, tip) in tipPositions.enumerated() {
+            let h1 = hash21(Float(idx) * 5.3, 43.1)
+            let h2 = hash21(Float(idx) * 9.7, 19.7)
+            let size: Float = (idx % 3 == 2) ? (0.44 + h1 * 0.16) : (0.50 + h1 * 0.20)
+            let col = SIMD4<Float>(0.17 + h2 * 0.07, 0.36 + h1 * 0.10, 0.14 + (1.0 - h2) * 0.04, 1.0)
+            addLeafSprayCrossCard(
+                center: tip + SIMD3<Float>((h1 - 0.5) * 0.08, 0.04, (h2 - 0.5) * 0.08),
+                size: size,
+                canopyCenter: canopyCenter,
+                canopyHeightMin: 0.04,
+                canopyHeightMax: 0.96,
+                canopyRadius: 0.92,
+                seed: 210.0 + Float(idx) * 7.9,
+                materialID: shrubMat,
+                color: col,
+                into: &out
+            )
+        }
+        // Central crown cap cluster so the top of the shrub never looks hollow
+        addLeafSprayCrossCard(
+            center: SIMD3<Float>(0.02, 0.68, -0.03),
+            size: 0.60,
+            canopyCenter: canopyCenter,
+            canopyHeightMin: 0.04,
+            canopyHeightMax: 0.96,
+            canopyRadius: 0.92,
+            seed: 407.3,
+            materialID: shrubMat,
+            color: SIMD4<Float>(0.21, 0.42, 0.16, 1.0),
+            into: &out
+        )
+
+        return out
+    }
+
+    // MARK: - Archetype 9: Spreading Low Ground Cover (Alpine Heath / Creeping Juniper Cushion & Sedge Tussock)
+
+    private static func buildLowGroundCoverMesh() -> [RideVertex] {
+        var out: [RideVertex] = []
+        let coverMat = NatureMaterialID.groundCover.rawValue
+        let grassMat = NatureMaterialID.grassBlade.rawValue
+        let cushionCenter = SIMD3<Float>(0, 0.08, 0)
+
+        // 1. 9 low spreading feathery heath / creeping juniper / thyme fans hugging the slope
+        for i in 0..<9 {
+            let h1 = hash21(Float(i) * 4.3, 13.7)
+            let h2 = hash21(Float(i) * 8.9, 27.1)
+            let isCenter = (i == 0)
+            let ang = isCenter ? (h1 * .pi * 2.0) : ((Float(i - 1) / 8.0) * .pi * 2.0 + (h1 - 0.5) * 0.36)
+            let dir = SIMD3<Float>(cos(ang), 0, sin(ang))
+            let perp = SIMD3<Float>(-sin(ang), 0, cos(ang))
+
+            let reach: Float = isCenter ? 0.06 : (0.28 + h2 * 0.34)
+            let hBase: Float = isCenter ? 0.18 : (0.10 + h1 * 0.12)
+            let cPos = dir * reach + SIMD3<Float>(0, hBase, 0)
+            let fanW: Float = 0.46 + h2 * 0.24
+            let fanL: Float = 0.50 + h1 * 0.26
+
+            let ao = isCenter ? 0.95 : (0.64 + 0.36 * h1)
+            let hNorm = min(1.0, (hBase + 0.14) / 0.44)
+            let col = SIMD4<Float>(0.20 + h1 * 0.08, 0.36 + h2 * 0.08, 0.16 + (1.0 - h1) * 0.04, 1.0)
+            let shadeN = simd_normalize((cPos - cushionCenter) * 0.45 + SIMD3<Float>(0, 0.92, 0))
+
+            // Primary low-pitched spreading fan (tilted 20..38 deg above ground so it reads lush from grazing chase camera!)
+            let tiltUp = simd_normalize(dir * 0.82 + SIMD3<Float>(0, 0.56 + h1 * 0.22, 0))
+            let p00 = cPos - perp * (fanW * 0.5) - tiltUp * (fanL * 0.35)
+            let p10 = cPos + perp * (fanW * 0.5) - tiltUp * (fanL * 0.35)
+            let p11 = cPos + perp * (fanW * 0.5) + tiltUp * (fanL * 0.65)
+            let p01 = cPos - perp * (fanW * 0.5) + tiltUp * (fanL * 0.65)
+
+            let e0 = SIMD4<Float>(coverMat, max(0.05, hNorm * 0.35), ao * 0.78, 1.0)
+            let e1 = SIMD4<Float>(coverMat, hNorm, ao, 1.0)
+            out.append(RideVertex(position: p00, normal: shadeN, color: col, uv: SIMD2<Float>(0, 0), extra: e0))
+            out.append(RideVertex(position: p10, normal: shadeN, color: col, uv: SIMD2<Float>(1, 0), extra: e0))
+            out.append(RideVertex(position: p11, normal: shadeN, color: col, uv: SIMD2<Float>(1, 1), extra: e1))
+            out.append(RideVertex(position: p00, normal: shadeN, color: col, uv: SIMD2<Float>(0, 0), extra: e0))
+            out.append(RideVertex(position: p11, normal: shadeN, color: col, uv: SIMD2<Float>(1, 1), extra: e1))
+            out.append(RideVertex(position: p01, normal: shadeN, color: col, uv: SIMD2<Float>(0, 1), extra: e1))
+
+            // Crossed steeper upright sprig card so the cushion has crisp 3D depth from side/front views
+            let upAxis = simd_normalize(dir * 0.30 + SIMD3<Float>(0, 0.95, 0))
+            let crossW = fanW * 0.44
+            let crossH = fanL * 0.62
+            let q00 = cPos - dir * crossW - SIMD3<Float>(0, 0.06, 0)
+            let q10 = cPos + dir * crossW - SIMD3<Float>(0, 0.06, 0)
+            let q11 = cPos + dir * crossW + upAxis * crossH
+            let q01 = cPos - dir * crossW + upAxis * crossH
+            out.append(RideVertex(position: q00, normal: shadeN, color: col, uv: SIMD2<Float>(0, 0), extra: e0))
+            out.append(RideVertex(position: q10, normal: shadeN, color: col, uv: SIMD2<Float>(1, 0), extra: e0))
+            out.append(RideVertex(position: q11, normal: shadeN, color: col, uv: SIMD2<Float>(1, 1), extra: e1))
+            out.append(RideVertex(position: q00, normal: shadeN, color: col, uv: SIMD2<Float>(0, 0), extra: e0))
+            out.append(RideVertex(position: q11, normal: shadeN, color: col, uv: SIMD2<Float>(1, 1), extra: e1))
+            out.append(RideVertex(position: q01, normal: shadeN, color: col, uv: SIMD2<Float>(0, 1), extra: e1))
+        }
+
+        // 2. 20 fine radiating alpine sedge / bunchgrass blades poking organically through the heath cushion
+        for b in 0..<20 {
+            let h1 = hash21(Float(b) * 3.11 + 61.0, 9.7)
+            let h2 = hash21(Float(b) * 6.73 + 61.0, 19.3)
+            let h3 = hash21(Float(b) * 11.17 + 61.0, 31.1)
+
+            let ang = (Float(b) / 20.0) * .pi * 2.0 + (h1 - 0.5) * 0.38
+            let rOrigin = 0.06 + sqrt(h2) * 0.42
+            let origin = SIMD3<Float>(cos(ang) * rOrigin, -0.02, sin(ang) * rOrigin)
+            let leanDir = SIMD3<Float>(cos(ang + (h3 - 0.5) * 0.5), 0, sin(ang + (h3 - 0.5) * 0.5))
+            let sideDir = SIMD3<Float>(-leanDir.z, 0, leanDir.x)
+
+            let height: Float = 0.24 + h3 * 0.24
+            let baseW: Float = 0.018 + h1 * 0.010
+            let bend: Float = height * (0.40 + h2 * 0.35)
+
+            let p0 = origin
+            let p1 = origin + leanDir * (bend * 0.38) + SIMD3<Float>(0, height * 0.60, 0)
+            let p2 = origin + leanDir * bend + SIMD3<Float>(0, height, 0)
+            let w0 = baseW * 0.5
+            let w1 = baseW * 0.26
+
+            let isStraw = (b % 4 == 0)
+            let cRoot = isStraw ? SIMD4<Float>(0.24, 0.22, 0.12, 1.0) : SIMD4<Float>(0.13, 0.26, 0.10, 1.0)
+            let cMid  = isStraw ? SIMD4<Float>(0.44, 0.39, 0.19, 1.0) : SIMD4<Float>(0.24, 0.44, 0.15, 1.0)
+            let cTip  = isStraw ? SIMD4<Float>(0.62, 0.53, 0.26, 1.0) : SIMD4<Float>(0.42, 0.56, 0.19, 1.0)
+
+            let n0 = simd_normalize(SIMD3<Float>(leanDir.x * 0.28, 0.95, leanDir.z * 0.28))
+            let n1 = simd_normalize(SIMD3<Float>(leanDir.x * 0.48, 0.87, leanDir.z * 0.48))
+            let e0 = SIMD4<Float>(grassMat, 0.00, h3, 0.0)
+            let e1 = SIMD4<Float>(grassMat, 0.60, h3, 0.0)
+            let e2 = SIMD4<Float>(grassMat, 1.00, h3, 0.0)
+
+            let v0L = RideVertex(position: p0 - sideDir * w0, normal: n0, color: cRoot, uv: SIMD2<Float>(0, 0), extra: e0)
+            let v0R = RideVertex(position: p0 + sideDir * w0, normal: n0, color: cRoot, uv: SIMD2<Float>(1, 0), extra: e0)
+            let v1L = RideVertex(position: p1 - sideDir * w1, normal: n0, color: cMid, uv: SIMD2<Float>(0, 0.60), extra: e1)
+            let v1R = RideVertex(position: p1 + sideDir * w1, normal: n0, color: cMid, uv: SIMD2<Float>(1, 0.60), extra: e1)
+            let v2  = RideVertex(position: p2, normal: n1, color: cTip, uv: SIMD2<Float>(0.5, 1.0), extra: e2)
+
+            out.append(v0L); out.append(v0R); out.append(v1R)
+            out.append(v0L); out.append(v1R); out.append(v1L)
+            out.append(v1L); out.append(v1R); out.append(v2)
         }
 
         return out
@@ -1621,6 +2013,7 @@ public enum NatureMeshBuilder {
         canopyCenter: SIMD3<Float>,
         canopyHeightMin: Float,
         canopyHeightMax: Float,
+        canopyRadius: Float = 3.6,
         seed: Float,
         materialID: Float,
         color: SIMD4<Float>,
@@ -1629,7 +2022,7 @@ public enum NatureMeshBuilder {
         let fromCanopy = center - canopyCenter
         let canopyNorm = simd_length_squared(fromCanopy) > 1e-5 ? simd_normalize(fromCanopy) : SIMD3<Float>(0, 1, 0)
         let hNorm = max(0, min(1, (center.y - canopyHeightMin) / max(0.5, canopyHeightMax - canopyHeightMin)))
-        let radialDist = min(1.0, simd_length(fromCanopy) / 3.6)
+        let radialDist = min(1.0, simd_length(fromCanopy) / max(0.25, canopyRadius))
         // Crown AO: rich shaded interior & underside, bright sunlit outer/upper leaf clusters
         let ao = max(0.32, min(1.08, 0.34 + 0.44 * hNorm + 0.32 * radialDist))
         let half = size * 0.5
@@ -1765,6 +2158,7 @@ public enum NatureMeshBuilder {
         sides: Int,
         materialID: Float,
         color: SIMD4<Float>,
+        flagW: Float = 0.0,
         into out: inout [RideVertex]
     ) {
         let axis = b - a
@@ -1789,8 +2183,10 @@ public enum NatureMeshBuilder {
             let p10 = b + rad0 * rEnd
             let p11 = b + rad1 * rEnd
 
-            let e0 = SIMD4<Float>(materialID, 0.35, 0.65, 0.0)
-            let e1 = SIMD4<Float>(materialID, 0.65, 0.70, 0.0)
+            let h0: Float = flagW > 1.5 ? max(0.0, min(1.0, (a.y - 0.04) / 0.92)) : 0.35
+            let h1: Float = flagW > 1.5 ? max(0.0, min(1.0, (b.y - 0.04) / 0.92)) : 0.65
+            let e0 = SIMD4<Float>(materialID, h0, 0.65, flagW)
+            let e1 = SIMD4<Float>(materialID, h1, 0.70, flagW)
 
             let v00 = RideVertex(position: p00, normal: rad0, color: color, uv: SIMD2<Float>(u0, 0), extra: e0)
             let v01 = RideVertex(position: p01, normal: rad1, color: color, uv: SIMD2<Float>(u1, 0), extra: e0)
