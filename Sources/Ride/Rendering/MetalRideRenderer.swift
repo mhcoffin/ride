@@ -1,0 +1,1126 @@
+import Foundation
+import Metal
+import MetalKit
+import AppKit
+import simd
+
+struct RideUniforms {
+    var viewProjection: simd_float4x4
+    var invViewProjection: simd_float4x4
+    var modelMatrix: simd_float4x4
+    var lightViewProjection: simd_float4x4
+    var cameraPos: SIMD4<Float>
+    var forwardDir: SIMD4<Float>
+    var zoneColor: SIMD4<Float>
+    var rideParams: SIMD4<Float>
+    var sunDir: SIMD4<Float>
+    var wildlifeParams: SIMD4<Float>
+    var markerParams: SIMD4<Float>
+}
+
+@MainActor
+public final class MetalRideRenderer: NSObject, MTKViewDelegate {
+    private let device: MTLDevice
+    private let commandQueue: MTLCommandQueue
+    private let skyPipeline: MTLRenderPipelineState
+    private let worldPipeline: MTLRenderPipelineState
+    private let naturePipeline: MTLRenderPipelineState
+    private let wildlifePipeline: MTLRenderPipelineState
+    private let sectionSignPipeline: MTLRenderPipelineState
+    private let shadowWorldPipeline: MTLRenderPipelineState
+    private let shadowNaturePipeline: MTLRenderPipelineState
+    private let shadowWildlifePipeline: MTLRenderPipelineState
+    private let shadowSignPipeline: MTLRenderPipelineState
+    private let skyDepthState: MTLDepthStencilState
+    private let worldDepthState: MTLDepthStencilState
+    private let shadowMapTexture: MTLTexture
+    private let shadowMapSize = 2048
+
+    private var worldVertexBuffer: MTLBuffer?
+    private var worldVertexCount: Int = 0
+    private var uploadedCourseVersion: Int = -1
+
+    // Articulated human cyclist + bike (triple-buffered shared vertex ring for zero-stall 120fps updates)
+    private let riderAnimator = RiderAnimator()
+    private var riderVertexBuffers: [MTLBuffer] = []
+    private var riderBufferCapacity: Int = 0
+    private var riderRingIndex: Int = 0
+    private var riderScratchVerts: [RideVertex] = []
+
+    // Forest Valley (Style 3) reusable archetype meshes
+    private var coniferMeshBuffer: MTLBuffer?
+    private var coniferMeshCount: Int = 0
+    private var broadleafMeshBuffer: MTLBuffer?
+    private var broadleafMeshCount: Int = 0
+    private var birchMeshBuffer: MTLBuffer?
+    private var birchMeshCount: Int = 0
+    private var fernMeshBuffer: MTLBuffer?
+    private var fernMeshCount: Int = 0
+    private var grassMeshBuffer: MTLBuffer?
+    private var grassMeshCount: Int = 0
+    private var lupineMeshBuffer: MTLBuffer?
+    private var lupineMeshCount: Int = 0
+    private var wildflowerMeshBuffer: MTLBuffer?
+    private var wildflowerMeshCount: Int = 0
+
+    // Wildlife & prehistoric reusable archetype meshes (uploaded once at startup)
+    private var wildlifeMeshes: [WildlifeSpecies: (buffer: MTLBuffer, count: Int)] = [:]
+
+    // Compact 3D roadside section sign mesh & high-DPI mipmapped texture array (refreshes when course/FTP/bias changes)
+    private var signVertexBuffer: MTLBuffer?
+    private var signVertexCount: Int = 0
+    private var signTextureArray: MTLTexture?
+    private var uploadedSignCourseVersion: Int = -1
+    private var uploadedSignWattKey: Int = -1
+
+    private struct NatureWorldBuffers {
+        var worldVertexBuffer: MTLBuffer?
+        var worldVertexCount: Int = 0
+        var coniferInstBuffer: MTLBuffer?
+        var coniferDistances: [Float] = []
+        var broadleafInstBuffer: MTLBuffer?
+        var broadleafDistances: [Float] = []
+        var birchInstBuffer: MTLBuffer?
+        var birchDistances: [Float] = []
+        var fernInstBuffer: MTLBuffer?
+        var fernDistances: [Float] = []
+        var grassInstBuffer: MTLBuffer?
+        var grassDistances: [Float] = []
+        var lupineInstBuffer: MTLBuffer?
+        var lupineDistances: [Float] = []
+        var wildflowerInstBuffer: MTLBuffer?
+        var wildflowerDistances: [Float] = []
+        var wildlifeInstances: [WildlifeSpecies: (buffer: MTLBuffer, distances: [Float])] = [:]
+        var uploadedCourseVersion: Int = -1
+    }
+
+    // Forest Valley (Style 3) and Alpine High (Style 4) per-course smooth terrain & distance-sorted instance buffers
+    private var forestValleyBuffers = NatureWorldBuffers()
+    private var alpineHighBuffers = NatureWorldBuffers()
+
+    private weak var engine: RideEngine?
+    private var lastFrameDate: Date = Date()
+    private let sampleCount = 4
+
+    public init?(engine: RideEngine? = nil) {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue() else {
+            return nil
+        }
+        self.device = device
+        self.commandQueue = queue
+        self.engine = engine
+
+        do {
+            let library = try device.makeLibrary(source: RideShaders.source, options: nil)
+            guard let skyVert = library.makeFunction(name: "skyVertex"),
+                  let skyFrag = library.makeFunction(name: "skyFragment"),
+                  let worldVert = library.makeFunction(name: "worldVertex"),
+                  let worldFrag = library.makeFunction(name: "worldFragment"),
+                  let natureVert = library.makeFunction(name: "natureVertex"),
+                  let natureFrag = library.makeFunction(name: "natureFragment"),
+                  let wildlifeVert = library.makeFunction(name: "wildlifeVertex"),
+                  let wildlifeFrag = library.makeFunction(name: "wildlifeFragment"),
+                  let signVert = library.makeFunction(name: "sectionSignVertex"),
+                  let signFrag = library.makeFunction(name: "sectionSignFragment"),
+                  let shadowWorldVert = library.makeFunction(name: "shadowWorldVertex"),
+                  let shadowNatureVert = library.makeFunction(name: "shadowNatureVertex"),
+                  let shadowNatureFrag = library.makeFunction(name: "shadowNatureFragment"),
+                  let shadowWildlifeVert = library.makeFunction(name: "shadowWildlifeVertex"),
+                  let shadowSignVert = library.makeFunction(name: "shadowSignVertex") else {
+                return nil
+            }
+
+            let pixelFormat: MTLPixelFormat = .bgra8Unorm
+            let depthFormat: MTLPixelFormat = .depth32Float
+
+            // Sky pipeline
+            let skyDesc = MTLRenderPipelineDescriptor()
+            skyDesc.vertexFunction = skyVert
+            skyDesc.fragmentFunction = skyFrag
+            skyDesc.colorAttachments[0].pixelFormat = pixelFormat
+            skyDesc.depthAttachmentPixelFormat = depthFormat
+            skyDesc.rasterSampleCount = sampleCount
+            self.skyPipeline = try device.makeRenderPipelineState(descriptor: skyDesc)
+
+            // World & Nature shared Swift MemoryLayout vertex descriptor
+            let vDesc = MTLVertexDescriptor()
+            vDesc.attributes[0].format = .float3
+            vDesc.attributes[0].offset = MemoryLayout<RideVertex>.offset(of: \.position)!
+            vDesc.attributes[0].bufferIndex = 0
+
+            vDesc.attributes[1].format = .float3
+            vDesc.attributes[1].offset = MemoryLayout<RideVertex>.offset(of: \.normal)!
+            vDesc.attributes[1].bufferIndex = 0
+
+            vDesc.attributes[2].format = .float4
+            vDesc.attributes[2].offset = MemoryLayout<RideVertex>.offset(of: \.color)!
+            vDesc.attributes[2].bufferIndex = 0
+
+            vDesc.attributes[3].format = .float2
+            vDesc.attributes[3].offset = MemoryLayout<RideVertex>.offset(of: \.uv)!
+            vDesc.attributes[3].bufferIndex = 0
+
+            vDesc.attributes[4].format = .float4
+            vDesc.attributes[4].offset = MemoryLayout<RideVertex>.offset(of: \.extra)!
+            vDesc.attributes[4].bufferIndex = 0
+
+            vDesc.layouts[0].stride = MemoryLayout<RideVertex>.stride
+            vDesc.layouts[0].stepFunction = .perVertex
+
+            let worldDesc = MTLRenderPipelineDescriptor()
+            worldDesc.vertexFunction = worldVert
+            worldDesc.fragmentFunction = worldFrag
+            worldDesc.vertexDescriptor = vDesc
+            worldDesc.colorAttachments[0].pixelFormat = pixelFormat
+            worldDesc.depthAttachmentPixelFormat = depthFormat
+            worldDesc.rasterSampleCount = sampleCount
+            self.worldPipeline = try device.makeRenderPipelineState(descriptor: worldDesc)
+
+            let natureDesc = MTLRenderPipelineDescriptor()
+            natureDesc.vertexFunction = natureVert
+            natureDesc.fragmentFunction = natureFrag
+            natureDesc.vertexDescriptor = vDesc
+            natureDesc.colorAttachments[0].pixelFormat = pixelFormat
+            natureDesc.depthAttachmentPixelFormat = depthFormat
+            natureDesc.rasterSampleCount = sampleCount
+            natureDesc.isAlphaToCoverageEnabled = true
+            natureDesc.isAlphaToOneEnabled = true
+            self.naturePipeline = try device.makeRenderPipelineState(descriptor: natureDesc)
+
+            let wildlifeDesc = MTLRenderPipelineDescriptor()
+            wildlifeDesc.vertexFunction = wildlifeVert
+            wildlifeDesc.fragmentFunction = wildlifeFrag
+            wildlifeDesc.vertexDescriptor = vDesc
+            wildlifeDesc.colorAttachments[0].pixelFormat = pixelFormat
+            wildlifeDesc.depthAttachmentPixelFormat = depthFormat
+            wildlifeDesc.rasterSampleCount = sampleCount
+            self.wildlifePipeline = try device.makeRenderPipelineState(descriptor: wildlifeDesc)
+
+            let signDesc = MTLRenderPipelineDescriptor()
+            signDesc.vertexFunction = signVert
+            signDesc.fragmentFunction = signFrag
+            signDesc.vertexDescriptor = vDesc
+            signDesc.colorAttachments[0].pixelFormat = pixelFormat
+            signDesc.depthAttachmentPixelFormat = depthFormat
+            signDesc.rasterSampleCount = sampleCount
+            self.sectionSignPipeline = try device.makeRenderPipelineState(descriptor: signDesc)
+
+            // Depth-only directional sun shadow map pipelines (2048x2048, single-sample)
+            let shadowWorldDesc = MTLRenderPipelineDescriptor()
+            shadowWorldDesc.vertexFunction = shadowWorldVert
+            shadowWorldDesc.fragmentFunction = nil
+            shadowWorldDesc.vertexDescriptor = vDesc
+            shadowWorldDesc.depthAttachmentPixelFormat = depthFormat
+            shadowWorldDesc.rasterSampleCount = 1
+            self.shadowWorldPipeline = try device.makeRenderPipelineState(descriptor: shadowWorldDesc)
+
+            let shadowNatureDesc = MTLRenderPipelineDescriptor()
+            shadowNatureDesc.vertexFunction = shadowNatureVert
+            shadowNatureDesc.fragmentFunction = shadowNatureFrag
+            shadowNatureDesc.vertexDescriptor = vDesc
+            shadowNatureDesc.depthAttachmentPixelFormat = depthFormat
+            shadowNatureDesc.rasterSampleCount = 1
+            self.shadowNaturePipeline = try device.makeRenderPipelineState(descriptor: shadowNatureDesc)
+
+            let shadowWildlifeDesc = MTLRenderPipelineDescriptor()
+            shadowWildlifeDesc.vertexFunction = shadowWildlifeVert
+            shadowWildlifeDesc.fragmentFunction = nil
+            shadowWildlifeDesc.vertexDescriptor = vDesc
+            shadowWildlifeDesc.depthAttachmentPixelFormat = depthFormat
+            shadowWildlifeDesc.rasterSampleCount = 1
+            self.shadowWildlifePipeline = try device.makeRenderPipelineState(descriptor: shadowWildlifeDesc)
+
+            let shadowSignDesc = MTLRenderPipelineDescriptor()
+            shadowSignDesc.vertexFunction = shadowSignVert
+            shadowSignDesc.fragmentFunction = nil
+            shadowSignDesc.vertexDescriptor = vDesc
+            shadowSignDesc.depthAttachmentPixelFormat = depthFormat
+            shadowSignDesc.rasterSampleCount = 1
+            self.shadowSignPipeline = try device.makeRenderPipelineState(descriptor: shadowSignDesc)
+
+            let shadowTexDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: depthFormat,
+                width: shadowMapSize,
+                height: shadowMapSize,
+                mipmapped: false
+            )
+            shadowTexDesc.usage = [.renderTarget, .shaderRead]
+            shadowTexDesc.storageMode = .private
+            guard let shadowTex = device.makeTexture(descriptor: shadowTexDesc) else { return nil }
+            self.shadowMapTexture = shadowTex
+
+            let skyDepthDesc = MTLDepthStencilDescriptor()
+            skyDepthDesc.depthCompareFunction = .always
+            skyDepthDesc.isDepthWriteEnabled = false
+            guard let skyDS = device.makeDepthStencilState(descriptor: skyDepthDesc) else { return nil }
+            self.skyDepthState = skyDS
+
+            let worldDepthDesc = MTLDepthStencilDescriptor()
+            worldDepthDesc.depthCompareFunction = .lessEqual
+            worldDepthDesc.isDepthWriteEnabled = true
+            guard let worldDS = device.makeDepthStencilState(descriptor: worldDepthDesc) else { return nil }
+            self.worldDepthState = worldDS
+        } catch {
+            NSLog("Ride Metal pipeline init error: \(error)")
+            return nil
+        }
+
+        super.init()
+        uploadNatureArchetypes()
+        uploadWildlifeArchetypes()
+    }
+
+    private func uploadWildlifeArchetypes() {
+        let arch = WildlifeSystem.buildArchetypes()
+        var uploaded: [WildlifeSpecies: (buffer: MTLBuffer, count: Int)] = [:]
+        for species in WildlifeSpecies.allCases {
+            guard let verts = arch.meshes[species], !verts.isEmpty else { continue }
+            if let buf = device.makeBuffer(
+                bytes: verts,
+                length: verts.count * MemoryLayout<RideVertex>.stride,
+                options: .storageModeShared
+            ) {
+                uploaded[species] = (buf, verts.count)
+            }
+        }
+        wildlifeMeshes = uploaded
+    }
+
+    private func uploadNatureArchetypes() {
+        let arch = NatureMeshBuilder.buildArchetypes()
+        func makeVBuf(_ verts: [RideVertex]) -> (MTLBuffer?, Int) {
+            guard !verts.isEmpty else { return (nil, 0) }
+            let buf = device.makeBuffer(
+                bytes: verts,
+                length: verts.count * MemoryLayout<RideVertex>.stride,
+                options: .storageModeShared
+            )
+            return (buf, verts.count)
+        }
+        (coniferMeshBuffer, coniferMeshCount) = makeVBuf(arch.coniferVertices)
+        (broadleafMeshBuffer, broadleafMeshCount) = makeVBuf(arch.broadleafVertices)
+        (birchMeshBuffer, birchMeshCount) = makeVBuf(arch.birchVertices)
+        (fernMeshBuffer, fernMeshCount) = makeVBuf(arch.fernShrubVertices)
+        (grassMeshBuffer, grassMeshCount) = makeVBuf(arch.grassClumpVertices)
+        (lupineMeshBuffer, lupineMeshCount) = makeVBuf(arch.lupineVertices)
+        (wildflowerMeshBuffer, wildflowerMeshCount) = makeVBuf(arch.wildflowerVertices)
+    }
+
+    private func makeNatureWorldBuffers(from data: NatureCourseData, version: Int) -> NatureWorldBuffers {
+        var out = NatureWorldBuffers()
+        out.worldVertexCount = data.worldVertices.count
+        if out.worldVertexCount > 0 {
+            out.worldVertexBuffer = device.makeBuffer(
+                bytes: data.worldVertices,
+                length: out.worldVertexCount * MemoryLayout<RideVertex>.stride,
+                options: .storageModeShared
+            )
+        }
+
+        func makeIBuf(_ instances: [NatureInstance]) -> (MTLBuffer?, [Float]) {
+            guard !instances.isEmpty else { return (nil, []) }
+            let buf = device.makeBuffer(
+                bytes: instances,
+                length: instances.count * MemoryLayout<NatureInstance>.stride,
+                options: .storageModeShared
+            )
+            return (buf, instances.map { $0.params.w })
+        }
+        (out.coniferInstBuffer, out.coniferDistances) = makeIBuf(data.coniferInstances)
+        (out.broadleafInstBuffer, out.broadleafDistances) = makeIBuf(data.broadleafInstances)
+        (out.birchInstBuffer, out.birchDistances) = makeIBuf(data.birchInstances)
+        (out.fernInstBuffer, out.fernDistances) = makeIBuf(data.fernInstances)
+        (out.grassInstBuffer, out.grassDistances) = makeIBuf(data.grassInstances)
+        (out.lupineInstBuffer, out.lupineDistances) = makeIBuf(data.lupineInstances)
+        (out.wildflowerInstBuffer, out.wildflowerDistances) = makeIBuf(data.wildflowerInstances)
+
+        for species in WildlifeSpecies.allCases {
+            guard let instances = data.wildlife.instances[species], !instances.isEmpty else { continue }
+            if let buf = device.makeBuffer(
+                bytes: instances,
+                length: instances.count * MemoryLayout<WildlifeInstance>.stride,
+                options: .storageModeShared
+            ) {
+                out.wildlifeInstances[species] = (buf, instances.map { $0.motionParams.w })
+            }
+        }
+
+        out.uploadedCourseVersion = version
+        return out
+    }
+
+    private func uploadNatureCourse(_ course: Course, version: Int) {
+        let data = NatureMeshBuilder.buildCourseData(course: course)
+        forestValleyBuffers = makeNatureWorldBuffers(from: data, version: version)
+    }
+
+    private func uploadAlpineHighCourse(_ course: Course, version: Int) {
+        let data = AlpineHighMeshBuilder.buildCourseData(course: course)
+        alpineHighBuffers = makeNatureWorldBuffers(from: data, version: version)
+    }
+
+    private func ensureSectionSigns(course: Course, version: Int, ftp: Double, intensityBias: Double) {
+        let wattKey = Int((ftp * intensityBias * 10.0).rounded())
+        if uploadedSignCourseVersion != version {
+            let mesh = SectionSignBuilder.buildMesh(gates: course.gates)
+            signVertexCount = mesh.vertices.count
+            if signVertexCount > 0 {
+                signVertexBuffer = device.makeBuffer(
+                    bytes: mesh.vertices,
+                    length: signVertexCount * MemoryLayout<RideVertex>.stride,
+                    options: .storageModeShared
+                )
+            } else {
+                signVertexBuffer = nil
+            }
+            signTextureArray = SectionSignBuilder.buildTextureArray(
+                device: device,
+                commandQueue: commandQueue,
+                gates: course.gates,
+                ftp: ftp,
+                intensityBias: intensityBias
+            )
+            uploadedSignCourseVersion = version
+            uploadedSignWattKey = wattKey
+        } else if uploadedSignWattKey != wattKey {
+            signTextureArray = SectionSignBuilder.buildTextureArray(
+                device: device,
+                commandQueue: commandQueue,
+                gates: course.gates,
+                ftp: ftp,
+                intensityBias: intensityBias
+            )
+            uploadedSignWattKey = wattKey
+        }
+    }
+
+    public func configure(view: MTKView) {
+        view.device = device
+        view.colorPixelFormat = .bgra8Unorm
+        view.depthStencilPixelFormat = .depth32Float
+        view.sampleCount = sampleCount
+        view.preferredFramesPerSecond = 60
+        view.clearColor = MTLClearColor(red: 0.03, green: 0.02, blue: 0.08, alpha: 1.0)
+        view.delegate = self
+    }
+
+    public func uploadCourse(_ course: Course, version: Int = 0) {
+        let mesh = CourseMeshBuilder.build(course: course)
+        worldVertexCount = mesh.worldVertices.count
+        if worldVertexCount > 0 {
+            worldVertexBuffer = device.makeBuffer(
+                bytes: mesh.worldVertices,
+                length: worldVertexCount * MemoryLayout<RideVertex>.stride,
+                options: .storageModeShared
+            )
+        }
+        uploadedCourseVersion = version
+    }
+
+    public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+    public func draw(in view: MTKView) {
+        guard let engine else { return }
+        if uploadedCourseVersion != engine.courseVersion {
+            uploadCourse(engine.course, version: engine.courseVersion)
+        }
+        if engine.visualStyle == .forestValley && forestValleyBuffers.uploadedCourseVersion != engine.courseVersion {
+            uploadNatureCourse(engine.course, version: engine.courseVersion)
+        }
+        if engine.visualStyle == .alpineHigh && alpineHighBuffers.uploadedCourseVersion != engine.courseVersion {
+            uploadAlpineHighCourse(engine.course, version: engine.courseVersion)
+        }
+        if engine.sectionMarkerStyle == .roadSign {
+            ensureSectionSigns(course: engine.course, version: engine.courseVersion, ftp: engine.ftp, intensityBias: engine.intensityBias)
+        }
+
+        let now = Date()
+        let dt = min(0.1, max(0, now.timeIntervalSince(lastFrameDate)))
+        lastFrameDate = now
+
+        guard let passDesc = view.currentRenderPassDescriptor,
+              let drawable = view.currentDrawable,
+              let cmdBuf = commandQueue.makeCommandBuffer() else { return }
+
+        let size = view.drawableSize
+        guard size.width > 1, size.height > 1 else { return }
+
+        let snapshot = engine.makeRenderSnapshot(frameDelta: dt)
+        encodeFrame(
+            commandBuffer: cmdBuf,
+            renderPassDescriptor: passDesc,
+            course: engine.course,
+            snapshot: snapshot,
+            aspect: Float(size.width / size.height),
+            frameDelta: Float(dt)
+        )
+
+        cmdBuf.present(drawable)
+        cmdBuf.commit()
+    }
+
+    /// Renders an offscreen PNG-ready NSImage using the exact live Metal pipeline.
+    public func renderSnapshot(course: Course, snapshot: RideRenderSnapshot, width: Int = 1440, height: Int = 860) -> NSImage? {
+        if uploadedCourseVersion != -999 {
+            uploadCourse(course, version: -999)
+        }
+        if snapshot.style == .forestValley && forestValleyBuffers.uploadedCourseVersion != -999 {
+            uploadNatureCourse(course, version: -999)
+        }
+        if snapshot.style == .alpineHigh && alpineHighBuffers.uploadedCourseVersion != -999 {
+            uploadAlpineHighCourse(course, version: -999)
+        }
+        if snapshot.sectionMarkerStyle == .roadSign {
+            ensureSectionSigns(course: course, version: -999, ftp: snapshot.ftp, intensityBias: snapshot.intensityBias)
+        }
+
+        let msaaDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
+        )
+        msaaDesc.textureType = .type2DMultisample
+        msaaDesc.sampleCount = sampleCount
+        msaaDesc.usage = [.renderTarget]
+        msaaDesc.storageMode = .private
+
+        let resolveDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
+        )
+        resolveDesc.usage = [.renderTarget, .shaderRead]
+        resolveDesc.storageMode = .shared
+
+        let depthDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float, width: width, height: height, mipmapped: false
+        )
+        depthDesc.textureType = .type2DMultisample
+        depthDesc.sampleCount = sampleCount
+        depthDesc.usage = [.renderTarget]
+        depthDesc.storageMode = .private
+
+        guard let msaaTex = device.makeTexture(descriptor: msaaDesc),
+              let resolveTex = device.makeTexture(descriptor: resolveDesc),
+              let depthTex = device.makeTexture(descriptor: depthDesc),
+              let cmdBuf = commandQueue.makeCommandBuffer() else {
+            return nil
+        }
+
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = msaaTex
+        pass.colorAttachments[0].resolveTexture = resolveTex
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .multisampleResolve
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.02, green: 0.02, blue: 0.06, alpha: 1.0)
+
+        pass.depthAttachment.texture = depthTex
+        pass.depthAttachment.loadAction = .clear
+        pass.depthAttachment.storeAction = .dontCare
+        pass.depthAttachment.clearDepth = 1.0
+
+        encodeFrame(
+            commandBuffer: cmdBuf,
+            renderPassDescriptor: pass,
+            course: course,
+            snapshot: snapshot,
+            aspect: Float(width) / Float(height),
+            frameDelta: nil
+        )
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+
+        let bytesPerRow = width * 4
+        var pixels = [UInt8](repeating: 0, count: bytesPerRow * height)
+        resolveTex.getBytes(&pixels, bytesPerRow: bytesPerRow, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+
+        // Convert BGRA -> RGBA for CGImage
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            let b = pixels[i]
+            pixels[i] = pixels[i + 2]
+            pixels[i + 2] = b
+        }
+
+        guard let provider = CGDataProvider(data: Data(pixels) as CFData),
+              let cgImage = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: bytesPerRow,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+              ) else {
+            return nil
+        }
+        return NSImage(cgImage: cgImage, size: NSSize(width: width, height: height))
+    }
+
+    // MARK: - Frame Encoding & Camera Math
+
+    private func ensureRiderRingBuffers(vertexCount: Int) -> MTLBuffer? {
+        guard vertexCount > 0 else { return nil }
+        let needed = max(vertexCount, 1024)
+        if riderVertexBuffers.count < 3 || needed > riderBufferCapacity {
+            let allocCount = Int(Double(needed) * 1.25)
+            let byteLen = allocCount * MemoryLayout<RideVertex>.stride
+            var bufs: [MTLBuffer] = []
+            for _ in 0..<3 {
+                guard let b = device.makeBuffer(length: byteLen, options: .storageModeShared) else { return nil }
+                bufs.append(b)
+            }
+            riderVertexBuffers = bufs
+            riderBufferCapacity = allocCount
+        }
+        let buf = riderVertexBuffers[riderRingIndex % riderVertexBuffers.count]
+        riderRingIndex = (riderRingIndex + 1) % riderVertexBuffers.count
+        return buf
+    }
+
+    private func encodeFrame(
+        commandBuffer: MTLCommandBuffer,
+        renderPassDescriptor: MTLRenderPassDescriptor,
+        course: Course,
+        snapshot: RideRenderSnapshot,
+        aspect: Float,
+        frameDelta: Float?
+    ) {
+        let riderSample = course.sampleForRide(atElapsed: snapshot.elapsed)
+        let lookSample = course.sample(atDistance: riderSample.distance + 34.0)
+        let dBehind = max(0.0, riderSample.distance - 10.0)
+        let dAhead = min(course.totalDistance, riderSample.distance + 10.0)
+        let curveBehind = course.sample(atDistance: dBehind)
+        let curveAhead = course.sample(atDistance: dAhead)
+
+        // Chase camera behind and above rider, looking down the road ahead
+        let camBack = riderSample.tangent * 6.3
+        let camPos = riderSample.position - camBack + SIMD3<Float>(0, 2.85, 0)
+        let lookTarget = lookSample.position + SIMD3<Float>(0, 2.15, 0)
+        let forward = simd_normalize(lookTarget - camPos)
+
+        // Dynamic FOV widens slightly on fast descents for exhilarating speed sense;
+        // deep farZ (1150m) + sky-matched horizon dissolve eliminates distant mountain pop-in!
+        let speedBoost = Float(max(0, min(1, (snapshot.speedMS - 7.5) / 10.0)))
+        let fovDeg: Float = 62.0 + speedBoost * 9.0
+        let proj = perspectiveRightHanded(fovYRadians: fovDeg * .pi / 180.0, aspect: aspect, nearZ: 0.4, farZ: 1150.0)
+        let view = lookAtRightHanded(eye: camPos, target: lookTarget, up: SIMD3<Float>(0, 1, 0))
+        let vp = proj * view
+        let invVP = simd_inverse(vp)
+
+        let sunDir: SIMD3<Float>
+        switch snapshot.style {
+        case .neonHorizon:
+            sunDir = simd_normalize(SIMD3<Float>(0.15, 0.35, -0.92))
+        case .lowPolyAlpine:
+            sunDir = simd_normalize(SIMD3<Float>(0.55, 0.58, -0.60))
+        case .vectorGrid:
+            sunDir = simd_normalize(SIMD3<Float>(0.2, 0.6, -0.78))
+        case .forestValley:
+            // Golden late-afternoon 3/4 side-front sun to sculpt tree crowns & warm grass translucency
+            sunDir = simd_normalize(SIMD3<Float>(0.62, 0.44, -0.65))
+        case .alpineHigh:
+            // Crisp high-altitude alpine sun angled across the pass to sculpt snow peaks & stone bridge arches
+            sunDir = simd_normalize(SIMD3<Float>(0.54, 0.56, -0.63))
+        }
+
+        // Compute texel-snapped orthographic light view-projection centered ahead of the cyclist
+        // Tight nearZ..farZ (25..245 = 220m) maximizes shadow-map depth precision and prevents contact shadow Peter-Panning!
+        let horizFwd = simd_normalize(SIMD3<Float>(riderSample.tangent.x, 0, riderSample.tangent.z))
+        let shadowFocus = riderSample.position + horizFwd * 30.0
+        let lightView = lookAtRightHanded(eye: shadowFocus + sunDir * 135.0, target: shadowFocus, up: SIMD3<Float>(0, 1, 0))
+        var lightProj = orthographicRightHanded(left: -62.0, right: 62.0, bottom: -78.0, top: 78.0, nearZ: 22.0, farZ: 248.0)
+        let originLightNDC = lightProj * lightView * SIMD4<Float>(0, 0, 0, 1)
+        let texelStep = 2.0 / Float(shadowMapSize)
+        let snapX = (originLightNDC.x / texelStep).rounded() * texelStep - originLightNDC.x
+        let snapY = (originLightNDC.y / texelStep).rounded() * texelStep - originLightNDC.y
+        lightProj.columns.3.x += snapX
+        lightProj.columns.3.y += snapY
+        let lightVP = lightProj * lightView
+
+        var uniforms = RideUniforms(
+            viewProjection: vp,
+            invViewProjection: invVP,
+            modelMatrix: matrix_identity_float4x4,
+            lightViewProjection: lightVP,
+            cameraPos: SIMD4<Float>(camPos, Float(snapshot.visualTime)),
+            forwardDir: SIMD4<Float>(forward, Float(snapshot.style.rawValue)),
+            zoneColor: SIMD4<Float>(snapshot.zone.rgb, Float(snapshot.powerFraction)),
+            rideParams: SIMD4<Float>(
+                Float(riderSample.distance),
+                Float(snapshot.speedMS),
+                Float(snapshot.cadenceRPM),
+                snapshot.ergCompliance
+            ),
+            sunDir: SIMD4<Float>(sunDir, Float(snapshot.grade)),
+            wildlifeParams: SIMD4<Float>(
+                Float(snapshot.wildlifeDensity),
+                snapshot.includePrehistoricWildlife ? 1.0 : 0.0,
+                0,
+                0
+            ),
+            markerParams: SIMD4<Float>(
+                Float(snapshot.sectionMarkerStyle.rawValue),
+                Float(course.gates.count),
+                0,
+                0
+            )
+        )
+
+        // Build articulated cyclist + bicycle geometry up front so it casts real shadows AND renders cleanly.
+        // Compute exact signed horizontal road curvature kappa = 1 / R (rad/m):
+        let arcSpan = Float(max(1.0, dAhead - dBehind))
+        let tBehindH = simd_normalize(SIMD2<Float>(curveBehind.tangent.x, curveBehind.tangent.z))
+        let tAheadH = simd_normalize(SIMD2<Float>(curveAhead.tangent.x, curveAhead.tangent.z))
+        let rightH = simd_normalize(SIMD2<Float>(riderSample.right.x, riderSample.right.z))
+        let signedCurvature = simd_dot(tAheadH - tBehindH, rightH) / arcSpan
+        let pose: RiderPoseState
+        if let dt = frameDelta {
+            pose = riderAnimator.step(
+                dt: dt,
+                cadenceRPM: snapshot.cadenceRPM,
+                speedMS: snapshot.speedMS,
+                curvature: signedCurvature,
+                powerFraction: snapshot.powerFraction,
+                isPaused: snapshot.isPaused,
+                visualTime: Float(snapshot.visualTime)
+            )
+        } else {
+            let snapCrank = Float(snapshot.visualTime * (snapshot.cadenceRPM / 60.0) * .pi * 2.0)
+                .truncatingRemainder(dividingBy: .pi * 2.0)
+            pose = RiderAnimator.snapPose(
+                cadenceRPM: snapshot.cadenceRPM,
+                speedMS: snapshot.speedMS,
+                curvature: signedCurvature,
+                powerFraction: snapshot.powerFraction,
+                crankAngle: snapshot.isPaused ? 1.05 : snapCrank,
+                isPaused: snapshot.isPaused,
+                visualTime: Float(snapshot.visualTime)
+            )
+        }
+
+        RiderMeshBuilder.build(pose: pose, into: &riderScratchVerts)
+        // Forward rider unclip & lean into wildlifeParams.zw so the road shader adds crisp ground contact occlusion under tires & planted shoe!
+        uniforms.wildlifeParams.z = pose.unclipAmount * pose.unclipAmount * (3.0 - 2.0 * pose.unclipAmount)
+        uniforms.wildlifeParams.w = pose.totalBikeLean
+
+        var riderBufForFrame: MTLBuffer? = nil
+        var riderUniforms = uniforms
+        if !riderScratchVerts.isEmpty, let riderBuf = ensureRiderRingBuffers(vertexCount: riderScratchVerts.count) {
+            riderScratchVerts.withUnsafeBytes { raw in
+                if let src = raw.baseAddress {
+                    memcpy(riderBuf.contents(), src, raw.count)
+                }
+            }
+            let fwd = riderSample.tangent
+            let worldUp = SIMD3<Float>(0, 1, 0)
+            let rightBase = simd_normalize(simd_cross(fwd, worldUp))
+            let upBase = simd_normalize(simd_cross(rightBase, fwd))
+
+            // Positive leanAngle tilts top of bike (+up) toward +rightBase (leaning INTO a right curve!)
+            let lean = pose.totalBikeLean
+            let up = simd_normalize(upBase * cos(lean) + rightBase * sin(lean))
+            let right = simd_normalize(simd_cross(fwd, up))
+
+            // Rider local space faces -Z, so local +Z maps to -fwd; tires sit flush on road deck (y = 0)
+            riderUniforms.modelMatrix = simd_float4x4(columns: (
+                SIMD4<Float>(right, 0),
+                SIMD4<Float>(up, 0),
+                SIMD4<Float>(-fwd, 0),
+                SIMD4<Float>(riderSample.position, 1)
+            ))
+            riderBufForFrame = riderBuf
+        }
+
+        let riderDist = Float(riderSample.distance)
+        let usesShadows = (snapshot.style == .lowPolyAlpine || snapshot.style == .forestValley || snapshot.style == .alpineHigh)
+
+        // 0. Directional Sun Shadow Map Pass (depth-only 2048x2048)
+        if usesShadows {
+            let shadowPass = MTLRenderPassDescriptor()
+            shadowPass.depthAttachment.texture = shadowMapTexture
+            shadowPass.depthAttachment.loadAction = .clear
+            shadowPass.depthAttachment.storeAction = .store
+            shadowPass.depthAttachment.clearDepth = 1.0
+
+            if let shadowEnc = commandBuffer.makeRenderCommandEncoder(descriptor: shadowPass) {
+                shadowEnc.setDepthStencilState(worldDepthState)
+                shadowEnc.setCullMode(.none)
+                shadowEnc.setDepthBias(0.65, slopeScale: 1.45, clamp: 0.008)
+
+                // World geometry (terrain, stone bridges, gantry arches, Low-Poly pines)
+                shadowEnc.setRenderPipelineState(shadowWorldPipeline)
+                if snapshot.style == .forestValley || snapshot.style == .alpineHigh {
+                    let buffers = snapshot.style == .alpineHigh ? alpineHighBuffers : forestValleyBuffers
+                    if let natBuf = buffers.worldVertexBuffer, buffers.worldVertexCount > 0 {
+                        shadowEnc.setVertexBuffer(natBuf, offset: 0, index: 0)
+                        shadowEnc.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                        shadowEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.worldVertexCount)
+                    }
+
+                    // Feathered instanced trees & ferns cast crisp alpha-cutout shadows!
+                    shadowEnc.setRenderPipelineState(shadowNaturePipeline)
+                    shadowEnc.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                    drawInstancedWindow(
+                        encoder: shadowEnc,
+                        meshBuffer: coniferMeshBuffer,
+                        meshVertexCount: coniferMeshCount,
+                        instanceBuffer: buffers.coniferInstBuffer,
+                        distances: buffers.coniferDistances,
+                        minDist: riderDist - 65,
+                        maxDist: riderDist + 170
+                    )
+                    drawInstancedWindow(
+                        encoder: shadowEnc,
+                        meshBuffer: broadleafMeshBuffer,
+                        meshVertexCount: broadleafMeshCount,
+                        instanceBuffer: buffers.broadleafInstBuffer,
+                        distances: buffers.broadleafDistances,
+                        minDist: riderDist - 65,
+                        maxDist: riderDist + 170
+                    )
+                    drawInstancedWindow(
+                        encoder: shadowEnc,
+                        meshBuffer: birchMeshBuffer,
+                        meshVertexCount: birchMeshCount,
+                        instanceBuffer: buffers.birchInstBuffer,
+                        distances: buffers.birchDistances,
+                        minDist: riderDist - 65,
+                        maxDist: riderDist + 165
+                    )
+                    drawInstancedWindow(
+                        encoder: shadowEnc,
+                        meshBuffer: fernMeshBuffer,
+                        meshVertexCount: fernMeshCount,
+                        instanceBuffer: buffers.fernInstBuffer,
+                        distances: buffers.fernDistances,
+                        minDist: riderDist - 25,
+                        maxDist: riderDist + 100
+                    )
+
+                    // Animated wildlife, dinosaurs & soaring flyers cast real directional sun shadows!
+                    if snapshot.wildlifeDensity > 0.005 {
+                        shadowEnc.setRenderPipelineState(shadowWildlifePipeline)
+                        shadowEnc.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                        drawWildlifeWindow(
+                            encoder: shadowEnc,
+                            buffers: buffers,
+                            minDist: riderDist - 95,
+                            maxDist: riderDist + 190
+                        )
+                    }
+
+                    shadowEnc.setRenderPipelineState(shadowWorldPipeline)
+                } else if let worldBuf = worldVertexBuffer, worldVertexCount > 0 {
+                    shadowEnc.setVertexBuffer(worldBuf, offset: 0, index: 0)
+                    shadowEnc.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                    shadowEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: worldVertexCount)
+                }
+
+                // Compact 3D roadside section signs cast real directional shadows when Road Sign mode is active
+                if snapshot.sectionMarkerStyle == .roadSign,
+                   let signBuf = signVertexBuffer, signVertexCount > 0 {
+                    shadowEnc.setRenderPipelineState(shadowSignPipeline)
+                    shadowEnc.setVertexBuffer(signBuf, offset: 0, index: 0)
+                    shadowEnc.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                    shadowEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: signVertexCount)
+                    shadowEnc.setRenderPipelineState(shadowWorldPipeline)
+                }
+
+                // Articulated human cyclist + bike shadow on the road!
+                if let riderBuf = riderBufForFrame {
+                    shadowEnc.setVertexBuffer(riderBuf, offset: 0, index: 0)
+                    shadowEnc.setVertexBytes(&riderUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                    shadowEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: riderScratchVerts.count)
+                }
+
+                shadowEnc.endEncoding()
+            }
+        }
+
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else { return }
+
+        // 1. Sky Pass
+        encoder.setRenderPipelineState(skyPipeline)
+        encoder.setDepthStencilState(skyDepthState)
+        encoder.setCullMode(.none)
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+
+        // 2. World Course Pass
+        encoder.setRenderPipelineState(worldPipeline)
+        encoder.setDepthStencilState(worldDepthState)
+        encoder.setCullMode(.none)
+        encoder.setFragmentTexture(shadowMapTexture, index: 0)
+
+        if snapshot.style == .forestValley || snapshot.style == .alpineHigh {
+            let buffers = snapshot.style == .alpineHigh ? alpineHighBuffers : forestValleyBuffers
+            if let natBuf = buffers.worldVertexBuffer, buffers.worldVertexCount > 0 {
+                encoder.setVertexBuffer(natBuf, offset: 0, index: 0)
+                encoder.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.worldVertexCount)
+            }
+
+            // 2b. Instanced Detailed Forest & Swaying Meadow Pass (distance-culled window for 120fps on any workout length)
+            encoder.setRenderPipelineState(naturePipeline)
+            encoder.setDepthStencilState(worldDepthState)
+            encoder.setCullMode(.none)
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
+            encoder.setFragmentTexture(shadowMapTexture, index: 0)
+
+            drawInstancedWindow(
+                encoder: encoder,
+                meshBuffer: coniferMeshBuffer,
+                meshVertexCount: coniferMeshCount,
+                instanceBuffer: buffers.coniferInstBuffer,
+                distances: buffers.coniferDistances,
+                minDist: riderDist - 35,
+                maxDist: riderDist + 700
+            )
+            drawInstancedWindow(
+                encoder: encoder,
+                meshBuffer: broadleafMeshBuffer,
+                meshVertexCount: broadleafMeshCount,
+                instanceBuffer: buffers.broadleafInstBuffer,
+                distances: buffers.broadleafDistances,
+                minDist: riderDist - 35,
+                maxDist: riderDist + 700
+            )
+            drawInstancedWindow(
+                encoder: encoder,
+                meshBuffer: birchMeshBuffer,
+                meshVertexCount: birchMeshCount,
+                instanceBuffer: buffers.birchInstBuffer,
+                distances: buffers.birchDistances,
+                minDist: riderDist - 35,
+                maxDist: riderDist + 685
+            )
+            drawInstancedWindow(
+                encoder: encoder,
+                meshBuffer: fernMeshBuffer,
+                meshVertexCount: fernMeshCount,
+                instanceBuffer: buffers.fernInstBuffer,
+                distances: buffers.fernDistances,
+                minDist: riderDist - 20,
+                maxDist: riderDist + 245
+            )
+            drawInstancedWindow(
+                encoder: encoder,
+                meshBuffer: grassMeshBuffer,
+                meshVertexCount: grassMeshCount,
+                instanceBuffer: buffers.grassInstBuffer,
+                distances: buffers.grassDistances,
+                minDist: riderDist - 14,
+                maxDist: riderDist + 188
+            )
+            drawInstancedWindow(
+                encoder: encoder,
+                meshBuffer: lupineMeshBuffer,
+                meshVertexCount: lupineMeshCount,
+                instanceBuffer: buffers.lupineInstBuffer,
+                distances: buffers.lupineDistances,
+                minDist: riderDist - 18,
+                maxDist: riderDist + 258
+            )
+            drawInstancedWindow(
+                encoder: encoder,
+                meshBuffer: wildflowerMeshBuffer,
+                meshVertexCount: wildflowerMeshCount,
+                instanceBuffer: buffers.wildflowerInstBuffer,
+                distances: buffers.wildflowerDistances,
+                minDist: riderDist - 18,
+                maxDist: riderDist + 258
+            )
+
+            // 2c. Animated Wildlife, Birds, Dinosaurs & Pterodactyls Pass
+            if snapshot.wildlifeDensity > 0.005 {
+                encoder.setRenderPipelineState(wildlifePipeline)
+                encoder.setDepthStencilState(worldDepthState)
+                encoder.setCullMode(.none)
+                encoder.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
+                encoder.setFragmentTexture(shadowMapTexture, index: 0)
+                drawWildlifeWindow(
+                    encoder: encoder,
+                    buffers: buffers,
+                    minDist: riderDist - 90,
+                    maxDist: riderDist + 680
+                )
+            }
+
+            // Restore worldPipeline for cyclist avatar
+            encoder.setRenderPipelineState(worldPipeline)
+            encoder.setFragmentTexture(shadowMapTexture, index: 0)
+        } else {
+            if let worldBuf = worldVertexBuffer, worldVertexCount > 0 {
+                encoder.setVertexBuffer(worldBuf, offset: 0, index: 0)
+                encoder.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: worldVertexCount)
+            }
+        }
+
+        // 2d. Compact 3D Roadside Section Signs (when Road Sign marker style is selected)
+        if snapshot.sectionMarkerStyle == .roadSign,
+           let signBuf = signVertexBuffer, signVertexCount > 0,
+           let signTex = signTextureArray {
+            encoder.setRenderPipelineState(sectionSignPipeline)
+            encoder.setDepthStencilState(worldDepthState)
+            encoder.setCullMode(.none)
+            encoder.setVertexBuffer(signBuf, offset: 0, index: 0)
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
+            encoder.setFragmentTexture(shadowMapTexture, index: 0)
+            encoder.setFragmentTexture(signTex, index: 1)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: signVertexCount)
+            encoder.setRenderPipelineState(worldPipeline)
+            encoder.setFragmentTexture(shadowMapTexture, index: 0)
+        }
+
+        // 3. Articulated Human Cyclist & Bicycle Pass
+        if let riderBuf = riderBufForFrame {
+            encoder.setVertexBuffer(riderBuf, offset: 0, index: 0)
+            encoder.setVertexBytes(&riderUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+            encoder.setFragmentBytes(&riderUniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: riderScratchVerts.count)
+        }
+
+        encoder.endEncoding()
+    }
+
+    private func drawInstancedWindow(
+        encoder: MTLRenderCommandEncoder,
+        meshBuffer: MTLBuffer?,
+        meshVertexCount: Int,
+        instanceBuffer: MTLBuffer?,
+        distances: [Float],
+        minDist: Float,
+        maxDist: Float
+    ) {
+        guard let meshBuf = meshBuffer, meshVertexCount > 0,
+              let instBuf = instanceBuffer, !distances.isEmpty else { return }
+
+        // Binary search [minDist, maxDist] in sorted distance array
+        var lo = 0
+        var hi = distances.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if distances[mid] < minDist {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        let startIdx = lo
+
+        lo = startIdx
+        hi = distances.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if distances[mid] <= maxDist {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        let count = lo - startIdx
+        guard count > 0 else { return }
+
+        let instOffset = startIdx * MemoryLayout<NatureInstance>.stride
+        encoder.setVertexBuffer(meshBuf, offset: 0, index: 0)
+        encoder.setVertexBuffer(instBuf, offset: instOffset, index: 2)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: meshVertexCount, instanceCount: count)
+    }
+
+    private func drawWildlifeWindow(
+        encoder: MTLRenderCommandEncoder,
+        buffers: NatureWorldBuffers,
+        minDist: Float,
+        maxDist: Float
+    ) {
+        let strideBytes = MemoryLayout<WildlifeInstance>.stride
+        for species in WildlifeSpecies.allCases {
+            guard let mesh = wildlifeMeshes[species], mesh.count > 0,
+                  let bucket = buffers.wildlifeInstances[species], !bucket.distances.isEmpty else {
+                continue
+            }
+            let distances = bucket.distances
+            var lo = 0
+            var hi = distances.count
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if distances[mid] < minDist {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            let startIdx = lo
+
+            lo = startIdx
+            hi = distances.count
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if distances[mid] <= maxDist {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            let count = lo - startIdx
+            guard count > 0 else { continue }
+
+            encoder.setVertexBuffer(mesh.buffer, offset: 0, index: 0)
+            encoder.setVertexBuffer(bucket.buffer, offset: startIdx * strideBytes, index: 2)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.count, instanceCount: count)
+        }
+    }
+}
+
+// MARK: - Right-Handed Metal Matrix Helpers (Depth [0, 1])
+
+private func perspectiveRightHanded(fovYRadians: Float, aspect: Float, nearZ: Float, farZ: Float) -> simd_float4x4 {
+    let ys = 1.0 / tan(fovYRadians * 0.5)
+    let xs = ys / max(0.01, aspect)
+    let zs = farZ / (nearZ - farZ)
+    return simd_float4x4(columns: (
+        SIMD4<Float>(xs, 0, 0, 0),
+        SIMD4<Float>(0, ys, 0, 0),
+        SIMD4<Float>(0, 0, zs, -1),
+        SIMD4<Float>(0, 0, nearZ * zs, 0)
+    ))
+}
+
+private func lookAtRightHanded(eye: SIMD3<Float>, target: SIMD3<Float>, up: SIMD3<Float>) -> simd_float4x4 {
+    let z = simd_normalize(eye - target)
+    let x = simd_normalize(simd_cross(up, z))
+    let y = simd_cross(z, x)
+    return simd_float4x4(columns: (
+        SIMD4<Float>(x.x, y.x, z.x, 0),
+        SIMD4<Float>(x.y, y.y, z.y, 0),
+        SIMD4<Float>(x.z, y.z, z.z, 0),
+        SIMD4<Float>(-simd_dot(x, eye), -simd_dot(y, eye), -simd_dot(z, eye), 1)
+    ))
+}
+
+private func orthographicRightHanded(
+    left: Float,
+    right: Float,
+    bottom: Float,
+    top: Float,
+    nearZ: Float,
+    farZ: Float
+) -> simd_float4x4 {
+    let xs = 2.0 / (right - left)
+    let ys = 2.0 / (top - bottom)
+    let zs = -1.0 / (farZ - nearZ)
+    return simd_float4x4(columns: (
+        SIMD4<Float>(xs, 0, 0, 0),
+        SIMD4<Float>(0, ys, 0, 0),
+        SIMD4<Float>(0, 0, zs, 0),
+        SIMD4<Float>(-(right + left) / (right - left), -(top + bottom) / (top - bottom), -nearZ / (farZ - nearZ), 1)
+    ))
+}

@@ -1,0 +1,37 @@
+// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "Ride",
+    platforms: [
+        .macOS(.v14)
+    ],
+    products: [
+        .executable(name: "Ride", targets: ["Ride"])
+    ],
+    targets: [
+        .executableTarget(
+            name: "Ride",
+            path: "Sources/Ride",
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
+            ],
+            linkerSettings: [
+                .linkedFramework("Metal"),
+                .linkedFramework("MetalKit"),
+                .linkedFramework("CoreBluetooth"),
+                .linkedFramework("WebKit"),
+                .linkedFramework("AppKit"),
+                .linkedFramework("SwiftUI")
+            ]
+        ),
+        .testTarget(
+            name: "RideTests",
+            dependencies: ["Ride"],
+            path: "Tests/RideTests",
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
+            ]
+        )
+    ]
+)

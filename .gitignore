@@ -1,0 +1,15 @@
+# SwiftPM & Xcode build outputs
+.build/
+.swiftpm/
+build/
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+
+# Generated headless preview snapshots
+previews/
+
+# macOS Finder / editor clutter
+.DS_Store
+*.swp
+*~
