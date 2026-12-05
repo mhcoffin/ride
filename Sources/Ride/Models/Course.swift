@@ -32,6 +32,7 @@ public struct CourseGate: Identifiable, Sendable {
     public let nextStartPowerFraction: Double
     public let nextEndPowerFraction: Double
     public let nextDuration: TimeInterval
+    public let nextSegmentDistance: Double
 
     /// True when the upcoming interval is a power ramp (start and end power differ meaningfully).
     public var isRamp: Bool {
@@ -65,6 +66,41 @@ public struct CourseGate: Identifiable, Sendable {
         }
         return String(format: "%d:%02d", m, s)
     }
+
+    public var formattedSignDistance: String {
+        if isFinish { return "WORKOUT COMPLETE" }
+        let meters = max(10, nextSegmentDistance)
+        if meters >= 1000 {
+            return String(format: "%.2f km", meters / 1000.0)
+        }
+        let rounded = Int((meters / 10.0).rounded()) * 10
+        return "\(max(10, rounded)) m"
+    }
+}
+
+/// Physical road segment corresponding to one structured `WorkoutInterval` (used for location-based Soft-ERG goals!).
+public struct CourseSegment: Identifiable, Sendable {
+    public let id: Int
+    public let interval: WorkoutInterval
+    public let startTime: TimeInterval
+    public let endTime: TimeInterval
+    public let startDistance: Double
+    public let endDistance: Double
+
+    public var length: Double { max(1.0, endDistance - startDistance) }
+    public var duration: TimeInterval { max(1.0, endTime - startTime) }
+
+    /// Interpolates target %FTP strictly by physical progress along the segment (0 -> 1).
+    public func targetPowerFraction(atDistance dist: Double) -> Double {
+        let frac = max(0.0, min(1.0, (dist - startDistance) / length))
+        return interval.startPowerFraction + (interval.endPowerFraction - interval.startPowerFraction) * frac
+    }
+
+    /// Maps a physical distance within this segment back to equivalent timeline position on the profile scrubber.
+    public func equivalentTimelineTime(atDistance dist: Double) -> TimeInterval {
+        let frac = max(0.0, min(1.0, (dist - startDistance) / length))
+        return startTime + frac * duration
+    }
 }
 
 public struct Course: Sendable {
@@ -72,6 +108,8 @@ public struct Course: Sendable {
     public let sampleStep: TimeInterval
     public let samples: [CourseSample]
     public let gates: [CourseGate]
+    /// Physical road segments matching each `WorkoutInterval` in order.
+    public let segments: [CourseSegment]
     /// Full generated road distance including post-finish scenic extension (meters).
     public let totalDistance: Double
     /// Distance to the structured workout Finish marker (meters).
@@ -87,6 +125,11 @@ public struct Course: Sendable {
         max(workout.totalDuration, maxSampleTime - 60.0)
     }
 
+    /// Safe upper distance bound for live riding before wrapping (leaves 60s of full scenic horizon ahead!).
+    public var maxSafeRideDistance: Double {
+        sample(atTime: maxSafeRideTime).distance
+    }
+
     /// Maps unbounded extended-ride elapsed time cleanly into the live scenic course corridor.
     public func rideCourseTime(forElapsed elapsed: TimeInterval) -> TimeInterval {
         if elapsed <= 0 { return 0 }
@@ -97,9 +140,36 @@ public struct Course: Sendable {
         return min(maxSampleTime, elapsed)
     }
 
+    /// Maps unbounded physical ride distance cleanly into the live scenic course corridor.
+    public func rideCourseDistance(forDistance dist: Double) -> Double {
+        if dist <= 0 { return 0 }
+        let limit = maxSafeRideDistance
+        if dist > limit && limit > 1.0 {
+            return dist.truncatingRemainder(dividingBy: limit)
+        }
+        return min(totalDistance, dist)
+    }
+
     /// O(1) interpolated sample for live riding (handles unbounded extended post-workout rides seamlessly).
     public func sampleForRide(atElapsed elapsed: TimeInterval) -> CourseSample {
         sample(atTime: rideCourseTime(forElapsed: elapsed))
+    }
+
+    /// O(log N) interpolated sample by physical road distance (handles unbounded extended post-workout rides seamlessly).
+    public func sampleForRide(atDistance dist: Double) -> CourseSample {
+        sample(atDistance: rideCourseDistance(forDistance: dist))
+    }
+
+    /// Finds the active structured workout segment at a physical road distance (nil if past finish).
+    public func segment(atDistance dist: Double) -> CourseSegment? {
+        guard !segments.isEmpty else { return nil }
+        if dist < 0 { return segments.first }
+        for seg in segments {
+            if dist < seg.endDistance {
+                return seg
+            }
+        }
+        return nil
     }
 
     /// O(1) monotonic interpolated sample at any generated course timestamp (`0 ... maxSampleTime`).
@@ -361,22 +431,37 @@ public enum CourseGenerator {
             ))
         }
 
-        // 5. Place interval transition gates / summit arches
+        // 5. Build physical road segments & place interval transition gates / summit arches
+        var segments: [CourseSegment] = []
         var gates: [CourseGate] = []
         var cursor: TimeInterval = 0
         for (idx, interval) in workout.intervals.enumerated() {
+            let startIdx = min(samples.count - 1, max(0, Int(round(cursor / sampleStep))))
+            let segEndTime = cursor + interval.duration
+            let endSegIdx = min(samples.count - 1, max(0, Int(round(segEndTime / sampleStep))))
+            let sStart = samples[startIdx]
+            let sEnd = samples[endSegIdx]
+            let segLen = max(1.0, sEnd.distance - sStart.distance)
+
+            segments.append(CourseSegment(
+                id: idx,
+                interval: interval,
+                startTime: cursor,
+                endTime: segEndTime,
+                startDistance: sStart.distance,
+                endDistance: sEnd.distance
+            ))
+
             if idx > 0 {
-                let sampleIdx = min(samples.count - 1, max(0, Int(round(cursor / sampleStep))))
-                let s = samples[sampleIdx]
                 let prevInterval = workout.intervals[idx - 1]
                 let isSummit = prevInterval.endPowerFraction >= 0.85 && interval.startPowerFraction <= prevInterval.endPowerFraction - 0.12
                 gates.append(CourseGate(
                     id: idx,
                     time: cursor,
-                    distance: s.distance,
-                    position: s.position,
-                    tangent: s.tangent,
-                    right: s.right,
+                    distance: sStart.distance,
+                    position: sStart.position,
+                    tangent: sStart.tangent,
+                    right: sStart.right,
                     label: isSummit ? "SUMMIT · \(interval.name)" : interval.name,
                     zone: isSummit ? prevInterval.zone : interval.zone,
                     nextZone: interval.zone,
@@ -385,10 +470,11 @@ public enum CourseGenerator {
                     targetPowerFraction: interval.startPowerFraction,
                     nextStartPowerFraction: interval.startPowerFraction,
                     nextEndPowerFraction: interval.endPowerFraction,
-                    nextDuration: interval.duration
+                    nextDuration: interval.duration,
+                    nextSegmentDistance: segLen
                 ))
             }
-            cursor += interval.duration
+            cursor = segEndTime
         }
 
         // Finish arch at workout end
@@ -409,7 +495,8 @@ public enum CourseGenerator {
             targetPowerFraction: 0.5,
             nextStartPowerFraction: 0.5,
             nextEndPowerFraction: 0.5,
-            nextDuration: 0
+            nextDuration: 0,
+            nextSegmentDistance: 0
         ))
 
         let workoutEndDistance = endSample.distance
@@ -421,6 +508,7 @@ public enum CourseGenerator {
             sampleStep: sampleStep,
             samples: samples,
             gates: gates,
+            segments: segments,
             totalDistance: fullCourseDistance,
             workoutEndDistance: workoutEndDistance,
             maxSampleTime: maxTime,

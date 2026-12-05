@@ -138,7 +138,8 @@ public enum SectionSignBuilder {
         commandQueue: MTLCommandQueue,
         gates: [CourseGate],
         ftp: Double,
-        intensityBias: Double
+        intensityBias: Double,
+        ergControlMode: ErgControlMode = .strictERG
     ) -> MTLTexture? {
         guard !gates.isEmpty else { return nil }
 
@@ -170,7 +171,7 @@ public enum SectionSignBuilder {
                         space: colorSpace,
                         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
                       ) else { return }
-                drawSignFace(into: ctx, gate: gate, ftp: ftp, intensityBias: intensityBias)
+                drawSignFace(into: ctx, gate: gate, ftp: ftp, intensityBias: intensityBias, ergControlMode: ergControlMode)
             }
 
             texture.replace(
@@ -202,7 +203,8 @@ public enum SectionSignBuilder {
         into ctx: CGContext,
         gate: CourseGate,
         ftp: Double,
-        intensityBias: Double
+        intensityBias: Double,
+        ergControlMode: ErgControlMode = .strictERG
     ) {
         let w = CGFloat(textureWidth)
         let h = CGFloat(textureHeight)
@@ -330,14 +332,15 @@ public enum SectionSignBuilder {
             ctx.setFillColor(CGColor(red: 0.12, green: 0.15, blue: 0.20, alpha: 0.16))
             ctx.fill(CGRect(x: plateRect.minX + 42, y: 226, width: plateRect.width - 84, height: 3))
 
-            // Bottom Duration Row: crisp clock icon + duration (plus graphical ramp wedge if ramp!)
-            let timeStr = gate.formattedSignDuration
-            let timeFont = NSFont.monospacedDigitSystemFont(ofSize: 60, weight: .heavy)
+            // Bottom Goal Row: Duration (Strict ERG) or Physical Segment Distance (Soft-ERG) + optional ramp wedge!
+            let isLocationMode = (ergControlMode == .softERG)
+            let goalStr = isLocationMode ? gate.formattedSignDistance : gate.formattedSignDuration
+            let timeFont = NSFont.monospacedDigitSystemFont(ofSize: isLocationMode ? 54 : 60, weight: .heavy)
             let timeAttrs: [NSAttributedString.Key: Any] = [
                 .font: timeFont,
                 .foregroundColor: NSColor(calibratedRed: 0.16, green: 0.21, blue: 0.28, alpha: 1.0)
             ]
-            let timeSize = (timeStr as NSString).size(withAttributes: timeAttrs)
+            let timeSize = (goalStr as NSString).size(withAttributes: timeAttrs)
             let iconSize: CGFloat = 40
             let iconGap: CGFloat = 14
             let rampIconW: CGFloat = isRamp ? 54 : 0
@@ -346,22 +349,39 @@ public enum SectionSignBuilder {
             let rowStartX = plateRect.midX - totalRowW * 0.5
             let rowCenterY: CGFloat = 276
 
-            // Minimal crisp vector clock icon
-            let clockCenter = CGPoint(x: rowStartX + iconSize * 0.5, y: rowCenterY)
+            let iconCenter = CGPoint(x: rowStartX + iconSize * 0.5, y: rowCenterY)
             ctx.setStrokeColor(CGColor(red: 0.18, green: 0.23, blue: 0.30, alpha: 1.0))
-            ctx.setLineWidth(5.5)
-            ctx.strokeEllipse(in: CGRect(x: clockCenter.x - 17, y: clockCenter.y - 17, width: 34, height: 34))
-            ctx.setLineCap(.round)
-            ctx.beginPath()
-            ctx.move(to: clockCenter)
-            ctx.addLine(to: CGPoint(x: clockCenter.x, y: clockCenter.y - 10))
-            ctx.move(to: clockCenter)
-            ctx.addLine(to: CGPoint(x: clockCenter.x + 8, y: clockCenter.y + 4))
-            ctx.strokePath()
+            ctx.setFillColor(CGColor(red: 0.18, green: 0.23, blue: 0.30, alpha: 1.0))
+            if isLocationMode {
+                // Crisp minimal route-flag / location marker icon for Soft-ERG distance goal
+                ctx.setLineWidth(5.5)
+                ctx.setLineCap(.round)
+                ctx.beginPath()
+                ctx.move(to: CGPoint(x: iconCenter.x - 10, y: iconCenter.y + 17))
+                ctx.addLine(to: CGPoint(x: iconCenter.x - 10, y: iconCenter.y - 17))
+                ctx.strokePath()
+                ctx.beginPath()
+                ctx.move(to: CGPoint(x: iconCenter.x - 10, y: iconCenter.y - 16))
+                ctx.addLine(to: CGPoint(x: iconCenter.x + 15, y: iconCenter.y - 8))
+                ctx.addLine(to: CGPoint(x: iconCenter.x - 10, y: iconCenter.y + 2))
+                ctx.closePath()
+                ctx.fillPath()
+            } else {
+                // Minimal crisp vector clock icon
+                ctx.setLineWidth(5.5)
+                ctx.strokeEllipse(in: CGRect(x: iconCenter.x - 17, y: iconCenter.y - 17, width: 34, height: 34))
+                ctx.setLineCap(.round)
+                ctx.beginPath()
+                ctx.move(to: iconCenter)
+                ctx.addLine(to: CGPoint(x: iconCenter.x, y: iconCenter.y - 10))
+                ctx.move(to: iconCenter)
+                ctx.addLine(to: CGPoint(x: iconCenter.x + 8, y: iconCenter.y + 4))
+                ctx.strokePath()
+            }
 
-            // Time digits
+            // Duration or distance digits
             let textOrigin = CGPoint(x: rowStartX + iconSize + iconGap, y: rowCenterY - timeSize.height * 0.52)
-            (timeStr as NSString).draw(at: textOrigin, withAttributes: timeAttrs)
+            (goalStr as NSString).draw(at: textOrigin, withAttributes: timeAttrs)
 
             // Optional mini graphical power ramp wedge beside the duration so ramps read instantaneously!
             if isRamp {

@@ -1,8 +1,37 @@
 import Foundation
 import simd
 
+/// Grouping categories for wildlife & future whimsical encounters in Settings.
+public enum WildlifeCategory: String, CaseIterable, Identifiable, Codable, Sendable {
+    case mammals
+    case birds
+    case prehistoric
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .mammals: return "Animals"
+        case .birds: return "Birds"
+        case .prehistoric: return "Prehistoric"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .mammals: return "pawprint.fill"
+        case .birds: return "bird.fill"
+        case .prehistoric: return "lizard.fill"
+        }
+    }
+
+    public var species: [WildlifeSpecies] {
+        WildlifeSpecies.allCases.filter { $0.category == self }
+    }
+}
+
 /// All wildlife & prehistoric encounter species available in Ride.
-public enum WildlifeSpecies: Int, CaseIterable, Sendable {
+public enum WildlifeSpecies: Int, CaseIterable, Identifiable, Codable, Hashable, Sendable {
     case stag = 0
     case ibex = 1
     case bear = 2
@@ -13,15 +42,118 @@ public enum WildlifeSpecies: Int, CaseIterable, Sendable {
     case triceratops = 7
     case pterodactyl = 8
 
-    public var isPrehistoric: Bool {
+    public var id: Int { rawValue }
+
+    /// Stable persistence key so saved per-species densities survive future species additions.
+    public var storageKey: String {
         switch self {
-        case .brachiosaurus, .triceratops, .pterodactyl: return true
-        default: return false
+        case .stag: return "stag"
+        case .ibex: return "ibex"
+        case .bear: return "bear"
+        case .eagle: return "eagle"
+        case .roostedBird: return "roostedBird"
+        case .walkingBird: return "walkingBird"
+        case .brachiosaurus: return "brachiosaurus"
+        case .triceratops: return "triceratops"
+        case .pterodactyl: return "pterodactyl"
         }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .stag: return "Red Deer"
+        case .ibex: return "Alpine Ibex"
+        case .bear: return "Brown Bear"
+        case .eagle: return "Golden Eagles"
+        case .roostedBird: return "Perched Ravens"
+        case .walkingBird: return "Walking Grouse"
+        case .brachiosaurus: return "Brachiosaurus"
+        case .triceratops: return "Triceratops"
+        case .pterodactyl: return "Pterodactyls"
+        }
+    }
+
+    public var category: WildlifeCategory {
+        switch self {
+        case .stag, .ibex, .bear: return .mammals
+        case .eagle, .roostedBird, .walkingBird: return .birds
+        case .brachiosaurus, .triceratops, .pterodactyl: return .prehistoric
+        }
+    }
+
+    public var defaultDensity: Double { 0.60 }
+
+    public var isPrehistoric: Bool {
+        category == .prehistoric
     }
 
     public var isFlying: Bool {
         self == .eagle || self == .pterodactyl
+    }
+}
+
+/// Per-species wildlife density map (each species independently adjustable 0.0 ... 1.0).
+/// Keyed by stable `WildlifeSpecies.storageKey` when persisted so new species seamlessly get defaults.
+public struct WildlifeDensitySettings: Equatable, Codable, Sendable {
+    private var values: [String: Double]
+
+    public static var `default`: WildlifeDensitySettings {
+        WildlifeDensitySettings()
+    }
+
+    public init(values: [String: Double] = [:]) {
+        var normalized: [String: Double] = [:]
+        for sp in WildlifeSpecies.allCases {
+            let raw = values[sp.storageKey] ?? sp.defaultDensity
+            normalized[sp.storageKey] = max(0.0, min(1.0, raw))
+        }
+        self.values = normalized
+    }
+
+    public static func uniform(_ density: Double, includePrehistoric: Bool = true) -> WildlifeDensitySettings {
+        let clamped = max(0.0, min(1.0, density))
+        var map: [String: Double] = [:]
+        for sp in WildlifeSpecies.allCases {
+            map[sp.storageKey] = (sp.isPrehistoric && !includePrehistoric) ? 0.0 : clamped
+        }
+        return WildlifeDensitySettings(values: map)
+    }
+
+    public subscript(species: WildlifeSpecies) -> Double {
+        get {
+            values[species.storageKey] ?? species.defaultDensity
+        }
+        set {
+            values[species.storageKey] = max(0.0, min(1.0, newValue))
+        }
+    }
+
+    public var anyEnabled: Bool {
+        WildlifeSpecies.allCases.contains { self[$0] > 0.005 }
+    }
+
+    public var averageDensity: Double {
+        let all = WildlifeSpecies.allCases
+        guard !all.isEmpty else { return 0 }
+        return all.reduce(0.0) { $0 + self[$1] } / Double(all.count)
+    }
+
+    public func isCategoryEnabled(_ category: WildlifeCategory) -> Bool {
+        category.species.contains { self[$0] > 0.005 }
+    }
+
+    public mutating func setAll(_ density: Double) {
+        let clamped = max(0.0, min(1.0, density))
+        for sp in WildlifeSpecies.allCases {
+            values[sp.storageKey] = clamped
+        }
+    }
+
+    public mutating func setCategory(_ category: WildlifeCategory, to density: Double) {
+        let clamped = max(0.0, min(1.0, density))
+        for sp in category.species {
+            values[sp.storageKey] = clamped
+        }
     }
 }
 

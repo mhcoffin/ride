@@ -18,10 +18,14 @@ public final class RideEngine: ObservableObject {
 
     // Settings
     private static let ftpDefaultsKey = "ride.userFTP"
-    private static let wildlifeDensityDefaultsKey = "ride.wildlifeDensity"
-    private static let includePrehistoricDefaultsKey = "ride.includePrehistoricWildlife"
+    private static let wildlifeDensitiesDefaultsKey = "ride.wildlifeDensities"
+    private static let legacyWildlifeDensityKey = "ride.wildlifeDensity"
+    private static let legacyIncludePrehistoricKey = "ride.includePrehistoricWildlife"
     private static let sectionMarkerStyleDefaultsKey = "ride.sectionMarkerStyle"
     private static let continueAfterWorkoutDefaultsKey = "ride.continueAfterWorkout"
+    private static let ergControlModeDefaultsKey = "ride.ergControlMode"
+    private static let softErgPreferredCadenceDefaultsKey = "ride.softErgPreferredCadence"
+    private static let softErgDrivetrainScaleDefaultsKey = "ride.softErgDrivetrainScale"
 
     @Published public var ftp: Double = 260 {
         didSet {
@@ -37,17 +41,12 @@ public final class RideEngine: ObservableObject {
     @Published public var visualStyle: VisualStyle = .neonHorizon
     @Published public var playbackSpeed: Double = 1.0   // 1x, 4x, 12x for desk preview
     @Published public var showMinimalHUD: Bool = false
-    /// 0.0 = off, 1.0 = maximum wildlife & prehistoric encounter density (instant GPU filter).
-    @Published public var wildlifeDensity: Double = 0.60 {
+    /// Per-species wildlife density controls (0.0 = off, 1.0 = maximum density; instant GPU filtering).
+    @Published public var wildlifeDensities: WildlifeDensitySettings = .default {
         didSet {
-            let clamped = max(0.0, min(1.0, wildlifeDensity))
-            if clamped != wildlifeDensity { wildlifeDensity = clamped; return }
-            UserDefaults.standard.set(clamped, forKey: Self.wildlifeDensityDefaultsKey)
-        }
-    }
-    @Published public var includePrehistoricWildlife: Bool = true {
-        didSet {
-            UserDefaults.standard.set(includePrehistoricWildlife, forKey: Self.includePrehistoricDefaultsKey)
+            if let data = try? JSONEncoder().encode(wildlifeDensities) {
+                UserDefaults.standard.set(data, forKey: Self.wildlifeDensitiesDefaultsKey)
+            }
         }
     }
     @Published public var sectionMarkerStyle: SectionMarkerStyle = .roadSign {
@@ -62,6 +61,52 @@ public final class RideEngine: ObservableObject {
             updateDerivedState()
         }
     }
+    /// Strict ERG (time-based fixed target) vs Soft-ERG (location-based goals with elastic resistance & live effort speed).
+    @Published public var ergControlMode: ErgControlMode = .strictERG {
+        didSet {
+            guard oldValue != ergControlMode else { return }
+            UserDefaults.standard.set(ergControlMode.rawValue, forKey: Self.ergControlModeDefaultsKey)
+            simulatedTrainer.isSoftERGMode = (ergControlMode == .softERG)
+            if ergControlMode == .softERG {
+                let curSample = course.sampleForRide(atElapsed: elapsed)
+                rideDistanceMeters = curSample.distance
+                liveRoadSpeedMS = curSample.speed * coastFactor
+                updateDerivedState()
+                softErgController.resetForSegment(targetWatts: targetWatts)
+                syncSoftErgPublishedState()
+                if trainerMode == .simulator {
+                    simulatedTrainer.effortMultiplier = simulatedEffortMultiplier
+                }
+            } else {
+                // Keep timeline seamless when switching back from Soft-ERG to Strict ERG
+                elapsed = timelineProgressTime
+                updateDerivedState()
+            }
+            pushTrainerControl()
+        }
+    }
+    /// Preferred steady-state cadence (RPM) used by Soft-ERG auto-gearing on single-speed / Zwift Cog trainers.
+    @Published public var softErgPreferredCadence: Double = 88.0 {
+        didSet {
+            let clamped = max(65.0, min(105.0, softErgPreferredCadence))
+            if clamped != softErgPreferredCadence { softErgPreferredCadence = clamped; return }
+            UserDefaults.standard.set(clamped, forKey: Self.softErgPreferredCadenceDefaultsKey)
+            softErgController.preferredCadenceRPM = clamped
+            if ergControlMode == .softERG {
+                softErgController.resetForSegment(targetWatts: targetWatts)
+                syncSoftErgPublishedState()
+                pushTrainerControl()
+            }
+        }
+    }
+    /// Interactive Desk Simulator rider output multiplier in Soft-ERG mode (0.45 = soft-pedal, 1.0 = on target, 1.75 = punching!).
+    @Published public var simulatedEffortMultiplier: Double = 1.0 {
+        didSet {
+            let clamped = max(0.40, min(1.80, simulatedEffortMultiplier))
+            if clamped != simulatedEffortMultiplier { simulatedEffortMultiplier = clamped; return }
+            simulatedTrainer.effortMultiplier = clamped
+        }
+    }
 
     // Ride state
     @Published public private(set) var isPlaying: Bool = true
@@ -69,11 +114,32 @@ public final class RideEngine: ObservableObject {
     @Published public private(set) var isAutoPaused: Bool = false
     /// Effective pause state (either manually paused or auto-paused due to 0 cadence/power).
     public var isEffectivelyPaused: Bool { !isPlaying || isAutoPaused }
-    /// True once the structured workout duration has finished and the rider is continuing at the final ERG target.
-    public var isExtendedRide: Bool { elapsed >= currentWorkout.totalDuration && currentWorkout.totalDuration > 0 }
+    /// True once the structured workout has finished (by time in Strict ERG, or by physical finish location in Soft-ERG).
+    public var isExtendedRide: Bool {
+        if ergControlMode == .softERG {
+            return rideDistanceMeters >= course.workoutEndDistance && course.workoutEndDistance > 1.0
+        }
+        return elapsed >= currentWorkout.totalDuration && currentWorkout.totalDuration > 0
+    }
     /// Bonus time ridden beyond the structured workout's end.
-    public var extendedRideDuration: TimeInterval { max(0, elapsed - currentWorkout.totalDuration) }
+    public var extendedRideDuration: TimeInterval {
+        if ergControlMode == .softERG {
+            guard let finishElapsed = softErgFinishElapsed else { return 0 }
+            return max(0, elapsed - finishElapsed)
+        }
+        return max(0, elapsed - currentWorkout.totalDuration)
+    }
     @Published public private(set) var elapsed: TimeInterval = 0
+    /// Equivalent workout timeline position (`0 ... workout.totalDuration`) used by the bottom profile scrubber.
+    @Published public private(set) var timelineProgressTime: TimeInterval = 0
+    /// Remaining physical distance to the next section marker / summit (meters) in Soft-ERG mode.
+    @Published public private(set) var segmentRemainingMeters: Double = 0
+    /// Slow outer-loop Soft-ERG guardrail nudge (%) applied on top of the auto-geared baseline grade.
+    @Published public private(set) var softErgGradeOffsetPercent: Double = 0
+    /// Auto-geared FTMS Simulation grade (%) currently commanded to the smart trainer in Soft-ERG mode.
+    @Published public private(set) var softErgCommandedGradePercent: Double = 2.0
+    /// Online-learned bike/chainring multiplier (1.0 = nominal mid gear; auto-learns any Zwift Cog chainring).
+    @Published public private(set) var softErgDrivetrainScale: Double = 1.0
     @Published public private(set) var currentWatts: Double = 140
     @Published public private(set) var targetWatts: Double = 140
     @Published public private(set) var cadenceRPM: Double = 88
@@ -110,6 +176,15 @@ public final class RideEngine: ObservableObject {
     private var zeroPedalDuration: TimeInterval = 0
     /// Smooth 1.0 -> 0.0 deceleration factor while coasting to a stop (and 0.0 -> 1.0 smooth takeoff on resume).
     private var coastFactor: Double = 1.0
+    /// Physical distance ridden along the course (authoritative in Soft-ERG location-based mode).
+    public private(set) var rideDistanceMeters: Double = 0
+    /// Smoothed live road speed (m/s) with realistic bicycle+rider momentum inertia in Soft-ERG mode.
+    private var liveRoadSpeedMS: Double = 10.0
+    /// Auto-geared, cadence-calibrated Soft-ERG controller (zero shifting required on Zwift Cog!).
+    public private(set) var softErgController = AutoGearSoftErgController()
+    private var lastPersistedDrivetrainScale: Double = 1.0
+    /// Elapsed wall-clock time when the rider physically crossed the Finish line in Soft-ERG mode.
+    private var softErgFinishElapsed: TimeInterval? = nil
     public static let autoPauseDelaySeconds: TimeInterval = 2.2
 
     public init(workout: Workout = .arcadeShowcase) {
@@ -119,11 +194,15 @@ public final class RideEngine: ObservableObject {
         if savedFTP >= 50 && savedFTP <= 600 {
             self.ftp = savedFTP
         }
-        if UserDefaults.standard.object(forKey: Self.wildlifeDensityDefaultsKey) != nil {
-            self.wildlifeDensity = max(0.0, min(1.0, UserDefaults.standard.double(forKey: Self.wildlifeDensityDefaultsKey)))
-        }
-        if UserDefaults.standard.object(forKey: Self.includePrehistoricDefaultsKey) != nil {
-            self.includePrehistoricWildlife = UserDefaults.standard.bool(forKey: Self.includePrehistoricDefaultsKey)
+        if let data = UserDefaults.standard.data(forKey: Self.wildlifeDensitiesDefaultsKey),
+           let decoded = try? JSONDecoder().decode(WildlifeDensitySettings.self, from: data) {
+            self.wildlifeDensities = decoded
+        } else if UserDefaults.standard.object(forKey: Self.legacyWildlifeDensityKey) != nil {
+            let legacyDensity = UserDefaults.standard.double(forKey: Self.legacyWildlifeDensityKey)
+            let legacyPre = UserDefaults.standard.object(forKey: Self.legacyIncludePrehistoricKey) != nil
+                ? UserDefaults.standard.bool(forKey: Self.legacyIncludePrehistoricKey)
+                : true
+            self.wildlifeDensities = .uniform(legacyDensity, includePrehistoric: legacyPre)
         }
         if UserDefaults.standard.object(forKey: Self.sectionMarkerStyleDefaultsKey) != nil,
            let savedMarker = SectionMarkerStyle(rawValue: UserDefaults.standard.integer(forKey: Self.sectionMarkerStyleDefaultsKey)) {
@@ -132,6 +211,22 @@ public final class RideEngine: ObservableObject {
         if UserDefaults.standard.object(forKey: Self.continueAfterWorkoutDefaultsKey) != nil {
             self.continueAfterWorkout = UserDefaults.standard.bool(forKey: Self.continueAfterWorkoutDefaultsKey)
         }
+        if UserDefaults.standard.object(forKey: Self.ergControlModeDefaultsKey) != nil,
+           let savedErgMode = ErgControlMode(rawValue: UserDefaults.standard.integer(forKey: Self.ergControlModeDefaultsKey)) {
+            self.ergControlMode = savedErgMode
+            self.simulatedTrainer.isSoftERGMode = (savedErgMode == .softERG)
+        }
+        let savedCad = UserDefaults.standard.double(forKey: Self.softErgPreferredCadenceDefaultsKey)
+        if savedCad >= 65.0 && savedCad <= 105.0 {
+            self.softErgPreferredCadence = savedCad
+        }
+        let savedScale = UserDefaults.standard.double(forKey: Self.softErgDrivetrainScaleDefaultsKey)
+        if savedScale >= 0.45 && savedScale <= 2.20 {
+            self.softErgController.drivetrainScale = savedScale
+            self.softErgDrivetrainScale = savedScale
+            self.lastPersistedDrivetrainScale = savedScale
+        }
+        self.softErgController.preferredCadenceRPM = self.softErgPreferredCadence
         loadSavedWorkouts()
         setupTrainers()
         selectWorkout(workout, startPlaying: true)
@@ -249,6 +344,9 @@ public final class RideEngine: ObservableObject {
         course = CourseGenerator.generate(from: workout)
         courseVersion += 1
         elapsed = 0
+        rideDistanceMeters = 0
+        liveRoadSpeedMS = course.samples.first?.speed ?? 10.0
+        softErgFinishElapsed = nil
         elevationGainedMeters = 0
         isPlaying = startPlaying
         isAutoPaused = false
@@ -256,7 +354,9 @@ public final class RideEngine: ObservableObject {
         coastFactor = startPlaying ? 1.0 : 0.0
         lastTickDate = Date()
         updateDerivedState()
-        pushERGTarget()
+        softErgController.resetForSegment(targetWatts: targetWatts)
+        syncSoftErgPublishedState()
+        pushTrainerControl()
     }
 
     public func importWorkout(from url: URL) {
@@ -295,10 +395,25 @@ public final class RideEngine: ObservableObject {
     public func seek(to time: TimeInterval) {
         let maxSeek = continueAfterWorkout ? max(currentWorkout.totalDuration, time) : currentWorkout.totalDuration
         elapsed = max(0, min(maxSeek, time))
+        let s = course.sampleForRide(atElapsed: elapsed)
+        rideDistanceMeters = s.distance
+        liveRoadSpeedMS = s.speed * coastFactor
+        softErgFinishElapsed = (rideDistanceMeters >= course.workoutEndDistance) ? min(elapsed, currentWorkout.totalDuration) : nil
         lastTickDate = Date()
         recomputeElevationGain(upTo: min(elapsed, currentWorkout.totalDuration))
         updateDerivedState()
-        pushERGTarget()
+        softErgController.resetForSegment(targetWatts: targetWatts)
+        syncSoftErgPublishedState()
+        pushTrainerControl()
+    }
+
+    /// Resets the auto-learned bike/chainring calibration (useful if swapping bikes or front chainrings).
+    public func resetSoftErgCalibration() {
+        softErgController.resetDrivetrainCalibration(currentTargetWatts: targetWatts)
+        UserDefaults.standard.set(1.0, forKey: Self.softErgDrivetrainScaleDefaultsKey)
+        lastPersistedDrivetrainScale = 1.0
+        syncSoftErgPublishedState()
+        pushTrainerControl()
     }
 
     public func skipInterval(delta: Int) {
@@ -322,32 +437,88 @@ public final class RideEngine: ObservableObject {
         }
     }
 
-    public func snapSimulatedTelemetryToTarget(cadenceOverride: Double? = nil) {
-        let rel = targetWatts / max(1, ftp)
-        currentWatts = (targetWatts + 2).rounded()
-        cadenceRPM = (cadenceOverride ?? (82.0 + max(0, min(22, (rel - 0.45) * 24.0)))).rounded()
-        heartRateBPM = Int((102.0 + max(0, min(80, (rel - 0.35) * 86.0))).rounded())
+    public func snapSimulatedTelemetryToTarget(cadenceOverride: Double? = nil, wattsOverride: Double? = nil) {
+        let watts: Double
+        if let wattsOverride {
+            watts = wattsOverride
+        } else if ergControlMode == .softERG {
+            watts = (targetWatts * simulatedEffortMultiplier).rounded()
+        } else {
+            watts = (targetWatts + 2).rounded()
+        }
+        let rel = watts / max(1, ftp)
+        currentWatts = watts
+        cadenceRPM = (cadenceOverride ?? (82.0 + max(0, min(26, (rel - 0.45) * 24.0)))).rounded()
+        heartRateBPM = Int((102.0 + max(0, min(86, (rel - 0.35) * 86.0))).rounded())
+        if ergControlMode == .softERG {
+            let s = course.sampleForRide(atDistance: rideDistanceMeters)
+            liveRoadSpeedMS = Self.computeSoftErgSpeedMS(
+                nominalSpeed: s.speed,
+                grade: s.grade,
+                actualWatts: currentWatts,
+                targetWatts: targetWatts
+            )
+            updateDerivedState()
+        }
+    }
+
+    /// Computes realistic grade-aware bicycle speed (m/s) in Soft-ERG mode when actual watts deviate from nominal target watts.
+    /// - Steep climbs: gravity dominates (speed scales ~linearly with power, exponent ~0.85).
+    /// - Flats: aero drag dominates (speed scales closer to cube-root, exponent ~0.45).
+    /// - Descents: gravity assists rolling even while soft-pedaling (exponent ~0.26).
+    public static func computeSoftErgSpeedMS(
+        nominalSpeed: Double,
+        grade: Double,
+        actualWatts: Double,
+        targetWatts: Double
+    ) -> Double {
+        let ratio = max(0.20, min(2.35, actualWatts / max(30.0, targetWatts)))
+        let exponent: Double
+        if grade >= 0.06 {
+            exponent = 0.85
+        } else if grade >= 0.0 {
+            let t = grade / 0.06
+            exponent = 0.45 + t * (0.85 - 0.45)
+        } else {
+            let t = max(0.0, min(1.0, abs(grade) / 0.03))
+            exponent = 0.45 - t * (0.45 - 0.26)
+        }
+        return max(2.2, min(26.0, nominalSpeed * pow(ratio, exponent)))
     }
 
     public func makeRenderSnapshot(frameDelta: Double) -> RideRenderSnapshot {
         // World clock ALWAYS advances so streams, wind, lupines, wildlife & soaring birds stay alive when paused!
         visualClock += frameDelta
         let effectivelyPaused = isEffectivelyPaused
-        // Smooth sub-tick time interpolation so 60/120fps motion is butter-smooth
+        let dtSinceTick = effectivelyPaused ? 0.0 : max(0, min(0.15, Date().timeIntervalSince(lastTickDate)))
+
         let liveElapsed: TimeInterval
-        if !effectivelyPaused {
-            let dtSinceTick = max(0, min(0.15, Date().timeIntervalSince(lastTickDate)))
-            let rawNext = elapsed + dtSinceTick * playbackSpeed * coastFactor
-            liveElapsed = continueAfterWorkout ? rawNext : min(currentWorkout.totalDuration, rawNext)
+        let liveDistance: Double
+        let s: CourseSample
+        let effectiveSpeedMS: Double
+
+        if ergControlMode == .softERG {
+            liveElapsed = elapsed + dtSinceTick * playbackSpeed * coastFactor
+            let rawDist = rideDistanceMeters + dtSinceTick * liveRoadSpeedMS * playbackSpeed
+            liveDistance = continueAfterWorkout ? rawDist : min(course.workoutEndDistance, rawDist)
+            s = course.sampleForRide(atDistance: liveDistance)
+            effectiveSpeedMS = effectivelyPaused ? 0.0 : liveRoadSpeedMS
         } else {
-            liveElapsed = elapsed
+            if !effectivelyPaused {
+                let rawNext = elapsed + dtSinceTick * playbackSpeed * coastFactor
+                liveElapsed = continueAfterWorkout ? rawNext : min(currentWorkout.totalDuration, rawNext)
+            } else {
+                liveElapsed = elapsed
+            }
+            s = course.sampleForRide(atElapsed: liveElapsed)
+            liveDistance = s.distance
+            effectiveSpeedMS = effectivelyPaused ? 0.0 : (s.speed * coastFactor)
         }
-        let s = course.sampleForRide(atElapsed: liveElapsed)
-        let effectiveSpeedMS = effectivelyPaused ? 0.0 : (s.speed * coastFactor)
+
         let effectiveCadence = effectivelyPaused ? 0.0 : cadenceRPM
         return RideRenderSnapshot(
             elapsed: liveElapsed,
-            distance: s.distance,
+            distance: liveDistance,
             physicalElevation: s.physicalElevation,
             grade: s.grade,
             speedMS: effectiveSpeedMS,
@@ -355,13 +526,13 @@ public final class RideEngine: ObservableObject {
             actualWatts: currentWatts,
             ftp: ftp,
             cadenceRPM: effectiveCadence,
-            zone: s.zone,
+            zone: currentZone,
             style: visualStyle,
             isPaused: effectivelyPaused,
             visualTime: visualClock,
-            wildlifeDensity: wildlifeDensity,
-            includePrehistoricWildlife: includePrehistoricWildlife,
+            wildlifeDensities: wildlifeDensities,
             sectionMarkerStyle: sectionMarkerStyle,
+            ergControlMode: ergControlMode,
             intensityBias: intensityBias
         )
     }
@@ -416,22 +587,75 @@ public final class RideEngine: ObservableObject {
             coastFactor = min(1.0, coastFactor + dt * 3.0)
         }
 
-        let prevSample = course.sampleForRide(atElapsed: elapsed)
-        elapsed += dt * playbackSpeed * coastFactor
-        if !continueAfterWorkout && elapsed >= currentWorkout.totalDuration {
-            elapsed = currentWorkout.totalDuration
-            isPlaying = false
-            coastFactor = 0.0
-        }
-        let nextSample = course.sampleForRide(atElapsed: elapsed)
-        let dy = nextSample.physicalElevation - prevSample.physicalElevation
-        // Ignore single-frame vertical discontinuity if an extended ride wraps past maxSafeLoopTime
-        if dy > 0 && dy < 20.0 {
-            elevationGainedMeters += dy
+        if ergControlMode == .softERG {
+            let prevSample = course.sampleForRide(atDistance: rideDistanceMeters)
+            elapsed += dt * playbackSpeed * coastFactor
+
+            // Compute realistic grade-aware bicycle speed from live output power vs nominal target power
+            let desiredSpeed = Self.computeSoftErgSpeedMS(
+                nominalSpeed: prevSample.speed,
+                grade: prevSample.grade,
+                actualWatts: currentWatts,
+                targetWatts: targetWatts
+            ) * coastFactor
+            let speedBlend = 1.0 - exp(-dt * 2.4)
+            liveRoadSpeedMS += (desiredSpeed - liveRoadSpeedMS) * speedBlend
+
+            rideDistanceMeters += liveRoadSpeedMS * playbackSpeed * dt
+            if rideDistanceMeters >= course.workoutEndDistance {
+                if softErgFinishElapsed == nil {
+                    softErgFinishElapsed = elapsed
+                }
+                if !continueAfterWorkout {
+                    rideDistanceMeters = course.workoutEndDistance
+                    isPlaying = false
+                    coastFactor = 0.0
+                    liveRoadSpeedMS = 0.0
+                }
+            }
+
+            // Auto-geared, cadence-calibrated Soft-ERG controller (FTMS Simulation Mode 0x11):
+            // - Auto-shifts baseline grade at interval boundaries for single-speed / Zwift Cog riders.
+            // - Learns bike chainring ratio automatically during steady BLE riding without fighting surges.
+            // - Slow 15s EMA guardrail (±5% deadband) keeps sustained drift in check.
+            softErgController.step(
+                targetWatts: targetWatts,
+                actualWatts: currentWatts,
+                actualCadenceRPM: cadenceRPM,
+                dt: dt,
+                allowDrivetrainLearning: trainerMode == .bluetooth
+            )
+            syncSoftErgPublishedState()
+            if abs(softErgController.drivetrainScale - lastPersistedDrivetrainScale) >= 0.015 {
+                lastPersistedDrivetrainScale = softErgController.drivetrainScale
+                UserDefaults.standard.set(lastPersistedDrivetrainScale, forKey: Self.softErgDrivetrainScaleDefaultsKey)
+            }
+
+            let nextSample = course.sampleForRide(atDistance: rideDistanceMeters)
+            let dy = nextSample.physicalElevation - prevSample.physicalElevation
+            if dy > 0 && dy < 20.0 {
+                elevationGainedMeters += dy
+            }
+        } else {
+            let prevSample = course.sampleForRide(atElapsed: elapsed)
+            elapsed += dt * playbackSpeed * coastFactor
+            if !continueAfterWorkout && elapsed >= currentWorkout.totalDuration {
+                elapsed = currentWorkout.totalDuration
+                isPlaying = false
+                coastFactor = 0.0
+            }
+            let nextSample = course.sampleForRide(atElapsed: elapsed)
+            rideDistanceMeters = nextSample.distance
+            liveRoadSpeedMS = nextSample.speed * coastFactor
+            let dy = nextSample.physicalElevation - prevSample.physicalElevation
+            // Ignore single-frame vertical discontinuity if an extended ride wraps past maxSafeLoopTime
+            if dy > 0 && dy < 20.0 {
+                elevationGainedMeters += dy
+            }
         }
 
         updateDerivedState()
-        pushERGTarget()
+        pushTrainerControl()
     }
 
     public func injectTelemetryForTesting(_ t: TrainerTelemetry) {
@@ -452,14 +676,46 @@ public final class RideEngine: ObservableObject {
     }
 
     private func pushERGTarget() {
-        let clampedTime = min(elapsed, currentWorkout.totalDuration)
-        let watts = currentWorkout.targetWatts(at: clampedTime, ftp: ftp, intensityBias: intensityBias)
+        pushTrainerControl()
+    }
+
+    private func syncSoftErgPublishedState() {
+        softErgGradeOffsetPercent = softErgController.guardrailOffsetPercent
+        softErgCommandedGradePercent = softErgController.commandedGradePercent
+        softErgDrivetrainScale = softErgController.drivetrainScale
+    }
+
+    private func pushTrainerControl() {
+        let watts = computeCurrentTargetWatts()
         targetWatts = watts
         switch trainerMode {
         case .simulator:
+            simulatedTrainer.isSoftERGMode = (ergControlMode == .softERG)
             simulatedTrainer.setTargetERGPower(watts: watts)
+            if ergControlMode == .softERG {
+                simulatedTrainer.setSimulationGrade(gradePercent: softErgController.commandedGradePercent)
+            }
         case .bluetooth:
-            bluetoothTrainer.setTargetERGPower(watts: watts)
+            if ergControlMode == .softERG {
+                bluetoothTrainer.setSimulationGrade(gradePercent: softErgController.commandedGradePercent)
+            } else {
+                bluetoothTrainer.setTargetERGPower(watts: watts)
+            }
+        }
+    }
+
+    private func computeCurrentTargetWatts() -> Double {
+        if ergControlMode == .softERG {
+            let frac: Double
+            if let seg = course.segment(atDistance: rideDistanceMeters) {
+                frac = seg.targetPowerFraction(atDistance: rideDistanceMeters)
+            } else {
+                frac = currentWorkout.intervals.last?.endPowerFraction ?? 0.5
+            }
+            return max(30, (frac * ftp * intensityBias).rounded())
+        } else {
+            let clampedTime = min(elapsed, currentWorkout.totalDuration)
+            return currentWorkout.targetWatts(at: clampedTime, ftp: ftp, intensityBias: intensityBias)
         }
     }
 
@@ -477,22 +733,27 @@ public final class RideEngine: ObservableObject {
     }
 
     private func updateDerivedState() {
-        let sample = course.sampleForRide(atElapsed: elapsed)
-        currentGrade = sample.grade
-        currentSpeedKmh = isEffectivelyPaused ? 0.0 : (sample.speed * coastFactor * 3.6)
-
-        let maxSafeLoopTime = course.maxSafeRideTime
-        if elapsed > maxSafeLoopTime && maxSafeLoopTime > 1.0 {
-            let wraps = floor(elapsed / maxSafeLoopTime)
-            let loopDist = course.sample(atTime: maxSafeLoopTime).distance
-            currentDistanceMeters = wraps * loopDist + sample.distance
+        let sample: CourseSample
+        if ergControlMode == .softERG {
+            sample = course.sampleForRide(atDistance: rideDistanceMeters)
+            currentSpeedKmh = isEffectivelyPaused ? 0.0 : (liveRoadSpeedMS * 3.6)
+            currentDistanceMeters = rideDistanceMeters
         } else {
-            currentDistanceMeters = sample.distance
+            sample = course.sampleForRide(atElapsed: elapsed)
+            currentSpeedKmh = isEffectivelyPaused ? 0.0 : (sample.speed * coastFactor * 3.6)
+            let maxSafeLoopTime = course.maxSafeRideTime
+            if elapsed > maxSafeLoopTime && maxSafeLoopTime > 1.0 {
+                let wraps = floor(elapsed / maxSafeLoopTime)
+                let loopDist = course.sample(atTime: maxSafeLoopTime).distance
+                currentDistanceMeters = wraps * loopDist + sample.distance
+            } else {
+                currentDistanceMeters = sample.distance
+            }
         }
 
+        currentGrade = sample.grade
         currentElevationMeters = sample.physicalElevation
-        let clampedTime = min(elapsed, currentWorkout.totalDuration)
-        targetWatts = currentWorkout.targetWatts(at: clampedTime, ftp: ftp, intensityBias: intensityBias)
+        targetWatts = computeCurrentTargetWatts()
 
         if isExtendedRide {
             let finalFrac = currentWorkout.intervals.last?.endPowerFraction ?? 0.5
@@ -500,12 +761,40 @@ public final class RideEngine: ObservableObject {
             currentIntervalIndex = max(0, currentWorkout.intervals.count - 1)
             currentIntervalName = "Extended Ride"
             intervalRemaining = extendedRideDuration
+            segmentRemainingMeters = 0
+            timelineProgressTime = currentWorkout.totalDuration
             nextIntervalSummary = "Workout complete · Holding final ERG target (\(Int(targetWatts.rounded()))W)"
+        } else if ergControlMode == .softERG, let seg = course.segment(atDistance: rideDistanceMeters) {
+            let frac = seg.targetPowerFraction(atDistance: rideDistanceMeters)
+            currentZone = PowerZone.from(ftpFraction: frac)
+            currentIntervalIndex = seg.id
+            currentIntervalName = seg.interval.name
+            let remMeters = max(0.0, seg.endDistance - rideDistanceMeters)
+            segmentRemainingMeters = remMeters
+            let speedForETA = max(2.0, liveRoadSpeedMS > 0.5 ? liveRoadSpeedMS : sample.speed)
+            intervalRemaining = remMeters / speedForETA
+            timelineProgressTime = seg.equivalentTimelineTime(atDistance: rideDistanceMeters)
+
+            if seg.id + 1 < currentWorkout.intervals.count {
+                let next = currentWorkout.intervals[seg.id + 1]
+                let nextW = Int((next.startPowerFraction * ftp * intensityBias).rounded())
+                let nextGrade = CourseGenerator.grade(forFTPFraction: next.startPowerFraction) * 100
+                let sign = nextGrade >= 0 ? "+" : ""
+                nextIntervalSummary = "\(next.name) · \(nextW)W · \(sign)\(String(format: "%.1f", nextGrade))%"
+            } else {
+                nextIntervalSummary = continueAfterWorkout ? "Finish · Continue at Final ERG" : "Finish Line"
+            }
         } else if let info = currentWorkout.interval(at: elapsed) {
             currentZone = sample.zone
             currentIntervalIndex = info.index
             currentIntervalName = info.interval.name
             intervalRemaining = info.remaining
+            timelineProgressTime = min(currentWorkout.totalDuration, elapsed)
+            if info.index < course.segments.count {
+                segmentRemainingMeters = max(0, course.segments[info.index].endDistance - sample.distance)
+            } else {
+                segmentRemainingMeters = 0
+            }
 
             if info.index + 1 < currentWorkout.intervals.count {
                 let next = currentWorkout.intervals[info.index + 1]

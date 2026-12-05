@@ -360,8 +360,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         alpineHighBuffers = makeNatureWorldBuffers(from: data, version: version)
     }
 
-    private func ensureSectionSigns(course: Course, version: Int, ftp: Double, intensityBias: Double) {
-        let wattKey = Int((ftp * intensityBias * 10.0).rounded())
+    private func ensureSectionSigns(course: Course, version: Int, ftp: Double, intensityBias: Double, ergMode: ErgControlMode) {
+        let wattKey = Int((ftp * intensityBias * 10.0).rounded()) * 4 + ergMode.rawValue
         if uploadedSignCourseVersion != version {
             let mesh = SectionSignBuilder.buildMesh(gates: course.gates)
             signVertexCount = mesh.vertices.count
@@ -379,7 +379,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 commandQueue: commandQueue,
                 gates: course.gates,
                 ftp: ftp,
-                intensityBias: intensityBias
+                intensityBias: intensityBias,
+                ergControlMode: ergMode
             )
             uploadedSignCourseVersion = version
             uploadedSignWattKey = wattKey
@@ -389,7 +390,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 commandQueue: commandQueue,
                 gates: course.gates,
                 ftp: ftp,
-                intensityBias: intensityBias
+                intensityBias: intensityBias,
+                ergControlMode: ergMode
             )
             uploadedSignWattKey = wattKey
         }
@@ -432,7 +434,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             uploadAlpineHighCourse(engine.course, version: engine.courseVersion)
         }
         if engine.sectionMarkerStyle == .roadSign {
-            ensureSectionSigns(course: engine.course, version: engine.courseVersion, ftp: engine.ftp, intensityBias: engine.intensityBias)
+            ensureSectionSigns(course: engine.course, version: engine.courseVersion, ftp: engine.ftp, intensityBias: engine.intensityBias, ergMode: engine.ergControlMode)
         }
 
         let now = Date()
@@ -472,7 +474,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             uploadAlpineHighCourse(course, version: -999)
         }
         if snapshot.sectionMarkerStyle == .roadSign {
-            ensureSectionSigns(course: course, version: -999, ftp: snapshot.ftp, intensityBias: snapshot.intensityBias)
+            ensureSectionSigns(course: course, version: -999, ftp: snapshot.ftp, intensityBias: snapshot.intensityBias, ergMode: snapshot.ergControlMode)
         }
 
         let msaaDesc = MTLTextureDescriptor.texture2DDescriptor(
@@ -586,7 +588,9 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         aspect: Float,
         frameDelta: Float?
     ) {
-        let riderSample = course.sampleForRide(atElapsed: snapshot.elapsed)
+        let riderSample = snapshot.ergControlMode == .softERG
+            ? course.sampleForRide(atDistance: snapshot.distance)
+            : course.sampleForRide(atElapsed: snapshot.elapsed)
         let lookSample = course.sample(atDistance: riderSample.distance + 34.0)
         let dBehind = max(0.0, riderSample.distance - 10.0)
         let dAhead = min(course.totalDistance, riderSample.distance + 10.0)
@@ -654,8 +658,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             ),
             sunDir: SIMD4<Float>(sunDir, Float(snapshot.grade)),
             wildlifeParams: SIMD4<Float>(
-                Float(snapshot.wildlifeDensity),
-                snapshot.includePrehistoricWildlife ? 1.0 : 0.0,
+                Float(snapshot.wildlifeDensities.averageDensity),
+                1.0,
                 0,
                 0
             ),
@@ -798,13 +802,14 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                         maxDist: riderDist + 100
                     )
 
-                    // Animated wildlife, dinosaurs & soaring flyers cast real directional sun shadows!
-                    if snapshot.wildlifeDensity > 0.005 {
+                    // Animated wildlife, dinosaurs & soaring flyers cast real directional sun shadows (per-species density)!
+                    if snapshot.wildlifeDensities.anyEnabled {
                         shadowEnc.setRenderPipelineState(shadowWildlifePipeline)
-                        shadowEnc.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
                         drawWildlifeWindow(
                             encoder: shadowEnc,
                             buffers: buffers,
+                            uniforms: uniforms,
+                            densities: snapshot.wildlifeDensities,
                             minDist: riderDist - 95,
                             maxDist: riderDist + 190
                         )
@@ -935,17 +940,18 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 maxDist: riderDist + 258
             )
 
-            // 2c. Animated Wildlife, Birds, Dinosaurs & Pterodactyls Pass
-            if snapshot.wildlifeDensity > 0.005 {
+            // 2c. Animated Wildlife, Birds, Dinosaurs & Pterodactyls Pass (per-species density filtering!)
+            if snapshot.wildlifeDensities.anyEnabled {
                 encoder.setRenderPipelineState(wildlifePipeline)
                 encoder.setDepthStencilState(worldDepthState)
                 encoder.setCullMode(.none)
-                encoder.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
                 encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
                 encoder.setFragmentTexture(shadowMapTexture, index: 0)
                 drawWildlifeWindow(
                     encoder: encoder,
                     buffers: buffers,
+                    uniforms: uniforms,
+                    densities: snapshot.wildlifeDensities,
                     minDist: riderDist - 90,
                     maxDist: riderDist + 680
                 )
@@ -1038,11 +1044,16 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private func drawWildlifeWindow(
         encoder: MTLRenderCommandEncoder,
         buffers: NatureWorldBuffers,
+        uniforms: RideUniforms,
+        densities: WildlifeDensitySettings,
         minDist: Float,
         maxDist: Float
     ) {
         let strideBytes = MemoryLayout<WildlifeInstance>.stride
+        var spUniforms = uniforms
         for species in WildlifeSpecies.allCases {
+            let density = densities[species]
+            guard density > 0.005 else { continue }
             guard let mesh = wildlifeMeshes[species], mesh.count > 0,
                   let bucket = buffers.wildlifeInstances[species], !bucket.distances.isEmpty else {
                 continue
@@ -1073,6 +1084,9 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             let count = lo - startIdx
             guard count > 0 else { continue }
 
+            spUniforms.wildlifeParams.x = Float(density)
+            spUniforms.wildlifeParams.y = 1.0
+            encoder.setVertexBytes(&spUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
             encoder.setVertexBuffer(mesh.buffer, offset: 0, index: 0)
             encoder.setVertexBuffer(bucket.buffer, offset: startIdx * strideBytes, index: 2)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.count, instanceCount: count)

@@ -187,10 +187,37 @@ public struct IntervalBannerHUD: View {
                     .tracking(0.8)
                     .foregroundStyle(.white)
 
-                Text(engine.isExtendedRide ? "+\(formatTime(engine.extendedRideDuration))" : formatTime(engine.intervalRemaining))
-                    .font(.system(size: 22, weight: .heavy, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(engine.isExtendedRide ? Color.mint : .white)
+                if engine.isExtendedRide {
+                    Text("+\(formatTime(engine.extendedRideDuration))")
+                        .font(.system(size: 22, weight: .heavy, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.mint)
+                } else if engine.ergControlMode == .softERG {
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "flag.fill")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(Color.orange)
+                            Text(formatSegmentDistance(engine.segmentRemainingMeters))
+                                .font(.system(size: 22, weight: .heavy, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(.white)
+                        }
+
+                        Text("~\(formatTime(engine.intervalRemaining))")
+                            .font(.system(size: 13, weight: .bold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(.white.opacity(0.75))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(.white.opacity(0.10), in: Capsule())
+                    }
+                } else {
+                    Text(formatTime(engine.intervalRemaining))
+                        .font(.system(size: 22, weight: .heavy, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                }
 
                 // Road Grade pill synced to power output
                 HStack(spacing: 4) {
@@ -275,75 +302,94 @@ public struct PowerAndMetricsHUD: View {
 
     public var body: some View {
         HStack(alignment: .bottom, spacing: 14) {
-            // Left: Primary ERG Power Card
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text("POWER")
-                            .font(.system(size: 10, weight: .bold, design: .rounded))
-                            .tracking(1.1)
-                            .foregroundStyle(.white.opacity(0.65))
-                        HStack(alignment: .firstTextBaseline, spacing: 3) {
-                            Text("\(Int(engine.currentWatts.rounded()))")
-                                .font(.system(size: 46, weight: .black, design: .rounded))
+            // Left column: Soft-ERG Effort Slider (when active) + Primary Power Card
+            VStack(alignment: .leading, spacing: 8) {
+                if engine.ergControlMode == .softERG {
+                    SoftErgEffortCard(engine: engine)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text("POWER")
+                                .font(.system(size: 10, weight: .bold, design: .rounded))
+                                .tracking(1.1)
+                                .foregroundStyle(.white.opacity(0.65))
+                            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                                Text("\(Int(engine.currentWatts.rounded()))")
+                                    .font(.system(size: 46, weight: .black, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundStyle(powerReadoutColor)
+                                Text("W")
+                                    .font(.system(size: 16, weight: .bold))
+                                    .foregroundStyle(.white.opacity(0.7))
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(engine.ergControlMode == .softERG ? "TARGET GUIDE" : "ERG TARGET")
+                                .font(.system(size: 10, weight: .bold, design: .rounded))
+                                .tracking(1.0)
+                                .foregroundStyle(engine.currentZone.swiftUIColor)
+                            Text("\(Int(engine.targetWatts.rounded())) W")
+                                .font(.system(size: 20, weight: .heavy, design: .monospaced))
                                 .monospacedDigit()
-                                .foregroundStyle(.white)
-                            Text("W")
-                                .font(.system(size: 16, weight: .bold))
-                                .foregroundStyle(.white.opacity(0.7))
+                                .foregroundStyle(engine.currentZone.swiftUIColor)
+                            Text("\(Int((engine.targetWatts / max(1, engine.ftp) * 100).rounded()))% FTP")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.72))
                         }
                     }
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("ERG TARGET")
-                            .font(.system(size: 10, weight: .bold, design: .rounded))
-                            .tracking(1.0)
-                            .foregroundStyle(engine.currentZone.swiftUIColor)
-                        Text("\(Int(engine.targetWatts.rounded())) W")
-                            .font(.system(size: 20, weight: .heavy, design: .monospaced))
+                    // ERG Bias Control
+                    HStack(spacing: 8) {
+                        Text(engine.ergControlMode == .softERG ? "BIAS" : "ERG")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.6))
+                        Button { engine.adjustIntensity(delta: -0.05) } label: {
+                            Image(systemName: "minus")
+                                .font(.system(size: 10, weight: .bold))
+                                .frame(width: 22, height: 20)
+                                .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
+                        }
+                        .buttonStyle(.plain)
+
+                        Text("\(Int((engine.intensityBias * 100).rounded()))%")
+                            .font(.system(size: 12, weight: .bold, design: .monospaced))
                             .monospacedDigit()
-                            .foregroundStyle(engine.currentZone.swiftUIColor)
-                        Text("\(Int((engine.targetWatts / max(1, engine.ftp) * 100).rounded()))% FTP")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.72))
+                            .frame(minWidth: 38)
+
+                        Button { engine.adjustIntensity(delta: 0.05) } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 10, weight: .bold))
+                                .frame(width: 22, height: 20)
+                                .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
+                        }
+                        .buttonStyle(.plain)
+
+                        if engine.ergControlMode == .softERG {
+                            Spacer(minLength: 6)
+                            Text("SOFT-ERG")
+                                .font(.system(size: 9.5, weight: .black, design: .rounded))
+                                .tracking(0.6)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.orange.opacity(0.24), in: Capsule())
+                                .overlay(Capsule().strokeBorder(Color.orange.opacity(0.65), lineWidth: 0.8))
+                                .foregroundStyle(Color.orange)
+                        }
                     }
+                    .foregroundStyle(.white)
                 }
-
-                // ERG Bias Control
-                HStack(spacing: 8) {
-                    Text("ERG")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.6))
-                    Button { engine.adjustIntensity(delta: -0.05) } label: {
-                        Image(systemName: "minus")
-                            .font(.system(size: 10, weight: .bold))
-                            .frame(width: 22, height: 20)
-                            .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
-                    }
-                    .buttonStyle(.plain)
-
-                    Text("\(Int((engine.intensityBias * 100).rounded()))%")
-                        .font(.system(size: 12, weight: .bold, design: .monospaced))
-                        .monospacedDigit()
-                        .frame(minWidth: 38)
-
-                    Button { engine.adjustIntensity(delta: 0.05) } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 10, weight: .bold))
-                            .frame(width: 22, height: 20)
-                            .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
-                    }
-                    .buttonStyle(.plain)
-                }
-                .foregroundStyle(.white)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .frame(width: engine.ergControlMode == .softERG ? 272 : nil, alignment: .leading)
+                .background(.black.opacity(0.54), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(engine.currentZone.swiftUIColor.opacity(0.45), lineWidth: 1.2)
+                )
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(.black.opacity(0.54), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(engine.currentZone.swiftUIColor.opacity(0.45), lineWidth: 1.2)
-            )
 
             Spacer()
 
@@ -366,6 +412,15 @@ public struct PowerAndMetricsHUD: View {
         }
     }
 
+    private var powerReadoutColor: Color {
+        guard engine.ergControlMode == .softERG, engine.targetWatts > 1 else { return .white }
+        let ratio = engine.currentWatts / engine.targetWatts
+        if ratio >= 1.48 { return Color(red: 1.0, green: 0.34, blue: 0.45) }
+        if ratio >= 1.12 { return Color.orange }
+        if ratio <= 0.88 { return Color(red: 0.45, green: 0.85, blue: 1.0) }
+        return .white
+    }
+
     private func metricTile(label: String, value: String, unit: String, tint: Color = .white) -> some View {
         VStack(alignment: .leading, spacing: 1) {
             Text(label)
@@ -385,131 +440,485 @@ public struct PowerAndMetricsHUD: View {
     }
 }
 
+/// Interactive rider-power / effort slider shown when Soft-ERG is active so you can punch the pedals
+/// to crest hills sooner or soft-pedal to recover (and shows live FTMS Simulation Grade on a real trainer).
+public struct SoftErgEffortCard: View {
+    @ObservedObject var engine: RideEngine
+
+    private let presets: [(label: String, value: Double)] = [
+        ("Soft", 0.70),
+        ("Target", 1.00),
+        ("Punch", 1.35),
+        ("Sprint", 1.65)
+    ]
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if engine.trainerMode == .simulator {
+                HStack(spacing: 8) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(effortAccentColor)
+                        Text("RIDER EFFORT")
+                            .font(.system(size: 10, weight: .bold, design: .rounded))
+                            .tracking(0.9)
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+
+                    Spacer(minLength: 6)
+
+                    Text(effortBadgeText)
+                        .font(.system(size: 9.5, weight: .black, design: .rounded))
+                        .tracking(0.5)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(effortAccentColor.opacity(0.24), in: Capsule())
+                        .overlay(Capsule().strokeBorder(effortAccentColor.opacity(0.70), lineWidth: 0.8))
+                        .foregroundStyle(effortAccentColor)
+                }
+
+                HStack(spacing: 8) {
+                    Text("Soft")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.55))
+
+                    EffortSliderTrack(
+                        value: $engine.simulatedEffortMultiplier,
+                        range: 0.45...1.75,
+                        accentColor: effortAccentColor
+                    )
+
+                    Text("Punch")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+
+                HStack(spacing: 5) {
+                    ForEach(presets, id: \.label) { preset in
+                        let isSelected = abs(engine.simulatedEffortMultiplier - preset.value) < 0.04
+                        Button {
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                engine.simulatedEffortMultiplier = preset.value
+                            }
+                        } label: {
+                            Text(preset.label)
+                                .font(.system(size: 10, weight: isSelected ? .bold : .semibold, design: .rounded))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(
+                                    isSelected ? effortAccentColor.opacity(0.32) : Color.white.opacity(0.09),
+                                    in: Capsule()
+                                )
+                                .overlay(
+                                    Capsule().strokeBorder(
+                                        isSelected ? effortAccentColor.opacity(0.85) : Color.white.opacity(0.12),
+                                        lineWidth: 0.8
+                                    )
+                                )
+                                .foregroundStyle(isSelected ? .white : .white.opacity(0.78))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Text(effortDeltaText)
+                        .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(effortAccentColor)
+                }
+            } else {
+                // Live Bluetooth trainer in Auto-Geared FTMS Simulation Mode (zero shifting required on Zwift Cog!)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 8) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "gearshape.2.fill")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(Color.orange)
+                            Text("AUTO-GEAR")
+                                .font(.system(size: 10, weight: .bold, design: .rounded))
+                                .tracking(0.8)
+                                .foregroundStyle(.white.opacity(0.75))
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Text(String(format: "SIM %+.1f%%", engine.softErgCommandedGradePercent))
+                            .font(.system(size: 12.5, weight: .heavy, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(.white)
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("\(Int(engine.softErgPreferredCadence.rounded())) RPM cruise")
+                            .font(.system(size: 10, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.white.opacity(0.68))
+
+                        Spacer(minLength: 4)
+
+                        if abs(engine.softErgGradeOffsetPercent) >= 0.1 {
+                            Text(String(format: "Guardrail %+.1f%%", engine.softErgGradeOffsetPercent))
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(Color.orange)
+                        } else {
+                            Text("Free Band ±5%")
+                                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                .foregroundStyle(Color.mint)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(width: 272, alignment: .leading)
+        .background(.black.opacity(0.58), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(effortAccentColor.opacity(0.45), lineWidth: 1.1)
+        )
+    }
+
+    private var effortAccentColor: Color {
+        let m = engine.trainerMode == .simulator
+            ? engine.simulatedEffortMultiplier
+            : (engine.targetWatts > 1 ? engine.currentWatts / engine.targetWatts : 1.0)
+        if m >= 1.48 { return Color(red: 1.0, green: 0.34, blue: 0.45) }
+        if m >= 1.12 { return Color.orange }
+        if m <= 0.88 { return Color(red: 0.35, green: 0.82, blue: 1.0) }
+        return Color.mint
+    }
+
+    private var effortBadgeText: String {
+        let m = engine.simulatedEffortMultiplier
+        if m >= 1.48 { return "SPRINT!" }
+        if m >= 1.12 { return "PUNCHING" }
+        if m <= 0.88 { return "SOFT-PEDAL" }
+        return "ON TARGET"
+    }
+
+    private var effortDeltaText: String {
+        let pct = Int(((engine.simulatedEffortMultiplier - 1.0) * 100.0).rounded())
+        if abs(pct) <= 1 { return "100%" }
+        return pct > 0 ? "+\(pct)%" : "\(pct)%"
+    }
+}
+
+/// Custom tactile SwiftUI effort slider with 100% target tick mark & vivid zone fill.
+private struct EffortSliderTrack: View {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let accentColor: Color
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = max(1, geo.size.width)
+            let span = max(0.01, range.upperBound - range.lowerBound)
+            let norm = CGFloat(max(0, min(1, (value - range.lowerBound) / span)))
+            let targetNorm = CGFloat(max(0, min(1, (1.0 - range.lowerBound) / span)))
+            let thumbX = norm * w
+            let targetX = targetNorm * w
+            let trackY = geo.size.height * 0.5
+
+            ZStack(alignment: .leading) {
+                // Dark glass rail
+                Capsule()
+                    .fill(.white.opacity(0.16))
+                    .frame(height: 6)
+
+                // Active fill from 100% target mark (or left rail) to thumb
+                let fillStart = min(targetX, thumbX)
+                let fillWidth = max(4, abs(thumbX - targetX))
+                Capsule()
+                    .fill(accentColor.opacity(0.92))
+                    .frame(width: fillWidth, height: 6)
+                    .offset(x: fillStart)
+
+                // Crisp 100% Target tick marker
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(.white.opacity(0.75))
+                    .frame(width: 2, height: 12)
+                    .offset(x: targetX - 1)
+
+                // Tactile glowing thumb handle
+                Circle()
+                    .fill(.white)
+                    .frame(width: 14, height: 14)
+                    .overlay(Circle().strokeBorder(accentColor, lineWidth: 2.2))
+                    .shadow(color: accentColor.opacity(0.65), radius: 4, y: 0)
+                    .position(x: max(7, min(w - 7, thumbX)), y: trackY)
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { drag in
+                        let frac = Double(max(0, min(1, drag.location.x / w)))
+                        let raw = range.lowerBound + frac * span
+                        // Gentle magnetic detent right around 100% target
+                        value = abs(raw - 1.0) < 0.025 ? 1.0 : raw
+                    }
+            )
+        }
+        .frame(height: 18)
+    }
+}
+
 public struct RideSettingsPopover: View {
     @ObservedObject var engine: RideEngine
 
     private let wildlifePresets: [(label: String, value: Double)] = [
-        ("Off", 0.0),
+        ("All Off", 0.0),
         ("Sparse", 0.25),
         ("Balanced", 0.60),
         ("Abundant", 1.0)
     ]
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Label("Settings", systemImage: "gearshape.fill")
-                    .font(.system(size: 14, weight: .bold))
-                Spacer()
-            }
-
-            Divider()
-
-            // Section 1: Section Markers (Road Sign vs Overhead Gate)
-            VStack(alignment: .leading, spacing: 8) {
-                Label("Section Markers", systemImage: "signpost.right.fill")
-                    .font(.system(size: 12, weight: .bold))
-
-                HStack(spacing: 6) {
-                    ForEach(SectionMarkerStyle.allCases) { style in
-                        let selected = engine.sectionMarkerStyle == style
-                        Button {
-                            engine.sectionMarkerStyle = style
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: style.iconName)
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text(style.title)
-                                    .font(.system(size: 11.5, weight: selected ? .bold : .medium))
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background(
-                                selected ? Color.accentColor.opacity(0.24) : Color.primary.opacity(0.06),
-                                in: RoundedRectangle(cornerRadius: 8)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .strokeBorder(selected ? Color.accentColor.opacity(0.70) : Color.clear, lineWidth: 1)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                Text(engine.sectionMarkerStyle.subtitle)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Divider()
-
-            // Section 2: Scene Wildlife
-            VStack(alignment: .leading, spacing: 10) {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                    Label("Scene Wildlife", systemImage: "pawprint.fill")
-                        .font(.system(size: 12, weight: .bold))
+                    Label("Settings", systemImage: "gearshape.fill")
+                        .font(.system(size: 14, weight: .bold))
                     Spacer()
-                    Text(engine.wildlifeDensity <= 0.01 ? "Off" : "\(Int((engine.wildlifeDensity * 100).rounded()))%")
-                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.secondary)
                 }
 
-                Slider(value: $engine.wildlifeDensity, in: 0...1)
+                Divider()
 
-                HStack(spacing: 6) {
-                    ForEach(wildlifePresets, id: \.label) { preset in
-                        let active = abs(engine.wildlifeDensity - preset.value) < 0.04
-                        Button {
-                            engine.wildlifeDensity = preset.value
-                        } label: {
-                            Text(preset.label)
-                                .font(.system(size: 11, weight: active ? .bold : .medium))
+                // Section 0: ERG Control Mode (Strict ERG vs Soft-ERG location-based goals)
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("ERG Control", systemImage: "dial.medium.fill")
+                        .font(.system(size: 12, weight: .bold))
+
+                    HStack(spacing: 6) {
+                        ForEach(ErgControlMode.allCases) { mode in
+                            let selected = engine.ergControlMode == mode
+                            Button {
+                                engine.ergControlMode = mode
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: mode.iconName)
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text(mode.title)
+                                        .font(.system(size: 11.5, weight: selected ? .bold : .medium))
+                                }
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 5)
+                                .padding(.vertical, 6)
                                 .background(
-                                    active ? Color.accentColor.opacity(0.24) : Color.primary.opacity(0.06),
-                                    in: RoundedRectangle(cornerRadius: 7)
+                                    selected ? Color.accentColor.opacity(0.24) : Color.primary.opacity(0.06),
+                                    in: RoundedRectangle(cornerRadius: 8)
                                 )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .strokeBorder(selected ? Color.accentColor.opacity(0.70) : Color.clear, lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
+                    }
+
+                    Text(engine.ergControlMode.subtitle)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if engine.ergControlMode == .softERG {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Auto-Gear Cadence")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Spacer()
+                                Text("\(Int(engine.softErgPreferredCadence.rounded())) RPM")
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .monospacedDigit()
+                            }
+
+                            Slider(value: $engine.softErgPreferredCadence, in: 70...100, step: 1)
+                                .controlSize(.small)
+
+                            HStack {
+                                Text(String(format: "Zwift Cog Auto-Cal: %.2f×", engine.softErgDrivetrainScale))
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                if abs(engine.softErgDrivetrainScale - 1.0) >= 0.03 {
+                                    Button("Reset") {
+                                        engine.resetSoftErgCalibration()
+                                    }
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .buttonStyle(.plain)
+                                    .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                        }
+                        .padding(9)
+                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
                 }
 
-                Toggle(isOn: $engine.includePrehistoricWildlife) {
+                Divider()
+
+                // Section 1: Section Markers (Road Sign vs Overhead Gate)
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("Section Markers", systemImage: "signpost.right.fill")
+                        .font(.system(size: 12, weight: .bold))
+
+                    HStack(spacing: 6) {
+                        ForEach(SectionMarkerStyle.allCases) { style in
+                            let selected = engine.sectionMarkerStyle == style
+                            Button {
+                                engine.sectionMarkerStyle = style
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: style.iconName)
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text(style.title)
+                                        .font(.system(size: 11.5, weight: selected ? .bold : .medium))
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(
+                                    selected ? Color.accentColor.opacity(0.24) : Color.primary.opacity(0.06),
+                                    in: RoundedRectangle(cornerRadius: 8)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .strokeBorder(selected ? Color.accentColor.opacity(0.70) : Color.clear, lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    Text(engine.sectionMarkerStyle.subtitle)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Divider()
+
+                // Section 2: Per-Species Wildlife Density Controls (Categorized & Extensible)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Label("Scene Wildlife", systemImage: "pawprint.fill")
+                            .font(.system(size: 12, weight: .bold))
+                        Spacer()
+                        Text(wildlifeSummaryText)
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    // Global quick presets
+                    HStack(spacing: 6) {
+                        ForEach(wildlifePresets, id: \.label) { preset in
+                            let isUniformMatch = WildlifeSpecies.allCases.allSatisfy {
+                                abs(engine.wildlifeDensities[$0] - preset.value) < 0.03
+                            }
+                            Button {
+                                engine.wildlifeDensities.setAll(preset.value)
+                            } label: {
+                                Text(preset.label)
+                                    .font(.system(size: 10.5, weight: isUniformMatch ? .bold : .medium))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        isUniformMatch ? Color.accentColor.opacity(0.24) : Color.primary.opacity(0.06),
+                                        in: RoundedRectangle(cornerRadius: 7)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    // Categorized per-species sliders (Animals, Birds, Prehistoric, and future Whimsical!)
+                    ForEach(WildlifeCategory.allCases) { category in
+                        let catEnabled = engine.wildlifeDensities.isCategoryEnabled(category)
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Label(category.title, systemImage: category.iconName)
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button {
+                                    engine.wildlifeDensities.setCategory(category, to: catEnabled ? 0.0 : 0.60)
+                                } label: {
+                                    Text(catEnabled ? "Turn Off" : "Turn On")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(catEnabled ? Color.secondary : Color.accentColor)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(Color.primary.opacity(0.06), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            ForEach(category.species) { species in
+                                speciesSliderRow(species)
+                            }
+                        }
+                        .padding(9)
+                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                }
+
+                Divider()
+
+                // Section 3: Workout Finish Behavior
+                Toggle(isOn: $engine.continueAfterWorkout) {
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("Dinosaurs & Pterodactyls")
+                        Text("Continue Past Finish")
                             .font(.system(size: 12, weight: .semibold))
-                        Text("Brachiosaurus, Triceratops & soaring Pteranodons")
+                        Text("Keep riding at the final ERG target after the workout ends")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                     }
                 }
                 .toggleStyle(.switch)
-
-                Text("Also includes red deer stags, alpine ibex, brown bears, eagles, perched ravens & foraging grouse.")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
-
-            Divider()
-
-            // Section 3: Workout Finish Behavior
-            Toggle(isOn: $engine.continueAfterWorkout) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Continue Past Finish")
-                        .font(.system(size: 12, weight: .semibold))
-                    Text("Keep riding at the final ERG target after the workout ends")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .toggleStyle(.switch)
+            .padding(16)
         }
-        .padding(16)
-        .frame(width: 296)
+        .frame(width: 344)
+        .frame(maxHeight: 560)
+    }
+
+    private var wildlifeSummaryText: String {
+        if !engine.wildlifeDensities.anyEnabled { return "All Off" }
+        let activeCount = WildlifeSpecies.allCases.filter { engine.wildlifeDensities[$0] > 0.005 }.count
+        return "\(activeCount)/\(WildlifeSpecies.allCases.count) active"
+    }
+
+    @ViewBuilder
+    private func speciesSliderRow(_ species: WildlifeSpecies) -> some View {
+        let val = engine.wildlifeDensities[species]
+        let isOff = val <= 0.005
+        let binding = Binding<Double>(
+            get: { engine.wildlifeDensities[species] },
+            set: { engine.wildlifeDensities[species] = $0 }
+        )
+
+        HStack(spacing: 8) {
+            Text(species.displayName)
+                .font(.system(size: 11.5, weight: isOff ? .regular : .medium))
+                .foregroundStyle(isOff ? .secondary : .primary)
+                .frame(width: 98, alignment: .leading)
+                .lineLimit(1)
+
+            Slider(value: binding, in: 0...1, step: 0.05)
+                .controlSize(.small)
+
+            Button {
+                engine.wildlifeDensities[species] = isOff ? species.defaultDensity : 0.0
+            } label: {
+                Text(isOff ? "Off" : "\(Int((val * 100).rounded()))%")
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(isOff ? .secondary : .primary)
+                    .frame(width: 36, alignment: .trailing)
+            }
+            .buttonStyle(.plain)
+            .help("Click to toggle \(species.displayName) on/off")
+        }
     }
 }
 
@@ -524,4 +933,16 @@ public func formatGrade(_ grade: Double) -> String {
     let pct = grade * 100.0
     let sign = pct >= 0.05 ? "+" : ""
     return String(format: "%@%.1f%%", sign, pct)
+}
+
+public func formatSegmentDistance(_ meters: Double) -> String {
+    let clamped = max(0, meters)
+    if clamped >= 1000.0 {
+        return String(format: "%.2f km", clamped / 1000.0)
+    }
+    if clamped >= 100.0 {
+        let rounded = Int((clamped / 5.0).rounded()) * 5
+        return "\(rounded) m"
+    }
+    return "\(Int(clamped.rounded())) m"
 }

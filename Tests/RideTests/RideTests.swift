@@ -648,4 +648,210 @@ final class RideTests: XCTestCase {
         XCTAssertFalse(stopEngine.isPlaying)
         XCTAssertEqual(stopEngine.elapsed, shortWorkout.totalDuration, accuracy: 0.01)
     }
+
+    @MainActor
+    func testPerSpeciesWildlifeDensitySettingsAndCategoryControls() throws {
+        var settings = WildlifeDensitySettings.default
+        settings[.stag] = 0.80
+        settings[.bear] = 0.80
+        settings[.pterodactyl] = 0.10
+        settings[.triceratops] = 0.0
+
+        XCTAssertEqual(settings[.stag], 0.80, accuracy: 1e-6)
+        XCTAssertEqual(settings[.bear], 0.80, accuracy: 1e-6)
+        XCTAssertEqual(settings[.pterodactyl], 0.10, accuracy: 1e-6)
+        XCTAssertEqual(settings[.triceratops], 0.0, accuracy: 1e-6)
+        XCTAssertTrue(settings.isCategoryEnabled(.prehistoric))
+
+        // Category toggle disables all prehistoric without affecting mammals or birds
+        settings.setCategory(.prehistoric, to: 0.0)
+        XCTAssertFalse(settings.isCategoryEnabled(.prehistoric))
+        XCTAssertEqual(settings[.brachiosaurus], 0.0, accuracy: 1e-6)
+        XCTAssertEqual(settings[.pterodactyl], 0.0, accuracy: 1e-6)
+        XCTAssertEqual(settings[.stag], 0.80, accuracy: 1e-6)
+        XCTAssertEqual(settings[.bear], 0.80, accuracy: 1e-6)
+
+        // JSON persistence round-trip preserves exact per-species values
+        let encoded = try JSONEncoder().encode(settings)
+        let decoded = try JSONDecoder().decode(WildlifeDensitySettings.self, from: encoded)
+        XCTAssertEqual(decoded, settings)
+
+        // Engine snapshot forwards exact per-species map
+        let engine = RideEngine(workout: .arcadeShowcase)
+        engine.wildlifeDensities = settings
+        let snap = engine.makeRenderSnapshot(frameDelta: 0.016)
+        XCTAssertEqual(snap.wildlifeDensities[.stag], 0.80, accuracy: 1e-6)
+        XCTAssertEqual(snap.wildlifeDensities[.pterodactyl], 0.0, accuracy: 1e-6)
+    }
+
+    @MainActor
+    func testSoftERGLocationProgressionSpeedAndGuardrail() {
+        let savedMode = UserDefaults.standard.object(forKey: "ride.ergControlMode")
+        defer {
+            if let savedMode {
+                UserDefaults.standard.set(savedMode, forKey: "ride.ergControlMode")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "ride.ergControlMode")
+            }
+        }
+
+        // 1. Speed physics: punching on a steep climb scales faster than flat; soft-pedaling slows honestly
+        let climbNominal = 6.2
+        let climbPunch = RideEngine.computeSoftErgSpeedMS(nominalSpeed: climbNominal, grade: 0.08, actualWatts: 351, targetWatts: 260)
+        let climbSoft = RideEngine.computeSoftErgSpeedMS(nominalSpeed: climbNominal, grade: 0.08, actualWatts: 182, targetWatts: 260)
+        let flatPunch = RideEngine.computeSoftErgSpeedMS(nominalSpeed: 10.0, grade: 0.0, actualWatts: 351, targetWatts: 260)
+        XCTAssertGreaterThan(climbPunch / climbNominal, 1.25, "Punching +35% on an 8% climb should markedly increase speed")
+        XCTAssertLessThan(climbSoft / climbNominal, 0.78, "Soft-pedaling -30% on an 8% climb should slow climbing speed")
+        XCTAssertGreaterThan(climbPunch / climbNominal, flatPunch / 10.0, "Gravity-dominated climb should reward power surges more linearly than aero-limited flat")
+
+        // 2. Location-based intervals: punching reaches the crest & next interval SOONER; soft-pedaling takes LONGER!
+        let hillWorkout = Workout(
+            name: "Soft-ERG Hill Test",
+            intervals: [
+                WorkoutInterval(name: "Threshold Climb", duration: 30, startPowerFraction: 1.00),
+                WorkoutInterval(name: "Summit Recovery", duration: 30, startPowerFraction: 0.50)
+            ]
+        )
+
+        func timeToReachSecondInterval(effortMultiplier: Double) -> TimeInterval {
+            let eng = RideEngine(workout: hillWorkout)
+            eng.ftp = 260
+            eng.intensityBias = 1.0
+            eng.ergControlMode = .softERG
+            eng.simulatedEffortMultiplier = effortMultiplier
+            // Feed live telemetry matching the desired rider effort
+            let targetW = eng.targetWatts
+            for _ in 0..<600 { // up to 60s
+                eng.injectTelemetryForTesting(TrainerTelemetry(watts: targetW * effortMultiplier, cadenceRPM: 90, heartRateBPM: 155, timestamp: Date()))
+                eng.advanceClock(dt: 0.1)
+                if eng.currentIntervalIndex >= 1 {
+                    return eng.elapsed
+                }
+            }
+            return eng.elapsed
+        }
+
+        let tPunch = timeToReachSecondInterval(effortMultiplier: 1.45)
+        let tSteady = timeToReachSecondInterval(effortMultiplier: 1.00)
+        let tSoft = timeToReachSecondInterval(effortMultiplier: 0.65)
+        XCTAssertLessThan(tPunch, tSteady - 4.0, "Punching +45% should crest the climb significantly sooner (\(tPunch)s vs \(tSteady)s)")
+        XCTAssertGreaterThan(tSoft, tSteady + 5.0, "Soft-pedaling -35% should take longer to reach the crest (\(tSoft)s vs \(tSteady)s)")
+
+        // 3. Slow outer-loop Soft-ERG guardrail: quiet inside ±5% deadband, gently nudges outside
+        let guardEngine = RideEngine(workout: hillWorkout)
+        guardEngine.ftp = 260
+        guardEngine.ergControlMode = .softERG
+        for _ in 0..<80 {
+            guardEngine.injectTelemetryForTesting(TrainerTelemetry(watts: 266, cadenceRPM: 90, heartRateBPM: 150, timestamp: Date()))
+            guardEngine.advanceClock(dt: 0.25)
+        }
+        XCTAssertEqual(guardEngine.softErgGradeOffsetPercent, 0.0, accuracy: 0.05, "Within ±5% deadband guardrail should stay neutral")
+
+        let underEngine = RideEngine(workout: hillWorkout)
+        underEngine.ftp = 260
+        underEngine.ergControlMode = .softERG
+        for _ in 0..<80 {
+            underEngine.injectTelemetryForTesting(TrainerTelemetry(watts: 195, cadenceRPM: 82, heartRateBPM: 138, timestamp: Date()))
+            underEngine.advanceClock(dt: 0.25)
+        }
+        XCTAssertGreaterThan(underEngine.softErgGradeOffsetPercent, 0.4, "Sustained under-target riding should gently add resistance nudge")
+        XCTAssertLessThanOrEqual(underEngine.softErgGradeOffsetPercent, 3.5, "Guardrail nudge must remain bounded")
+
+        // 4. CourseSegment distance-based ramp interpolation & sign distance formatting
+        let rampWorkout = Workout(
+            name: "Ramp Segment",
+            intervals: [WorkoutInterval(name: "Ramp", duration: 60, startPowerFraction: 0.60, endPowerFraction: 1.00)]
+        )
+        let rampCourse = CourseGenerator.generate(from: rampWorkout)
+        XCTAssertEqual(rampCourse.segments.count, 1)
+        let seg = rampCourse.segments[0]
+        XCTAssertEqual(seg.targetPowerFraction(atDistance: seg.startDistance), 0.60, accuracy: 0.01)
+        XCTAssertEqual(seg.targetPowerFraction(atDistance: (seg.startDistance + seg.endDistance) * 0.5), 0.80, accuracy: 0.02)
+        XCTAssertEqual(seg.targetPowerFraction(atDistance: seg.endDistance), 1.00, accuracy: 0.01)
+        XCTAssertFalse(rampCourse.gates.isEmpty)
+        XCTAssertEqual(rampCourse.gates[0].formattedSignDistance, "WORKOUT COMPLETE")
+
+        let showcaseCourse = CourseGenerator.generate(from: Workout.arcadeShowcase)
+        guard let firstIntervalGate = showcaseCourse.gates.first(where: { !$0.isFinish }) else {
+            return XCTFail("Expected non-finish gate in arcadeShowcase")
+        }
+        XCTAssertGreaterThan(firstIntervalGate.nextSegmentDistance, 50.0)
+        XCTAssertTrue(firstIntervalGate.formattedSignDistance.contains("m") || firstIntervalGate.formattedSignDistance.contains("km"))
+    }
+
+    func testAutoGearSoftErgSingleSpeedShiftCalibrationAndPunchImmunity() {
+        // 1. Feed-forward auto-gearing shifts resistance immediately across intervals without physical shifting
+        let gradeRecovery = AutoGearSoftErgController.solveBaseGradePercent(
+            targetWatts: 130, preferredCadenceRPM: 88, drivetrainScale: 1.0
+        )
+        let gradeThreshold = AutoGearSoftErgController.solveBaseGradePercent(
+            targetWatts: 260, preferredCadenceRPM: 88, drivetrainScale: 1.0
+        )
+        let gradeAnaerobic = AutoGearSoftErgController.solveBaseGradePercent(
+            targetWatts: 340, preferredCadenceRPM: 88, drivetrainScale: 1.0
+        )
+        XCTAssertLessThan(gradeRecovery, gradeThreshold - 4.0)
+        XCTAssertLessThan(gradeThreshold, gradeAnaerobic - 2.5)
+
+        // Higher preferred cadence requests a lighter simulated grade for the same target watts
+        let gradeHighCad = AutoGearSoftErgController.solveBaseGradePercent(
+            targetWatts: 260, preferredCadenceRPM: 96, drivetrainScale: 1.0
+        )
+        let gradeLowCad = AutoGearSoftErgController.solveBaseGradePercent(
+            targetWatts: 260, preferredCadenceRPM: 78, drivetrainScale: 1.0
+        )
+        XCTAssertLessThan(gradeHighCad, gradeThreshold)
+        XCTAssertGreaterThan(gradeLowCad, gradeThreshold)
+
+        // 2. Chainring auto-calibration: simulate a smaller 34T chainring on a Zwift Cog (trueScale = 0.70)
+        //    riding steadily at 88 RPM -> controller learns 0.70 automatically and lands right on 260 W!
+        var controller = AutoGearSoftErgController(preferredCadenceRPM: 88.0, drivetrainScale: 1.0)
+        controller.resetForSegment(targetWatts: 260.0)
+        let trueBikeScale = 0.70
+        for _ in 0..<120 { // 30 seconds
+            let simulatedBikeWatts = AutoGearSoftErgController.predictedWatts(
+                gradePercent: controller.commandedGradePercent,
+                cadenceRPM: 88.0,
+                drivetrainScale: trueBikeScale
+            )
+            controller.step(
+                targetWatts: 260.0,
+                actualWatts: simulatedBikeWatts,
+                actualCadenceRPM: 88.0,
+                dt: 0.25,
+                allowDrivetrainLearning: true
+            )
+        }
+        XCTAssertEqual(controller.drivetrainScale, trueBikeScale, accuracy: 0.04, "Should auto-learn smaller Zwift Cog chainring")
+        let settledWatts = AutoGearSoftErgController.predictedWatts(
+            gradePercent: controller.commandedGradePercent,
+            cadenceRPM: 88.0,
+            drivetrainScale: trueBikeScale
+        )
+        XCTAssertEqual(settledWatts, 260.0, accuracy: 8.0, "Auto-geared grade should converge to target watts at 88 RPM")
+
+        // 3. Punch immunity: rider spins up from 88 -> 104 RPM for a 6-second summit attack!
+        //    Power surges well above 320W, AND drivetrainScale does NOT get fooled or fight the punch!
+        let scaleBeforePunch = controller.drivetrainScale
+        let gradeBeforePunch = controller.commandedGradePercent
+        var peakPunchWatts = 0.0
+        for _ in 0..<24 { // 6 seconds at 104 RPM
+            let punchWatts = AutoGearSoftErgController.predictedWatts(
+                gradePercent: controller.commandedGradePercent,
+                cadenceRPM: 104.0,
+                drivetrainScale: trueBikeScale
+            )
+            peakPunchWatts = max(peakPunchWatts, punchWatts)
+            controller.step(
+                targetWatts: 260.0,
+                actualWatts: punchWatts,
+                actualCadenceRPM: 104.0,
+                dt: 0.25,
+                allowDrivetrainLearning: true
+            )
+        }
+        XCTAssertGreaterThan(peakPunchWatts, 325.0, "Spinning up to 104 RPM should produce an immediate power surge")
+        XCTAssertEqual(controller.drivetrainScale, scaleBeforePunch, accuracy: 0.02, "Cadence surge must NOT corrupt drivetrain calibration")
+        XCTAssertGreaterThan(controller.commandedGradePercent, gradeBeforePunch - 0.6, "Controller must not yank resistance away during a 6s summit punch")
+    }
 }

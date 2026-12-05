@@ -33,6 +33,7 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
     private var hasControl = false
     private var pendingTargetWatts: Double?
     private var lastSentWatts: Int?
+    private var lastSentGradeHundredths: Int?
     private var lastCommandTime: Date = .distantPast
 
     private var latestWatts: Double = 0
@@ -121,6 +122,39 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
         let payload = Data([0x05, lo, hi])
         peripheral.writeValue(payload, for: cp, type: .withResponse)
         lastSentWatts = clamped
+        lastSentGradeHundredths = nil
+        lastCommandTime = now
+    }
+
+    /// Sends FTMS OpCode 0x11 (Set Indoor Bike Simulation Parameters) for Soft-ERG mode on Wahoo KICKR / FTMS trainers.
+    public func setSimulationGrade(gradePercent: Double) {
+        let clampedGrade = max(-10.0, min(20.0, gradePercent))
+        let gradeHundredths = Int((clampedGrade * 100.0).rounded())
+
+        guard hasControl, let peripheral = trainerPeripheral, let cp = controlPointChar else { return }
+
+        let now = Date()
+        if let prev = lastSentGradeHundredths, abs(prev - gradeHundredths) < 8,
+           now.timeIntervalSince(lastCommandTime) < 2.0 {
+            return
+        }
+        if now.timeIntervalSince(lastCommandTime) < 0.35 {
+            return
+        }
+
+        // FTMS 0x11 payload:
+        // [0] OpCode = 0x11
+        // [1..2] Wind speed (SInt16, 0.001 m/s) = 0
+        // [3..4] Grade (SInt16, 0.01% resolution, little-endian)
+        // [5] Crr rolling resistance (UInt8, 0.0001 resolution) = 40 (0.0040 road tarmac)
+        // [6] Cw wind resistance (UInt8, 0.01 kg/m resolution) = 51 (0.51 kg/m)
+        let signedGrade = Int16(max(-32767, min(32767, gradeHundredths)))
+        let gLo = UInt8(truncatingIfNeeded: signedGrade)
+        let gHi = UInt8(truncatingIfNeeded: signedGrade >> 8)
+        let payload = Data([0x11, 0x00, 0x00, gLo, gHi, 40, 51])
+        peripheral.writeValue(payload, for: cp, type: .withResponse)
+        lastSentGradeHundredths = gradeHundredths
+        lastSentWatts = nil
         lastCommandTime = now
     }
 

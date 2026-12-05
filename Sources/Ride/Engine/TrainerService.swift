@@ -60,6 +60,7 @@ public protocol TrainerController: AnyObject {
     var onConnectionStateChange: ((TrainerConnectionState) -> Void)? { get set }
 
     func setTargetERGPower(watts: Double)
+    func setSimulationGrade(gradePercent: Double)
     func start()
     func stop()
 }

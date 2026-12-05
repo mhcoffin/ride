@@ -88,6 +88,36 @@ public enum SectionMarkerStyle: Int, CaseIterable, Identifiable, Codable, Sendab
     }
 }
 
+/// Controls whether workout intervals are strictly time-locked (Strict ERG) or location-based
+/// with elastic resistance & live effort-responsive speed (Soft-ERG).
+public enum ErgControlMode: Int, CaseIterable, Identifiable, Codable, Sendable {
+    case strictERG = 0
+    case softERG = 1
+
+    public var id: Int { rawValue }
+
+    public var title: String {
+        switch self {
+        case .strictERG: return "Strict ERG"
+        case .softERG: return "Soft-ERG"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .strictERG: return "Time-based intervals with fixed ERG wattage lock"
+        case .softERG: return "Location-based summits with auto-geared resistance (no shifting needed) — spin faster to crest sooner, ease up to recover"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .strictERG: return "lock.fill"
+        case .softERG: return "dial.medium.fill"
+        }
+    }
+}
+
 /// Snapshot passed to any renderer every frame (keeps renderer decoupled from SwiftUI/BLE).
 public struct RideRenderSnapshot: Sendable {
     public var elapsed: TimeInterval
@@ -103,9 +133,9 @@ public struct RideRenderSnapshot: Sendable {
     public var style: VisualStyle
     public var isPaused: Bool
     public var visualTime: Double
-    public var wildlifeDensity: Double = 0.60
-    public var includePrehistoricWildlife: Bool = true
+    public var wildlifeDensities: WildlifeDensitySettings = .default
     public var sectionMarkerStyle: SectionMarkerStyle = .roadSign
+    public var ergControlMode: ErgControlMode = .strictERG
     public var intensityBias: Double = 1.0
 
     public var powerFraction: Double {

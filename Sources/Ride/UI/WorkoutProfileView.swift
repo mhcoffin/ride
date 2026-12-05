@@ -29,6 +29,7 @@ public struct WorkoutProfileView: View {
                     let maxP = max(1.25, engine.currentWorkout.maxPowerFraction * 1.08)
 
                     // 1. Draw TrainerRoad-style power interval blocks
+                    let progressTime = engine.timelineProgressTime
                     var cursor: TimeInterval = 0
                     for interval in engine.currentWorkout.intervals {
                         let x0 = padX + CGFloat(cursor / totalDur) * drawW
@@ -44,7 +45,7 @@ public struct WorkoutProfileView: View {
                         path.addLine(to: CGPoint(x: x1, y: yBottom))
                         path.closeSubpath()
 
-                        let isPast = (cursor + interval.duration) <= engine.elapsed
+                        let isPast = (cursor + interval.duration) <= progressTime
                         let zoneColor = interval.zone.swiftUIColor
                         context.fill(path, with: .color(zoneColor.opacity(isPast ? 0.32 : 0.72)))
                         context.stroke(path, with: .color(zoneColor.opacity(0.9)), lineWidth: 0.75)
@@ -77,10 +78,19 @@ public struct WorkoutProfileView: View {
                         style: StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round)
                     )
 
-                    // 3. Draw playhead cursor (highlights mint when continuing past workout finish!)
-                    let progress = CGFloat(max(0, min(1, engine.elapsed / totalDur)))
+                    // 3. Draw playhead cursor (tracks physical road progress in Soft-ERG, highlights mint when extended)
+                    let progress = CGFloat(max(0, min(1, progressTime / totalDur)))
                     let px = padX + progress * drawW
-                    let cursorColor: Color = engine.isExtendedRide ? .mint : .white
+                    let cursorColor: Color
+                    if engine.isExtendedRide {
+                        cursorColor = .mint
+                    } else if engine.ergControlMode == .softERG && engine.currentWatts > engine.targetWatts * 1.12 {
+                        cursorColor = Color.orange
+                    } else if engine.ergControlMode == .softERG && engine.currentWatts < engine.targetWatts * 0.88 {
+                        cursorColor = Color.cyan
+                    } else {
+                        cursorColor = .white
+                    }
                     var needle = Path()
                     needle.move(to: CGPoint(x: px, y: 3))
                     needle.addLine(to: CGPoint(x: px, y: size.height - 3))

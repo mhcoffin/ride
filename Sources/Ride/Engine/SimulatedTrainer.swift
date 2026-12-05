@@ -8,16 +8,24 @@ public final class SimulatedTrainer: TrainerController {
 
     private var timer: Timer?
     private var targetWatts: Double = 140
+    private var simGradePercent: Double = 0.0
     private var currentWatts: Double = 140
     private var currentCadence: Double = 88
     private var currentHR: Double = 118
     private var phase: Double = 0
     public var ftp: Double = 260
+    /// Interactive rider effort multiplier used in Soft-ERG Desk Simulator mode (0.45 = soft-pedal, 1.0 = target, 1.75 = punching!).
+    public var effortMultiplier: Double = 1.0
+    public var isSoftERGMode: Bool = false
 
     public init() {}
 
     public func setTargetERGPower(watts: Double) {
         self.targetWatts = max(40, watts)
+    }
+
+    public func setSimulationGrade(gradePercent: Double) {
+        self.simGradePercent = max(-10.0, min(20.0, gradePercent))
     }
 
     public func start() {
@@ -43,23 +51,31 @@ public final class SimulatedTrainer: TrainerController {
     private func tick(dt: Double) {
         phase += dt
 
-        // Smoothly converge toward ERG target power (mimics Wahoo KICKR ERG response)
-        let responseRate = 1.0 - exp(-dt * 2.2)
-        currentWatts += (targetWatts - currentWatts) * responseRate
+        // In Soft-ERG mode, rider effort multiplier directly regulates simulated output watts (punching vs soft-pedaling!)
+        let activeMultiplier = isSoftERGMode ? max(0.35, min(2.0, effortMultiplier)) : 1.0
+        let desiredWatts = max(25.0, targetWatts * activeMultiplier)
 
-        // Subtle natural pedaling oscillation (±2-4 W)
-        let pedalNoise = sin(phase * 3.1) * 2.2 + cos(phase * 7.3) * 1.4
-        let reportedWatts = max(25, currentWatts + pedalNoise)
+        // Brisk natural leg-torque response in Soft-ERG (~0.45s), classic KICKR ERG settle in Strict ERG
+        let rate = isSoftERGMode ? 4.8 : 2.2
+        let responseRate = 1.0 - exp(-dt * rate)
+        currentWatts += (desiredWatts - currentWatts) * responseRate
 
-        // Cadence adapts realistically to effort
-        let relEffort = targetWatts / max(100, ftp)
-        let desiredCadence = 82.0 + max(0, min(22, (relEffort - 0.45) * 24.0))
-        currentCadence += (desiredCadence - currentCadence) * (1.0 - exp(-dt * 0.9))
-        let reportedCadence = max(60, currentCadence + sin(phase * 1.7) * 1.3)
+        // Subtle natural pedaling oscillation (slightly livelier in Soft-ERG)
+        let noiseScale = isSoftERGMode ? 1.45 : 1.0
+        let pedalNoise = (sin(phase * 3.1) * 2.2 + cos(phase * 7.3) * 1.4) * noiseScale
+        let reportedWatts = max(20, currentWatts + pedalNoise)
 
-        // Heart rate responds more slowly to power output
-        let desiredHR = 102.0 + max(0, min(82, (relEffort - 0.35) * 88.0))
-        currentHR += (desiredHR - currentHR) * (1.0 - exp(-dt * 0.14))
+        // Cadence adapts realistically to effort & slope:
+        // punching on a climb surges cadence briskly; soft-pedaling relaxes cadence smoothly
+        let relEffort = reportedWatts / max(100, ftp)
+        let effortCadenceShift = isSoftERGMode ? ((activeMultiplier - 1.0) * 24.0) : 0.0
+        let desiredCadence = max(55.0, min(114.0, 82.0 + max(0, min(22, (relEffort - 0.45) * 22.0)) + effortCadenceShift))
+        currentCadence += (desiredCadence - currentCadence) * (1.0 - exp(-dt * 1.8))
+        let reportedCadence = max(48, currentCadence + sin(phase * 1.7) * 1.5)
+
+        // Heart rate responds more slowly to actual power output
+        let desiredHR = 102.0 + max(0, min(86, (relEffort - 0.35) * 86.0))
+        currentHR += (desiredHR - currentHR) * (1.0 - exp(-dt * 0.16))
 
         onTelemetry?(TrainerTelemetry(
             watts: reportedWatts.rounded(),
