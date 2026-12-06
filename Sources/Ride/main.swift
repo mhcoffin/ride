@@ -22,6 +22,23 @@ if let flagIdx = CommandLine.arguments.firstIndex(of: "--parse-tr"),
     }
 }
 
+// Check for single-scene/sequence debug capture: `Ride --snapshot-at <style> <elapsedSec> <outputDir> [frameCount] [visualTime]`
+if let flagIdx = CommandLine.arguments.firstIndex(of: "--snapshot-at") {
+    guard flagIdx + 3 < CommandLine.arguments.count else {
+        fputs("Usage: Ride --snapshot-at <style> <elapsedSec> <outputDir> [frameCount] [visualTime]\n", stderr)
+        exit(1)
+    }
+    let styleArg = CommandLine.arguments[flagIdx + 1]
+    let elapsedArg = Double(CommandLine.arguments[flagIdx + 2]) ?? 143.0
+    let outDir = CommandLine.arguments[flagIdx + 3]
+    let frameCount = (flagIdx + 4 < CommandLine.arguments.count) ? (Int(CommandLine.arguments[flagIdx + 4]) ?? 1) : 1
+    let startVisualTime = (flagIdx + 5 < CommandLine.arguments.count) ? (Double(CommandLine.arguments[flagIdx + 5]) ?? 12.0) : 12.0
+    MainActor.assumeIsolated {
+        SnapshotRunner.runAt(styleName: styleArg, elapsed: elapsedArg, outputDirectory: outDir, frameCount: frameCount, startVisualTime: startVisualTime)
+    }
+    exit(0)
+}
+
 // Check for headless Metal snapshot mode: `Ride --snapshot <output-dir>`
 if let flagIdx = CommandLine.arguments.firstIndex(of: "--snapshot") {
     let outDir: String
@@ -199,6 +216,70 @@ enum SnapshotRunner {
                 } catch {
                     fputs("Failed writing \(fileURL.path): \(error)\n", stderr)
                 }
+            }
+        }
+    }
+
+    static func runAt(styleName: String, elapsed: TimeInterval, outputDirectory: String, frameCount: Int, startVisualTime: Double = 12.0) {
+        let dirURL = URL(fileURLWithPath: outputDirectory, isDirectory: true)
+        try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+
+        guard let renderer = MetalRideRenderer(engine: nil) else {
+            fputs("Error: Could not initialize Metal renderer.\n", stderr)
+            exit(1)
+        }
+        let style: VisualStyle = switch styleName.lowercased() {
+        case "forest", "forestvalley", "forest_valley": .forestValley
+        case "alpine", "alpinehigh", "alpine_high": .alpineHigh
+        case "lowpoly", "low_poly": .lowPolyAlpine
+        case "neon": .neonHorizon
+        case "vector": .vectorGrid
+        default: .alpineHigh
+        }
+
+        let workout = Workout.arcadeShowcase
+        let course = CourseGenerator.generate(from: workout)
+        let sample = course.sample(atTime: elapsed)
+        let engine = RideEngine(workout: workout)
+        engine.visualStyle = style
+        engine.wildlifeDensities = .uniform(0.85)
+        engine.sectionMarkerStyle = .roadSign
+        engine.ergControlMode = .strictERG
+        engine.seek(to: elapsed)
+        engine.togglePlayPause()
+        engine.injectTelemetryForTesting(TrainerTelemetry(watts: 0, cadenceRPM: 0, heartRateBPM: 118, timestamp: Date()))
+
+        let width = 1440
+        let height = 860
+        let count = max(1, min(frameCount, 24))
+        for f in 0..<count {
+            let vTime = startVisualTime + Double(f) * 0.20
+            let snap = RideRenderSnapshot(
+                elapsed: elapsed,
+                distance: sample.distance,
+                physicalElevation: sample.physicalElevation,
+                grade: sample.grade,
+                speedMS: 0.0,
+                targetWatts: engine.targetWatts,
+                actualWatts: 0.0,
+                ftp: engine.ftp,
+                cadenceRPM: 0.0,
+                zone: sample.zone,
+                style: style,
+                isPaused: true,
+                visualTime: vTime,
+                wildlifeDensities: engine.wildlifeDensities,
+                sectionMarkerStyle: .roadSign,
+                ergControlMode: .strictERG,
+                intensityBias: engine.intensityBias
+            )
+            guard let metalImage = renderer.renderSnapshot(course: course, snapshot: snap, width: width, height: height) else { continue }
+            let fileURL = dirURL.appendingPathComponent(String(format: "shot_%@_%03d_f%02d.png", styleName, Int(elapsed), f))
+            if let tiff = metalImage.tiffRepresentation,
+               let rep = NSBitmapImageRep(data: tiff),
+               let png = rep.representation(using: .png, properties: [:]) {
+                try? png.write(to: fileURL)
+                print("Wrote \(fileURL.path)")
             }
         }
     }

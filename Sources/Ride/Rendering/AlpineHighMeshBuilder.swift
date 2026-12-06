@@ -197,23 +197,28 @@ public struct AlpineHighTerrain {
             let bridgeBedY = bridgeWaterY - 1.45
             let bridgeHalfW: Float = 3.8 + hash21(Float(cIdx) * 5.3, 1.9) * 0.8
 
-            // 2A. Trace UPSTREAM onto the high mountain flank (strictly rising!)
-            let upSteps = 11
-            let upStepLen: Float = 12.5
+            // 2A. Trace UPSTREAM onto the high mountain flank (strictly rising, sinuous step-pool mountain torrent!)
+            let upSteps = 26
+            let upStepLen: Float = 5.2
             var upDir = -baseDownDir
             var curP = roadCenter2
             var curWaterY = bridgeWaterY
             var upNodes: [(pos: SIMD2<Float>, bedY: Float, waterY: Float, halfW: Float, slope: Float)] = []
+            var upSinuosity: Float = 0.0
 
             for step in 1...upSteps {
                 let frac = Float(step) / Float(upSteps)
-                let meander = (hash21(Float(cIdx) * 11.3 + Float(step) * 2.7, 7.1) - 0.5) * 0.28
-                let cM = cos(meander), sM = sin(meander)
-                if step >= 2 {
+                let hM = hash21(Float(cIdx) * 11.3 + Float(step) * 2.7, 7.1) - 0.5
+                let sWave = sin(Float(step) * 0.42 + Float(cIdx) * 1.9) * 0.14
+                // Stay aligned cleanly under the bridge arch for the first ~10m, then meander gracefully (R >= 24m, zero Voronoi jumps!)
+                if step >= 3 {
+                    upSinuosity = upSinuosity * 0.55 + (hM * 0.22 + sWave)
+                    let bend = clamp(upSinuosity, -0.20, 0.20)
+                    let cM = cos(bend), sM = sin(bend)
                     upDir = simd_normalize(SIMD2<Float>(upDir.x * cM - upDir.y * sM, upDir.x * sM + upDir.y * cM))
                     // Keep trending uphill away from the road
-                    if simd_dot(upDir, -acrossDown) < 0.56 {
-                        upDir = simd_normalize(upDir - acrossDown * 0.52)
+                    if simd_dot(upDir, -acrossDown) < 0.62 {
+                        upDir = simd_normalize(upDir - acrossDown * 0.48)
                     }
                 }
                 let nextP = curP + upDir * upStepLen
@@ -222,34 +227,43 @@ public struct AlpineHighTerrain {
                 let lat = max(6.0, abs(simd_dot(nextP - SIMD2<Float>(localS.position.x, localS.position.z), right2)))
                 let envY = localS.position.y + macroRelH(sample: localS, side: crossing.flowFromSide, lat: lat, p2: nextP)
 
-                // Incise deeply into the high flank while rising strictly uphill (so flow is strictly downhill!)
-                let targetRise: Float = step == 1 ? 0.95 : (1.85 + frac * 3.6)
-                let carvedMax = envY - (0.95 + frac * 1.4)
-                let nextWaterY = max(curWaterY + 0.45, min(curWaterY + targetRise, carvedMax))
-                let hw = max(1.45, bridgeHalfW * (1.0 - frac * 0.56))
-                let segSlope = max(0.025, (nextWaterY - curWaterY) / upStepLen)
-                let bedDepth: Float = 1.40 - frac * 0.45
+                // Smooth C1 ravine profile in terrain-carving nodes (physical step-pool cascade drops are sculpted
+                // cleanly into the subdivided water mesh inside this incised gorge so banks stay Nyquist-smooth!)
+                let baseRise: Float = step <= 2 ? 0.42 : (0.78 + frac * 1.48)
+                let carvedMax = envY - (0.95 + frac * 1.35)
+                let minRise: Float = step <= 2 ? 0.16 : 0.14
+                let nextWaterY = max(curWaterY + minRise, min(curWaterY + baseRise, carvedMax))
+
+                // Gentle organic fluvial width breathing (narrower rocky reaches vs wider pools)
+                let poolSwell: Float = step <= 2 ? 1.0 : (1.0 + 0.16 * sin(Float(step) * 0.52 + Float(cIdx) * 1.7))
+                let hw = max(1.25, bridgeHalfW * (1.0 - frac * 0.56) * poolSwell)
+                let segSlope = max(0.020, (nextWaterY - curWaterY) / upStepLen)
+                let bedDepth: Float = 1.45 - frac * 0.35
                 upNodes.append((pos: nextP, bedY: nextWaterY - bedDepth, waterY: nextWaterY, halfW: hw, slope: segSlope))
                 curP = nextP
                 curWaterY = nextWaterY
             }
 
-            // 2B. Trace DOWNSTREAM onto the lower valley flank (strictly falling!)
-            let dnSteps = 11
-            let dnStepLen: Float = 12.5
+            // 2B. Trace DOWNSTREAM onto the lower valley flank (strictly falling, natural meanders & boulder pools!)
+            let dnSteps = 26
+            let dnStepLen: Float = 5.2
             var dnDir = baseDownDir
             curP = roadCenter2
             curWaterY = bridgeWaterY
             var dnNodes: [(pos: SIMD2<Float>, bedY: Float, waterY: Float, halfW: Float, slope: Float)] = []
+            var dnSinuosity: Float = 0.0
 
             for step in 1...dnSteps {
                 let frac = Float(step) / Float(dnSteps)
-                let meander = (hash21(Float(cIdx) * 13.7 + Float(step) * 3.1, 19.3) - 0.5) * 0.28
-                let cM = cos(meander), sM = sin(meander)
-                if step >= 2 {
+                let hM = hash21(Float(cIdx) * 13.7 + Float(step) * 3.1, 19.3) - 0.5
+                let sWave = sin(Float(step) * 0.40 - Float(cIdx) * 1.4) * 0.14
+                if step >= 3 {
+                    dnSinuosity = dnSinuosity * 0.55 + (hM * 0.22 + sWave)
+                    let bend = clamp(dnSinuosity, -0.21, 0.21)
+                    let cM = cos(bend), sM = sin(bend)
                     dnDir = simd_normalize(SIMD2<Float>(dnDir.x * cM - dnDir.y * sM, dnDir.x * sM + dnDir.y * cM))
-                    if simd_dot(dnDir, acrossDown) < 0.52 {
-                        dnDir = simd_normalize(dnDir + acrossDown * 0.50)
+                    if simd_dot(dnDir, acrossDown) < 0.60 {
+                        dnDir = simd_normalize(dnDir + acrossDown * 0.48)
                     }
                 }
                 let nextP = curP + dnDir * dnStepLen
@@ -258,11 +272,12 @@ public struct AlpineHighTerrain {
                 let lat = max(6.0, abs(simd_dot(nextP - SIMD2<Float>(localS.position.x, localS.position.z), right2)))
                 let envY = localS.position.y + macroRelH(sample: localS, side: -crossing.flowFromSide, lat: lat, p2: nextP)
 
-                let targetDrop: Float = 0.65 + frac * 1.05
-                let nextWaterY = min(curWaterY - 0.28, min(curWaterY - targetDrop, envY - 0.95))
-                let hw = min(5.6, bridgeHalfW + frac * 1.45)
-                let segSlope = max(0.018, (curWaterY - nextWaterY) / dnStepLen)
-                let bedDepth: Float = 1.45 + frac * 0.30
+                let targetDrop: Float = 0.28 + frac * 0.44
+                let nextWaterY = min(curWaterY - 0.12, min(curWaterY - targetDrop, envY - 0.92))
+                let poolSwell: Float = step <= 2 ? 1.0 : (1.0 + 0.16 * sin(Float(step) * 0.48 - Float(cIdx) * 1.3))
+                let hw = min(6.2, max(2.2, (bridgeHalfW + frac * 1.65) * poolSwell))
+                let segSlope = max(0.015, (curWaterY - nextWaterY) / dnStepLen)
+                let bedDepth: Float = 1.50 + frac * 0.28
                 dnNodes.append((pos: nextP, bedY: nextWaterY - bedDepth, waterY: nextWaterY, halfW: hw, slope: segSlope))
                 curP = nextP
                 curWaterY = nextWaterY
@@ -554,24 +569,40 @@ public struct AlpineHighTerrain {
         }
 
         let maxStreamDist = bestStreamSpan * 2.15
+        var effStreamHalfW = bestStreamHalfW
         if bestStreamDist < maxStreamDist {
-            let dBank = max(0, bestStreamDist - bestStreamHalfW)
+            // Smooth organic irregular mountain stream banks (width pinch-swell & asymmetric gravel point-bars;
+            // fine <5m shoreline indentations happen cleanly in the fragment shader!)
+            let bridgeTame = 1.0 - archOpen * 0.88
+            let bankN1 = (fbm(x: p.x * 0.055 + 2.7, y: p.y * 0.055 - 4.1) - 0.5)
+            let widthMod = 1.0 + (bankN1 * 0.36) * bridgeTame
+            let effHalfW = max(0.75, bestStreamHalfW * widthMod)
+            effStreamHalfW = effHalfW
+            let barAsym = fbm(x: p.x * 0.044 - 11.4, y: p.y * 0.044 + 3.9) // 0 = steep mossy bank, 1 = wide pebble bar
+
+            let dBank = max(0, bestStreamDist - effHalfW)
             let segSurfaceY: Float
-            if bestStreamDist <= bestStreamHalfW {
-                let u = bestStreamDist / max(0.25, bestStreamHalfW)
-                let bankRise = (bestStreamWaterY - bestStreamBedY) + 0.48
-                segSurfaceY = bestStreamBedY + bankRise * pow(u, 2.2)
-                maxWetness = max(maxWetness, 1.0 - smoothstep(0.76, 1.0, u) * 0.18)
+            if bestStreamDist <= effHalfW {
+                let u = bestStreamDist / max(0.25, effHalfW)
+                let edgeLift: Float = 0.28 + (1.0 - barAsym) * 0.30
+                let bankRise = (bestStreamWaterY - bestStreamBedY) + edgeLift
+                segSurfaceY = bestStreamBedY + bankRise * pow(u, 1.95 + (1.0 - barAsym) * 0.50)
+                maxWetness = max(maxWetness, 1.0 - smoothstep(0.76, 1.0, u) * 0.16)
                 maxSediment = max(maxSediment, 0.92)
             } else {
-                let bankY = bestStreamWaterY + 0.48
-                segSurfaceY = bankY + pow(dBank, 0.96) * 0.54
-                let bankWet = 1.0 - smoothstep(0.0, 4.8, dBank)
+                let edgeLift: Float = 0.28 + (1.0 - barAsym) * 0.30
+                let bankY = bestStreamWaterY + edgeLift
+                // Broad gently sloping cobble point-bars on one side, steeper rocky/grassy cut-banks on the other!
+                let bankSlope: Float = 0.30 + (1.0 - barAsym) * 0.24
+                segSurfaceY = bankY + pow(dBank, 0.96) * bankSlope
+                // Irregular broken-up wet pebble margin (wide on gravel bars, narrow on grassy cut-banks!)
+                let wetReach: Float = (1.6 + barAsym * 3.8 + bankN1 * 1.4)
+                let bankWet = (1.0 - smoothstep(0.0, max(0.9, wetReach), dBank)) * (0.72 + 0.28 * barAsym)
                 maxWetness = max(maxWetness, bankWet)
             }
 
             let carveWeight = 1.0 - smoothstep(bestStreamSpan * 1.15, maxStreamDist, bestStreamDist)
-            let channelLock = 1.0 - smoothstep(bestStreamHalfW + 1.2, bestStreamHalfW + 10.5, bestStreamDist)
+            let channelLock = 1.0 - smoothstep(effHalfW + 1.2, effHalfW + 10.5, bestStreamDist)
             let sminY = smoothMin(carvedY, segSurfaceY, k: 5.0)
             let targetY = sminY + (segSurfaceY - sminY) * channelLock
             carvedY = carvedY + (targetY - carvedY) * carveWeight
@@ -580,12 +611,12 @@ public struct AlpineHighTerrain {
             maxGully = max(maxGully, g)
             maxSediment = max(maxSediment, g * 0.72)
 
-            if bestStreamDist <= bestStreamHalfW * 0.98 && carvedY < bestStreamWaterY - 0.02 {
+            if bestStreamDist <= effHalfW * 0.98 && carvedY < bestStreamWaterY - 0.02 {
                 isUnderwater = true
             }
         }
 
-        // 3. Carve Moraine-Dammed Glacial Tarns (Lakes) with Raised Natural Meadow Rim
+        // 3. Carve Moraine-Dammed Glacial Tarns (Lakes) with Indented Rocky Coves & Natural Pebble Beaches
         var tarnDryMask: Float = 1.0
         if bucketCount > 0 && bMin <= bMax {
             let tStart = tarnBucketOffsets[bMin]
@@ -601,41 +632,42 @@ public struct AlpineHighTerrain {
                             let baseR = sqrt(u * u + v * v)
                             if baseR > 1.85 { continue }
 
-                            // Organic kidney-shaped glacial shoreline perturbation
+                            // Multi-harmonic organic cove & rocky promontory shoreline (shared identically with lake mesh!)
                             let ang = atan2(v, u)
-                            let shoreWarp = 0.12 * sin(ang * 2.0 + tarn.seed * 2.1)
-                                          + 0.07 * cos(ang * 3.0 - tarn.seed * 1.3)
-                                          + 0.04 * sin(ang * 5.0 + tarn.seed * 3.7)
-                            let r = baseR / max(0.72, 1.0 + shoreWarp)
+                            let shoreScale = Self.tarnShoreScale(tarn: tarn, angle: ang)
+                            let r = baseR / shoreScale
 
                             if r < 1.95 {
                                 tarnDryMask = min(tarnDryMask, smoothstep(1.02, 1.40, r))
-                                // Gentle, sweeping alpine tarn bowl + soft grassy shoreline (zero abrupt walls or cliff steps!)
+                                let beachVar = fbm(x: p.x * 0.075 + tarn.seed * 3.1, y: p.y * 0.075 - tarn.seed * 2.3)
                                 let bowlT = clamp(r, 0.0, 1.0)
                                 let lakeSurfaceProfile: Float
                                 if r <= 1.0 {
-                                    lakeSurfaceProfile = tarn.bedY + (tarn.waterY + 0.28 - tarn.bedY) * pow(bowlT, 2.2)
-                                    maxWetness = max(maxWetness, 1.0 - smoothstep(0.84, 1.0, r) * 0.22)
+                                    let shoreLip: Float = 0.18 + (1.0 - beachVar) * 0.22
+                                    lakeSurfaceProfile = tarn.bedY + (tarn.waterY + shoreLip - tarn.bedY) * pow(bowlT, 2.0 + (1.0 - beachVar) * 0.5)
+                                    maxWetness = max(maxWetness, 1.0 - smoothstep(0.84, 1.0, r) * 0.20)
                                     maxSediment = max(maxSediment, 0.90)
                                     if r < 0.97 {
                                         isUnderwater = true
                                     }
                                 } else {
+                                    let shoreLip: Float = 0.18 + (1.0 - beachVar) * 0.22
                                     let bankDist = (r - 1.0) * min(tarn.radiusAlong, tarn.radiusAcross)
-                                    lakeSurfaceProfile = tarn.waterY + 0.28 + pow(bankDist, 1.05) * 0.24
-                                    let shoreWet = 1.0 - smoothstep(1.0, 1.24, r)
-                                    maxWetness = max(maxWetness, shoreWet * 0.82)
+                                    let shoreSlope: Float = 0.14 + (1.0 - beachVar) * 0.24
+                                    lakeSurfaceProfile = tarn.waterY + shoreLip + pow(bankDist, 1.04) * shoreSlope
+                                    let wetBand: Float = 0.08 + beachVar * 0.18
+                                    let shoreWet = (1.0 - smoothstep(1.0, 1.0 + wetBand, r)) * (0.65 + 0.35 * beachVar)
+                                    maxWetness = max(maxWetness, shoreWet)
                                     maxSediment = max(maxSediment, shoreWet * 0.65)
                                 }
 
                                 let insideLock = 1.0 - smoothstep(0.82, 1.18, r)
                                 let outerFade = 1.0 - smoothstep(1.15, 1.92, r)
-                                // Inside lake, force bed cleanly below water; along outer shore, smoothly blend a gentle meadow rim
                                 let sminLake = smoothMin(carvedY, lakeSurfaceProfile, k: 4.0)
                                 var targetY = sminLake + (lakeSurfaceProfile - sminLake) * insideLock
                                 if r > 0.98 {
-                                    let gentleLip = tarn.waterY + 0.34
-                                    let lipWeight = (1.0 - smoothstep(1.02, 1.48, r)) * 0.72
+                                    let gentleLip = tarn.waterY + 0.24 + (1.0 - beachVar) * 0.18
+                                    let lipWeight = (1.0 - smoothstep(1.02, 1.48, r)) * 0.68
                                     targetY = max(targetY, targetY + (gentleLip - targetY) * lipWeight)
                                 }
                                 carvedY = carvedY + (targetY - carvedY) * outerFade
@@ -649,7 +681,7 @@ public struct AlpineHighTerrain {
         // 4. Multi-Scale Geomorphological Small- & Medium-Level Slope Detail
         //    (Near-field meadow swells/hummocks + mid-slope outcrops + bare-peak arêtes, couloirs, crags & strata!)
         let streamDryMask = bestStreamDist < 1e5
-            ? smoothstep(bestStreamHalfW + 0.9, bestStreamHalfW + 6.8, bestStreamDist)
+            ? smoothstep(effStreamHalfW + 0.9, effStreamHalfW + 6.8, bestStreamDist)
             : 1.0
         let wetSafety = 1.0 - smoothstep(0.10, 0.52, maxWetness)
         let bridgeSafety: Float = allowUnderBridge ? 0.0 : (1.0 - archOpen)
@@ -695,101 +727,511 @@ public struct AlpineHighTerrain {
         )
     }
 
-    // MARK: - Emit Strictly-Downhill Stream Water Ribbons & Flat Alpine Tarn Water Surfaces
+    // MARK: - Organic Tarn Shoreline & Subdivided Step-Pool Water Ribbons
+
+    /// Shared organic cove & rocky promontory shoreline scale used identically by terrain carving & lake mesh!
+    static func tarnShoreScale(tarn: AlpineTarn, angle: Float) -> Float {
+        let warp = 0.14 * sin(angle * 2.0 + tarn.seed * 2.1)
+                 + 0.08 * cos(angle * 3.0 - tarn.seed * 1.3)
+                 + 0.045 * sin(angle * 5.0 + tarn.seed * 3.7)
+        return max(0.68, 1.0 + warp)
+    }
 
     public func buildWaterMeshes(into out: inout [RideVertex]) {
+        let mesh = buildIndexedWaterMesh()
+        out.reserveCapacity(out.count + mesh.indices.count)
+        for idx in mesh.indices {
+            out.append(mesh.vertices[Int(idx)])
+        }
+    }
+
+    public func buildIndexedWaterMesh(boulders: [NatureInstance] = []) -> IndexedWaterMesh {
         let up = SIMD3<Float>(0, 1, 0)
         let waterMat = RideMaterialID.water.rawValue
+        var vertices: [RideVertex] = []
+        var indices: [UInt32] = []
+        var chunks: [WaterMeshChunk] = []
+        var obstacles: [SIMD4<Float>] = []
 
-        // 1. Strictly-downhill glacial meltwater streams (including under stone bridges!)
-        let streamColor = SIMD4<Float>(0.12, 0.42, 0.54, 1.0)
-        for chain in streamChains {
-            guard chain.count >= 2 else { continue }
-            var lPts: [SIMD3<Float>] = []
-            var rPts: [SIMD3<Float>] = []
-            lPts.reserveCapacity(chain.count)
-            rPts.reserveCapacity(chain.count)
-
-            for i in 0..<chain.count {
-                let node = chain[i]
-                let prev = chain[max(0, i - 1)].pos
-                let next = chain[min(chain.count - 1, i + 1)].pos
-                let tang = simd_normalize(next - prev)
-                let across = SIMD2<Float>(-tang.y, tang.x)
-                let w = node.halfW + (i == 0 ? 0.35 : 0.95)
-                let l2 = node.pos - across * w
-                let r2 = node.pos + across * w
-                lPts.append(SIMD3<Float>(l2.x, node.waterY, l2.y))
-                rPts.append(SIMD3<Float>(r2.x, node.waterY, r2.y))
+        // Helper: find up to 24 real 3D boulders touching/protruding into a stream chunk (sorted boulders binary search)
+        func collectStreamObstacles(
+            chainNodes: [(pos: SIMD2<Float>, waterY: Float, halfW: Float, downstreamDist: Float, slope: Float)],
+            minD: Float,
+            maxD: Float
+        ) -> (start: Int, count: Int) {
+            guard !boulders.isEmpty, !chainNodes.isEmpty else { return (0, 0) }
+            // Binary search lower bound for minD - 24
+            let loD = minD - 24.0
+            let hiD = maxD + 24.0
+            var lo = 0
+            var hi = boulders.count
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if boulders[mid].params.w < loD { lo = mid + 1 } else { hi = mid }
             }
-
-            for i in 0..<(chain.count - 1) {
-                let a = chain[i]
-                let b = chain[i + 1]
-                let segDrop = max(0.0, a.waterY - b.waterY)
-                let segLen = max(1.0, b.downstreamDist - a.downstreamDist)
-                let slope = segDrop / segLen
-                let riffleA = clamp(max(a.slope, slope) * 6.5 + 0.26, 0.26, 1.0)
-                let riffleB = clamp(max(b.slope, slope) * 6.5 + 0.26, 0.26, 1.0)
-
-                let e0 = SIMD4<Float>(waterMat, riffleA, 1.0, 0.0)
-                let e1 = SIMD4<Float>(waterMat, riffleB, 1.0, 0.0)
-
-                let v0 = RideVertex(position: lPts[i], normal: up, color: streamColor, uv: SIMD2<Float>(-1, a.downstreamDist), extra: e0)
-                let v1 = RideVertex(position: rPts[i], normal: up, color: streamColor, uv: SIMD2<Float>(1, a.downstreamDist), extra: e0)
-                let v2 = RideVertex(position: rPts[i + 1], normal: up, color: streamColor, uv: SIMD2<Float>(1, b.downstreamDist), extra: e1)
-                let v3 = RideVertex(position: lPts[i + 1], normal: up, color: streamColor, uv: SIMD2<Float>(-1, b.downstreamDist), extra: e1)
-
-                out.append(v0); out.append(v1); out.append(v2)
-                out.append(v0); out.append(v2); out.append(v3)
+            var candidates: [(obs: SIMD4<Float>, priority: Float)] = []
+            var idx = lo
+            while idx < boulders.count && boulders[idx].params.w <= hiD {
+                let b = boulders[idx]
+                let bp = SIMD2<Float>(b.positionAndScale.x, b.positionAndScale.z)
+                let effR = max(0.35, b.positionAndScale.w * 0.88)
+                var bestMargin: Float = 1e6
+                for node in chainNodes {
+                    let d = simd_length(bp - node.pos)
+                    let margin = d - (node.halfW + effR + 0.85)
+                    if margin < bestMargin {
+                        bestMargin = margin
+                    }
+                }
+                if bestMargin < 0.0 {
+                    // Prioritize boulders closest to the stream center (mid-stream & lip weir boulders first!)
+                    candidates.append((SIMD4<Float>(bp.x, b.positionAndScale.y, bp.y, effR), bestMargin))
+                }
+                idx += 1
             }
+            guard !candidates.isEmpty else { return (0, 0) }
+            if candidates.count > 24 {
+                candidates.sort { $0.priority < $1.priority }
+                candidates.removeLast(candidates.count - 24)
+            }
+            let start = obstacles.count
+            for c in candidates {
+                obstacles.append(c.obs)
+            }
+            return (start, candidates.count)
         }
 
-        // 2. Mirror-calm turquoise glacial alpine tarns (flat water surface, riffle = 0.04, extra.w = 1.0 marks lake mode!)
-        let tarnColor = SIMD4<Float>(0.09, 0.38, 0.52, 1.0)
-        let lakeExtra = SIMD4<Float>(waterMat, 0.04, 1.0, 1.0)
-        let spokes = 28
-        let rings = 3
+        // 1. Subdivided indexed 4-strip strictly-downhill step-pool glacial meltwater cascades (5 shared vertices/ring!)
+        let lateralU: [Float] = [-1.0, -0.5, 0.0, 0.5, 1.0]
 
-        for tarn in tarns {
-            let center3 = SIMD3<Float>(tarn.center.x, tarn.waterY, tarn.center.y)
-            let vCenter = RideVertex(position: center3, normal: up, color: tarnColor, uv: SIMD2<Float>(0, 0), extra: lakeExtra)
+        for (cIdx, chain) in streamChains.enumerated() {
+            guard chain.count >= 2 else { continue }
 
-            func ringPoint(ringFrac: Float, spokeIdx: Int) -> RideVertex {
-                let ang = Float(spokeIdx % spokes) / Float(spokes) * (.pi * 2.0)
-                let shoreWarp = 0.12 * sin(ang * 2.0 + tarn.seed * 2.1)
-                              + 0.07 * cos(ang * 3.0 - tarn.seed * 1.3)
-                              + 0.04 * sin(ang * 5.0 + tarn.seed * 3.7)
-                // Extend slightly (1.08) under carved shoreline banks so shoreline meets pebbles seamlessly
-                let scaleR = ringFrac * 1.08 * max(0.72, 1.0 + shoreWarp)
-                let p2 = tarn.center
-                    + tarn.forward * (cos(ang) * tarn.radiusAlong * scaleR)
-                    + tarn.right * (sin(ang) * tarn.radiusAcross * scaleR)
-                return RideVertex(
-                    position: SIMD3<Float>(p2.x, tarn.waterY, p2.y),
-                    normal: up,
-                    color: tarnColor,
-                    uv: SIMD2<Float>(ringFrac, ang * 8.0),
-                    extra: lakeExtra
-                )
+            struct WaterStation {
+                let pos: SIMD2<Float>
+                let waterY: Float
+                let halfW: Float
+                let downstreamDist: Float
+                let slope: Float
+                let tang: SIMD2<Float>
+                let fallIntensity: Float // 1.0 on active vertical waterfall sheets, 0.0 in pools/boils
+                let boilIntensity: Float // 1.0 right at waterfall plunge foot, 0.0 on pool approach & lips (no phantom pre-lip boil!)
+            }
+            var stations: [WaterStation] = []
+            stations.reserveCapacity(chain.count * 3)
+
+            for i in 0..<(chain.count - 1) {
+                let pPrev = chain[max(0, i - 1)].pos
+                let a = chain[i]
+                let b = chain[i + 1]
+                let pNext = chain[min(chain.count - 1, i + 2)].pos
+
+                let segDrop = max(0.02, a.waterY - b.waterY)
+                let segLen = max(0.5, b.downstreamDist - a.downstreamDist)
+                let segSlope = segDrop / segLen
+                let dPos = b.pos - a.pos
+                let tang = simd_length_squared(dPos) > 1e-6 ? simd_normalize(dPos) : SIMD2<Float>(1, 0)
+
+                func evalCatmull(_ t: Float) -> SIMD2<Float> {
+                    if t <= 0.0 { return a.pos }
+                    if t >= 1.0 { return b.pos }
+                    let t2 = t * t
+                    let t3 = t2 * t
+                    return 0.5 * (
+                        (2.0 * a.pos) +
+                        (-pPrev + b.pos) * t +
+                        (2.0 * pPrev - 5.0 * a.pos + 4.0 * b.pos - pNext) * t2 +
+                        (-pPrev + 3.0 * a.pos - 3.0 * b.pos + pNext) * t3
+                    )
+                }
+
+                let isFinalLeg = (i == chain.count - 2)
+                let bridgeNodeIdx = chain.count / 2
+                let nearRoadCorridor = abs(i - bridgeNodeIdx) <= 14 // full 4-station waterfall+pool detail within ±75m of road!
+                if segSlope >= 0.065 && segDrop >= 0.34 {
+                    // Wildly varied natural mountain cascade geomorphology (NO uniform man-made steps!):
+                    //   - Tall dramatic plunging waterfall at randomized t0 (~36%)
+                    //   - Modest secondary rock-ledge step of varied height (~26%)
+                    //   - Continuous bouldery steep rapids / rocky chute with NO step ledge (~38%)
+                    let hType  = hash21(Float(cIdx) * 23.1 + Float(i) * 9.7, 17.3)
+                    let hStep  = hash21(Float(cIdx) * 13.7 + Float(i) * 5.3, 9.1)
+                    let hShift = hash21(Float(cIdx) * 7.1 + Float(i) * 13.9, 31.1)
+
+                    if hType < 0.62 {
+                        let isBigFall = (hType < 0.36)
+                        let t0: Float = (hShift < 0.34) ? 0.0 : (0.10 + (hShift - 0.34) * 0.40) // 0.0 .. 0.36
+                        let dropRun: Float = isBigFall ? (0.18 + hStep * 0.10) : (0.26 + hStep * 0.14)
+                        let dropEndT: Float = min(0.76, t0 + dropRun)
+                        let dropMidT: Float = t0 + (dropEndT - t0) * 0.48
+                        let poolMidT: Float = dropEndT + (1.0 - dropEndT) * 0.52
+
+                        let dropAtLip: Float = t0 * 0.22
+                        let dropFracEnd: Float = isBigFall
+                            ? min(0.92, dropAtLip + 0.68 + hStep * 0.16)
+                            : min(0.78, dropAtLip + 0.38 + hStep * 0.20)
+                        let dropFracMid: Float = dropAtLip + (dropFracEnd - dropAtLip) * 0.48
+                        let dropFracPool: Float = dropFracEnd + (1.0 - dropFracEnd) * 0.52
+                        let maxSag: Float = min(0.76, max(0.32, segDrop * 0.72))
+
+                        let fallFaceSlope = ((dropFracEnd - dropAtLip) * segDrop) / max(0.35, (dropEndT - t0) * segLen)
+                        let poolSlope = ((1.0 - dropFracEnd) * segDrop) / max(0.5, (1.0 - dropEndT) * segLen)
+                        let fallPeak: Float = isBigFall ? 1.00 : 0.70
+                        let boilPeak: Float = isBigFall ? 1.00 : 0.72
+
+                        var keys: [(t: Float, dropF: Float, slope: Float, fall: Float, boil: Float)] = []
+                        if nearRoadCorridor {
+                            if t0 > 0.05 {
+                                keys.append((0.0, 0.0, max(0.02, segSlope * 0.35), 0.00, 0.00))
+                            }
+                            keys.append((t0,       dropAtLip,    max(segSlope, fallFaceSlope * 0.55), fallPeak * 0.80, 0.00))
+                            keys.append((dropMidT, dropFracMid,  fallFaceSlope,                       fallPeak,        0.00))
+                            keys.append((dropEndT, dropFracEnd,  max(poolSlope, segSlope * 0.55),     0.00,            boilPeak))
+                            keys.append((poolMidT, dropFracPool, poolSlope,                           0.00,            0.00))
+                        } else {
+                            keys.append((t0,       dropAtLip,    fallFaceSlope,                       fallPeak * 0.90, 0.00))
+                            keys.append((dropEndT, dropFracEnd,  poolSlope,                           0.00,            0.00))
+                        }
+                        for key in keys {
+                            let linearY = a.waterY - segDrop * key.t
+                            let steppedY = a.waterY - segDrop * key.dropF
+                            let waterY = max(steppedY, linearY - maxSag)
+                            let hw = a.halfW + (b.halfW - a.halfW) * key.t
+                            let distD = a.downstreamDist + segLen * key.t
+                            stations.append(WaterStation(pos: evalCatmull(key.t), waterY: waterY, halfW: hw, downstreamDist: distD, slope: key.slope, tang: tang, fallIntensity: key.fall, boilIntensity: key.boil))
+                        }
+                        if isFinalLeg {
+                            stations.append(WaterStation(pos: b.pos, waterY: b.waterY, halfW: b.halfW, downstreamDist: b.downstreamDist, slope: poolSlope, tang: tang, fallIntensity: 0.0, boilIntensity: 0.0))
+                        }
+                    } else {
+                        // Irregular bouldery steep rapids / rocky chute (natural spacing between waterfalls!)
+                        let endK = isFinalLeg ? 2 : 1
+                        for k in 0...endK {
+                            let t = Float(k) * 0.5
+                            let waterY = a.waterY - segDrop * t
+                            let hw = a.halfW + (b.halfW - a.halfW) * t
+                            let distD = a.downstreamDist + segLen * t
+                            stations.append(WaterStation(pos: evalCatmull(t), waterY: waterY, halfW: hw, downstreamDist: distD, slope: segSlope, tang: tang, fallIntensity: 0.0, boilIntensity: 0.0))
+                        }
+                    }
+                } else if segSlope >= 0.040 {
+                    // Moderate rocky riffle: 2 sub-steps
+                    let endK = isFinalLeg ? 2 : 1
+                    for k in 0...endK {
+                        let t = Float(k) * 0.5
+                        let waterY = a.waterY - segDrop * t
+                        let hw = a.halfW + (b.halfW - a.halfW) * t
+                        let distD = a.downstreamDist + segLen * t
+                        stations.append(WaterStation(pos: evalCatmull(t), waterY: waterY, halfW: hw, downstreamDist: distD, slope: segSlope, tang: tang, fallIntensity: 0.0, boilIntensity: 0.0))
+                    }
+                } else {
+                    // Gentle valley glide or under-bridge reach: 1 step per leg (saves vertices on 3h rides!)
+                    stations.append(WaterStation(pos: a.pos, waterY: a.waterY, halfW: a.halfW, downstreamDist: a.downstreamDist, slope: segSlope, tang: tang, fallIntensity: 0.0, boilIntensity: 0.0))
+                    if isFinalLeg {
+                        stations.append(WaterStation(pos: b.pos, waterY: b.waterY, halfW: b.halfW, downstreamDist: b.downstreamDist, slope: segSlope, tang: tang, fallIntensity: 0.0, boilIntensity: 0.0))
+                    }
+                }
+            }
+            guard stations.count >= 2 else { continue }
+
+            let baseVertex = UInt32(vertices.count)
+            let chunkIndexStart = indices.count
+            let vertsPerRing = lateralU.count
+            var prevRingMinY: Float = .greatestFiniteMagnitude
+
+            for i in 0..<stations.count {
+                let st = stations[i]
+                let prevP = stations[max(0, i - 1)].pos
+                let nextP = stations[min(stations.count - 1, i + 1)].pos
+                let tangRaw = nextP - prevP
+                let tang = simd_length_squared(tangRaw) > 1e-6 ? simd_normalize(tangRaw) : st.tang
+                let across = SIMD2<Float>(-tang.y, tang.x)
+
+                let prevY = stations[max(0, i - 1)].waterY
+                let nextY = stations[min(stations.count - 1, i + 1)].waterY
+                let spanD = max(0.35, stations[min(stations.count - 1, i + 1)].downstreamDist - stations[max(0, i - 1)].downstreamDist)
+                let geomSlope = max(0.0, (prevY - nextY) / spanD)
+                // Preserve crisp contrast between steep waterfall drop faces (st.slope high) and calmer plunge pools (st.slope low)!
+                let dropSlope = (st.fallIntensity > 0.5) ? max(st.slope, geomSlope) : (st.slope * 0.72 + geomSlope * 0.28)
+                let constrictBoost = clamp((3.2 - st.halfW) * 0.08, 0.0, 0.22)
+                let energy = clamp(dropSlope * 2.8 + max(st.fallIntensity, st.boilIntensity * 0.65) * 0.34 + constrictBoost + 0.14, 0.14, 1.0)
+
+                let bankTuck: Float = i == 0 ? 0.55 : 2.15
+                let w = st.halfW + bankTuck
+                // Scale uv.x so |uv.x| == 1.0 right at the visible carved shoreline (offset == ±halfW)
+                let uvScale = w / max(0.25, st.halfW)
+
+                // True downhill-pitched surface normal: up to ~57 deg on active waterfall drops (normal.y >= 0.54 > 0.50!),
+                // with min 0.03 so normalize(baseN.xz) always provides the exact horizontal flow direction to the shader!
+                let tiltSlope = clamp(dropSlope * 1.15, 0.03, 1.55)
+                let surfNorm = simd_normalize(SIMD3<Float>(tang.x * tiltSlope, 1.0, tang.y * tiltSlope))
+                let extra = SIMD4<Float>(waterMat, energy, st.halfW, 0.0)
+                // Orthogonal shader channels: r = waterfall sheet, g = hydraulic plunge boil, a = summary cascade mask
+                let vColor = SIMD4<Float>(st.fallIntensity, st.boilIntensity, 0.0, max(st.fallIntensity, st.boilIntensity * 0.5))
+
+                var curRingMinY: Float = .greatestFiniteMagnitude
+                let gapPrev2D = i > 0 ? simd_length(st.pos - stations[i - 1].pos) : simd_length(stations[min(stations.count - 1, i + 1)].pos - st.pos)
+                let gapNext2D = i < stations.count - 1 ? simd_length(stations[i + 1].pos - st.pos) : gapPrev2D
+                let safeSkewCap = min(0.36 * max(0.0, min(gapPrev2D, gapNext2D)), min(0.80, st.halfW * 0.35))
+                let diagSkew = (hash21(Float(cIdx) * 19.1 + Float(i) * 7.3, 3.7) - 0.5) * 2.0 * safeSkewCap
+                for u in lateralU {
+                    // Diagonal rock-strata skew + organic horseshoe spillway bend across waterfall lips!
+                    let lipBend: Float = (st.fallIntensity > 0.25 || st.boilIntensity > 0.25)
+                        ? (u * diagSkew + ((1.0 - u * u) * 0.30 + sin(u * 2.4 + Float(cIdx) * 1.9 + Float(i) * 0.7) * 0.14) * safeSkewCap * 0.55)
+                        : 0.0
+                    let p2 = st.pos + across * (u * w) + tang * lipBend
+                    let centerProfile = 1.0 - u * u
+                    let steepBoost = smoothstep(0.05, 0.25, dropSlope)
+                    let pillowY = centerProfile * steepBoost * 0.04
+                    var yVal = st.waterY + pillowY
+                    if i > 0 {
+                        // Clamp every vertex strictly below previous ring's minimum Y so every triangle & diagonal slopes downhill
+                        yVal = min(yVal, prevRingMinY - 0.002)
+                    }
+                    curRingMinY = min(curRingMinY, yVal)
+                    let vPos = SIMD3<Float>(p2.x, yVal, p2.y)
+                    vertices.append(RideVertex(position: vPos, normal: surfNorm, color: vColor, uv: SIMD2<Float>(u * uvScale, st.downstreamDist), extra: extra))
+                }
+                prevRingMinY = curRingMinY
             }
 
-            let ringFracs: [Float] = [0.42, 0.78, 1.0]
-            for s in 0..<spokes {
-                let v1 = ringPoint(ringFrac: ringFracs[0], spokeIdx: s)
-                let v2 = ringPoint(ringFrac: ringFracs[0], spokeIdx: s + 1)
-                out.append(vCenter); out.append(v1); out.append(v2)
+            for i in 0..<(stations.count - 1) {
+                let r0 = baseVertex + UInt32(i * vertsPerRing)
+                let r1 = baseVertex + UInt32((i + 1) * vertsPerRing)
+                for sIdx in 0..<UInt32(vertsPerRing - 1) {
+                    indices.append(r0 + sIdx); indices.append(r0 + sIdx + 1); indices.append(r1 + sIdx + 1)
+                    indices.append(r0 + sIdx); indices.append(r1 + sIdx + 1); indices.append(r1 + sIdx)
+                }
+            }
 
-                for rIdx in 0..<(rings - 1) {
-                    let a0 = ringPoint(ringFrac: ringFracs[rIdx], spokeIdx: s)
-                    let a1 = ringPoint(ringFrac: ringFracs[rIdx], spokeIdx: s + 1)
-                    let b0 = ringPoint(ringFrac: ringFracs[rIdx + 1], spokeIdx: s)
-                    let b1 = ringPoint(ringFrac: ringFracs[rIdx + 1], spokeIdx: s + 1)
-                    out.append(a0); out.append(b0); out.append(b1)
-                    out.append(a0); out.append(b1); out.append(a1)
+            let centerD = cIdx < bridgeCrossings.count ? bridgeCrossings[cIdx].courseDist : 0
+            let chunkMinD = max(0, centerD - 150.0)
+            let chunkMaxD = centerD + 150.0
+            let obsSlice = collectStreamObstacles(chainNodes: chain, minD: chunkMinD, maxD: chunkMaxD)
+            chunks.append(WaterMeshChunk(
+                minDist: chunkMinD,
+                maxDist: chunkMaxD,
+                indexStart: chunkIndexStart,
+                indexCount: indices.count - chunkIndexStart,
+                obstacleStart: obsSlice.start,
+                obstacleCount: obsSlice.count
+            ))
+        }
+
+        // 2. Indexed mirror-calm turquoise glacial tarns (36 spokes x 4 rings with ring at visible beach 0.877!)
+        let tarnColor = SIMD4<Float>(0.09, 0.38, 0.52, 1.0)
+        let spokes = 36
+        let ringFracs: [Float] = [0.32, 0.64, 0.877, 1.0]
+
+        for tarn in tarns {
+            let minRad = min(tarn.radiusAlong, tarn.radiusAcross)
+            let lakeExtra = SIMD4<Float>(waterMat, 0.04, minRad, 1.0)
+            let centerIdx = UInt32(vertices.count)
+            let chunkIndexStart = indices.count
+            vertices.append(RideVertex(position: SIMD3<Float>(tarn.center.x, tarn.waterY, tarn.center.y), normal: up, color: tarnColor, uv: SIMD2<Float>(0, 0), extra: lakeExtra))
+
+            // Emit shared vertices per ring (spokes vertices per ring)
+            for rFrac in ringFracs {
+                for s in 0..<spokes {
+                    let ang = Float(s) / Float(spokes) * (.pi * 2.0)
+                    let shoreScale = Self.tarnShoreScale(tarn: tarn, angle: ang)
+                    // Extend 1.14x under carved cove banks; scale uv.x by 1.14 so uv.x == 1.0 right at the visible beach!
+                    let scaleR = rFrac * 1.14 * shoreScale
+                    let p2 = tarn.center
+                        + tarn.forward * (cos(ang) * tarn.radiusAlong * scaleR)
+                        + tarn.right * (sin(ang) * tarn.radiusAcross * scaleR)
+                    vertices.append(RideVertex(
+                        position: SIMD3<Float>(p2.x, tarn.waterY, p2.y),
+                        normal: up,
+                        color: tarnColor,
+                        uv: SIMD2<Float>(rFrac * 1.14, ang * 8.0),
+                        extra: lakeExtra
+                    ))
+                }
+            }
+
+            let ring0Base = centerIdx + 1
+            for s in 0..<spokes {
+                let sNext = (s + 1) % spokes
+                indices.append(centerIdx)
+                indices.append(ring0Base + UInt32(s))
+                indices.append(ring0Base + UInt32(sNext))
+
+                for rIdx in 0..<(ringFracs.count - 1) {
+                    let b0 = ring0Base + UInt32(rIdx * spokes)
+                    let b1 = ring0Base + UInt32((rIdx + 1) * spokes)
+                    let a0 = b0 + UInt32(s)
+                    let a1 = b0 + UInt32(sNext)
+                    let c0 = b1 + UInt32(s)
+                    let c1 = b1 + UInt32(sNext)
+                    indices.append(a0); indices.append(c0); indices.append(c1)
+                    indices.append(a0); indices.append(c1); indices.append(a1)
+                }
+            }
+
+            let margin = tarn.radiusAlong * 1.45 + 15.0
+            chunks.append(WaterMeshChunk(
+                minDist: max(0, tarn.courseDist - margin),
+                maxDist: tarn.courseDist + margin,
+                indexStart: chunkIndexStart,
+                indexCount: indices.count - chunkIndexStart
+            ))
+        }
+
+        chunks.sort { $0.minDist < $1.minDist }
+        return IndexedWaterMesh(vertices: vertices, indices: indices, chunks: chunks, obstacles: obstacles)
+    }
+
+    /// Populates weathered 3D alpine granite river boulders along irregular stream banks, protruding mid-stream
+    /// in rocky cascades (outside stone bridge arches), and framing glacial tarn coves.
+    public func populateRiverBoulders(course: Course, into boulders: inout [NatureInstance]) {
+        let totalDist = Float(course.totalDistance)
+        guard totalDist > 10 else { return }
+
+        // 1. Stream bank & protruding mid-stream cascade boulders
+        for (cIdx, chain) in streamChains.enumerated() {
+            guard chain.count >= 3 else { continue }
+            let crossing = cIdx < bridgeCrossings.count ? bridgeCrossings[cIdx] : nil
+            let baseCourseD = crossing?.courseDist ?? 0
+            let roadS = course.sample(atDistance: Double(clamp(baseCourseD, 0, totalDist)))
+            let roadCenter2 = SIMD2<Float>(roadS.position.x, roadS.position.z)
+            let fwd2 = simd_normalize(SIMD2<Float>(roadS.tangent.x, roadS.tangent.z))
+
+            for i in 1..<(chain.count - 1) {
+                let node = chain[i]
+                let prev = chain[i - 1].pos
+                let next = chain[i + 1].pos
+                let tang = simd_length_squared(next - prev) > 1e-6 ? simd_normalize(next - prev) : SIMD2<Float>(1, 0)
+                let across = SIMD2<Float>(-tang.y, tang.x)
+
+                // Keep road corridor & stone bridge piers completely clear of boulders
+                let relRoad = node.pos - roadCenter2
+                let projD = clamp(baseCourseD + simd_dot(relRoad, fwd2), 0, totalDist)
+                let localS = course.sample(atDistance: Double(projD))
+                let localLat = abs(simd_dot(node.pos - SIMD2<Float>(localS.position.x, localS.position.z), SIMD2<Float>(localS.right.x, localS.right.z)))
+                let onBridge = bridgeCrossing(at: projD, extraMargin: 1.5) != nil
+                if localLat < 6.8 || (onBridge && localLat < 7.8) { continue }
+
+                // Bank boulders on both sides (irregular clusters breaking up the waterline!)
+                for sideIdx in 0..<2 {
+                    let bSide: Float = sideIdx == 0 ? -1.0 : 1.0
+                    let hSpawn = hash21(Float(cIdx) * 17.3 + Float(i) * 3.7, bSide * 11.9)
+                    if hSpawn < 0.34 { continue }
+
+                    let hLat = hash21(Float(cIdx) * 7.1 + Float(i) * 5.3, bSide * 23.1)
+                    let hScale = hash21(Float(cIdx) * 13.3 + Float(i) * 9.7, bSide * 31.7)
+                    let hYaw = hash21(Float(cIdx) * 29.1 + Float(i) * 4.1, bSide * 41.3)
+
+                    let offset = node.halfW * (0.78 + hLat * 0.56)
+                    let bPos2 = node.pos + across * (bSide * offset)
+                    let scale = 0.55 + hScale * 1.15
+                    let hueShift = (hScale - 0.5) * 1.6
+                    let boulderRadius = 1.21 * scale * (1.0 + abs(hueShift) * 0.24)
+                    let bLat = abs(simd_dot(bPos2 - SIMD2<Float>(localS.position.x, localS.position.z), SIMD2<Float>(localS.right.x, localS.right.z)))
+                    if bLat < (onBridge ? 6.2 : 5.2) + boulderRadius { continue }
+
+                    let yPos = node.waterY - 0.18 + hLat * 0.28
+                    boulders.append(NatureInstance(
+                        position: SIMD3<Float>(bPos2.x, yPos, bPos2.y),
+                        scale: scale,
+                        yaw: hYaw * .pi * 2.0,
+                        hueShift: hueShift,
+                        swayPhase: hLat * 6.28318,
+                        courseDistance: projD
+                    ))
+                }
+
+                // Protruding mid-stream boulders & waterfall-lip granite weir boulders on steep step-pool cascades!
+                if node.slope > 0.045 && node.halfW >= 1.55 && localLat > 9.0 {
+                    let hMid = hash21(Float(cIdx) * 41.7 + Float(i) * 6.9, 13.3)
+                    if hMid > 0.36 {
+                        let hU = (hash21(Float(cIdx) * 19.1 + Float(i) * 8.3, 5.7) - 0.5) * 1.10
+                        let midPos2 = node.pos + across * (hU * node.halfW)
+                        let scale = 0.50 + hash21(Float(cIdx) * 23.9 + Float(i) * 2.3, 47.1) * 0.80
+                        let hueShift = hU * 1.2
+                        let boulderRadius = 1.21 * scale * (1.0 + abs(hueShift) * 0.24)
+                        let midLat = abs(simd_dot(midPos2 - SIMD2<Float>(localS.position.x, localS.position.z), SIMD2<Float>(localS.right.x, localS.right.z)))
+                        if midLat >= 5.6 + boulderRadius {
+                            boulders.append(NatureInstance(
+                                position: SIMD3<Float>(midPos2.x, node.waterY - 0.22 * scale, midPos2.y),
+                                scale: scale,
+                                yaw: hMid * .pi * 2.0,
+                                hueShift: hueShift,
+                                swayPhase: 1.0, // > 0.5 hints extra splash wetness in boulder shader
+                                courseDistance: projD
+                            ))
+                        }
+                    }
+                    // On steep waterfall crests (matching buildIndexedWaterMesh outgoing-leg threshold & irregular type hash),
+                    // frame the spillway lip with a rocky weir shoulder boulder so falling water visibly dams behind rocks!
+                    let outDrop = node.waterY - chain[i + 1].waterY
+                    let outSlope = outDrop / max(0.5, chain[i + 1].downstreamDist - node.downstreamDist)
+                    let hWeirType = hash21(Float(cIdx) * 23.1 + Float(i) * 9.7, 17.3)
+                    if outSlope >= 0.065 && outDrop >= 0.34 && hWeirType < 0.62 {
+                        let hWeir = hash21(Float(cIdx) * 53.3 + Float(i) * 11.1, 27.9)
+                        if hWeir > 0.42 {
+                            let hWeirShift = hash21(Float(cIdx) * 7.1 + Float(i) * 13.9, 31.1)
+                            let lipT: Float = (hWeirShift < 0.34) ? 0.0 : (0.10 + (hWeirShift - 0.34) * 0.40)
+                            let lipPos2 = node.pos + (chain[i + 1].pos - node.pos) * lipT
+                            let lipWaterY = node.waterY - outDrop * (lipT * 0.22)
+                            let wSide: Float = (hWeir > 0.71) ? 1.0 : -1.0
+                            let wOff = node.halfW * (0.38 + (hWeir - 0.42) * 0.72)
+                            let weirPos2 = lipPos2 + across * (wSide * wOff)
+                            let scale = 0.54 + hash21(Float(cIdx) * 31.1 + Float(i) * 4.7, 61.3) * 0.72
+                            let hueShift = (hWeir - 0.7) * 1.4
+                            let boulderRadius = 1.21 * scale * (1.0 + abs(hueShift) * 0.24)
+                            let weirLat = abs(simd_dot(weirPos2 - SIMD2<Float>(localS.position.x, localS.position.z), SIMD2<Float>(localS.right.x, localS.right.z)))
+                            if weirLat >= 5.6 + boulderRadius {
+                                boulders.append(NatureInstance(
+                                    position: SIMD3<Float>(weirPos2.x, lipWaterY - 0.24 * scale, weirPos2.y),
+                                    scale: scale,
+                                    yaw: hWeir * .pi * 2.0,
+                                    hueShift: hueShift,
+                                    swayPhase: 1.0,
+                                    courseDistance: projD
+                                ))
+                            }
+                        }
+                    }
                 }
             }
         }
+
+        // 2. Glacial tarn shoreline granite boulders & semi-submerged cove rocks
+        for (tIdx, tarn) in tarns.enumerated() {
+            let count = 22
+            for k in 0..<count {
+                let hSkip = hash21(Float(tIdx) * 11.7 + Float(k) * 5.1, 7.3)
+                if hSkip < 0.30 { continue }
+                let ang = (Float(k) / Float(count)) * .pi * 2.0 + (hSkip - 0.5) * 0.25
+                let shoreScale = Self.tarnShoreScale(tarn: tarn, angle: ang)
+                let radialJitter: Float = 0.94 + hash21(Float(tIdx) * 3.7 + Float(k) * 8.9, 19.1) * 0.16
+                let rEff = shoreScale * radialJitter
+                let p2 = tarn.center
+                    + tarn.forward * (cos(ang) * tarn.radiusAlong * rEff)
+                    + tarn.right * (sin(ang) * tarn.radiusAcross * rEff)
+
+                let projD = clamp(tarn.courseDist + cos(ang) * tarn.radiusAlong * rEff, 0, totalDist)
+                let s = course.sample(atDistance: Double(projD))
+                let hScale = hash21(Float(tIdx) * 19.3 + Float(k) * 3.1, 41.7)
+                let scale = 0.58 + hScale * 1.25
+                let hueShift = (hScale - 0.5) * 1.6
+                let boulderRadius = 1.21 * scale * (1.0 + abs(hueShift) * 0.24)
+                let lat = abs(simd_dot(p2 - SIMD2<Float>(s.position.x, s.position.z), SIMD2<Float>(s.right.x, s.right.z)))
+                if lat < 5.2 + boulderRadius { continue }
+
+                let yOff: Float = radialJitter < 1.0 ? (-0.20 * scale) : (0.04 + (radialJitter - 1.0) * 1.2)
+                boulders.append(NatureInstance(
+                    position: SIMD3<Float>(p2.x, tarn.waterY + yOff, p2.y),
+                    scale: scale,
+                    yaw: hSkip * .pi * 2.0,
+                    hueShift: hueShift,
+                    swayPhase: radialJitter < 1.0 ? 1.0 : 0.0,
+                    courseDistance: projD
+                ))
+            }
+        }
+
+        boulders.sort { $0.params.w < $1.params.w }
     }
 }
 
@@ -808,7 +1250,6 @@ public enum AlpineHighMeshBuilder {
         let terrainMesh = buildSmoothAlpineTerrain(course: course, terrain: terrain)
         buildUnderBridgeCreekBeds(course: course, terrain: terrain, into: &worldVerts)
         buildStoneArchBridges(course: course, terrain: terrain, into: &worldVerts)
-        terrain.buildWaterMeshes(into: &worldVerts)
         buildAlpineGates(gates: course.gates, into: &worldVerts)
 
         var conifers: [NatureInstance] = []
@@ -820,6 +1261,7 @@ public enum AlpineHighMeshBuilder {
         var wildflowers: [NatureInstance] = []
         var shrubs: [NatureInstance] = []
         var groundCover: [NatureInstance] = []
+        var boulders: [NatureInstance] = []
 
         populateAlpineInstances(
             course: course,
@@ -832,6 +1274,8 @@ public enum AlpineHighMeshBuilder {
             shrubs: &shrubs,
             groundCover: &groundCover
         )
+        terrain.populateRiverBoulders(course: course, into: &boulders)
+        let waterMesh = terrain.buildIndexedWaterMesh(boulders: boulders)
 
         NatureMeshBuilder.populateWildflowerAndLupinePatches(
             course: course,
@@ -900,6 +1344,7 @@ public enum AlpineHighMeshBuilder {
             worldVertices: worldVerts,
             terrainMesh: terrainMesh,
             roadMesh: roadMesh,
+            waterMesh: waterMesh,
             coniferInstances: conifers,
             broadleafInstances: broadleaves,
             birchInstances: birches,
@@ -909,6 +1354,7 @@ public enum AlpineHighMeshBuilder {
             wildflowerInstances: wildflowers,
             shrubInstances: shrubs,
             groundCoverInstances: groundCover,
+            boulderInstances: boulders,
             wildlife: wildlife
         )
     }
@@ -1500,7 +1946,7 @@ public enum AlpineHighMeshBuilder {
                     let bankBoost: Float = slope > 0.24 ? 1.14 : 1.0
                     let scale = (0.74 + h3 * 0.62) * bankBoost
                     groundCover.append(NatureInstance(
-                        position: pt.position + SIMD3<Float>(0, -0.06 - slope * 0.16, 0),
+                        position: pt.position + SIMD3<Float>(0, -0.09 - slope * 0.20, 0),
                         scale: scale,
                         yaw: h2 * .pi * 2.0,
                         hueShift: (hash21(cSeed * 4.7, Float(slot) * 19.3) - 0.5) * 2.0,

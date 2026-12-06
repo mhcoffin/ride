@@ -39,6 +39,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private var worldVertexBuffer: MTLBuffer?
     private var worldVertexCount: Int = 0
     private var uploadedCourseVersion: Int = -1
+    private let emptyWaterObstacleBuffer: MTLBuffer
 
     // Articulated human cyclist + bike (triple-buffered shared vertex ring for zero-stall 120fps updates)
     private let riderAnimator = RiderAnimator()
@@ -66,6 +67,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private var shrubMeshCount: Int = 0
     private var groundCoverMeshBuffer: MTLBuffer?
     private var groundCoverMeshCount: Int = 0
+    private var boulderMeshBuffer: MTLBuffer?
+    private var boulderMeshCount: Int = 0
 
     // Wildlife & prehistoric reusable archetype meshes (uploaded once at startup)
     private var wildlifeMeshes: [WildlifeSpecies: (buffer: MTLBuffer, count: Int)] = [:]
@@ -88,6 +91,10 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         var roadIndexBuffer: MTLBuffer?
         var roadRingDistances: [Float] = []
         var roadIndicesPerRingStrip: Int = 0
+        var waterVertexBuffer: MTLBuffer?
+        var waterIndexBuffer: MTLBuffer?
+        var waterObstacleBuffer: MTLBuffer?
+        var waterChunks: [WaterMeshChunk] = []
         var coniferInstBuffer: MTLBuffer?
         var coniferDistances: [Float] = []
         var broadleafInstBuffer: MTLBuffer?
@@ -106,6 +113,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         var shrubDistances: [Float] = []
         var groundCoverInstBuffer: MTLBuffer?
         var groundCoverDistances: [Float] = []
+        var boulderInstBuffer: MTLBuffer?
+        var boulderDistances: [Float] = []
         var wildlifeInstances: [WildlifeSpecies: (buffer: MTLBuffer, distances: [Float])] = [:]
         var uploadedCourseVersion: Int = -1
     }
@@ -277,6 +286,14 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             worldDepthDesc.isDepthWriteEnabled = true
             guard let worldDS = device.makeDepthStencilState(descriptor: worldDepthDesc) else { return nil }
             self.worldDepthState = worldDS
+
+            var zeroObs = SIMD4<Float>(0, 0, 0, 0)
+            guard let emptyObsBuf = device.makeBuffer(
+                bytes: &zeroObs,
+                length: MemoryLayout<SIMD4<Float>>.stride,
+                options: .storageModeShared
+            ) else { return nil }
+            self.emptyWaterObstacleBuffer = emptyObsBuf
         } catch {
             NSLog("Ride Metal pipeline init error: \(error)")
             return nil
@@ -323,6 +340,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         (wildflowerMeshBuffer, wildflowerMeshCount) = makeVBuf(arch.wildflowerVertices)
         (shrubMeshBuffer, shrubMeshCount) = makeVBuf(arch.shrubVertices)
         (groundCoverMeshBuffer, groundCoverMeshCount) = makeVBuf(arch.groundCoverVertices)
+        (boulderMeshBuffer, boulderMeshCount) = makeVBuf(arch.boulderVertices)
     }
 
     private func makeNatureWorldBuffers(from data: NatureCourseData, version: Int) -> NatureWorldBuffers {
@@ -363,6 +381,26 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             out.roadRingDistances = data.roadMesh.ringDistances
             out.roadIndicesPerRingStrip = data.roadMesh.indicesPerRingStrip
         }
+        if !data.waterMesh.vertices.isEmpty && !data.waterMesh.indices.isEmpty {
+            out.waterVertexBuffer = device.makeBuffer(
+                bytes: data.waterMesh.vertices,
+                length: data.waterMesh.vertices.count * MemoryLayout<RideVertex>.stride,
+                options: .storageModeShared
+            )
+            out.waterIndexBuffer = device.makeBuffer(
+                bytes: data.waterMesh.indices,
+                length: data.waterMesh.indices.count * MemoryLayout<UInt32>.stride,
+                options: .storageModeShared
+            )
+            if !data.waterMesh.obstacles.isEmpty {
+                out.waterObstacleBuffer = device.makeBuffer(
+                    bytes: data.waterMesh.obstacles,
+                    length: data.waterMesh.obstacles.count * MemoryLayout<SIMD4<Float>>.stride,
+                    options: .storageModeShared
+                )
+            }
+            out.waterChunks = data.waterMesh.chunks
+        }
 
         func makeIBuf(_ instances: [NatureInstance]) -> (MTLBuffer?, [Float]) {
             guard !instances.isEmpty else { return (nil, []) }
@@ -382,6 +420,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         (out.wildflowerInstBuffer, out.wildflowerDistances) = makeIBuf(data.wildflowerInstances)
         (out.shrubInstBuffer, out.shrubDistances) = makeIBuf(data.shrubInstances)
         (out.groundCoverInstBuffer, out.groundCoverDistances) = makeIBuf(data.groundCoverInstances)
+        (out.boulderInstBuffer, out.boulderDistances) = makeIBuf(data.boulderInstances)
 
         for species in WildlifeSpecies.allCases {
             guard let instances = data.wildlife.instances[species], !instances.isEmpty else { continue }
@@ -876,6 +915,15 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                         minDist: riderDist - 35,
                         maxDist: riderDist + 125
                     )
+                    drawInstancedWindow(
+                        encoder: shadowEnc,
+                        meshBuffer: boulderMeshBuffer,
+                        meshVertexCount: boulderMeshCount,
+                        instanceBuffer: buffers.boulderInstBuffer,
+                        distances: buffers.boulderDistances,
+                        minDist: riderDist - 40,
+                        maxDist: riderDist + 160
+                    )
 
                     // Animated wildlife, dinosaurs & soaring flyers cast real directional sun shadows (per-species density)!
                     if snapshot.wildlifeDensities.anyEnabled {
@@ -933,6 +981,9 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         encoder.setDepthStencilState(worldDepthState)
         encoder.setCullMode(.none)
         encoder.setFragmentTexture(shadowMapTexture, index: 0)
+        var zeroObsRange = SIMD4<UInt32>(0, 0, 0, 0)
+        encoder.setFragmentBuffer(emptyWaterObstacleBuffer, offset: 0, index: 1)
+        encoder.setFragmentBytes(&zeroObsRange, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 2)
 
         if snapshot.style == .forestValley || snapshot.style == .alpineHigh {
             let buffers = snapshot.style == .alpineHigh ? alpineHighBuffers : forestValleyBuffers
@@ -960,6 +1011,17 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 minDist: riderDist - 110,
                 maxDist: riderDist + 1240
             )
+            drawWaterChunksWindow(
+                encoder: encoder,
+                vertexBuffer: buffers.waterVertexBuffer,
+                indexBuffer: buffers.waterIndexBuffer,
+                obstacleBuffer: buffers.waterObstacleBuffer,
+                chunks: buffers.waterChunks,
+                minDist: riderDist - 140,
+                maxDist: riderDist + 1240
+            )
+            encoder.setFragmentBuffer(emptyWaterObstacleBuffer, offset: 0, index: 1)
+            encoder.setFragmentBytes(&zeroObsRange, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 2)
 
             // 2b. Instanced Detailed Forest & Swaying Meadow Pass (distance-culled window for 120fps on any workout length)
             encoder.setRenderPipelineState(naturePipeline)
@@ -995,6 +1057,15 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 distances: buffers.birchDistances,
                 minDist: riderDist - 35,
                 maxDist: riderDist + 685
+            )
+            drawInstancedWindow(
+                encoder: encoder,
+                meshBuffer: boulderMeshBuffer,
+                meshVertexCount: boulderMeshCount,
+                instanceBuffer: buffers.boulderInstBuffer,
+                distances: buffers.boulderDistances,
+                minDist: riderDist - 30,
+                maxDist: riderDist + 480
             )
             drawInstancedWindow(
                 encoder: encoder,
@@ -1140,6 +1211,48 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             indexBuffer: iBuf,
             indexBufferOffset: indexByteOffset
         )
+    }
+
+    private func drawWaterChunksWindow(
+        encoder: MTLRenderCommandEncoder,
+        vertexBuffer: MTLBuffer?,
+        indexBuffer: MTLBuffer?,
+        obstacleBuffer: MTLBuffer?,
+        chunks: [WaterMeshChunk],
+        minDist: Float,
+        maxDist: Float
+    ) {
+        guard let vBuf = vertexBuffer,
+              let iBuf = indexBuffer,
+              !chunks.isEmpty else {
+            return
+        }
+        var boundVertexBuffer = false
+        let obsBuf = obstacleBuffer ?? emptyWaterObstacleBuffer
+        let indexStride = MemoryLayout<UInt32>.stride
+        for chunk in chunks {
+            if chunk.minDist > maxDist { break }
+            if chunk.maxDist < minDist || chunk.indexCount <= 0 { continue }
+            if !boundVertexBuffer {
+                encoder.setVertexBuffer(vBuf, offset: 0, index: 0)
+                encoder.setFragmentBuffer(obsBuf, offset: 0, index: 1)
+                boundVertexBuffer = true
+            }
+            var obsRange = SIMD4<UInt32>(
+                UInt32(max(0, chunk.obstacleStart)),
+                obstacleBuffer != nil ? UInt32(max(0, chunk.obstacleCount)) : 0,
+                0,
+                0
+            )
+            encoder.setFragmentBytes(&obsRange, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 2)
+            encoder.drawIndexedPrimitives(
+                type: .triangle,
+                indexCount: chunk.indexCount,
+                indexType: .uint32,
+                indexBuffer: iBuf,
+                indexBufferOffset: chunk.indexStart * indexStride
+            )
+        }
     }
 
     private func drawInstancedWindow(

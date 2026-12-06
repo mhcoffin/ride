@@ -24,6 +24,53 @@ public struct NatureArchetypeMeshes {
     public let wildflowerVertices: [RideVertex]
     public let shrubVertices: [RideVertex]
     public let groundCoverVertices: [RideVertex]
+    public let boulderVertices: [RideVertex]
+}
+
+/// Contiguous index slice of an `IndexedWaterMesh` tagged with its course-distance span and nearby boulder obstacle slice.
+public struct WaterMeshChunk: Sendable {
+    public let minDist: Float
+    public let maxDist: Float
+    public let indexStart: Int
+    public let indexCount: Int
+    public let obstacleStart: Int
+    public let obstacleCount: Int
+
+    public init(
+        minDist: Float,
+        maxDist: Float,
+        indexStart: Int,
+        indexCount: Int,
+        obstacleStart: Int = 0,
+        obstacleCount: Int = 0
+    ) {
+        self.minDist = minDist
+        self.maxDist = maxDist
+        self.indexStart = indexStart
+        self.indexCount = indexCount
+        self.obstacleStart = obstacleStart
+        self.obstacleCount = obstacleCount
+    }
+}
+
+/// Shared-vertex indexed water surface mesh (rivers, cascades, glacial tarns) drawn only in the main pass
+/// via distance-windowed chunks so 3-hour endurance rides stay compact and incur zero shadow-pass water cost.
+public struct IndexedWaterMesh {
+    public let vertices: [RideVertex]
+    public let indices: [UInt32]
+    public let chunks: [WaterMeshChunk]
+    /// Real 3D river & cascade boulder obstacles (`xyz = worldPos`, `w = waterline radius`) referenced per chunk
+    /// so the water shader deflects flow streamlines, piles up bow waves, and trails frothy V-wakes around actual rocks!
+    public let obstacles: [SIMD4<Float>]
+
+    public init(vertices: [RideVertex], indices: [UInt32], chunks: [WaterMeshChunk], obstacles: [SIMD4<Float>] = []) {
+        self.vertices = vertices
+        self.indices = indices
+        self.chunks = chunks
+        self.obstacles = obstacles
+    }
+
+    public static let empty = IndexedWaterMesh(vertices: [], indices: [], chunks: [], obstacles: [])
 }
 
 /// Per-course static world mesh + high-res indexed terrain + sorted instanced foliage placements.
@@ -31,6 +78,7 @@ public struct NatureCourseData {
     public let worldVertices: [RideVertex]
     public let terrainMesh: IndexedTerrainMesh
     public let roadMesh: IndexedTerrainMesh
+    public let waterMesh: IndexedWaterMesh
     public let coniferInstances: [NatureInstance]
     public let broadleafInstances: [NatureInstance]
     public let birchInstances: [NatureInstance]
@@ -40,6 +88,7 @@ public struct NatureCourseData {
     public let wildflowerInstances: [NatureInstance]
     public let shrubInstances: [NatureInstance]
     public let groundCoverInstances: [NatureInstance]
+    public let boulderInstances: [NatureInstance]
     public let wildlife: WildlifeCourseData
 }
 
@@ -54,6 +103,7 @@ public enum NatureMaterialID: Float {
     case wildflower = 13.0
     case shrubFoliage = 14.0
     case groundCover = 15.0
+    case riverBoulder = 16.0
 }
 
 public enum NatureMeshBuilder {
@@ -70,7 +120,8 @@ public enum NatureMeshBuilder {
             lupineVertices: buildLupineClusterMesh(),
             wildflowerVertices: buildWildflowerPatchMesh(),
             shrubVertices: buildWoodyShrubMesh(),
-            groundCoverVertices: buildLowGroundCoverMesh()
+            groundCoverVertices: buildLowGroundCoverMesh(),
+            boulderVertices: buildRiverBoulderClusterMesh()
         )
     }
 
@@ -85,7 +136,6 @@ public enum NatureMeshBuilder {
         let samples = course.samples
         buildNaturalRoad(samples: samples, into: &worldVerts)
         let terrainMesh = buildSmoothTerrain(course: course, hydrology: hydrology)
-        hydrology.buildWaterMeshes(into: &worldVerts)
         buildNaturalRoadsidePosts(samples: samples, into: &worldVerts)
         buildNaturalGates(gates: course.gates, into: &worldVerts)
 
@@ -98,6 +148,7 @@ public enum NatureMeshBuilder {
         var wildflowers: [NatureInstance] = []
         var shrubs: [NatureInstance] = []
         var groundCover: [NatureInstance] = []
+        var boulders: [NatureInstance] = []
 
         populateNatureInstances(
             course: course,
@@ -110,6 +161,8 @@ public enum NatureMeshBuilder {
             shrubs: &shrubs,
             groundCover: &groundCover
         )
+        hydrology.populateRiverBoulders(course: course, into: &boulders)
+        let waterMesh = hydrology.buildIndexedWaterMesh(boulders: boulders)
 
         populateWildflowerAndLupinePatches(
             course: course,
@@ -143,6 +196,7 @@ public enum NatureMeshBuilder {
             worldVertices: worldVerts,
             terrainMesh: terrainMesh,
             roadMesh: .empty,
+            waterMesh: waterMesh,
             coniferInstances: conifers,
             broadleafInstances: broadleaves,
             birchInstances: birches,
@@ -152,6 +206,7 @@ public enum NatureMeshBuilder {
             wildflowerInstances: wildflowers,
             shrubInstances: shrubs,
             groundCoverInstances: groundCover,
+            boulderInstances: boulders,
             wildlife: wildlife
         )
     }
@@ -162,8 +217,7 @@ public enum NatureMeshBuilder {
     /// valley cross-axis (+X) between 14m and 48m off-road, keeping road seams exact while guaranteeing
     /// monotonic forward progression (zero curve-cusp compression or folding spikes on tight bends).
     private static func terrainLateralDir(sampleRight: SIMD3<Float>, lat: Float) -> SIMD3<Float> {
-        let bendBlend = smoothstep(14.0, 48.0, lat)
-        return simd_normalize(sampleRight * (1.0 - bendBlend) + SIMD3<Float>(1, 0, 0) * bendBlend)
+        HydrologyTerrain.terrainLateralDir(sampleRight: sampleRight, lat: lat)
     }
 
     static func buildSmoothTerrain(
@@ -467,7 +521,7 @@ public enum NatureMeshBuilder {
                     let bankBoost: Float = slope > 0.24 ? 1.14 : 1.0
                     let scale = (0.76 + h3 * 0.62) * bankBoost
                     groundCover.append(NatureInstance(
-                        position: pt.position + SIMD3<Float>(0, -0.06 - slope * 0.16, 0),
+                        position: pt.position + SIMD3<Float>(0, -0.09 - slope * 0.20, 0),
                         scale: scale,
                         yaw: h2 * .pi * 2.0,
                         hueShift: (hash21(cSeed * 4.7, Float(slot) * 19.3) - 0.5) * 2.0,
@@ -508,7 +562,7 @@ public enum NatureMeshBuilder {
                     let s = course.sample(atDistance: max(0, min(totalDist, dJitter)))
                     let effRight = terrainLateralDir(sampleRight: s.right, lat: lat)
                     let pt = hydrology.evaluate(sample: s, side: side, lateralDist: lat, lateralDir: effRight)
-                    if pt.isUnderwater || pt.wetness > 0.44 || pt.relH > 26.0 { continue }
+                    if pt.isUnderwater || pt.wetness > 0.44 || pt.relH > 26.0 || pt.gullyConcavity > 0.72 { continue }
 
                     let ptSlopeCheck = hydrology.evaluate(sample: s, side: side, lateralDist: lat + 2.0, lateralDir: terrainLateralDir(sampleRight: s.right, lat: lat + 2.0))
                     let slope = abs(ptSlopeCheck.position.y - pt.position.y) / 2.0
@@ -1636,6 +1690,102 @@ public enum NatureMeshBuilder {
             out.append(v0L); out.append(v1R); out.append(v1L)
             out.append(v1L); out.append(v1R); out.append(v2)
         }
+
+        return out
+    }
+
+    // MARK: - Archetype 10: Water-Worn Alpine Granite River Boulder Cluster (Main Boulder + 2 Nestled Cobbles)
+
+    private static func buildRiverBoulderClusterMesh() -> [RideVertex] {
+        var out: [RideVertex] = []
+        let boulderMat = NatureMaterialID.riverBoulder.rawValue
+
+        func appendSculptedRock(
+            center: SIMD3<Float>,
+            radii: SIMD3<Float>,
+            seed: Float,
+            subdivisions: Int,
+            baseColor: SIMD4<Float>
+        ) {
+            let px = SIMD3<Float>( 1,  0,  0), nx = SIMD3<Float>(-1,  0,  0)
+            let py = SIMD3<Float>( 0,  1,  0), ny = SIMD3<Float>( 0, -1,  0)
+            let pz = SIMD3<Float>( 0,  0,  1), nz = SIMD3<Float>( 0,  0, -1)
+            var tris: [(SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)] = [
+                (py, pz, px), (py, px, nz), (py, nz, nx), (py, nx, pz),
+                (ny, px, pz), (ny, nz, px), (ny, nx, nz), (ny, pz, nx)
+            ]
+            for _ in 0..<subdivisions {
+                var next: [(SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)] = []
+                next.reserveCapacity(tris.count * 4)
+                for (a, b, c) in tris {
+                    let ab = simd_normalize(a + b)
+                    let bc = simd_normalize(b + c)
+                    let ca = simd_normalize(c + a)
+                    next.append((a, ab, ca))
+                    next.append((ab, b, bc))
+                    next.append((ca, bc, c))
+                    next.append((ab, bc, ca))
+                }
+                tris = next
+            }
+
+            func displace(_ u: SIMD3<Float>) -> SIMD3<Float> {
+                // Organic fractured-yet-water-worn granite facets (asymmetric planes + rounded river-tumbled shoulders)
+                let f1 = sin(u.x * 3.1 + seed) * cos(u.z * 2.7 - seed * 0.7) * 0.16
+                let f2 = sin(u.y * 4.3 + u.x * 2.4 + seed * 1.9) * 0.10
+                let f3 = cos(u.z * 5.7 - u.y * 3.9 + seed * 2.3) * 0.065
+                // Gently flatten underside so boulders seat solidly in cobble bars & streambeds
+                let flatBottom: Float = u.y < -0.15 ? (1.0 - (-u.y - 0.15) * 0.36) : 1.0
+                let rScale = max(0.68, 1.0 + f1 + f2 + f3)
+                return center + SIMD3<Float>(u.x * radii.x * rScale, u.y * radii.y * rScale * flatBottom, u.z * radii.z * rScale)
+            }
+
+            let minY = center.y - radii.y * 0.82
+            let spanY = max(0.15, radii.y * 1.85)
+
+            for (a, b, c) in tris {
+                let pa = displace(a)
+                let pb = displace(b)
+                let pc = displace(c)
+                let faceN = simd_normalize(simd_cross(pb - pa, pc - pa))
+                // Blend faceted rock plane normal (62%) with smooth spherical normal (38%) for crisp natural granite!
+                let na = simd_normalize(faceN * 0.62 + a * 0.38)
+                let nb = simd_normalize(faceN * 0.62 + b * 0.38)
+                let nc = simd_normalize(faceN * 0.62 + c * 0.38)
+
+                for (p, n, u) in [(pa, na, a), (pb, nb, b), (pc, nc, c)] {
+                    let hNorm = max(0.0, min(1.0, (p.y - minY) / spanY))
+                    let ao = max(0.36, min(1.05, 0.42 + 0.56 * hNorm + 0.12 * max(0.0, n.y)))
+                    let uv = SIMD2<Float>(atan2(u.z, u.x) * 0.318 + 0.5, hNorm)
+                    let ex = SIMD4<Float>(boulderMat, hNorm, ao, 0.0)
+                    out.append(RideVertex(position: p, normal: n, color: baseColor, uv: uv, extra: ex))
+                }
+            }
+        }
+
+        // Primary water-worn granite river boulder (~1.6m wide x 0.95m tall at scale 1.0)
+        appendSculptedRock(
+            center: SIMD3<Float>(0.0, 0.30, 0.0),
+            radii: SIMD3<Float>(0.84, 0.54, 0.70),
+            seed: 1.7,
+            subdivisions: 2,
+            baseColor: SIMD4<Float>(0.46, 0.46, 0.44, 1.0)
+        )
+        // Two smaller companion river cobbles nestled organically against the main boulder's flanks
+        appendSculptedRock(
+            center: SIMD3<Float>(0.76, 0.14, 0.38),
+            radii: SIMD3<Float>(0.42, 0.28, 0.36),
+            seed: 5.3,
+            subdivisions: 1,
+            baseColor: SIMD4<Float>(0.40, 0.41, 0.40, 1.0)
+        )
+        appendSculptedRock(
+            center: SIMD3<Float>(-0.68, 0.12, -0.44),
+            radii: SIMD3<Float>(0.36, 0.24, 0.32),
+            seed: 9.1,
+            subdivisions: 1,
+            baseColor: SIMD4<Float>(0.50, 0.49, 0.46, 1.0)
+        )
 
         return out
     }

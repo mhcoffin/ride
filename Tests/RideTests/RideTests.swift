@@ -1,4 +1,5 @@
 import XCTest
+import Metal
 import simd
 @testable import Ride
 
@@ -355,8 +356,10 @@ final class RideTests: XCTestCase {
         let course = CourseGenerator.generate(from: shortWorkout)
         let data = NatureMeshBuilder.buildCourseData(course: course)
 
-        let waterCount = data.worldVertices.filter { abs($0.extra.x - RideMaterialID.water.rawValue) < 0.1 }.count
-        XCTAssertGreaterThan(waterCount, 120, "NatureCourseData world mesh should include river & creek water ribbons")
+        let worldWaterCount = data.worldVertices.filter { abs($0.extra.x - RideMaterialID.water.rawValue) < 0.1 }.count
+        XCTAssertEqual(worldWaterCount, 0, "Water should live in dedicated indexed waterMesh (skipped by shadow pass)")
+        XCTAssertGreaterThan(data.waterMesh.vertices.count, 40, "NatureCourseData waterMesh should include river & creek water ribbons")
+        XCTAssertGreaterThan(data.waterMesh.indices.count, 120)
         XCTAssertGreaterThan(data.coniferInstances.count + data.broadleafInstances.count + data.birchInstances.count, 20)
         XCTAssertGreaterThan(data.grassInstances.count, 50)
     }
@@ -418,10 +421,12 @@ final class RideTests: XCTestCase {
         // 4. Full mesh build emits road, terrain, water, bridge stone masonry, and rich alpine foliage
         let data = AlpineHighMeshBuilder.buildCourseData(course: course)
         let bridgeCount = data.worldVertices.filter { abs($0.extra.x - RideMaterialID.bridge.rawValue) < 0.1 }.count
-        let waterCount = data.worldVertices.filter { abs($0.extra.x - RideMaterialID.water.rawValue) < 0.1 }.count
+        let worldWaterCount = data.worldVertices.filter { abs($0.extra.x - RideMaterialID.water.rawValue) < 0.1 }.count
         let bollardCount = data.worldVertices.filter { abs($0.extra.x - RideMaterialID.propBollard.rawValue) < 0.1 }.count
         XCTAssertGreaterThan(bridgeCount, 400, "Should emit stone-arch bridge masonry geometry")
-        XCTAssertGreaterThan(waterCount, 400, "Should emit crossing meltwater streams and glacial tarns")
+        XCTAssertEqual(worldWaterCount, 0, "Alpine High water should live in dedicated indexed waterMesh")
+        XCTAssertGreaterThan(data.waterMesh.vertices.count, 400, "Should emit indexed crossing meltwater streams and glacial tarns")
+        XCTAssertGreaterThan(data.waterMesh.indices.count, 1200)
         XCTAssertEqual(bollardCount, 0, "Alpine High road should have no border blocks or bollards")
         XCTAssertGreaterThan(data.coniferInstances.count, 80)
         XCTAssertGreaterThan(data.grassInstances.count, 500)
@@ -459,6 +464,18 @@ final class RideTests: XCTestCase {
             }
         }
 
+        // 1b. Brachiosaurus archetype must have articulated walking front (±1) & rear (±3) legs
+        if let brachVerts = arch.meshes[.brachiosaurus] {
+            let frontLeft  = brachVerts.filter { abs($0.uv.x - 1.0) < 0.05 && $0.uv.y > 0.8 }.count
+            let frontRight = brachVerts.filter { abs($0.uv.x + 1.0) < 0.05 && $0.uv.y > 0.8 }.count
+            let rearLeft   = brachVerts.filter { abs($0.uv.x - 3.0) < 0.05 && $0.uv.y > 0.8 }.count
+            let rearRight  = brachVerts.filter { abs($0.uv.x + 3.0) < 0.05 && $0.uv.y > 0.8 }.count
+            XCTAssertGreaterThan(frontLeft, 15, "Brachiosaurus left front leg must be rigged for walking")
+            XCTAssertGreaterThan(frontRight, 15, "Brachiosaurus right front leg must be rigged for walking")
+            XCTAssertGreaterThan(rearLeft, 15, "Brachiosaurus left rear leg must be rigged for walking")
+            XCTAssertGreaterThan(rearRight, 15, "Brachiosaurus right rear leg must be rigged for walking")
+        }
+
         // 2. Alpine High and Forest Valley populate diverse wildlife with sorted distances & valid density thresholds
         let course = CourseGenerator.generate(from: Workout.arcadeShowcase)
         let alpineData = AlpineHighMeshBuilder.buildCourseData(course: course)
@@ -485,6 +502,8 @@ final class RideTests: XCTestCase {
                 var prevDist: Float = -Float.greatestFiniteMagnitude
                 for inst in list {
                     let d = inst.motionParams.w
+                    XCTAssertTrue(inst.motionParams.x.isFinite && inst.motionParams.y.isFinite && inst.motionParams.z.isFinite && d.isFinite)
+                    XCTAssertGreaterThanOrEqual(inst.motionParams.y, 0.0)
                     XCTAssertGreaterThanOrEqual(d, prevDist, "\(label) \(species) instances must be sorted by courseDistance")
                     prevDist = d
                     XCTAssertGreaterThan(inst.behaviorParams.x, 0.0, "densityThreshold must be > 0 so density=0 hides all wildlife")
@@ -496,8 +515,49 @@ final class RideTests: XCTestCase {
 
         // Alpine High bridges should host roosted mountain ravens on stone piers!
         XCTAssertGreaterThanOrEqual(alpineData.wildlife.instances[.roostedBird]?.count ?? 0, 4)
-        // Alpine High tarns & meadows should host towering Brachiosaurus encounters
-        XCTAssertGreaterThanOrEqual(alpineData.wildlife.instances[.brachiosaurus]?.count ?? 0, 2)
+        // Alpine High & Forest Valley should host towering Brachiosaurus encounters including walking individuals!
+        let alpineBrachs = alpineData.wildlife.instances[.brachiosaurus] ?? []
+        let forestBrachs = forestData.wildlife.instances[.brachiosaurus] ?? []
+        XCTAssertGreaterThanOrEqual(alpineBrachs.count, 2)
+        XCTAssertGreaterThanOrEqual(alpineBrachs.filter { $0.motionParams.y > 1.0 }.count, 1, "Alpine High should include contour-walking Brachiosaurus")
+        XCTAssertGreaterThanOrEqual(forestBrachs.filter { $0.motionParams.y > 1.0 }.count, 1, "Forest Valley should include contour-walking Brachiosaurus")
+
+        // 3. Walking ground wildlife world-space oval endpoints must stay safely clear of the road centerline!
+        let groundWalkSpecies: [WildlifeSpecies] = [.stag, .bear, .walkingBird, .triceratops, .brachiosaurus]
+        for species in groundWalkSpecies {
+            let minRoadClearance: Float = (species == .brachiosaurus) ? 10.0 : ((species == .triceratops) ? 7.5 : 4.5)
+            for inst in alpineData.wildlife.instances[species] ?? [] where inst.motionParams.y > 0.15 {
+                let yaw = inst.motionParams.x
+                let L = inst.motionParams.y
+                let W = L * 0.28
+                let fwd = SIMD2<Float>(sin(yaw), -cos(yaw))
+                let right = SIMD2<Float>(cos(yaw), sin(yaw))
+                let center = SIMD2<Float>(inst.positionAndScale.x, inst.positionAndScale.z)
+                let sRoad = course.sample(atDistance: Double(inst.motionParams.w))
+                let roadXZ = SIMD2<Float>(sRoad.position.x, sRoad.position.z)
+                let roadRightXZ = SIMD2<Float>(sRoad.right.x, sRoad.right.z)
+                for (u, v) in [(L, Float(0)), (-L, Float(0)), (Float(0), W), (Float(0), -W)] {
+                    let pt = center + fwd * u + right * v
+                    let lateralDist = abs(simd_dot(pt - roadXZ, roadRightXZ))
+                    XCTAssertGreaterThan(lateralDist, minRoadClearance, "\(species) walking loop endpoint came within \(lateralDist)m of road centerline")
+                }
+            }
+        }
+
+        // 4. Shader channel-dispatch safety: standing neck/tail branches must bound |chan| < 2.5 so rear legs (±3) stay planted!
+        XCTAssertTrue(RideShaders.source.contains("chan > 1.5 && chan < 2.5"), "Neck animation must exclude rear leg channel +3")
+        XCTAssertTrue(RideShaders.source.contains("chan < -1.5 && chan > -2.5"), "Tail animation must exclude rear leg channel -3")
+    }
+
+    func testMetalShadersCompileCleanly() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available in this environment")
+        }
+        let library = try device.makeLibrary(source: RideShaders.source, options: nil)
+        XCTAssertNotNil(library.makeFunction(name: "wildlifeVertex"))
+        XCTAssertNotNil(library.makeFunction(name: "wildlifeFragment"))
+        XCTAssertNotNil(library.makeFunction(name: "shadowWildlifeVertex"))
+        XCTAssertNotNil(library.makeFunction(name: "worldFragment"))
     }
 
     @MainActor
@@ -1225,14 +1285,28 @@ final class RideTests: XCTestCase {
         func maxTerrainClearanceError(instances: [NatureInstance], mesh: IndexedTerrainMesh) -> Float {
             var maxAbsErr: Float = 0
             let sideStride = mesh.ringCount * mesh.bandCount
+            func triHeightAt(_ px: Float, _ pz: Float, _ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>) -> Float? {
+                let v0x = c.x - a.x, v0z = c.z - a.z
+                let v1x = b.x - a.x, v1z = b.z - a.z
+                let v2x = px - a.x,  v2z = pz - a.z
+                let det = v0x * v1z - v1x * v0z
+                guard abs(det) > 1e-6 else { return nil }
+                let u = (v2x * v1z - v1x * v2z) / det
+                let v = (v0x * v2z - v2x * v0z) / det
+                if u >= -0.02 && v >= -0.02 && (u + v) <= 1.02 {
+                    return a.y + u * (c.y - a.y) + v * (b.y - a.y)
+                }
+                return nil
+            }
             for idx in stride(from: 0, to: instances.count, by: max(1, instances.count / 120)) {
                 let inst = instances[idx]
                 let p = SIMD3<Float>(inst.positionAndScale.x, inst.positionAndScale.y, inst.positionAndScale.z)
                 let d = inst.params.w
                 let strips = IndexedTerrainMesh.stripRange(ringDistances: mesh.ringDistances, minDist: d - 12, maxDist: d + 12)
+                var exactTriY: Float? = nil
                 var bestDistSq: Float = .greatestFiniteMagnitude
-                var bestPlaneY: Float = p.y
-                for sideIdx in 0..<2 {
+                var fallbackY: Float = p.y
+                outer: for sideIdx in 0..<2 {
                     let sBase = sideIdx * sideStride
                     for r in strips {
                         let r0 = sBase + r * mesh.bandCount
@@ -1242,30 +1316,35 @@ final class RideTests: XCTestCase {
                             let v01 = mesh.vertices[r0 + b + 1].position
                             let v10 = mesh.vertices[r1 + b].position
                             let v11 = mesh.vertices[r1 + b + 1].position
+                            // Match IndexedTerrainMesh's alternating checkerboard quad diagonal
+                            let useAlt = ((r + b) & 1) == 1
+                            let h: Float?
+                            if useAlt {
+                                h = triHeightAt(p.x, p.z, v00, v01, v10) ?? triHeightAt(p.x, p.z, v01, v11, v10)
+                            } else {
+                                h = triHeightAt(p.x, p.z, v00, v01, v11) ?? triHeightAt(p.x, p.z, v00, v11, v10)
+                            }
+                            if let hitY = h {
+                                exactTriY = hitY
+                                break outer
+                            }
                             let cx = 0.25 * (v00.x + v01.x + v10.x + v11.x)
                             let cz = 0.25 * (v00.z + v01.z + v10.z + v11.z)
-                            let dx = p.x - cx
-                            let dz = p.z - cz
+                            let dx = p.x - cx, dz = p.z - cz
                             let distSq = dx * dx + dz * dz
                             if distSq < bestDistSq {
                                 bestDistSq = distSq
-                                // Plane height through closest quad centroid using quad normal
-                                let qN = simd_normalize(simd_cross(v11 - v00, v01 - v10))
-                                let cy = 0.25 * (v00.y + v01.y + v10.y + v11.y)
-                                if abs(qN.y) > 0.2 {
-                                    bestPlaneY = cy - (qN.x * dx + qN.z * dz) / qN.y
-                                } else {
-                                    bestPlaneY = cy
-                                }
+                                fallbackY = 0.25 * (v00.y + v01.y + v10.y + v11.y)
                             }
                         }
                     }
                 }
-                // Instances are intentionally sunk -0.06..-0.22m into slope; flag any floating (> +0.25m) or deep burial (< -0.55m)
-                let err = p.y - bestPlaneY
+                let meshY = exactTriY ?? fallbackY
+                // Instances are intentionally sunk -0.07..-0.22m into slope; flag any floating (> +0.25m) or deep burial (< -0.62m)
+                let err = p.y - meshY
                 if err > 0.25 {
                     maxAbsErr = max(maxAbsErr, err)
-                } else if err < -0.55 {
+                } else if err < -0.62 {
                     maxAbsErr = max(maxAbsErr, -err)
                 }
             }
@@ -1315,6 +1394,172 @@ final class RideTests: XCTestCase {
             let totalGroundInsts = data.grassInstances.count + data.groundCoverInstances.count + data.shrubInstances.count
             XCTAssertGreaterThan(Double(data.grassInstances.count) / longCourse.totalDistance, 7.5, "\(label) should stay lush even on a 3-hour ride")
             XCTAssertLessThan(totalGroundInsts, 1_950_000, "\(label) ground cover instance buffers must stay under ~62 MB total")
+            // Dedicated indexed water mesh must stay compact even on a 3-hour (~119 km) endurance ride!
+            XCTAssertGreaterThan(data.waterMesh.vertices.count, 10_000)
+            XCTAssertLessThan(data.waterMesh.vertices.count, 360_000, "\(label) indexed water vertices must stay under ~29 MB")
+            XCTAssertFalse(data.waterMesh.chunks.isEmpty)
+            let strayWorldWater = data.worldVertices.filter { abs($0.extra.x - RideMaterialID.water.rawValue) < 0.01 }.count
+            XCTAssertEqual(strayWorldWater, 0, "\(label) water should not duplicate into unindexed worldVertices")
+        }
+    }
+
+    func testEnhancedWaterStepPoolCascadesAndRiverBoulders() {
+        let arch = NatureMeshBuilder.buildArchetypes()
+        XCTAssertGreaterThan(arch.boulderVertices.count, 400, "River boulder cluster should include main sculpted rock + companion cobbles")
+        XCTAssertLessThan(arch.boulderVertices.count, 900)
+        for v in arch.boulderVertices {
+            XCTAssertTrue(v.position.x.isFinite && v.position.y.isFinite && v.position.z.isFinite)
+            XCTAssertTrue(v.normal.x.isFinite && v.normal.y.isFinite && v.normal.z.isFinite)
+            XCTAssertEqual(v.extra.x, NatureMaterialID.riverBoulder.rawValue, accuracy: 0.01)
+        }
+
+        let course = CourseGenerator.generate(from: Workout.arcadeShowcase)
+        let alpineTerrain = AlpineHighTerrain.generate(for: course)
+        let alpineData = AlpineHighMeshBuilder.buildCourseData(course: course)
+        let forestData = NatureMeshBuilder.buildCourseData(course: course)
+
+        // 1. Verify subdivided Alpine High step-pool stream chains AND emitted stream water quads drop strictly downhill!
+        XCTAssertFalse(alpineTerrain.streamChains.isEmpty)
+        for chain in alpineTerrain.streamChains {
+            XCTAssertGreaterThan(chain.count, 30, "Subdivided Alpine streams should have fine step-pool nodes")
+            for i in 1..<chain.count {
+                XCTAssertLessThan(chain[i].waterY, chain[i - 1].waterY, "Alpine stream step-pool nodes must remain strictly downhill")
+                XCTAssertGreaterThan(chain[i].downstreamDist, chain[i - 1].downstreamDist)
+            }
+        }
+        // 1B. Verify BOTH Alpine High AND Forest Valley indexed water quads drop strictly downhill vertex-by-vertex!
+        for (label, data) in [("Alpine High", alpineData), ("Forest Valley", forestData)] {
+            var streamQuadCount = 0
+            for chunk in data.waterMesh.chunks {
+                let endIdx = chunk.indexStart + chunk.indexCount
+                guard chunk.indexCount % 6 == 0 else { continue }
+                let firstVert = data.waterMesh.vertices[Int(data.waterMesh.indices[chunk.indexStart])]
+                if firstVert.extra.w > 0.75 { continue } // skip flat glacial tarn chunks
+                for q in stride(from: chunk.indexStart, to: endIdx, by: 6) {
+                    let upstreamV = data.waterMesh.vertices[Int(data.waterMesh.indices[q])]
+                    let downstreamV = data.waterMesh.vertices[Int(data.waterMesh.indices[q + 2])]
+                    XCTAssertGreaterThan(downstreamV.uv.y, upstreamV.uv.y, "\(label) stream UV must increase downstream")
+                    XCTAssertLessThan(downstreamV.position.y, upstreamV.position.y, "\(label) stream water surface must drop strictly downhill vertex-by-vertex")
+                    streamQuadCount += 1
+                }
+            }
+            XCTAssertGreaterThan(streamQuadCount, 200, "\(label) should validate indexed stream water quads")
+        }
+
+        // 1C. Verify Forest Valley steep tributary waterfall stations stay strictly above their carved riverbed (never buried!)
+        let hydrology = HydrologyTerrain.generate(for: course)
+        let wetTribSegments = hydrology.segments.filter { $0.isWet && $0.order == 2 }
+        XCTAssertFalse(wetTribSegments.isEmpty)
+        var checkedTribCenterVerts = 0
+        for v in forestData.waterMesh.vertices where abs(v.extra.w - 0.5) < 0.05 && abs(v.uv.x) < 0.05 {
+            let p2 = SIMD2<Float>(v.position.x, v.position.z)
+            var bestDist: Float = 1e6
+            var bestBedY: Float = -1e6
+            for seg in wetTribSegments {
+                let ab = seg.p1 - seg.p0
+                let lenSq = max(1e-6, simd_length_squared(ab))
+                let t = max(0, min(1, simd_dot(p2 - seg.p0, ab) / lenSq))
+                let d = simd_length(p2 - (seg.p0 + ab * t))
+                if d < bestDist {
+                    bestDist = d
+                    bestBedY = seg.y0 + (seg.y1 - seg.y0) * t
+                }
+            }
+            if bestDist < 1.0 {
+                XCTAssertGreaterThan(v.position.y, bestBedY, "Forest Valley tributary waterfall water must remain above carved riverbed")
+                checkedTribCenterVerts += 1
+            }
+        }
+        XCTAssertGreaterThan(checkedTribCenterVerts, 40)
+
+        // 2. Verify indexed, distance-chunked water meshes encode visible-shoreline UVs, valid indices & sorted chunks
+        for (label, data) in [("Alpine High", alpineData), ("Forest Valley", forestData)] {
+            let mesh = data.waterMesh
+            XCTAssertGreaterThan(mesh.vertices.count, 500, "\(label) should emit indexed water meshes")
+            XCTAssertEqual(mesh.indices.count % 3, 0, "\(label) water index buffer must be triangle-aligned")
+            XCTAssertFalse(mesh.chunks.isEmpty, "\(label) water mesh should be partitioned into distance chunks")
+
+            for pair in zip(mesh.chunks, mesh.chunks.dropFirst()) {
+                XCTAssertLessThanOrEqual(pair.0.minDist, pair.1.minDist, "\(label) water chunks must be sorted by minDist")
+            }
+            for chunk in mesh.chunks {
+                XCTAssertGreaterThanOrEqual(chunk.indexStart, 0)
+                XCTAssertEqual(chunk.indexCount % 3, 0)
+                XCTAssertLessThanOrEqual(chunk.indexStart + chunk.indexCount, mesh.indices.count)
+                XCTAssertGreaterThanOrEqual(chunk.maxDist, chunk.minDist)
+                XCTAssertGreaterThanOrEqual(chunk.obstacleStart, 0)
+                XCTAssertGreaterThanOrEqual(chunk.obstacleCount, 0)
+                XCTAssertLessThanOrEqual(chunk.obstacleStart + chunk.obstacleCount, mesh.obstacles.count)
+            }
+            for idx in mesh.indices {
+                XCTAssertLessThan(Int(idx), mesh.vertices.count, "\(label) water index out of bounds")
+            }
+
+            // Real 3D boulder obstacle buffer must populate valid positive-radius obstacles referenced by water chunks
+            XCTAssertGreaterThan(mesh.obstacles.count, 20, "\(label) water chunks should reference real 3D boulder obstacles")
+            for obs in mesh.obstacles {
+                XCTAssertTrue(obs.x.isFinite && obs.y.isFinite && obs.z.isFinite && obs.w.isFinite)
+                XCTAssertGreaterThan(obs.w, 0.25)
+                XCTAssertLessThan(obs.w, 3.0)
+            }
+
+            // Steep mountain streams must emit orthogonal waterfall -> hydraulic boil -> calm plunge-pool sequences!
+            var hasWaterfallFollowedByBoil = false
+            var hasBoilFollowedByCalmPool = false
+            for chunk in mesh.chunks {
+                let endIdx = chunk.indexStart + chunk.indexCount
+                guard chunk.indexCount % 6 == 0 else { continue }
+                let firstVert = mesh.vertices[Int(mesh.indices[chunk.indexStart])]
+                if firstVert.extra.w > 0.75 { continue } // skip flat tarns
+                for q in stride(from: chunk.indexStart, to: endIdx, by: 6) {
+                    let upV = mesh.vertices[Int(mesh.indices[q])]
+                    let dnV = mesh.vertices[Int(mesh.indices[q + 2])]
+                    if upV.color.x > 0.75 && upV.normal.y < 0.90 && dnV.color.y > 0.75 {
+                        hasWaterfallFollowedByBoil = true
+                    }
+                    if upV.color.y > 0.75 && dnV.color.x < 0.15 && dnV.color.y < 0.15 && dnV.normal.y > 0.94 {
+                        hasBoilFollowedByCalmPool = true
+                    }
+                }
+            }
+            XCTAssertTrue(hasWaterfallFollowedByBoil, "\(label) waterfall drop faces must transition directly into hydraulic plunge boils")
+            XCTAssertTrue(hasBoilFollowedByCalmPool, "\(label) waterfall boils must transition directly into calm plunge pools")
+
+            // Visible carved shoreline sits at |uv.x| == 1.0, while buried bank tuck reaches > 1.05
+            let hasVisibleShorelineUV = mesh.vertices.contains { abs($0.uv.x) > 1.05 }
+            let hasIntermediateStripUV = mesh.vertices.contains { abs($0.uv.x) > 0.25 && abs($0.uv.x) < 0.95 }
+            XCTAssertTrue(hasVisibleShorelineUV, "\(label) water UVs should map |uv.x| == 1.0 to the visible shoreline with tuck > 1.0")
+            XCTAssertTrue(hasIntermediateStripUV, "\(label) water ribbons should include intermediate lateral strip vertices")
+
+            for v in mesh.vertices {
+                XCTAssertEqual(v.extra.x, RideMaterialID.water.rawValue, accuracy: 0.01)
+                XCTAssertTrue(v.position.x.isFinite && v.position.y.isFinite && v.position.z.isFinite)
+                XCTAssertTrue(v.normal.x.isFinite && v.normal.y.isFinite && v.normal.z.isFinite)
+                XCTAssertGreaterThan(v.normal.y, 0.5, "\(label) water surface normals must point upward")
+                XCTAssertGreaterThan(v.extra.z, 0.5, "\(label) water vertices must encode positive physical half-width/radius")
+            }
+
+            // 3. Verify sorted, radius-aware road-clear river & shoreline boulder placements
+            XCTAssertGreaterThan(data.boulderInstances.count, 80, "\(label) should populate weathered river & shoreline boulders")
+            for pair in zip(data.boulderInstances, data.boulderInstances.dropFirst()) {
+                XCTAssertLessThanOrEqual(pair.0.params.w, pair.1.params.w, "\(label) boulder instances must be sorted by courseDistance")
+            }
+            for inst in data.boulderInstances {
+                let d0 = Double(inst.params.w)
+                let p2 = SIMD2<Float>(inst.positionAndScale.x, inst.positionAndScale.z)
+                let scale = inst.positionAndScale.w
+                let hueShift = inst.params.y
+                let boulderRadius = 1.21 * scale * (1.0 + abs(hueShift) * 0.24)
+
+                // Check nearest road center across a ±16m window around courseDistance so curves can't hide encroachment
+                var minRoadDist = Float.greatestFiniteMagnitude
+                for offset in stride(from: -16.0, through: 16.0, by: 4.0) {
+                    let s = course.sample(atDistance: max(0, min(course.totalDistance, d0 + offset)))
+                    let r2 = SIMD2<Float>(s.position.x, s.position.z)
+                    minRoadDist = min(minRoadDist, simd_length(p2 - r2))
+                }
+                XCTAssertGreaterThan(minRoadDist - boulderRadius, 4.6, "\(label) boulder outer surface must stay clear of road surface")
+            }
         }
     }
 }

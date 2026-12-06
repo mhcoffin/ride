@@ -315,25 +315,124 @@ public enum WildlifeSystem {
             }
         }
 
-        // 3. Iconic Brachiosaurus Encounters Beside Alpine Tarns (Scenic Glacial Lake Browsers!)
+        // Helper: find the flattest contour-aligned oval stroll around (d, side, lat) that stays dry, gentle & clear of the road.
+        // Probes multiple contour angles & stepped walk radii, samples 8 perimeter points around each candidate ellipse,
+        // rejects curve-distorted road-frame footprints, and bounds the elevation span across all 9 samples (center + 8 perimeter).
+        func verifyContourWalk(
+            dCenter: Double,
+            side: Float,
+            lat: Float,
+            anchorY: Float,
+            desiredAmp: Float,
+            maxSlope: Float,
+            maxVertSpan: Float,
+            minRoadLat: Float
+        ) -> (walkAmp: Float, contourYaw: Float?, minOvalY: Float) {
+            guard desiredAmp > 0.15 else { return (0.0, nil, anchorY) }
+            let ampCandidates: [Float] = [desiredAmp, desiredAmp * 0.68, desiredAmp * 0.45, 2.4]
+            let angleCandidates: [Float] = [0.0, 0.32, -0.32, 0.65, -0.65, 1.00, -1.00, 1.35, -1.35]
+
+            for amp in ampCandidates where amp >= 1.15 && amp <= desiredAmp + 0.01 {
+                let halfWid = amp * 0.28
+                var bestYaw: Float? = nil
+                var bestSpan: Float = .greatestFiniteMagnitude
+                var bestMinY: Float = anchorY
+
+                for theta in angleCandidates {
+                    let cosT = cos(theta)
+                    let sinT = sin(theta)
+                    var valid = true
+                    var minY = anchorY
+                    var maxY = anchorY
+                    var posMajorPos = SIMD3<Float>.zero
+                    var negMajorPos = SIMD3<Float>.zero
+                    var posMinorPos = SIMD3<Float>.zero
+                    var negMinorPos = SIMD3<Float>.zero
+
+                    // Sample 8 evenly spaced points around the ellipse perimeter (ang = 0, pi/4, ..., 7pi/4)
+                    for k in 0..<8 {
+                        let a = Float(k) * (.pi * 0.25)
+                        let u = cos(a) * amp       // along major axis
+                        let v = sin(a) * halfWid   // along minor axis
+                        let dd = Double(cosT * u - sinT * v)
+                        let dl = sinT * u + cosT * v
+                        let sampleLat = lat + dl
+                        let sampleD = dCenter + dd
+                        if sampleLat < minRoadLat || sampleD < 12.0 || sampleD > totalDist - 12.0 {
+                            valid = false
+                            break
+                        }
+                        let r = query.evaluate(course.sample(atDistance: sampleD), side, sampleLat)
+                        if r.isWetOrWater || r.slope > maxSlope {
+                            valid = false
+                            break
+                        }
+                        minY = min(minY, r.position.y)
+                        maxY = max(maxY, r.position.y)
+                        if k == 0 { posMajorPos = r.position }
+                        else if k == 2 { posMinorPos = r.position }
+                        else if k == 4 { negMajorPos = r.position }
+                        else if k == 6 { negMinorPos = r.position }
+                    }
+                    guard valid else { continue }
+
+                    let spanY = maxY - minY
+                    guard spanY <= maxVertSpan, spanY < bestSpan else { continue }
+
+                    // Reject tight inner/outer curves where road-frame (dd, dl) distorts world-space loop dimensions by >15%
+                    let majorDelta = posMajorPos - negMajorPos
+                    let majorLen = hypot(majorDelta.x, majorDelta.z)
+                    let minorDelta = posMinorPos - negMinorPos
+                    let minorLen = hypot(minorDelta.x, minorDelta.z)
+                    guard majorLen >= amp * 1.70 && majorLen <= amp * 2.30,
+                          minorLen >= halfWid * 1.50 && minorLen <= halfWid * 2.50 else { continue }
+
+                    // Animal meshes face -Z at yaw = 0, so rotP(0,0,-1) = (sin(yaw), 0, -cos(yaw));
+                    // yaw = atan2(dx, -dz) points the nose exactly along -major -> +major.
+                    bestSpan = spanY
+                    bestMinY = minY
+                    bestYaw = atan2(majorDelta.x, -majorDelta.z)
+                }
+
+                if let yaw = bestYaw {
+                    return (amp, yaw, bestMinY)
+                }
+            }
+            return (0.0, nil, anchorY)
+        }
+
+        // 3. Iconic Brachiosaurus Encounters Beside Alpine Tarns (Scenic Glacial Lake Browsers & Walkers!)
         for (idx, tarn) in query.tarns.enumerated() {
             let d = max(25.0, min(Float(totalDist - 25.0), tarn.courseDist + 14.0))
             let s = course.sample(atDistance: Double(d))
-            // Stand on the scenic far shore or meadow edge beside the glacial lake
+            // Stand or slowly stroll along the scenic far shore or meadow edge beside the glacial lake
             let shoreLat: Float = 26.0 + tarn.radiusAcross * 1.15
             let res = query.evaluate(s, tarn.side, shoreLat)
             if !res.isWetOrWater && res.slope < 0.38 {
-                let roadYaw = atan2(-s.tangent.x, -s.tangent.z)
+                let roadYaw = atan2(s.tangent.x, -s.tangent.z)
+                let desiredWalk: Float = 5.8 + hash21(Float(idx) * 4.1, 11.3) * 3.4
+                let walkCheck = verifyContourWalk(
+                    dCenter: Double(d),
+                    side: tarn.side,
+                    lat: shoreLat,
+                    anchorY: res.position.y,
+                    desiredAmp: desiredWalk,
+                    maxSlope: 0.38,
+                    maxVertSpan: 0.62,
+                    minRoadLat: 16.0
+                )
+                let finalYaw = walkCheck.contourYaw ?? (roadYaw + (tarn.side > 0 ? -.pi * 0.55 : .pi * 0.55))
+                let groundedY = walkCheck.walkAmp > 0 ? (walkCheck.minOvalY - 0.12) : (res.position.y - 0.18)
                 buckets[.brachiosaurus]?.append(WildlifeInstance(
-                    position: res.position + SIMD3<Float>(0, -0.18, 0),
+                    position: SIMD3<Float>(res.position.x, groundedY, res.position.z),
                     scale: 1.05 + hash21(Float(idx) * 2.9, 4.1) * 0.25,
-                    yaw: roadYaw + (tarn.side > 0 ? -.pi * 0.55 : .pi * 0.55),
-                    orbitOrWalk: 0.0,
+                    yaw: finalYaw,
+                    orbitOrWalk: walkCheck.walkAmp,
                     phase: Float(idx) * 2.1,
                     courseDistance: d,
                     densityThreshold: nextThreshold(for: .brachiosaurus, seed: Float(idx) * 9.3, priorityBoost: 0.22),
                     hueShift: (hash21(Float(idx), 6.7) - 0.5) * 1.2,
-                    animSpeed: 0.72,
+                    animSpeed: 0.66 + hash21(Float(idx) * 3.3, 8.1) * 0.20,
                     isPrehistoric: true
                 ))
             }
@@ -363,7 +462,7 @@ public enum WildlifeSystem {
                     species = .stag
                     lat = 10.0 + hLat * 24.0
                     scale = 1.02 + hHue * 0.24
-                    walkAmp = hYaw > 0.55 ? 0.55 : 0.0
+                    walkAmp = hYaw > 0.42 ? (3.2 + hHue * 2.2) : 0.0
                     maxSlope = 0.34
                 } else if hKind < 0.40 {
                     species = .ibex
@@ -375,26 +474,27 @@ public enum WildlifeSystem {
                     species = .walkingBird
                     lat = 6.8 + hLat * 7.5
                     scale = 1.05 + hHue * 0.25
-                    walkAmp = 1.4
+                    walkAmp = 1.8 + hHue * 1.0
                     maxSlope = 0.28
                 } else if hKind < 0.66 {
                     species = .bear
                     lat = 13.0 + hLat * 24.0
                     scale = 1.05 + hHue * 0.24
-                    walkAmp = 0.75
+                    walkAmp = 3.6 + hHue * 2.2
                     maxSlope = 0.34
                 } else if hKind < 0.84 {
                     species = .triceratops
                     lat = 16.0 + hLat * 28.0
                     scale = 0.95 + hHue * 0.32
-                    walkAmp = hYaw > 0.5 ? 0.60 : 0.0
+                    walkAmp = hYaw > 0.32 ? (4.2 + hHue * 2.6) : 0.0
                     maxSlope = 0.30
                 } else {
                     species = .brachiosaurus
                     lat = 24.0 + hLat * 34.0
                     scale = 0.95 + hHue * 0.35
-                    walkAmp = 0.0
-                    maxSlope = 0.32
+                    // Let terrain contour verification decide which Brachiosaurus take majestic strolls vs browse in place!
+                    walkAmp = 5.8 + hHue * 3.2
+                    maxSlope = 0.38
                 }
 
                 // Try chosen side, fall back to opposite side if water/cliff
@@ -409,42 +509,74 @@ public enum WildlifeSystem {
                 }
 
                 if !chosenRes.isWetOrWater && chosenRes.slope <= maxSlope && chosenRes.relH <= 26.0 {
-                    let roadYaw = atan2(-s.tangent.x, -s.tangent.z)
-                    let baseYaw = roadYaw + (hYaw - 0.5) * .pi * 1.4
-                    let sinkY: Float = (species == .walkingBird) ? -0.05 : -0.14
-                    let thresh = nextThreshold(for: species, seed: seed * 3.1, priorityBoost: (species == .stag || species == .triceratops) ? 0.08 : 0.0)
+                    let roadYaw = atan2(s.tangent.x, -s.tangent.z)
+                    let minClearLat: Float = (species == .brachiosaurus) ? 16.0 : ((species == .triceratops) ? 11.0 : 6.6)
+                    let maxWalkSpan: Float = (species == .brachiosaurus) ? 0.62 : ((species == .triceratops) ? 0.34 : ((species == .walkingBird) ? 0.10 : 0.24))
+                    let walkCheck = verifyContourWalk(
+                        dCenter: d,
+                        side: chosenSide,
+                        lat: lat,
+                        anchorY: chosenRes.position.y,
+                        desiredAmp: walkAmp,
+                        maxSlope: maxSlope,
+                        maxVertSpan: maxWalkSpan,
+                        minRoadLat: minClearLat
+                    )
+                    let baseYaw = walkCheck.contourYaw ?? (roadYaw + (hYaw - 0.5) * .pi * 1.4)
+                    let staticSinkY: Float = (species == .walkingBird) ? -0.04 : ((species == .brachiosaurus) ? -0.18 : -0.12)
+                    let walkSinkY: Float = (species == .walkingBird) ? -0.03 : ((species == .brachiosaurus) ? -0.12 : -0.07)
+                    let groundedY = walkCheck.walkAmp > 0 ? (walkCheck.minOvalY + walkSinkY) : (chosenRes.position.y + staticSinkY)
+                    let animSpd: Float = (species == .brachiosaurus) ? (0.66 + hLat * 0.22) : (0.85 + hLat * 0.35)
+                    let thresh = nextThreshold(for: species, seed: seed * 3.1, priorityBoost: (species == .stag || species == .triceratops || species == .brachiosaurus) ? 0.08 : 0.0)
+                    let leaderPos = SIMD3<Float>(chosenRes.position.x, groundedY, chosenRes.position.z)
                     buckets[species]?.append(WildlifeInstance(
-                        position: chosenRes.position + SIMD3<Float>(0, sinkY, 0),
+                        position: leaderPos,
                         scale: scale,
                         yaw: baseYaw,
-                        orbitOrWalk: walkAmp,
+                        orbitOrWalk: walkCheck.walkAmp,
                         phase: seed * 2.17,
                         courseDistance: df,
                         densityThreshold: thresh,
                         hueShift: (hHue - 0.5) * 1.6,
-                        animSpeed: 0.85 + hLat * 0.35,
+                        animSpeed: animSpd,
                         isPrehistoric: species.isPrehistoric
                     ))
 
-                    // Occasionally spawn a small second companion (e.g. pair of grazing stags or foraging grouse!)
+                    // Occasionally spawn a companion: if the leader walks, trail single-file on the exact same verified loop at a phase offset
+                    // (same center, yaw & speed so companions never walk through each other!); if stationary, stand nearby.
                     if (species == .stag || species == .walkingBird || species == .ibex) && hYaw > 0.62 {
-                        let compLat = lat + (species == .walkingBird ? 1.8 : 4.6)
-                        let compD = min(totalDist - 15.0, d + 4.5)
-                        let compS = course.sample(atDistance: compD)
-                        let compRes = query.evaluate(compS, chosenSide, compLat)
-                        if !compRes.isWetOrWater && compRes.slope <= maxSlope {
+                        if walkCheck.walkAmp > 0.15 {
                             buckets[species]?.append(WildlifeInstance(
-                                position: compRes.position + SIMD3<Float>(0, sinkY, 0),
+                                position: leaderPos,
                                 scale: scale * 0.86,
-                                yaw: baseYaw + 0.65,
-                                orbitOrWalk: walkAmp * 0.85,
-                                phase: seed * 2.17 + 1.8,
-                                courseDistance: Float(compD),
+                                yaw: baseYaw,
+                                orbitOrWalk: walkCheck.walkAmp,
+                                phase: seed * 2.17 + 2.6,
+                                courseDistance: df,
                                 densityThreshold: min(0.98, thresh + 0.18),
                                 hueShift: (hHue - 0.3) * 1.4,
-                                animSpeed: 0.90 + hSide * 0.25,
+                                animSpeed: animSpd,
                                 isPrehistoric: false
                             ))
+                        } else {
+                            let compLat = lat + (species == .walkingBird ? 1.8 : 4.6)
+                            let compD = min(totalDist - 15.0, d + 4.5)
+                            let compS = course.sample(atDistance: compD)
+                            let compRes = query.evaluate(compS, chosenSide, compLat)
+                            if !compRes.isWetOrWater && compRes.slope <= maxSlope {
+                                buckets[species]?.append(WildlifeInstance(
+                                    position: SIMD3<Float>(compRes.position.x, compRes.position.y + staticSinkY, compRes.position.z),
+                                    scale: scale * 0.86,
+                                    yaw: baseYaw + 0.65,
+                                    orbitOrWalk: 0.0,
+                                    phase: seed * 2.17 + 1.8,
+                                    courseDistance: Float(compD),
+                                    densityThreshold: min(0.98, thresh + 0.18),
+                                    hueShift: (hHue - 0.3) * 1.4,
+                                    animSpeed: 0.90 + hSide * 0.25,
+                                    isPrehistoric: false
+                                ))
+                            }
                         }
                     }
                 }
@@ -532,7 +664,11 @@ public enum WildlifeSystem {
             sides: 10, animMode: animQuadruped, capStart: false, capEnd: true, into: &out
         )
 
-        // Alert ears + branching multi-tined stag antlers (channel 2.0, weight 0.96)
+        // Alert ears + eyes + branching multi-tined stag antlers (channel 2.0, weight 0.96)
+        addEyePair(
+            xOffset: 0.088, y: 1.94, z: -1.07, radius: 0.022,
+            chan: 2, w: 0.93, animMode: animQuadruped, into: &out
+        )
         for side: Float in [-1, 1] {
             addSimpleLimb(
                 from: SIMD3<Float>(side * 0.07, 1.97, -0.97),
@@ -619,8 +755,12 @@ public enum WildlifeSystem {
             ],
             sides: 9, animMode: animQuadruped, capStart: false, capEnd: true, into: &out
         )
-        // Goat chin beard
+        // Goat chin beard + alert eyes
         addSimpleLimb(from: SIMD3<Float>(0, 1.14, -0.82), to: SIMD3<Float>(0, 1.01, -0.84), r0: 0.032, r1: 0.010, sides: 6, color: coatDark, finish: finFur, chan: 2, w0: 0.95, w1: 1.0, animMode: animQuadruped, into: &out)
+        addEyePair(
+            xOffset: 0.080, y: 1.24, z: -0.75, radius: 0.020,
+            chan: 2, w: 0.90, animMode: animQuadruped, into: &out
+        )
 
         // Iconic sweeping backward-curved Alpine Ibex horns!
         for side: Float in [-1, 1] {
@@ -694,6 +834,10 @@ public enum WildlifeSystem {
         for side: Float in [-1, 1] {
             addSimpleLimb(from: SIMD3<Float>(side * 0.15, 1.22, -0.96), to: SIMD3<Float>(side * 0.19, 1.32, -0.95), r0: 0.065, r1: 0.045, sides: 7, color: furDark, finish: finFur, chan: 2, w0: 0.72, w1: 0.80, animMode: animQuadruped, into: &out)
         }
+        addEyePair(
+            xOffset: 0.145, y: 1.08, z: -1.14, radius: 0.028,
+            chan: 2, w: 0.76, animMode: animQuadruped, into: &out
+        )
 
         // Four powerful heavy legs & broad paws
         for side: Float in [-1, 1] {
@@ -854,73 +998,140 @@ public enum WildlifeSystem {
         return out
     }
 
-    // MARK: - 7. Towering Brachiosaurus (13m Tall Gentle Sauropod Giant!)
+    // MARK: - 7. Towering Brachiosaurus (13m Tall Gentle Sauropod Giant — Sculpted & Articulated!)
 
     private static func buildBrachiosaurusMesh() -> [RideVertex] {
         var out: [RideVertex] = []
-        let hideTop   = SIMD4<Float>(0.38, 0.43, 0.33, 1.0)
-        let hideMid   = SIMD4<Float>(0.50, 0.51, 0.40, 1.0)
-        let hideBelly = SIMD4<Float>(0.64, 0.60, 0.48, 1.0)
-        let clawCol   = SIMD4<Float>(0.24, 0.22, 0.19, 1.0)
+        // Weathered natural earthy-saurian palette (sage-olive spine, warm sandstone-taupe flanks, dusty-cream belly)
+        let hideSpine = SIMD4<Float>(0.36, 0.40, 0.32, 1.0)
+        let hideTop   = SIMD4<Float>(0.44, 0.47, 0.38, 1.0)
+        let hideMid   = SIMD4<Float>(0.55, 0.53, 0.44, 1.0)
+        let hideBelly = SIMD4<Float>(0.68, 0.63, 0.52, 1.0)
+        let footPad   = SIMD4<Float>(0.33, 0.31, 0.26, 1.0)
+        let nailCol   = SIMD4<Float>(0.58, 0.53, 0.43, 1.0)
 
-        // Iconic sloped-back Brachiosaurus torso (taller at front shoulders than hips!)
+        // Iconic sloped-back Brachiosaurus torso (deep chest & tall front shoulders sloping back to muscular hips)
         addOrganicLoft(
             stations: [
-                (SIMD3<Float>(0, 3.60,  3.10), 0.72, 0.76, hideMid,   finReptile, 0.85, -2, 0.05),
-                (SIMD3<Float>(0, 4.15,  1.90), 1.32, 1.48, hideMid,   finReptile, 0.94, 0, 0),
-                (SIMD3<Float>(0, 4.65,  0.20), 1.55, 1.82, hideMid,   finReptile, 0.98, 0, 0),
-                (SIMD3<Float>(0, 5.35, -1.65), 1.62, 1.98, hideTop,   finReptile, 1.00, 0, 0), // tall front shoulders!
-                (SIMD3<Float>(0, 5.55, -2.95), 1.15, 1.38, hideTop,   finReptile, 0.96, 0, 0)
+                (SIMD3<Float>(0, 3.60,  3.10), 0.74, 0.78, hideMid,   finReptile, 0.84, -2, 0.05),
+                (SIMD3<Float>(0, 4.18,  1.95), 1.36, 1.52, hideMid,   finReptile, 0.93, 0, 0),
+                (SIMD3<Float>(0, 4.58,  0.85), 1.56, 1.80, hideMid,   finReptile, 0.97, 0, 0),
+                (SIMD3<Float>(0, 4.82, -0.35), 1.62, 1.94, hideMid,   finReptile, 0.99, 0, 0),
+                (SIMD3<Float>(0, 5.40, -1.65), 1.66, 2.04, hideTop,   finReptile, 1.00, 0, 0), // tall front shoulders!
+                (SIMD3<Float>(0, 5.58, -2.95), 1.16, 1.42, hideTop,   finReptile, 0.95, 0, 0)
             ],
-            sides: 14, animMode: animSauropod, capStart: true, capEnd: true, into: &out
+            sides: 16, animMode: animSauropod, capStart: true, capEnd: true, into: &out
+        )
+
+        // Sculpted dorsal dermal ridge along back & shoulders (breaks up smooth tubular silhouette!)
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 4.30,  2.80), 0.16, 0.22, hideSpine, finReptile, 0.92, -2, 0.04),
+                (SIMD3<Float>(0, 5.55,  1.80), 0.22, 0.30, hideSpine, finReptile, 0.96, 0, 0),
+                (SIMD3<Float>(0, 6.45,  0.10), 0.25, 0.34, hideSpine, finReptile, 1.00, 0, 0),
+                (SIMD3<Float>(0, 7.22, -1.60), 0.28, 0.36, hideSpine, finReptile, 1.02, 0, 0),
+                (SIMD3<Float>(0, 6.82, -2.75), 0.20, 0.26, hideSpine, finReptile, 0.96, 2, 0.02)
+            ],
+            sides: 8, animMode: animSauropod, capStart: true, capEnd: true, into: &out
         )
 
         // Soaring 7.5-meter S-curved neck + iconic domed Brachiosaurus nasal crest head! (channel 2.0)
         addOrganicLoft(
             stations: [
-                (SIMD3<Float>(0,  5.55, -2.65), 0.92, 1.05, hideTop,   finReptile, 0.94, 2, 0.00),
-                (SIMD3<Float>(0,  7.20, -3.70), 0.68, 0.76, hideTop,   finReptile, 0.96, 2, 0.24),
-                (SIMD3<Float>(0,  9.15, -4.65), 0.50, 0.56, hideMid,   finReptile, 0.98, 2, 0.52),
-                (SIMD3<Float>(0, 11.05, -5.45), 0.38, 0.42, hideMid,   finReptile, 1.00, 2, 0.78),
-                (SIMD3<Float>(0, 12.25, -5.95), 0.32, 0.38, hideTop,   finReptile, 1.02, 2, 0.92),
-                (SIMD3<Float>(0, 12.60, -6.38), 0.34, 0.44, hideTop,   finReptile, 1.04, 2, 0.97), // crested brow
-                (SIMD3<Float>(0, 12.22, -7.05), 0.22, 0.20, hideBelly, finReptile, 1.00, 2, 1.00)  // rounded snout
+                (SIMD3<Float>(0,  5.55, -2.65), 0.94, 1.08, hideTop,   finReptile, 0.93, 2, 0.00),
+                (SIMD3<Float>(0,  7.20, -3.70), 0.69, 0.78, hideTop,   finReptile, 0.96, 2, 0.24),
+                (SIMD3<Float>(0,  9.15, -4.65), 0.51, 0.58, hideMid,   finReptile, 0.98, 2, 0.52),
+                (SIMD3<Float>(0, 11.05, -5.45), 0.38, 0.44, hideMid,   finReptile, 1.00, 2, 0.78),
+                (SIMD3<Float>(0, 12.25, -5.95), 0.33, 0.40, hideTop,   finReptile, 1.02, 2, 0.92),
+                (SIMD3<Float>(0, 12.64, -6.38), 0.35, 0.48, hideSpine, finReptile, 1.04, 2, 0.97), // domed nasal crest!
+                (SIMD3<Float>(0, 12.22, -7.08), 0.23, 0.21, hideBelly, finReptile, 1.00, 2, 1.00)  // rounded snout
             ],
-            sides: 11, animMode: animSauropod, capStart: false, capEnd: true, into: &out
+            sides: 12, animMode: animSauropod, capStart: false, capEnd: true, into: &out
+        )
+
+        // Neck dermal crest ridge & lower jaw fullness + glossy eyes
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0,  6.40, -2.92), 0.16, 0.22, hideSpine, finReptile, 0.94, 2, 0.06),
+                (SIMD3<Float>(0,  8.15, -3.95), 0.13, 0.18, hideSpine, finReptile, 0.97, 2, 0.36),
+                (SIMD3<Float>(0, 10.10, -4.85), 0.10, 0.15, hideSpine, finReptile, 1.00, 2, 0.65),
+                (SIMD3<Float>(0, 11.85, -5.62), 0.08, 0.12, hideSpine, finReptile, 1.02, 2, 0.88)
+            ],
+            sides: 7, animMode: animSauropod, capStart: true, capEnd: true, into: &out
+        )
+        // Lower jaw under snout
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 12.06, -6.22), 0.24, 0.16, hideBelly, finReptile, 0.88, 2, 0.95),
+                (SIMD3<Float>(0, 11.98, -6.92), 0.18, 0.12, hideBelly, finReptile, 0.92, 2, 1.00)
+            ],
+            sides: 8, animMode: animSauropod, capStart: true, capEnd: true, into: &out
+        )
+        addEyePair(
+            xOffset: 0.30, y: 12.46, z: -6.48, radius: 0.085,
+            chan: 2, w: 0.97, animMode: animSauropod, into: &out
         )
 
         // Sweeping 8-meter tapering counterbalance tail (channel -2.0)
         addOrganicLoft(
             stations: [
-                (SIMD3<Float>(0, 3.65,  2.95), 0.74, 0.78, hideMid,   finReptile, 0.88, -2, 0.00),
-                (SIMD3<Float>(0, 3.05,  4.80), 0.52, 0.56, hideMid,   finReptile, 0.92, -2, 0.26),
-                (SIMD3<Float>(0, 2.55,  6.85), 0.34, 0.36, hideTop,   finReptile, 0.96, -2, 0.56),
-                (SIMD3<Float>(0, 2.25,  8.80), 0.19, 0.20, hideTop,   finReptile, 0.98, -2, 0.82),
-                (SIMD3<Float>(0, 2.15, 10.40), 0.07, 0.08, hideBelly, finReptile, 1.00, -2, 1.00)
+                (SIMD3<Float>(0, 3.65,  2.95), 0.76, 0.80, hideMid,   finReptile, 0.88, -2, 0.00),
+                (SIMD3<Float>(0, 3.05,  4.80), 0.53, 0.58, hideMid,   finReptile, 0.92, -2, 0.26),
+                (SIMD3<Float>(0, 2.55,  6.85), 0.35, 0.38, hideTop,   finReptile, 0.96, -2, 0.56),
+                (SIMD3<Float>(0, 2.25,  8.80), 0.19, 0.21, hideTop,   finReptile, 0.98, -2, 0.82),
+                (SIMD3<Float>(0, 2.15, 10.45), 0.07, 0.08, hideBelly, finReptile, 1.00, -2, 1.00)
             ],
-            sides: 10, animMode: animSauropod, capStart: false, capEnd: true, into: &out
+            sides: 11, animMode: animSauropod, capStart: false, capEnd: true, into: &out
         )
 
-        // Four massive pillar legs (front legs longer than rear legs — classic Brachiosaurus silhouette!)
+        // Four massive articulated walking pillar legs (front legs longer than rear legs — classic Brachiosaurus!)
+        // Rigged on diagonal quadruped walking channels: front ±1, rear ±3, weights 0 (hip/shoulder) -> 1 (foot).
         for side: Float in [-1, 1] {
+            let fChan: Float = side < 0 ? 1 : -1
             addOrganicLoft(
                 stations: [
-                    (SIMD3<Float>(side * 1.12, 4.45, -1.75), 0.62, 0.66, hideTop,   finReptile, 0.84, 0, 0),
-                    (SIMD3<Float>(side * 1.12, 2.35, -1.72), 0.44, 0.46, hideMid,   finReptile, 0.90, 0, 0),
-                    (SIMD3<Float>(side * 1.12, 0.38, -1.75), 0.42, 0.45, hideMid,   finReptile, 0.86, 0, 0),
-                    (SIMD3<Float>(side * 1.12, 0.00, -1.78), 0.48, 0.52, clawCol,   finHorn,    0.72, 0, 0)
+                    (SIMD3<Float>(side * 1.14, 4.55, -1.74), 0.68, 0.74, hideTop,  finReptile, 0.84, fChan, 0.00),
+                    (SIMD3<Float>(side * 1.13, 3.10, -1.70), 0.52, 0.56, hideTop,  finReptile, 0.90, fChan, 0.34),
+                    (SIMD3<Float>(side * 1.12, 1.65, -1.73), 0.45, 0.48, hideMid,  finReptile, 0.90, fChan, 0.70),
+                    (SIMD3<Float>(side * 1.12, 0.42, -1.76), 0.44, 0.48, hideMid,  finReptile, 0.84, fChan, 0.94),
+                    (SIMD3<Float>(side * 1.12, 0.00, -1.80), 0.52, 0.56, footPad,  finReptile, 0.72, fChan, 1.00)
                 ],
-                sides: 10, animMode: animSauropod, capStart: false, capEnd: true, into: &out
+                sides: 11, animMode: animSauropod, capStart: false, capEnd: true, into: &out
             )
+            // Front elephantine keratin toenails (move with foot at fChan, w = 1.0)
+            for toeIdx in -1...1 {
+                let ang = Float(toeIdx) * 0.46
+                let tx = side * 1.12 + sin(ang) * 0.44
+                let tz = -1.80 - cos(ang) * 0.46
+                addSimpleLimb(
+                    from: SIMD3<Float>(tx, 0.16, tz),
+                    to:   SIMD3<Float>(tx + sin(ang) * 0.10, 0.01, tz - cos(ang) * 0.12),
+                    r0: 0.12, r1: 0.08, sides: 6, color: nailCol, finish: finHorn, chan: fChan, w0: 0.98, w1: 1.00, animMode: animSauropod, into: &out
+                )
+            }
+
+            let rChan: Float = side < 0 ? 3 : -3
             addOrganicLoft(
                 stations: [
-                    (SIMD3<Float>(side * 1.04, 3.65, 1.85), 0.64, 0.70, hideMid,   finReptile, 0.84, 0, 0),
-                    (SIMD3<Float>(side * 1.04, 1.95, 2.02), 0.44, 0.48, hideMid,   finReptile, 0.90, 0, 0),
-                    (SIMD3<Float>(side * 1.04, 0.36, 1.88), 0.40, 0.44, hideMid,   finReptile, 0.86, 0, 0),
-                    (SIMD3<Float>(side * 1.04, 0.00, 1.84), 0.46, 0.50, clawCol,   finHorn,    0.72, 0, 0)
+                    (SIMD3<Float>(side * 1.05, 3.72, 1.84), 0.68, 0.76, hideMid,  finReptile, 0.84, rChan, 0.00),
+                    (SIMD3<Float>(side * 1.05, 2.55, 2.02), 0.52, 0.58, hideMid,  finReptile, 0.90, rChan, 0.34),
+                    (SIMD3<Float>(side * 1.04, 1.35, 1.94), 0.43, 0.47, hideMid,  finReptile, 0.90, rChan, 0.70),
+                    (SIMD3<Float>(side * 1.04, 0.38, 1.88), 0.42, 0.46, hideMid,  finReptile, 0.84, rChan, 0.94),
+                    (SIMD3<Float>(side * 1.04, 0.00, 1.84), 0.50, 0.54, footPad,  finReptile, 0.72, rChan, 1.00)
                 ],
-                sides: 10, animMode: animSauropod, capStart: false, capEnd: true, into: &out
+                sides: 11, animMode: animSauropod, capStart: false, capEnd: true, into: &out
             )
+            // Rear elephantine keratin toenails (move with foot at rChan, w = 1.0)
+            for toeIdx in -1...1 {
+                let ang = Float(toeIdx) * 0.46
+                let tx = side * 1.04 + sin(ang) * 0.42
+                let tz = 1.84 - cos(ang) * 0.44
+                addSimpleLimb(
+                    from: SIMD3<Float>(tx, 0.15, tz),
+                    to:   SIMD3<Float>(tx + sin(ang) * 0.09, 0.01, tz - cos(ang) * 0.11),
+                    r0: 0.11, r1: 0.075, sides: 6, color: nailCol, finish: finHorn, chan: rChan, w0: 0.98, w1: 1.00, animMode: animSauropod, into: &out
+                )
+            }
         }
         return out
     }
@@ -992,7 +1203,11 @@ public enum WildlifeSystem {
             )
         }
 
-        // Twin long curved brow horns + stout nose horn!
+        // Twin long curved brow horns + glossy eyes + stout nose horn!
+        addEyePair(
+            xOffset: 0.46, y: 1.76, z: -2.66, radius: 0.068,
+            chan: 2, w: 0.72, animMode: animQuadruped, into: &out
+        )
         for side: Float in [-1, 1] {
             addOrganicLoft(
                 stations: [
@@ -1226,6 +1441,34 @@ public enum WildlifeSystem {
             capEnd: true,
             into: &out
         )
+    }
+
+    private static func addEyePair(
+        xOffset: Float,
+        y: Float,
+        z: Float,
+        radius: Float,
+        chan: Float,
+        w: Float,
+        animMode: Float,
+        into out: inout [RideVertex]
+    ) {
+        // Dark obsidian glossy eye spheres (recognized by low luminance in finHorn shader for crisp corneal glint!)
+        let eyeCol = SIMD4<Float>(0.035, 0.035, 0.042, 1.0)
+        for side: Float in [-1, 1] {
+            addOrganicLoft(
+                stations: [
+                    (SIMD3<Float>(side * xOffset, y, z + radius * 0.72), radius * 0.62, radius * 0.62, eyeCol, finHorn, 1.04, chan, w),
+                    (SIMD3<Float>(side * xOffset, y, z),                 radius,        radius,        eyeCol, finHorn, 1.04, chan, w),
+                    (SIMD3<Float>(side * xOffset, y, z - radius * 0.72), radius * 0.62, radius * 0.62, eyeCol, finHorn, 1.04, chan, w)
+                ],
+                sides: 7,
+                animMode: animMode,
+                capStart: true,
+                capEnd: true,
+                into: &out
+            )
+        }
     }
 
     /// Cambered 3D airfoil wing sheet (top camber, bottom membrane, leading edge thickness) for eagles & pterodactyls.

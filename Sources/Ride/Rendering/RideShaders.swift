@@ -137,6 +137,13 @@ public enum RideShaders {
         return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
     }
 
+    float fbm2Periodic(float2 p, float period) {
+        float v = 0.0;
+        v += 0.60 * vnoise2Periodic(p, period);
+        v += 0.40 * vnoise2Periodic(p * 2.0, period * 2.0);
+        return v;
+    }
+
     // Evaluates deterministic weathered asphalt repair patches & lane resurfacings in road-space meters.
     // Uses screen-space derivatives (fwU, fwS) for shimmer-free grazing-angle anti-aliasing.
     // Returns float3(patchFill, tarPerimeterSeam, patchAge).
@@ -427,6 +434,399 @@ public enum RideShaders {
         float sunDot = max(0.0, dot(rayDir, sunD));
         col += float3(1.0, 0.92, 0.76) * pow(sunDot, 7.0) * 0.26;
         col += float3(1.0, 0.96, 0.86) * pow(sunDot, 42.0) * 0.45;
+        return col;
+    }
+
+    // Multi-colored water-worn granite/slate river cobble & gravel bed (fwidth-filtered, exact periodic tiling).
+    // Shared between dry/wet riverbanks, shallow refracted streambeds, and glacial tarn pebble beaches!
+    float3 evalRiverCobbleBed(float2 wp, float fwWP, bool isAlpine) {
+        float2 wpTile32 = wp - floor(wp / 32.0) * 32.0;
+        float cobbleFade = 1.0 - smoothstep(0.24, 0.70, fwWP * 3.5);
+        float fineFade   = 1.0 - smoothstep(0.24, 0.68, fwWP * 9.0);
+        float macroStone = fbm2(wp * 0.45);
+
+        float3 baseGranite = isAlpine ? float3(0.49, 0.50, 0.49) : float3(0.44, 0.43, 0.39);
+        float3 col = baseGranite * (0.84 + 0.32 * macroStone);
+
+        if (cobbleFade > 0.01) {
+            // 32m * 3.5 = 112 exact integer period -> water-worn rounded ~28cm river cobbles!
+            float4 vor = voronoi2D(wpTile32 * 3.5, 112.0);
+            float h = vor.z;
+            float h2 = vor.w;
+            float gap = 1.0 - smoothstep(0.02, 0.16, vor.y);
+            float3 stoneCol;
+            if (h < 0.28) {
+                stoneCol = float3(0.29, 0.31, 0.34); // dark river slate
+            } else if (h < 0.58) {
+                stoneCol = isAlpine ? float3(0.55, 0.56, 0.54) : float3(0.49, 0.47, 0.42); // weathered granite
+            } else if (h < 0.82) {
+                stoneCol = float3(0.57, 0.50, 0.40); // warm ochre-tan river stone
+            } else {
+                stoneCol = float3(0.68, 0.67, 0.63); // pale quartz cobble
+            }
+            stoneCol *= (0.86 + 0.26 * h2);
+            stoneCol *= (1.0 - gap * 0.42);
+            col = mix(col, stoneCol, cobbleFade * 0.88);
+        }
+        if (fineFade > 0.01) {
+            // 32m * 9.0 = 288 exact integer period -> fine river sand & pea gravel between cobbles
+            float gravel = vnoise2Periodic(wpTile32 * 9.0, 288.0);
+            col *= mix(1.0, 0.88 + 0.24 * gravel, fineFade * 0.55);
+        }
+        return col;
+    }
+
+    // Photorealistic Turbulent Mountain Stream & River Shader:
+    // - Dual-phase curl-warped flow advection (kills flat laminar conveyor-belt stripes!)
+    // - Steep-slope step-pool cascade plunges, aerated turquoise boils & lacy multi-scale whitewater foam
+    // - Physical 3D step-pool waterfall curtains (vertical plunging filaments), hydraulic-jump boils & calm swirling plunge pools
+    // - Real 3D boulder obstacle interaction: potential-flow streamline deflection, upstream bow-wave collars & trailing V-wakes
+    // - Crystal-clear shallow refracted river cobbles + animated sunlight caustics + Beer-Lambert depth absorption
+    // - Schlick Fresnel sky/forest/peak reflections + fwidth-attenuated specular sun sparkles
+    float3 evalMountainStreamWater(
+        float3 worldPos,
+        float3 baseN,
+        float roadU,
+        float streamD,
+        float energy,
+        float halfW,
+        float fallIn,
+        float boilIn,
+        float fwW,
+        float t,
+        float3 viewDir,
+        float3 sunD,
+        float3 sunLight,
+        float shadow,
+        float sunVis,
+        bool isAlpine,
+        const device float4* waterObstacles,
+        uint obsStart,
+        uint obsCount
+    ) {
+        float2 wp = worldPos.xz;
+        float rawBankU = abs(roadU);
+        float bankU = clamp(rawBankU, 0.0, 1.0);
+        float uM = roadU * halfW;
+
+        // Screen-space Nyquist pre-filters keep near ripples & filaments crisp while eliminating distant shimmer
+        float chopFade    = 1.0 - smoothstep(0.04, 0.14, fwW);
+        float foamWebFade = 1.0 - smoothstep(0.06, 0.24, fwW);
+        float rippleFade  = 1.0 - smoothstep(0.08, 0.34, fwW);
+
+        // Exact horizontal downstream basis directly from the downhill-tilted mesh normal
+        float2 horizN = baseN.xz;
+        float hLen = length(horizN);
+        float2 flowFwd = (hLen > 1e-4) ? (horizN / hLen) : float2(0.0, 1.0);
+        float2 flowRight = float2(-flowFwd.y, flowFwd.x);
+
+        // 0. Real 3D River & Cascade Boulder Obstacle Interaction (continuous potential-flow deflection + bow waves + V-wakes!)
+        float flowWarpU = 0.0;
+        float flowWarpS = 0.0;
+        float rockBowWave = 0.0;
+        float rockWakeFoam = 0.0;
+        float rockEddyMask = 0.0;
+        float2 rockNormalPush = float2(0.0);
+
+        uint maxObs = min(obsCount, 24u);
+        for (uint k = 0; k < maxObs; k++) {
+            float4 obs = waterObstacles[obsStart + k];
+            float r = obs.w;
+            float2 toFrag = wp - obs.xz;
+            float maxRange = r * 4.8;
+            float distSq = dot(toFrag, toFrag);
+            if (distSq > maxRange * maxRange) { continue; }
+            if (abs(worldPos.y - obs.y) > r * 2.8 + 1.8) { continue; }
+
+            float radDist = sqrt(max(1e-5, distSq));
+            float invR = 1.0 / max(0.28, r);
+            float normDist = radDist * invR;
+            float along = dot(toFrag, flowFwd);
+            float across = dot(toFrag, flowRight);
+            float acrossNorm = across * invR;
+
+            // Continuous dipole-like streamline deflection (smoothly 0 along centerline -> zero seam; bends around flanks!)
+            float deflectW = smoothstep(3.2, 0.85, normDist);
+            float invR2 = 1.0 / max(0.36, normDist * normDist);
+            flowWarpU -= clamp(acrossNorm, -1.4, 1.4) * deflectW * invR2 * 0.72;
+            flowWarpS += clamp(-along * invR, -1.1, 1.1) * deflectW * 0.42;
+
+            // Upstream bow-wave hydraulic pillow & bright white splash collar where rushing water slams into the rock!
+            float upstreamFace = smoothstep(0.40, -0.75, along * invR);
+            float collarArg = max(0.0, normDist - 0.90) / 0.40;
+            float collar = exp(-(collarArg * collarArg));
+            rockBowWave = max(rockBowWave, collar * (0.48 + 0.52 * upstreamFace));
+            float2 radDir = toFrag / radDist;
+            rockNormalPush += radDir * (collar * (0.45 + 0.55 * upstreamFace));
+
+            // Downstream V-shaped churning shear wakes + turbulent lee eddy pocket directly behind the rock!
+            if (along > -0.25 * r && along < 4.5 * r) {
+                float wakeT = clamp((along + 0.15 * r) / (4.5 * r), 0.0, 1.0);
+                float wakeHalfW = r * (0.76 + wakeT * 0.92);
+                float absAc = abs(across);
+                float shearArg = (absAc - wakeHalfW * 0.82) / max(0.18, r * (0.30 + wakeT * 0.36));
+                float shearArm = exp(-(shearArg * shearArg));
+                float leeCore = (1.0 - smoothstep(0.0, wakeHalfW * 0.95, absAc)) * (1.0 - smoothstep(0.0, 2.5 * r, along));
+                float fadeDown = (1.0 - wakeT) * (1.0 - wakeT * 0.35);
+                rockWakeFoam = max(rockWakeFoam, (shearArm * 0.92 + leeCore * 0.58) * fadeDown);
+                rockEddyMask = max(rockEddyMask, leeCore * 0.85);
+            }
+        }
+
+        // Deflected stream-aligned coordinates (streamlines physically part around every 3D boulder!)
+        float uDefl = uM + flowWarpU;
+        float sDefl = streamD + flowWarpS;
+
+        // 1. Identify the 3 Orthogonal Mountain Stream Regimes (separate fall & boil channels + band-limited diagonal braiding!):
+        //    - chuteMacro keeps large diagonal chutes visible at distance (never reverting to straight bars),
+        //      while fine octaves & chuteB fade via foamWebFade to eliminate distant lip/rapids shimmer!
+        float2 chuteCoordA = float2(uDefl * 0.68 + sDefl * 0.24, sDefl * 0.30 - uDefl * 0.22);
+        float chuteMacro = vnoise2(chuteCoordA) * 0.68 + vnoise2(chuteCoordA * 2.0 + 4.3) * 0.32;
+        float chuteFine  = mix(chuteMacro, fbm2(chuteCoordA), foamWebFade);
+        float chuteB     = mix(0.50, fbm2(float2(uDefl * 1.42 - 3.7, sDefl * 0.48 + uDefl * 0.38)), foamWebFade);
+        float ledgeIrreg = chuteFine * 0.62 + chuteB * 0.38;
+        float lipJit = (ledgeIrreg - 0.5) * 0.28;
+
+        float pitchSteep = smoothstep(0.955 + lipJit * 0.04, 0.78, baseN.y);
+        float lipPitch   = smoothstep(0.994, 0.945, baseN.y);
+        float fallMask = clamp(max(pitchSteep, smoothstep(0.32 - lipJit, 0.88 - lipJit, fallIn) * lipPitch), 0.0, 1.0);
+        float boilMask = clamp(smoothstep(0.20 - lipJit, 0.80 - lipJit, boilIn) * (1.0 - fallMask * 0.65), 0.0, 1.0);
+        float poolMask = clamp(1.0 - max(fallMask, boilMask * 0.72), 0.0, 1.0);
+
+        // 2. Plunge-Pool & Glide Swirling Motion:
+        //    Spatially CONSTANT cycle frequency `cyc` guarantees phase NEVER drifts or breaks down into noise
+        //    across waterfall-to-pool transitions even 3+ hours into a ride! Speed varies cleanly via flowDir/advSpan.
+        float centerVel = 1.0 - bankU * bankU * 0.46;
+        float poolSpeed = mix(0.65, 2.45, energy * (1.0 - 0.50 * poolMask)) * (0.65 + 0.45 * centerVel) * (1.0 - 0.62 * rockEddyMask);
+        float eddyCurl  = (fbm2(float2(uDefl * 0.28, sDefl * 0.14)) - 0.5) * mix(0.95, 2.35, energy);
+
+        const float cyc = 0.36;
+        float p0 = fract(t * cyc);
+        float p1 = fract(t * cyc + 0.5);
+        float phaseBlend = abs(2.0 * p0 - 1.0);
+        float advSpan = mix(2.0, 4.2, energy * (1.0 - 0.38 * poolMask));
+        float2 flowDir = float2(eddyCurl * 0.48, poolSpeed * 0.68);
+
+        float2 q0 = float2(uDefl * 0.62, sDefl * 0.44) - flowDir * (p0 * advSpan);
+        float2 q1 = float2(uDefl * 0.62, sDefl * 0.44) - flowDir * (p1 * advSpan);
+        float wA = fbm2(q0);
+        float wB = fbm2(q1);
+        float waveC = mix(wA, wB, phaseBlend);
+
+        float wAX = fbm2(q0 + float2(0.18, 0.0));
+        float wBX = fbm2(q1 + float2(0.18, 0.0));
+        float wAZ = fbm2(q0 + float2(0.0, 0.18));
+        float wBZ = fbm2(q1 + float2(0.0, 0.18));
+        float dWdU = mix(wAX, wBX, phaseBlend) - waveC;
+        float dWdS = mix(wAZ, wBZ, phaseBlend) - waveC;
+
+        // High-frequency capillary ripples (band-limited via chopFade)
+        float2 c0 = float2(uDefl * 1.95, sDefl * 1.45) - flowDir * (p0 * advSpan * 1.35);
+        float2 c1 = float2(uDefl * 1.95, sDefl * 1.45) - flowDir * (p1 * advSpan * 1.35);
+        float chop = (mix(vnoise2(c0), vnoise2(c1), phaseBlend) - 0.5) * chopFade;
+        float chopX = (mix(vnoise2(c0 + float2(0.22, 0.0)), vnoise2(c1 + float2(0.22, 0.0)), phaseBlend) - 0.5) * chopFade;
+
+        // 2B. Continuous Vertical Plunging Waterfall Curtains (periodic-wrapped so precision stays razor-sharp at 3+ hours!)
+        float fallT1 = fmod(t * 4.4, 32.0);
+        float fallT2 = fmod(t * 6.1, 32.0);
+        float fallY1 = worldPos.y * 1.15 - floor((worldPos.y * 1.15) / 32.0) * 32.0;
+        float fallY2 = worldPos.y * 0.72 - floor((worldPos.y * 0.72) / 32.0) * 32.0;
+        float fallU1 = uDefl * 2.55 + eddyCurl * 0.25;
+        float fallStreakA = fbm2Periodic(float2(fallU1, fallY1 + fallT1), 32.0);
+        float fallStreakB = fbm2Periodic(float2(uDefl * 4.30 - 2.1, fallY2 + fallT2), 32.0);
+        float fallCurtain = mix(0.50, fallStreakA * 0.62 + fallStreakB * 0.38, 0.35 + 0.65 * foamWebFade);
+        float fallNormalX = (fbm2Periodic(float2(fallU1 + 0.20, fallY1 + fallT1), 32.0) - fallStreakA) * (1.25 * rippleFade);
+
+        // 2C. Hydraulic-Jump Plunge Boil (churns upward & outward IN PLACE at the foot of every waterfall drop!)
+        float boilPhase = fmod(t, 62.83185);
+        float2 boilWarp = float2(sin(boilPhase * 2.7 + uDefl * 1.4), cos(boilPhase * 2.3 - sDefl * 1.2)) * 0.38;
+        float boilA = fbm2(wp * 1.55 + boilWarp);
+        float boilB = fbm2(wp * 2.65 - boilWarp * 1.35 + float2(3.1, -4.7));
+        float boilChurn = mix(0.50, boilA * 0.60 + boilB * 0.40, 0.30 + 0.70 * foamWebFade);
+
+        // Subtle secondary submerged cobble ripples only on rocky riffles (never overriding real 3D boulder wakes)
+        float streamTile64 = streamD - floor(streamD / 64.0) * 64.0;
+        float4 vorSub = voronoi2D(float2(uDefl * 0.44, streamTile64 * 0.30), 16.0);
+        float subCobbleHit = smoothstep(0.26, 0.05, vorSub.x) * step(0.62, vorSub.z) * smoothstep(0.25, 0.75, energy) * poolMask;
+
+        // 3. Turbulent 3D water surface normal (distinct calm pools vs steep vertical waterfall ripples vs boulder bow pillows!)
+        float normalAmp = mix(0.52, 2.05, energy) * mix(0.72, 1.35, max(boilMask, fallMask)) * (0.18 + 0.82 * rippleFade);
+        float2 localPerturb2 = flowRight * (dWdU * normalAmp + (chopX - chop) * (0.48 + 0.72 * energy) + fallNormalX * fallMask)
+                             + flowFwd   * (dWdS * normalAmp + chop * (0.40 + 0.65 * energy) + (boilA - 0.5) * 1.35 * boilMask + subCobbleHit * 0.35 * rippleFade)
+                             + rockNormalPush * (0.72 * (0.4 + 0.6 * rippleFade));
+        float3 waterN = normalize(baseN + float3(localPerturb2.x, 0.0, localPerturb2.y));
+
+        // 4. Crystal-Clear Shallow Water Depth, Refracted Submerged Cobbles & Animated Sun Caustics!
+        float bankJit = (fbm2(wp * 0.28 + float2(4.1, -6.3)) - 0.5) * min(1.8, halfW * 0.52);
+        float edgeDistM = max(0.0, (1.0 - rawBankU) * halfW + bankJit);
+        // Plunge pools are naturally deeper & darker emerald/sapphire than shallow riffles!
+        float poolDepthBoost = 1.0 + poolMask * smoothstep(0.18, 0.60, energy) * 0.45;
+        float waterDepth = clamp(edgeDistM * mix(0.42, 0.64, smoothstep(1.5, 8.0, halfW)) * poolDepthBoost, 0.03, 2.8);
+
+        float2 refrWP = wp + waterN.xz * clamp(waterDepth * 0.24, 0.02, 0.32);
+        float3 bedCobbles = evalRiverCobbleBed(refrWP, fwW, isAlpine) * 0.62;
+
+        // Animated dual-layer Voronoi sun caustics dancing on sunlit shallow river stones!
+        float causticFade = (1.0 - smoothstep(0.05, 0.22, fwW)) * (1.0 - smoothstep(0.35, 1.35, waterDepth)) * (1.0 - fallMask * 0.85) * sunVis;
+        if (causticFade > 0.01) {
+            float2 rTile = refrWP - floor(refrWP / 32.0) * 32.0;
+            float4 ca1 = voronoi2D(rTile * 2.25 + float2(t * 0.30, -t * 0.45), 72.0);
+            float4 ca2 = voronoi2D(rTile * 2.25 + float2(-t * 0.24, t * 0.38) + 11.7, 72.0);
+            float cNet = pow(clamp(1.0 - min(ca1.y, ca2.y) * 2.6, 0.0, 1.0), 3.2);
+            bedCobbles += sunLight * cNet * 0.42 * causticFade;
+        }
+        float3 litBed = bedCobbles * (float3(0.30, 0.38, 0.42) + sunLight * max(0.25, dot(baseN, sunD)) * sunVis * 0.85);
+
+        // Beer-Lambert depth absorption: deep glassy emerald/sapphire plunge pools vs luminous aerated jade falls & boils!
+        float3 absorb = isAlpine ? float3(1.50, 0.50, 0.33) : float3(1.62, 0.60, 0.46);
+        float3 deepCol = isAlpine ? float3(0.035, 0.21, 0.34) : float3(0.045, 0.19, 0.23);
+        float3 aeratedCol = isAlpine ? float3(0.24, 0.62, 0.70) : float3(0.21, 0.52, 0.56);
+        float aeration = clamp(
+            fallMask * 0.88 + boilMask * 0.76 + (rockBowWave * 0.65 + rockWakeFoam * 0.55)
+            + smoothstep(0.35, 0.92, energy) * 0.32 * poolMask,
+            0.0, 0.96
+        );
+        float3 scatterCol = mix(deepCol, aeratedCol, aeration);
+        float3 trans = exp(-waterDepth * absorb);
+        float3 waterBody = mix(scatterCol, litBed, trans * (1.0 - aeration * 0.68));
+
+        // 5. Physically Driven Foam Composition:
+        //    - Vertical falling whitewater curtains (streaky plunging filaments pouring over rock steps!)
+        //    - Churning hydraulic-jump plunge boils (frothy white impact cushions at every waterfall foot!)
+        //    - Real 3D boulder bow waves, splash collars & trailing V-shaped wakes!
+        //    - Delicate lacy shoreline foam along irregular banks!
+        float fWebA = fbm2(q0 * 2.55 + float2(waveC * 1.6, 0.0));
+        float fWebB = fbm2(q1 * 2.55 + float2(waveC * 1.6, 0.0));
+        float foamWeb = mix(0.50, mix(fWebA, fWebB, phaseBlend), foamWebFade);
+        float fineBubbles = mix(0.50, vnoise2(c0 * 2.1), chopFade);
+
+        // Vertical waterfall curtain foam: braided frothy falling plumes alternating with glossy turquoise glass chutes
+        float waterfallFoam = fallMask * smoothstep(0.30, 0.76, fallCurtain * 0.54 + ledgeIrreg * 0.38 + fineBubbles * 0.16);
+        // Plunge-pool hydraulic boil cushion: ragged churning pillows & trailing foam tongues below each drop
+        float boilFoam = boilMask * smoothstep(0.32, 0.78, boilChurn * 0.52 + ledgeIrreg * 0.38 + fineBubbles * 0.16);
+        // Real 3D boulder bow-wave collar + trailing frothy V-wake plumes (delicate on calm glides, roaring in rapids!)
+        float boulderWakeGain = mix(0.58, 1.0, smoothstep(0.10, 0.34, energy));
+        float realBoulderFoam = clamp(
+            (rockBowWave * smoothstep(0.20, 0.58, foamWeb * 0.55 + boilChurn * 0.45 + 0.24) * 1.05
+            + rockWakeFoam * smoothstep(0.26, 0.64, foamWeb * 0.65 + fineBubbles * 0.35 + 0.12) * 0.95) * boulderWakeGain,
+            0.0, 0.96
+        );
+        // Irregular braided whitewater threads on steep bouldery rapids/chutes (restrained in calm pools so falls pop!)
+        float rapidThread = smoothstep(0.46, 0.82, foamWeb * 0.48 + ledgeIrreg * 0.34 + fineBubbles * 0.18 + energy * 0.10);
+        float poolStreakFoam = rapidThread * smoothstep(0.34, 0.88, energy) * poolMask * 0.58;
+        float shoreEdge = 1.0 - smoothstep(0.0, 0.42 + energy * 0.38, edgeDistM);
+        float shoreFoam = shoreEdge * smoothstep(0.42, 0.76, foamWeb * 0.65 + waveC * 0.35) * (0.34 + 0.50 * energy);
+        float subWakeFoam = subCobbleHit * smoothstep(0.34, 0.68, foamWeb * 0.6 + fineBubbles * 0.4) * 0.55;
+
+        float foam = clamp(
+            max(max(waterfallFoam * 0.92, boilFoam * 0.86), realBoulderFoam)
+            + poolStreakFoam + shoreFoam * 0.48 + subWakeFoam,
+            0.0, 0.95
+        );
+
+        // 6. Physically-Plausible Environment Reflection (Glossy calm pools reflect sky & mountains; frothy falls scatter!)
+        float ndv = clamp(dot(waterN, viewDir), 0.02, 1.0);
+        float fresnel = clamp(0.02 + 0.96 * pow(max(0.0, 1.0 - ndv), 4.6), 0.02, 0.95);
+        float3 reflDir = reflect(-viewDir, waterN);
+        float3 reflRay = normalize(float3(reflDir.x, max(0.02, reflDir.y), reflDir.z));
+        float3 skyRefl = isAlpine ? evalAlpineSkyBase(reflRay, sunD) : evalForestSkyBase(reflRay, sunD);
+        float bankReflMask = smoothstep(0.26, 0.02, reflDir.y) * (0.32 + 0.48 * smoothstep(0.35, 0.95, bankU));
+        float3 bankTint = isAlpine ? float3(0.14, 0.28, 0.22) : float3(0.12, 0.26, 0.16);
+        skyRefl = mix(skyRefl, bankTint, bankReflMask);
+
+        float reflWeight = fresnel * (1.0 - foam * 0.88) * mix(0.88, 0.42, aeration);
+        float3 col = mix(waterBody, skyRefl, reflWeight);
+        col *= mix(0.62, 1.0, shadow);
+
+        // Dual-lobe sun specular glints (pinpoint diamond sparkles on pools + sunlit mist sheen on vertical waterfall crests!)
+        float3 halfVec = normalize(sunD + viewDir);
+        float ndh = max(0.0, dot(waterN, halfVec));
+        float glintFade = 1.0 - smoothstep(0.05, 0.22, fwW);
+        float diamondSparkle = pow(ndh, 130.0) * 1.45 * glintFade * (1.0 - foam * 0.78) * sunVis;
+        float crestSheen = pow(ndh, 22.0) * 0.24 * (0.30 + 0.70 * max(energy, fallMask)) * sunVis;
+        col += sunLight * (diamondSparkle + crestSheen);
+
+        // Composite luminous aerated waterfall & wake foam (bright sunlit white on vertical drops, cool glacier-blue in shadow!)
+        float foamLit = clamp(0.40 + 0.60 * max(0.0, dot(waterN, sunD)) * sunVis, 0.0, 1.0);
+        float3 foamShade = mix(float3(0.62, 0.74, 0.86), float3(0.97, 0.99, 1.00), foamLit * 0.78 + 0.22);
+        col = mix(col, foamShade, foam);
+        return col;
+    }
+
+    // Crystal-Clear Glacial Alpine Tarn Shader:
+    // - Shallow refracted granite cobble beaches & dancing sun caustics -> Beer-Lambert turquoise -> deep sapphire
+    // - Crossed gentle wind ripples + mirror-like mountain/snow-peak/forest Fresnel reflections
+    float3 evalGlacialTarnWater(
+        float3 worldPos,
+        float radialU,
+        float minRadiusM,
+        float fwW,
+        float t,
+        float3 viewDir,
+        float3 sunD,
+        float3 sunLight,
+        float shadow,
+        float sunVis
+    ) {
+        float2 wp = worldPos.xz;
+        float rU = clamp(radialU, 0.0, 1.0);
+        float rippleFade = 1.0 - smoothstep(0.05, 0.20, fwW);
+        float waveFade   = 1.0 - smoothstep(0.10, 0.42, fwW);
+
+        // Crossed gentle mountain-breeze capillary wave trains (band-limited in distance -> mirror-smooth horizon!)
+        float2 uv1 = wp * 0.24 + float2(t * 0.16, -t * 0.11);
+        float2 uv2 = wp * 0.62 + float2(-t * 0.13, t * 0.19);
+        float w1 = fbm2(uv1);
+        float w2 = mix(0.5, vnoise2(uv2), rippleFade);
+        float rX = (fbm2(uv1 + float2(0.16, 0.0)) - w1) * (0.58 * waveFade) + (mix(0.5, vnoise2(uv2 + float2(0.20, 0.0)), rippleFade) - w2) * 0.22;
+        float rZ = (fbm2(uv1 + float2(0.0, 0.16)) - w1) * (0.58 * waveFade) + (mix(0.5, vnoise2(uv2 + float2(0.0, 0.20)), rippleFade) - w2) * 0.22;
+        float3 lakeN = normalize(float3(rX, 1.0, rZ));
+
+        // Organic shore depth from irregular cove rim (radialU == 1.0 sits right at the visible beach!)
+        float shoreJit = (fbm2(wp * 0.18 + float2(-3.7, 5.1)) - 0.5) * 1.6;
+        float shoreDistM = max(0.0, (1.0 - radialU) * minRadiusM + shoreJit);
+        float depth = clamp(shoreDistM * 0.42, 0.03, 3.8);
+
+        // Crystal-clear shallow granite cobble floor + subtle shimmering sun caustics!
+        float2 refrWP = wp + lakeN.xz * clamp(depth * 0.20, 0.02, 0.26);
+        float3 bedCobbles = evalRiverCobbleBed(refrWP, fwW, true) * 0.70;
+        float causticFade = (1.0 - smoothstep(0.05, 0.22, fwW)) * (1.0 - smoothstep(0.5, 1.8, depth)) * sunVis;
+        if (causticFade > 0.01) {
+            float2 rTile = refrWP - floor(refrWP / 32.0) * 32.0;
+            float4 ca1 = voronoi2D(rTile * 2.25 + float2(t * 0.18, -t * 0.14), 72.0);
+            float cNet = pow(clamp(1.0 - ca1.y * 2.8, 0.0, 1.0), 3.4);
+            bedCobbles += sunLight * cNet * 0.34 * causticFade;
+        }
+        float3 litBed = bedCobbles * (float3(0.34, 0.44, 0.50) + sunLight * sunVis * 0.78);
+
+        // Iconic glacier-flour Beer-Lambert absorption: clear pebble rim -> vivid glacial turquoise -> deep alpine sapphire
+        float3 trans = exp(-depth * float3(1.38, 0.44, 0.28));
+        float3 midTurquoise = float3(0.08, 0.46, 0.56);
+        float3 deepSapphire = float3(0.04, 0.22, 0.40);
+        float3 lakeScatter = mix(midTurquoise, deepSapphire, smoothstep(0.9, 3.2, depth));
+        float3 waterBody = mix(lakeScatter, litBed, trans);
+
+        // Mirror-calm alpine sky, reflected evergreen shore & faint snow-peak glint
+        float ndv = clamp(dot(lakeN, viewDir), 0.02, 1.0);
+        float fresnel = clamp(0.03 + 0.95 * pow(max(0.0, 1.0 - ndv), 4.6), 0.03, 0.96);
+        float3 reflDir = reflect(-viewDir, lakeN);
+        float3 reflRay = normalize(float3(reflDir.x, max(0.02, reflDir.y), reflDir.z));
+        float3 skyRefl = evalAlpineSkyBase(reflRay, sunD);
+        float peakRefl = smoothstep(0.04, 0.17, reflDir.y) * (1.0 - smoothstep(0.17, 0.35, reflDir.y));
+        skyRefl = mix(skyRefl, float3(0.90, 0.94, 0.99), peakRefl * 0.32);
+        float shoreTreeRefl = smoothstep(0.22, 0.02, reflDir.y) * smoothstep(0.55, 0.98, rU);
+        skyRefl = mix(skyRefl, float3(0.12, 0.26, 0.18), shoreTreeRefl * 0.46);
+
+        float3 col = mix(waterBody, skyRefl, fresnel * 0.84);
+        col *= mix(0.68, 1.0, shadow);
+
+        float3 halfVec = normalize(sunD + viewDir);
+        float sparkle = pow(max(0.0, dot(lakeN, halfVec)), 140.0) * 1.45 * rippleFade * sunVis;
+        col += sunLight * sparkle;
+
+        // Delicate organic lapping shore foam only right at the rocky waterline
+        float lapLine = (1.0 - smoothstep(0.0, 0.42, shoreDistM)) * smoothstep(0.44, 0.76, w1 * 0.65 + w2 * 0.35);
+        col = mix(col, float3(0.93, 0.97, 1.00) * mix(0.72, 1.0, shadow), lapLine * 0.42);
         return col;
     }
 
@@ -817,6 +1217,8 @@ public enum RideShaders {
     fragment float4 worldFragment(
         WorldOut in [[stage_in]],
         constant RideUniforms& u [[buffer(0)]],
+        const device float4* waterObstacles [[buffer(1)]],
+        constant uint4& waterObsRange [[buffer(2)]],
         depth2d<float> shadowMap [[texture(0)]]
     ) {
         int style = int(round(u.forwardDir.w));
@@ -1176,12 +1578,17 @@ public enum RideShaders {
                 float3 soilCol = float3(0.34, 0.32, 0.24) * (0.86 + 0.28 * fineBlade);
                 float3 albedo = mix(meadow, soilCol, vergeSoil * 0.42);
 
-                // 2. River cobble bars, wet riverbanks & submerged pebble streambeds (driven by hydrology wetness!)
-                float3 dryCobble = mix(float3(0.42, 0.40, 0.36), float3(0.56, 0.54, 0.48), pebbleTex);
-                float3 wetCobble = mix(float3(0.16, 0.17, 0.16), float3(0.26, 0.25, 0.22), pebbleTex);
-                float3 bankStone = mix(dryCobble, wetCobble, smoothstep(0.35, 0.82, wetness));
-                float cobbleMask = smoothstep(0.24, 0.76, wetness);
-                albedo = mix(albedo, bankStone, cobbleMask * 0.94);
+                // 2. Organic river cobble bars, mossy wet banks & multicolored river stones (zero straight concrete curb!)
+                float bankBreakup = (fbm2(wp * 0.28 + float2(4.7, -3.1)) - 0.5) * 0.42 + (fbm2(wp * 0.95) - 0.5) * 0.18;
+                float cobbleMask = smoothstep(0.24, 0.72, wetness + bankBreakup * (1.0 - smoothstep(0.68, 0.96, wetness)));
+                float3 dryCobble = evalRiverCobbleBed(wp, fwWP, false);
+                float wetFactor = smoothstep(0.32, 0.84, wetness + bankBreakup * 0.18);
+                float3 wetCobble = dryCobble * float3(0.62, 0.64, 0.60);
+                float3 bankStone = mix(dryCobble, wetCobble, wetFactor);
+                // Damp emerald river moss clinging naturally along the upper cobble-to-turf seam
+                float bankMoss = smoothstep(0.16, 0.52, wetness) * (1.0 - smoothstep(0.58, 0.86, wetness)) * smoothstep(0.38, 0.70, fbm2(wp * 0.55));
+                bankStone = mix(bankStone, float3(0.14, 0.32, 0.12), bankMoss * 0.60);
+                albedo = mix(albedo, bankStone, cobbleMask * 0.90);
 
                 // 3. Mid-to-high forested slopes: deep mottled conifer-forest canopy floor
                 float forestFloorMix = smoothstep(7.0, 26.0, relH) * (1.0 - cobbleMask);
@@ -1231,56 +1638,16 @@ public enum RideShaders {
                 float3 grassVelvet = float3(0.24, 0.30, 0.10) * pow(max(0.0, 1.0 - ndvGrass), 3.4) * grassSurface * ndl * 0.34;
                 col = albedo * (detailSkyAmb * 0.54 + bounce + sunLight * ndl * 0.92) * valleyAO + sunLight * wetSpec + grassVelvet;
             } else if (matID == 6) {
-                // Animated strictly-downhill alpine river & cascading mountain creek water!
-                // roadU in [-1, 1] across stream, streamD increases strictly DOWNHILL.
-                float bankU = abs(roadU);          // 0 = channel center, 1 = submerged shoreline edge
-                float streamD = distAlongRoad;     // strictly increasing downhill distance (meters)
-                float riffleAmt = clamp(relH, 0.14, 1.0);
-                // Real hydraulic velocity profile: center thalweg flows faster than shallow banks (creates natural downstream V-chevrons!)
-                float centerBoost = 1.0 - bankU * bankU * 0.42;
-                float flowSpeed = mix(2.4, 5.8, riffleAmt);
-                float flowCoord = streamD - t * flowSpeed * (0.85 + 0.30 * centerBoost);
-
-                // Dual overlapping strictly-downstream ripple & elongated current-streak fields
-                float2 wUV1 = float2(roadU * 3.8 + fbm2(float2(streamD * 0.08, 1.3)) * 0.8, flowCoord * 0.24);
-                float2 wUV2 = float2(roadU * 7.2 - 1.9, (streamD - t * flowSpeed * 1.35) * 0.48);
-                float r1 = fbm2(wUV1);
-                float r2 = vnoise2(wUV2 * 2.0);
-                float rX = fbm2(wUV1 + float2(0.16, 0.0)) - r1;
-                float rZ = fbm2(wUV1 + float2(0.0, 0.16)) - r1;
-                float normalRough = mix(1.35, 2.35, riffleAmt);
-                float3 waterN = normalize(float3(rX * normalRough, 1.0, rZ * normalRough + (r2 - 0.5) * (0.28 + 0.35 * riffleAmt)));
-
-                // Schlick Fresnel sky reflection vs deep glacial teal water absorption
-                float ndv = max(0.0, dot(waterN, viewDir));
-                float fresnel = clamp(0.06 + 0.90 * pow(1.0 - ndv, 4.0), 0.06, 0.94);
-
-                float3 deepWater = float3(0.07, 0.24, 0.30);
-                float3 aeratedWater = float3(0.16, 0.42, 0.48); // aerated turquoise whitewater on steeper rapids
-                float3 shallowWater = float3(0.22, 0.34, 0.28); // sunlit river pebbles showing through shallows
-                float shallowMask = smoothstep(0.54, 0.94, bankU);
-                float3 waterBody = mix(mix(deepWater, aeratedWater, smoothstep(0.35, 0.90, riffleAmt) * 0.65), shallowWater, shallowMask);
-
-                float3 reflDir = reflect(-viewDir, waterN);
-                float reflSkyT = clamp(reflDir.y * 0.8 + 0.25, 0.0, 1.0);
-                float3 skyRefl = mix(float3(0.66, 0.78, 0.88), float3(0.26, 0.50, 0.82), reflSkyT);
-                skyRefl = mix(skyRefl, float3(0.16, 0.30, 0.18), smoothstep(0.62, 0.96, bankU) * 0.40);
-
-                col = mix(waterBody, skyRefl, fresnel * mix(0.80, 0.52, riffleAmt));
-                col *= mix(0.68, 1.0, shadow);
-
-                // Crisp sparkling sun glints dancing down the current
-                float3 halfVec = normalize(sunD + viewDir);
-                float sparkle = pow(max(0.0, dot(waterN, halfVec)), 84.0) * 1.35 * sunVis;
-                col += sunLight * sparkle;
-
-                // Directional downhill whitewater streaks, shoreline foam & steep cascade ledges
-                float streakField = fbm2(float2(roadU * 9.5, flowCoord * 0.16));
-                float cascadeSteps = smoothstep(0.55, 0.92, sin(streamD * 0.55 + r1 * 3.2) * 0.5 + 0.5) * smoothstep(0.45, 0.92, riffleAmt);
-                float shoreFoam = smoothstep(0.74, 0.96, bankU) * smoothstep(0.42, 0.72, r1 * 0.7 + r2 * 0.3);
-                float rapidFoam = smoothstep(0.52, 0.80, streakField * 0.65 + r2 * 0.35) * smoothstep(0.30, 0.95, riffleAmt);
-                float foam = clamp(shoreFoam * 0.70 + rapidFoam * 0.78 + cascadeSteps * 0.48, 0.0, 0.92);
-                col = mix(col, float3(0.93, 0.96, 0.98) * (0.64 + 0.38 * sunVis), foam);
+                // Turbulent strictly-downhill alpine river & cascading step-pool mountain creek water!
+                float fwW = max(0.002, max(fwidth(in.worldPos.x), fwidth(in.worldPos.z)));
+                float halfW = max(0.5, in.extra.z);
+                float fallIn = clamp(in.color.r, 0.0, 1.0);
+                float boilIn = clamp(in.color.g, 0.0, 1.0);
+                col = evalMountainStreamWater(
+                    in.worldPos, n, roadU, distAlongRoad, clamp(relH, 0.08, 1.0), halfW, fallIn, boilIn,
+                    fwW, t, viewDir, sunD, sunLight, shadow, sunVis, false,
+                    waterObstacles, waterObsRange.x, waterObsRange.y
+                );
             } else if (matID == 2) {
                 // Natural timber gantry pillars + crisp zone-colored race banner crossbar
                 float ndl = max(0.0, dot(n, sunD)) * shadow;
@@ -1677,12 +2044,16 @@ public enum RideShaders {
                 float3 gravelCol = float3(0.46, 0.45, 0.41) * (0.88 + 0.24 * pebbleTex);
                 float3 albedo = mix(meadow, gravelCol, vergeGravel * 0.48);
 
-                // 2. Glacial cobble shorelines & rocky streambeds around tarns and bridges
-                float3 dryCobble = mix(float3(0.50, 0.49, 0.46), float3(0.64, 0.63, 0.59), pebbleTex);
-                float3 wetCobble = mix(float3(0.20, 0.22, 0.23), float3(0.32, 0.33, 0.31), pebbleTex);
-                float3 bankStone = mix(dryCobble, wetCobble, smoothstep(0.32, 0.82, wetness));
-                float cobbleMask = smoothstep(0.22, 0.74, wetness);
-                albedo = mix(albedo, bankStone, cobbleMask * 0.94);
+                // 2. Organic glacial cobble shorelines, mossy granite banks & rocky streambeds (zero straight gray curb!)
+                float bankBreakup = (fbm2(wp * 0.28 + float2(4.7, -3.1)) - 0.5) * 0.42 + (fbm2(wp * 0.95) - 0.5) * 0.18;
+                float cobbleMask = smoothstep(0.22, 0.72, wetness + bankBreakup * (1.0 - smoothstep(0.68, 0.96, wetness)));
+                float3 dryCobble = evalRiverCobbleBed(wp, fwWP, true);
+                float wetFactor = smoothstep(0.30, 0.82, wetness + bankBreakup * 0.18);
+                float3 wetCobble = dryCobble * float3(0.60, 0.63, 0.64);
+                float3 bankStone = mix(dryCobble, wetCobble, wetFactor);
+                float bankMoss = smoothstep(0.16, 0.52, wetness) * (1.0 - smoothstep(0.56, 0.84, wetness)) * smoothstep(0.38, 0.70, fbm2(wp * 0.55));
+                bankStone = mix(bankStone, float3(0.15, 0.34, 0.14), bankMoss * 0.58);
+                albedo = mix(albedo, bankStone, cobbleMask * 0.90);
 
                 // 3. Dramatic stratified alpine granite & gneiss cliffs (sculpted ribs, ledges & rocky outcrops!)
                 float cliff = smoothstep(0.82, 0.50, detailSlopeY);
@@ -1727,85 +2098,23 @@ public enum RideShaders {
                 float3 shadowAmb = mix(detailSkyAmb * 0.60, snowSkyAmb * 0.68, snowLine);
                 col = albedo * (shadowAmb + sunLight * ndl * 0.92) * valleyAO + sunLight * (wetSpec + snowGlint) + grassVelvet;
             } else if (matID == 6) {
-                // Alpine Glacial Water: crystal turquoise tarns (emissive > 0.5) OR rushing downhill meltwater streams!
+                // Alpine Glacial Water: crystal turquoise tarns (emissive > 0.5) OR turbulent step-pool meltwater cascades!
                 float isLake = step(0.5, emissive);
-                float3 halfVec = normalize(sunD + viewDir);
-
+                float fwW = max(0.002, max(fwidth(in.worldPos.x), fwidth(in.worldPos.z)));
                 if (isLake > 0.5) {
-                    // Mirror-calm turquoise glacial tarn with gentle wind ripples & crisp mountain-sky Fresnel reflections
-                    float2 wp = in.worldPos.xz;
-                    float radialU = clamp(abs(roadU), 0.0, 1.0);
-                    float w1 = fbm2(wp * 0.22 + float2(t * 0.16, -t * 0.11));
-                    float w2 = vnoise2(wp * 0.85 - float2(t * 0.24, t * 0.18));
-                    float rX = fbm2(wp * 0.22 + float2(0.18 + t * 0.16, -t * 0.11)) - w1;
-                    float rZ = fbm2(wp * 0.22 + float2(t * 0.16, 0.18 - t * 0.11)) - w1;
-                    float3 lakeN = normalize(float3(rX * 0.55, 1.0, rZ * 0.55 + (w2 - 0.5) * 0.08));
-
-                    float ndv = max(0.0, dot(lakeN, viewDir));
-                    float fresnel = clamp(0.08 + 0.90 * pow(1.0 - ndv, 4.2), 0.08, 0.95);
-
-                    // Iconic glacier-flour alpine lake palette: deep sapphire center -> vivid turquoise mid -> pale pebble shallows
-                    float3 deepGlacier  = float3(0.05, 0.26, 0.42);
-                    float3 midTurquoise = float3(0.10, 0.46, 0.56);
-                    float3 shoreShallow = float3(0.32, 0.48, 0.45);
-                    float3 waterBody = mix(deepGlacier, midTurquoise, smoothstep(0.15, 0.72, radialU));
-                    waterBody = mix(waterBody, shoreShallow, smoothstep(0.70, 0.96, radialU));
-
-                    float3 reflDir = reflect(-viewDir, lakeN);
-                    float reflT = clamp(reflDir.y * 0.85 + 0.20, 0.0, 1.0);
-                    float3 skyRefl = mix(float3(0.76, 0.88, 0.98), float3(0.16, 0.42, 0.82), reflT);
-                    // Faint reflected snow-peak glint along the water horizon
-                    float peakRefl = smoothstep(0.04, 0.18, reflDir.y) * (1.0 - smoothstep(0.18, 0.36, reflDir.y));
-                    skyRefl = mix(skyRefl, float3(0.88, 0.93, 0.98), peakRefl * 0.30);
-
-                    col = mix(waterBody, skyRefl, fresnel * 0.82);
-                    col *= mix(0.72, 1.0, shadow);
-                    float sparkle = pow(max(0.0, dot(lakeN, halfVec)), 120.0) * 1.45 * sunVis;
-                    col += sunLight * sparkle;
-
-                    float shoreFoam = smoothstep(0.84, 0.98, radialU) * smoothstep(0.45, 0.75, w1 * 0.65 + w2 * 0.35);
-                    col = mix(col, float3(0.93, 0.97, 0.99) * mix(0.74, 1.0, shadow), shoreFoam * 0.45);
+                    float minRad = max(4.0, in.extra.z);
+                    col = evalGlacialTarnWater(
+                        in.worldPos, abs(roadU), minRad, fwW, t, viewDir, sunD, sunLight, shadow, sunVis
+                    );
                 } else {
-                    // Strictly-downhill alpine meltwater stream rushing through granite gorges & under stone bridges!
-                    float bankU = abs(roadU);
-                    float streamD = distAlongRoad;
-                    float riffleAmt = clamp(relH, 0.22, 1.0);
-                    float centerBoost = 1.0 - bankU * bankU * 0.42;
-                    float flowSpeed = mix(2.8, 6.2, riffleAmt);
-                    float flowCoord = streamD - t * flowSpeed * (0.85 + 0.30 * centerBoost);
-
-                    float2 wUV1 = float2(roadU * 4.0 + fbm2(float2(streamD * 0.09, 1.3)) * 0.75, flowCoord * 0.26);
-                    float2 wUV2 = float2(roadU * 7.6 - 1.9, (streamD - t * flowSpeed * 1.38) * 0.50);
-                    float r1 = fbm2(wUV1);
-                    float r2 = vnoise2(wUV2 * 2.0);
-                    float rX = fbm2(wUV1 + float2(0.16, 0.0)) - r1;
-                    float rZ = fbm2(wUV1 + float2(0.0, 0.16)) - r1;
-                    float normalRough = mix(1.45, 2.40, riffleAmt);
-                    float3 waterN = normalize(float3(rX * normalRough, 1.0, rZ * normalRough + (r2 - 0.5) * (0.30 + 0.36 * riffleAmt)));
-
-                    float ndv = max(0.0, dot(waterN, viewDir));
-                    float fresnel = clamp(0.06 + 0.90 * pow(1.0 - ndv, 4.0), 0.06, 0.94);
-
-                    float3 deepGlacial  = float3(0.06, 0.28, 0.40);
-                    float3 aeratedCyan  = float3(0.18, 0.49, 0.58);
-                    float3 shallowRock  = float3(0.28, 0.40, 0.38);
-                    float3 waterBody = mix(mix(deepGlacial, aeratedCyan, smoothstep(0.32, 0.90, riffleAmt) * 0.72), shallowRock, smoothstep(0.56, 0.94, bankU));
-
-                    float3 reflDir = reflect(-viewDir, waterN);
-                    float reflT = clamp(reflDir.y * 0.8 + 0.25, 0.0, 1.0);
-                    float3 skyRefl = mix(float3(0.72, 0.86, 0.96), float3(0.22, 0.48, 0.84), reflT);
-                    col = mix(waterBody, skyRefl, fresnel * mix(0.76, 0.48, riffleAmt));
-                    col *= mix(0.64, 1.0, shadow);
-
-                    float sparkle = pow(max(0.0, dot(waterN, halfVec)), 90.0) * 1.40 * sunVis;
-                    col += sunLight * sparkle;
-
-                    float streakField = fbm2(float2(roadU * 9.5, flowCoord * 0.17));
-                    float cascadeSteps = smoothstep(0.55, 0.92, sin(streamD * 0.58 + r1 * 3.0) * 0.5 + 0.5) * smoothstep(0.42, 0.92, riffleAmt);
-                    float shoreFoam = smoothstep(0.72, 0.96, bankU) * smoothstep(0.40, 0.72, r1 * 0.7 + r2 * 0.3);
-                    float rapidFoam = smoothstep(0.50, 0.80, streakField * 0.65 + r2 * 0.35) * smoothstep(0.28, 0.95, riffleAmt);
-                    float foam = clamp(shoreFoam * 0.72 + rapidFoam * 0.80 + cascadeSteps * 0.50, 0.0, 0.94);
-                    col = mix(col, float3(0.94, 0.97, 1.00) * (0.64 + 0.38 * sunVis), foam);
+                    float halfW = max(0.5, in.extra.z);
+                    float fallIn = clamp(in.color.r, 0.0, 1.0);
+                    float boilIn = clamp(in.color.g, 0.0, 1.0);
+                    col = evalMountainStreamWater(
+                        in.worldPos, n, roadU, distAlongRoad, clamp(relH, 0.14, 1.0), halfW, fallIn, boilIn,
+                        fwW, t, viewDir, sunD, sunLight, shadow, sunVis, true,
+                        waterObstacles, waterObsRange.x, waterObsRange.y
+                    );
                 }
             } else if (matID == 7) {
                 // Dressed Alpine Granite Stone-Arch Bridge Masonry (coursed ashlar blocks, mortar joints & coping stones!)
@@ -1921,11 +2230,18 @@ public enum RideShaders {
         float c = cos(yaw);
         float s = sin(yaw);
         float3 p = in.position * scale;
+        int matID = int(round(in.extra.x));
+        // Non-uniform per-instance rock sculpting turns 1 boulder mesh into varied slabs, blocks & cobble mounds!
+        float3 localN = in.normal;
+        if (matID == 16) {
+            float3 rockStretch = float3(1.0 + hueShift * 0.24, 1.0 - hueShift * 0.16, 1.0 - hueShift * 0.14);
+            p *= rockStretch;
+            localN = normalize(localN / rockStretch);
+        }
         float3 rotPos = float3(p.x * c - p.z * s, p.y, p.x * s + p.z * c);
-        float3 rotNorm = normalize(float3(in.normal.x * c - in.normal.z * s, in.normal.y, in.normal.x * s + in.normal.z * c));
+        float3 rotNorm = normalize(float3(localN.x * c - localN.z * s, localN.y, localN.x * s + localN.z * c));
 
         float3 worldPos = instPos + rotPos;
-        int matID = int(round(in.extra.x));
         float t = u.cameraPos.w;
 
         // Smooth distance-based fade computed from exact course-ahead distance (matches CPU draw window!)
@@ -1946,6 +2262,9 @@ public enum RideShaders {
         } else if (matID == 14 || isShrubStem) {
             // Multi-stemmed woody alpine/woodland shrubs carry 3D silhouette far up the rolling hillsides!
             distFade = 1.0 - smoothstep(225.0, 345.0, aheadDist);
+        } else if (matID == 16) {
+            // Solid weathered alpine river & tarn boulders stay crisp out across river valleys!
+            distFade = 1.0 - smoothstep(330.0, 465.0, aheadDist);
         } else if (matID == 12 || matID == 13) {
             // Sweeping lupine spires & wildflower patches stay vivid across distant meadows and dissolve smoothly
             distFade = 1.0 - smoothstep(145.0, 245.0, aheadDist);
@@ -2210,7 +2529,7 @@ public enum RideShaders {
         float shadowNormOff = (matID == 11 || matID == 12 || matID == 13 || matID == 15) ? 0.06 : 0.16;
         float rawShadow = sampleShadow(in.worldPos, (matID == 11 || matID == 12 || matID == 13 || matID == 15) ? float3(0, 1, 0) : n, sunD, u.lightViewProjection, shadowMap, shadowNormOff);
         // Translucent tree foliage transmits soft scattered sunlight; ground cover & grass receive crisp tree shadows!
-        float foliageShadow = (matID == 11 || matID == 15 || matID == 6 || matID == 9) ? rawShadow : mix(0.32, 1.0, rawShadow);
+        float foliageShadow = (matID == 11 || matID == 15 || matID == 16 || matID == 6 || matID == 9) ? rawShadow : mix(0.32, 1.0, rawShadow);
         float sunVis = dapple * foliageShadow;
 
         float3 col = in.color.rgb;
@@ -2490,6 +2809,36 @@ public enum RideShaders {
             float coverAO = clamp(rootAO * (0.78 + 0.24 * ao), 0.56, 1.05);
             float backLit = pow(max(0.0, dot(-viewDir, sunD)), 2.4) * hNorm * 0.36 * rawShadow;
             col = baseCol * (skyAmb * 0.60 + sunLight * wrapNdl * 0.96) * coverAO + float3(0.34, 0.48, 0.15) * backLit;
+        } else if (matID == 16) {
+            // Weathered Water-Worn Alpine Granite River & Tarn Boulders (wet dark splash base + mossy flanks + dry lichen top!)
+            float rockMacro = fbm3(in.worldPos * 1.45);
+            float rockFine  = vnoise3(in.worldPos * 7.5);
+            float3 darkGneiss  = float3(0.24, 0.26, 0.29);
+            float3 paleGranite = isAlpine ? float3(0.62, 0.62, 0.60) : float3(0.55, 0.52, 0.47);
+            float tone = clamp(rockMacro * 0.65 + rockFine * 0.35 + in.hueShift * 0.14, 0.0, 1.0);
+            float3 stone = mix(darkGneiss, paleGranite, tone);
+
+            // Damp waterline splash darkening & glossy wet rock sheen near the base
+            float wetZone = 1.0 - smoothstep(0.18, 0.42 + rockMacro * 0.14, hNorm);
+            stone = mix(stone, stone * float3(0.48, 0.52, 0.54), wetZone * 0.80);
+
+            // Subtle fine frothy splash collar right at the waterline where rushing water laps the boulder
+            float splashRing = (1.0 - smoothstep(0.10, 0.22, hNorm)) * smoothstep(0.46, 0.78, rockFine);
+            stone = mix(stone, float3(0.86, 0.92, 0.96), splashRing * 0.36);
+
+            // Velvety damp river moss clinging to sheltered upward mid-flanks just above the splash line
+            float mossMask = smoothstep(0.24, 0.46, hNorm) * (1.0 - smoothstep(0.60, 0.86, hNorm))
+                           * smoothstep(0.36, 0.72, n.y) * smoothstep(0.36, 0.68, rockMacro);
+            stone = mix(stone, float3(0.15, 0.34, 0.13), mossMask * 0.72);
+
+            // Subtle dry alpine lichen speckle on sunlit crown
+            float lichen = smoothstep(0.68, 0.92, hNorm) * smoothstep(0.55, 0.82, rockFine) * smoothstep(0.45, 0.80, n.y);
+            stone = mix(stone, float3(0.44, 0.48, 0.34), lichen * 0.32);
+
+            float ndl = max(0.0, dot(n, sunD)) * sunVis;
+            float3 halfVec = normalize(sunD + viewDir);
+            float wetSpec = pow(max(0.0, dot(n, halfVec)), 42.0) * wetZone * 0.42 * sunVis;
+            col = stone * (skyAmb * 0.58 + sunLight * ndl * 0.92) * ao + sunLight * wetSpec;
         } else {
             // Fine 3D Swaying Meadow Grass Blades, Golden Seed-Head Plumes & Tiny Roadside Blossoms (matID == 11)
             // Subtle V-fold midrib normal twist across blade width gives fine blades crisp 3D highlights!
@@ -2590,10 +2939,14 @@ public enum RideShaders {
         float c = cos(yaw);
         float s = sin(yaw);
         float3 p = in.position * scale;
+        int matID = int(round(in.extra.x));
+        if (matID == 16) {
+            float hueShift = inst.params.y;
+            p *= float3(1.0 + hueShift * 0.24, 1.0 - hueShift * 0.16, 1.0 - hueShift * 0.14);
+        }
         float3 rotPos = float3(p.x * c - p.z * s, p.y, p.x * s + p.z * c);
         float3 worldPos = instPos + rotPos;
 
-        int matID = int(round(in.extra.x));
         bool isShrubStem = (matID == 6 && in.extra.w > 1.5);
         float t = u.cameraPos.w;
         if (matID == 10) {
@@ -2667,13 +3020,84 @@ public enum RideShaders {
     struct WildlifeOut {
         float4 clipPos [[position]];
         float3 worldPos;
+        float3 localPos;
         float3 worldNormal;
         float4 color;
         float4 extra;
         float viewDist;
         float hueShift;
         float distFade;
+        float animYaw;
     };
+
+    // Fast 3D cellular pebble/scale evaluator on a 2x2x2 jittered cell neighborhood.
+    // Outputs raised polygonal scale dome height, groove mask, and exact analytical 3D gradient.
+    void evalHideScales3D(float3 p, thread float& outScaleHeight, thread float& outGrooveMask, thread float3& outGrad) {
+        float3 baseCell = floor(p - 0.5);
+        float d1 = 8.0;
+        float d2 = 8.0;
+        float3 r1 = float3(0.0);
+        float3 r2 = float3(0.0);
+        for (int z = 0; z <= 1; z++) {
+            for (int y = 0; y <= 1; y++) {
+                for (int x = 0; x <= 1; x++) {
+                    float3 c = baseCell + float3(float(x), float(y), float(z));
+                    float3 h = float3(
+                        hash13(c),
+                        hash13(c + float3(17.1, 31.7, 11.3)),
+                        hash13(c + float3(43.3, 13.9, 29.1))
+                    );
+                    float3 pt = c + (0.22 + 0.56 * h);
+                    float3 r = pt - p;
+                    float d = dot(r, r);
+                    if (d < d1) {
+                        d2 = d1; r2 = r1;
+                        d1 = d;  r1 = r;
+                    } else if (d < d2) {
+                        d2 = d;  r2 = r;
+                    }
+                }
+            }
+        }
+        float f1 = sqrt(max(d1, 1e-6));
+        float f2 = sqrt(max(d2, 1e-6));
+        float edge = max(0.0, f2 - f1);
+
+        // Raised polygonal scale plateau with sharp recessed groove between scales + convex dome crown
+        float tEdge = clamp(edge / 0.22, 0.0, 1.0);
+        float plateau = tEdge * tEdge * (3.0 - 2.0 * tEdge);
+        float dPlateau = (6.0 * tEdge * (1.0 - tEdge)) / 0.22;
+
+        float tDome = clamp(f1 / 0.58, 0.0, 1.0);
+        float dome = 1.0 - tDome * tDome * (3.0 - 2.0 * tDome);
+        float dDome = -(6.0 * tDome * (1.0 - tDome)) / 0.58;
+
+        float3 gF1 = -r1 / f1;
+        float3 gF2 = -r2 / f2;
+        float3 gEdge = gF2 - gF1;
+
+        outScaleHeight = plateau * 0.72 + dome * 0.28;
+        outGrooveMask = plateau;
+        outGrad = (dPlateau * 0.72) * gEdge + (dDome * 0.28) * gF1;
+    }
+
+    // Organic non-periodic 3D leather hide creases (ridged noise + gentle joint wrinkles, zero horizontal banding!)
+    float evalHideCreases(float3 lp, float scaleF) {
+        float3 p = lp * (0.95 * scaleF);
+        float3 warp = float3(
+            vnoise3(p * 0.85 + float3(3.1, 7.4, 1.9)),
+            vnoise3(p * 0.85 + float3(11.7, 2.3, 9.2)),
+            vnoise3(p * 0.85 + float3(5.8, 14.1, 4.6))
+        ) - 0.5;
+        float3 pw = p + warp * 1.15;
+        // Branching isotropic ridged leather creases (like weathered elephant/rhino hide!)
+        float r1 = 1.0 - abs(2.0 * vnoise3(pw * 1.85) - 1.0);
+        float r2 = 1.0 - abs(2.0 * vnoise3(pw * 3.65 + float3(13.2, 6.7, 8.9)) - 1.0);
+        // Smooth rounded skin pads separated by narrow recessed creases
+        float pad1 = 1.0 - pow(clamp(r1, 0.0, 1.0), 2.8);
+        float pad2 = 1.0 - pow(clamp(r2, 0.0, 1.0), 3.2);
+        return pad1 * 0.65 + pad2 * 0.35;
+    }
 
     // Shared real-time skeletal/kinematic deformation helper used identically by main & shadow passes!
     void animateWildlifeVertex(
@@ -2684,7 +3108,8 @@ public enum RideShaders {
         WildlifeInstance inst,
         float t,
         thread float3& outWorldPos,
-        thread float3& outWorldNorm
+        thread float3& outWorldNorm,
+        thread float& outYaw
     ) {
         float scale = inst.positionAndScale.w;
         float baseYaw = inst.motionParams.x;
@@ -2700,6 +3125,7 @@ public enum RideShaders {
         float yaw = baseYaw;
         float bankRoll = 0.0;
         float pitch = 0.0;
+        const float TWO_PI = 6.2831853;
 
         int mode = int(round(animMode));
 
@@ -2707,115 +3133,197 @@ public enum RideShaders {
             // SOARING FLYER (Golden Eagle / Pterodactyl): thermal orbit + alternating wingbeats & glides!
             float orbitR = max(8.0, orbitOrWalk);
             float angSpeed = (speed * 7.5) / orbitR;
-            float orbitAng = baseYaw + t * angSpeed + phase;
+            float orbitAng = fmod(baseYaw + t * angSpeed + phase, TWO_PI);
             worldCenter.x += cos(orbitAng) * orbitR;
             worldCenter.z += sin(orbitAng) * orbitR;
-            worldCenter.y += sin(t * 0.55 + phase) * 1.4;
-            // Tangent direction of CCW/CW orbit (faces -Z at yaw = 0)
-            yaw = -orbitAng;
-            bankRoll = 0.24 + 0.10 * sin(t * 0.65 + phase);
-            pitch = cos(t * 0.55 + phase) * 0.06;
+            float bobT = fmod(t * 0.55 + phase, TWO_PI);
+            worldCenter.y += sin(bobT) * 1.4;
+            // Exact tangent heading: velocity is (-sin(a), cos(a)), and rotP(0,0,-1) = (sin(yaw), -cos(yaw)).
+            // Orbit center lies on animal's +X (right) side, so negative bankRoll dips the inside +X wing into the turn!
+            float2 skyVel = float2(-sin(orbitAng), cos(orbitAng));
+            yaw = atan2(skyVel.x, -skyVel.y);
+            bankRoll = -(0.24 + 0.10 * sin(fmod(t * 0.65 + phase, TWO_PI)));
+            pitch = cos(bobT) * 0.06;
 
             // Alternate graceful wingbeats with outstretched soaring glides!
-            float glideCycle = smoothstep(0.15, 0.65, sin(t * 0.42 + phase * 1.7));
+            float glideCycle = smoothstep(0.15, 0.65, sin(fmod(t * 0.42 + phase * 1.7, TWO_PI)));
             float flapFreq = (inst.behaviorParams.w > 0.5) ? 2.8 : 4.2;
-            float flapWave = sin(t * flapFreq + phase) * (0.55 * glideCycle + 0.08);
+            float flapAng = fmod(t * flapFreq + phase, TWO_PI);
+            float flapWave = sin(flapAng) * (0.55 * glideCycle + 0.08);
             if (abs(chan) > 0.5 && abs(chan) < 1.5) {
                 float wingSign = (chan > 0.0) ? -1.0 : 1.0; // left wing (-X) vs right wing (+X)
                 float flapY = flapWave * w * w * (abs(p.x) * 0.65 + 0.35);
                 p.y += flapY;
-                // Natural inward arc during downstroke/upstroke
                 p.x -= wingSign * abs(flapWave) * w * 0.12;
                 n = normalize(n + float3(-wingSign * flapWave * 0.35 * w, 0.0, 0.0));
-            } else if (chan > 1.5) {
-                // Subtle neck stabilization while gliding
-                p.y += sin(t * flapFreq + phase - 0.8) * 0.04 * w * glideCycle;
+            } else if (chan > 1.5 && chan < 2.5) {
+                p.y += sin(flapAng - 0.8) * 0.04 * w * glideCycle;
             }
         } else if (mode == 2) {
             // ROOSTED BIRD (Raven / Chough perched on stone bridge pier or cedar post): lively head-tilts!
-            if (chan > 1.5) {
-                float lookYaw = sin(t * 1.35 + phase) * 0.42 + sin(t * 2.9 + phase * 2.1) * 0.18;
-                float lookPitch = sin(t * 0.95 + phase * 1.3) * 0.16;
+            if (chan > 1.5 && chan < 2.5) {
+                float lookYaw = sin(fmod(t * 1.35 + phase, TWO_PI)) * 0.42
+                              + sin(fmod(t * 2.9 + phase * 2.1, TWO_PI)) * 0.18;
+                float lookPitch = sin(fmod(t * 0.95 + phase * 1.3, TWO_PI)) * 0.16;
                 float3 pivot = float3(0.0, 0.36, -0.10);
                 float3 d = p - pivot;
                 float cy = cos(lookYaw * w), sy = sin(lookYaw * w);
                 d = float3(d.x * cy - d.z * sy, d.y + lookPitch * w * 0.08, d.x * sy + d.z * cy);
                 p = pivot + d;
-            } else if (chan < -1.5) {
-                p.y += sin(t * 2.2 + phase) * 0.015 * w;
+            } else if (chan < -1.5 && chan > -2.5) {
+                p.y += sin(fmod(t * 2.2 + phase, TWO_PI)) * 0.015 * w;
             }
         } else if (mode == 3) {
-            // WALKING BIRD (Alpine Grouse / Wild Turkey): pacing stride + classic rhythmic head-bob!
-            float walkFreq = 3.6 * speed;
-            float patrol = sin(t * 0.45 * speed + phase);
-            float walkDir = cos(t * 0.45 * speed + phase);
-            float moveOffset = patrol * orbitOrWalk;
-            // Face travel direction smoothly
-            yaw = baseYaw + (walkDir >= 0.0 ? 0.0 : 3.14159);
-            float cy0 = cos(baseYaw), sy0 = sin(baseYaw);
-            worldCenter.x += -sy0 * moveOffset;
-            worldCenter.z += -cy0 * moveOffset;
+            // WALKING BIRD (Alpine Grouse / Wild Turkey): smooth contour oval stroll + rhythmic head-bob!
+            if (orbitOrWalk > 0.15) {
+                float L = orbitOrWalk;
+                float W = orbitOrWalk * 0.28;
+                float walkSpeed = 0.68 * speed;
+                float loopOmega = walkSpeed / max(0.8, L);
+                float ang = fmod(t * loopOmega + phase, TWO_PI);
+                float2 fwdBase = float2(sin(baseYaw), -cos(baseYaw));
+                float2 rightBase = float2(cos(baseYaw), sin(baseYaw));
+                worldCenter.xz += fwdBase * (cos(ang) * L) + rightBase * (sin(ang) * W);
+                float dfwd = -sin(ang) * L;
+                float dright = cos(ang) * W;
+                float2 velXZ = fwdBase * dfwd + rightBase * dright;
+                yaw = atan2(velXZ.x, -velXZ.y);
+                float turnScale = clamp(length(float2(dfwd, dright)) / max(0.1, L), 0.42, 1.0);
 
-            float stride = sin(t * walkFreq + phase);
-            if (abs(chan) > 0.5 && abs(chan) < 1.5) {
-                float legSign = (chan > 0.0) ? 1.0 : -1.0;
-                p.z += stride * legSign * 0.11 * w;
-                p.y += max(0.0, -stride * legSign) * 0.05 * w;
-            } else if (chan > 1.5) {
-                // Iconic rhythmic avian head-bob forward/back!
-                p.z -= sin(t * walkFreq * 2.0 + phase) * 0.065 * w;
-                p.y += cos(t * walkFreq * 2.0 + phase) * 0.025 * w;
+                float strideAng = fmod(t * 4.2 * speed + phase, TWO_PI);
+                if (abs(chan) > 0.5 && abs(chan) < 1.5) {
+                    float legPhase = strideAng + (chan > 0.0 ? 0.0 : 3.14159265);
+                    float swing = sin(legPhase);
+                    float lift = max(0.0, -cos(legPhase));
+                    p.z += swing * 0.11 * w * turnScale;
+                    p.y += lift * 0.055 * w * turnScale;
+                } else if (chan > 1.5 && chan < 2.5) {
+                    p.z -= sin(strideAng * 2.0) * 0.062 * w * turnScale;
+                    p.y += cos(strideAng * 2.0) * 0.024 * w * turnScale;
+                }
+            } else if (chan > 1.5 && chan < 2.5) {
+                p.y += sin(fmod(t * 2.1 + phase, TWO_PI)) * 0.022 * w;
             }
         } else if (mode == 4) {
-            // GIANT SAUROPOD (Brachiosaurus): majestic slow sweeping S-neck browse + tail counterbalance!
-            float sweep = sin(t * 0.55 * speed + phase);
-            float nod   = sin(t * 0.85 * speed + phase * 1.4);
-            if (chan > 1.5) {
-                p.x += sweep * 1.45 * w * w;
-                p.y += nod * 0.72 * w * w;
-                p.z -= nod * 0.35 * w;
-            } else if (chan < -1.5) {
-                p.x -= sweep * 1.65 * w * w;
-                p.y += sin(t * 0.72 * speed + phase + 1.0) * 0.35 * w;
-            }
-        } else {
-            // QUADRUPED (Red Deer Stag, Alpine Ibex, Brown Bear, Triceratops): gentle walk or alert grazing!
+            // GIANT SAUROPOD (Brachiosaurus): ponderous 4-beat contour walking stroll OR peaceful browsing!
+            float sweep = sin(fmod(t * 0.52 * speed + phase, TWO_PI));
+            float nod   = sin(fmod(t * 0.80 * speed + phase * 1.4, TWO_PI));
             if (orbitOrWalk > 0.15) {
-                float walkFreq = 2.5 * speed;
-                float patrol = sin(t * 0.32 * speed + phase);
-                float walkDir = cos(t * 0.32 * speed + phase);
-                float moveOffset = patrol * orbitOrWalk * 1.8;
-                yaw = baseYaw + (walkDir >= 0.0 ? 0.0 : 3.14159);
-                float cy0 = cos(baseYaw), sy0 = sin(baseYaw);
-                worldCenter.x += -sy0 * moveOffset;
-                worldCenter.z += -cy0 * moveOffset;
+                float L = orbitOrWalk;
+                float W = orbitOrWalk * 0.28;
+                float walkSpeed = 1.65 * speed; // slow, weighty ~1.1–1.4 m/s sauropod amble
+                float loopOmega = walkSpeed / max(2.5, L);
+                float ang = fmod(t * loopOmega + phase, TWO_PI);
+                float2 fwdBase = float2(sin(baseYaw), -cos(baseYaw));
+                float2 rightBase = float2(cos(baseYaw), sin(baseYaw));
+                worldCenter.xz += fwdBase * (cos(ang) * L) + rightBase * (sin(ang) * W);
+                float dfwd = -sin(ang) * L;
+                float dright = cos(ang) * W;
+                float2 velXZ = fwdBase * dfwd + rightBase * dright;
+                yaw = atan2(velXZ.x, -velXZ.y);
+                float turnScale = clamp(length(float2(dfwd, dright)) / max(0.1, L), 0.42, 1.0);
 
-                float stride = sin(t * walkFreq + phase);
+                float strideAng = fmod(t * (walkSpeed * 1.35) + phase * 1.3, TWO_PI);
+                float stride = sin(strideAng);
+
+                // Keep planted feet stationary while torso/hips absorb the gentle step heave & lateral weight shift
+                bool isLegVert = (abs(chan) > 0.5 && abs(chan) < 1.5) || (abs(chan) > 2.5);
+                float bodyAtten = isLegVert ? (1.0 - w) : 1.0;
+                p.y += sin(strideAng * 2.0) * 0.09 * turnScale * bodyAtten;
+                p.x += stride * 0.07 * turnScale * bodyAtten;
+
                 if (abs(chan) > 0.5 && abs(chan) < 1.5) {
-                    float sgn = (chan > 0.0) ? 1.0 : -1.0;
-                    p.z += stride * sgn * 0.24 * w;
-                    p.y += max(0.0, -stride * sgn) * 0.07 * w;
+                    // Front pillar legs: smooth swing forward during lift, planted during backward push
+                    float legPhase = strideAng + (chan > 0.0 ? 0.0 : 3.14159265);
+                    float swing = sin(legPhase);
+                    float lift = max(0.0, -cos(legPhase));
+                    float wCurve = w * (0.45 + 0.55 * w);
+                    p.z += swing * 0.92 * wCurve * turnScale;
+                    p.y += lift * 0.32 * w * turnScale;
                 } else if (abs(chan) > 2.5) {
-                    float sgn = (chan > 0.0) ? -1.0 : 1.0; // diagonal quadruped gait!
-                    p.z += stride * sgn * 0.24 * w;
-                    p.y += max(0.0, -stride * sgn) * 0.07 * w;
-                } else if (chan > 1.5) {
-                    p.y += cos(t * walkFreq * 2.0 + phase) * 0.04 * w;
-                    p.x += sin(t * 0.7 + phase) * 0.08 * w;
-                } else if (chan < -1.5) {
-                    p.x += sin(t * walkFreq + phase) * 0.14 * w;
+                    // Rear pillar legs: authentic 4-beat lateral-sequence sauropod amble
+                    float legPhase = strideAng + (chan > 0.0 ? 2.60 : -0.54);
+                    float swing = sin(legPhase);
+                    float lift = max(0.0, -cos(legPhase));
+                    float wCurve = w * (0.45 + 0.55 * w);
+                    p.z += swing * 0.86 * wCurve * turnScale;
+                    p.y += lift * 0.30 * w * turnScale;
+                } else if (chan > 1.5 && chan < 2.5) {
+                    // Majestic walking neck counterbalance + browsing sweep
+                    p.x += sweep * 1.25 * w * w;
+                    p.y += (nod * 0.58 + sin(strideAng * 2.0 - 0.7) * 0.24 * turnScale) * w * w;
+                    p.z -= (nod * 0.28 + cos(strideAng * 2.0 - 0.7) * 0.18 * turnScale) * w;
+                } else if (chan < -1.5 && chan > -2.5) {
+                    // Counterbalancing sweeping tail
+                    p.x -= (sweep * 1.35 + stride * 0.44 * turnScale) * w * w;
+                    p.y += sin(fmod(t * 0.72 * speed + phase + 1.0, TWO_PI)) * 0.30 * w;
                 }
             } else {
-                // Grazing / alert standing: subtle breathing + neck scanning/grazing!
-                p.y += sin(t * 1.4 + phase) * 0.015;
-                if (chan > 1.5) {
-                    float grazeWave = sin(t * 0.55 * speed + phase);
-                    float scanX = sin(t * 0.85 * speed + phase * 1.7) * 0.16;
+                // Standing tarn-side / meadow browser: keep all 4 pillar legs firmly planted (only neck +2 and tail -2 move!)
+                bool isLegVert = (abs(chan) > 0.5 && abs(chan) < 1.5) || (abs(chan) > 2.5);
+                float bodyAtten = isLegVert ? (1.0 - w) : 1.0;
+                p.y += sin(fmod(t * 0.95 + phase, TWO_PI)) * 0.04 * bodyAtten;
+                if (chan > 1.5 && chan < 2.5) {
+                    p.x += sweep * 1.45 * w * w;
+                    p.y += nod * 0.72 * w * w;
+                    p.z -= nod * 0.35 * w;
+                } else if (chan < -1.5 && chan > -2.5) {
+                    p.x -= sweep * 1.65 * w * w;
+                    p.y += sin(fmod(t * 0.72 * speed + phase + 1.0, TWO_PI)) * 0.35 * w;
+                }
+            }
+        } else {
+            // QUADRUPED (Red Deer Stag, Alpine Ibex, Brown Bear, Triceratops): smooth contour oval walk or alert grazing!
+            if (orbitOrWalk > 0.15) {
+                float L = orbitOrWalk;
+                float W = orbitOrWalk * 0.28;
+                float walkSpeed = 1.05 * speed;
+                float loopOmega = walkSpeed / max(1.2, L);
+                float ang = fmod(t * loopOmega + phase, TWO_PI);
+                float2 fwdBase = float2(sin(baseYaw), -cos(baseYaw));
+                float2 rightBase = float2(cos(baseYaw), sin(baseYaw));
+                worldCenter.xz += fwdBase * (cos(ang) * L) + rightBase * (sin(ang) * W);
+                float dfwd = -sin(ang) * L;
+                float dright = cos(ang) * W;
+                float2 velXZ = fwdBase * dfwd + rightBase * dright;
+                yaw = atan2(velXZ.x, -velXZ.y);
+                float turnScale = clamp(length(float2(dfwd, dright)) / max(0.1, L), 0.42, 1.0);
+
+                float strideAng = fmod(t * 2.8 * speed + phase, TWO_PI);
+                bool isLegVert = (abs(chan) > 0.5 && abs(chan) < 1.5) || (abs(chan) > 2.5);
+                float bodyAtten = isLegVert ? (1.0 - w) : 1.0;
+                p.y += sin(strideAng * 2.0) * 0.022 * turnScale * bodyAtten;
+                if (abs(chan) > 0.5 && abs(chan) < 1.5) {
+                    float legPhase = strideAng + (chan > 0.0 ? 0.0 : 3.14159265);
+                    float swing = sin(legPhase);
+                    float lift = max(0.0, -cos(legPhase));
+                    p.z += swing * 0.26 * w * turnScale;
+                    p.y += lift * 0.08 * w * turnScale;
+                } else if (abs(chan) > 2.5) {
+                    float legPhase = strideAng + (chan > 0.0 ? 2.75 : -0.39);
+                    float swing = sin(legPhase);
+                    float lift = max(0.0, -cos(legPhase));
+                    p.z += swing * 0.26 * w * turnScale;
+                    p.y += lift * 0.08 * w * turnScale;
+                } else if (chan > 1.5 && chan < 2.5) {
+                    p.y += cos(strideAng * 2.0) * 0.04 * w * turnScale;
+                    p.x += sin(fmod(t * 0.7 + phase, TWO_PI)) * 0.08 * w;
+                } else if (chan < -1.5 && chan > -2.5) {
+                    p.x += sin(strideAng) * 0.14 * w * turnScale;
+                }
+            } else {
+                // Grazing / alert standing: keep all 4 legs firmly planted (only neck +2 and tail -2 move!)
+                bool isLegVert = (abs(chan) > 0.5 && abs(chan) < 1.5) || (abs(chan) > 2.5);
+                float bodyAtten = isLegVert ? (1.0 - w) : 1.0;
+                p.y += sin(fmod(t * 1.4 + phase, TWO_PI)) * 0.015 * bodyAtten;
+                if (chan > 1.5 && chan < 2.5) {
+                    float grazeWave = sin(fmod(t * 0.55 * speed + phase, TWO_PI));
+                    float scanX = sin(fmod(t * 0.85 * speed + phase * 1.7, TWO_PI)) * 0.16;
                     p.x += scanX * w * w;
                     p.y -= max(0.0, grazeWave) * 0.28 * w * w;
                     p.z -= max(0.0, grazeWave) * 0.14 * w;
-                } else if (chan < -1.5) {
-                    p.x += sin(t * 1.8 + phase) * 0.08 * w;
+                } else if (chan < -1.5 && chan > -2.5) {
+                    p.x += sin(fmod(t * 1.8 + phase, TWO_PI)) * 0.08 * w;
                 }
             }
         }
@@ -2840,6 +3348,7 @@ public enum RideShaders {
 
         outWorldPos = worldCenter + rotP;
         outWorldNorm = rotN;
+        outYaw = yaw;
     }
 
     vertex WildlifeOut wildlifeVertex(
@@ -2857,23 +3366,27 @@ public enum RideShaders {
         if (inst.behaviorParams.x > density || (inst.behaviorParams.w > 0.5 && !allowPrehistoric)) {
             out.clipPos = float4(2.0, 2.0, 2.0, 1.0);
             out.worldPos = float3(0);
+            out.localPos = float3(0);
             out.worldNormal = float3(0, 1, 0);
             out.color = float4(0);
             out.extra = float4(0);
             out.viewDist = 1e6;
             out.hueShift = 0;
             out.distFade = 0;
+            out.animYaw = 0;
             return out;
         }
 
         float3 wPos;
         float3 wNorm;
-        animateWildlifeVertex(in.position, in.normal, in.uv, in.extra.w, inst, u.cameraPos.w, wPos, wNorm);
+        float animYaw;
+        animateWildlifeVertex(in.position, in.normal, in.uv, in.extra.w, inst, u.cameraPos.w, wPos, wNorm, animYaw);
 
         float aheadDist = inst.motionParams.w - u.rideParams.x;
         float distFade = 1.0 - smoothstep(460.0, 650.0, aheadDist);
 
         out.worldPos = wPos;
+        out.localPos = in.position;
         out.worldNormal = wNorm;
         out.clipPos = u.viewProjection * float4(wPos, 1.0);
         out.color = in.color;
@@ -2881,6 +3394,7 @@ public enum RideShaders {
         out.viewDist = length(wPos - u.cameraPos.xyz);
         out.hueShift = inst.behaviorParams.y;
         out.distFade = distFade;
+        out.animYaw = animYaw;
         return out;
     }
 
@@ -2898,54 +3412,197 @@ public enum RideShaders {
         int style = int(round(u.forwardDir.w));
         bool isAlpine = (style == 4 || style == 1);
         float finish = in.extra.y;
+        int animMode = int(round(in.extra.w));
         float ao = clamp(in.extra.z, 0.45, 1.08);
-        float3 n = normalize(in.worldNormal);
+        float3 nGeom = normalize(in.worldNormal);
+        float3 n = nGeom;
         float3 sunD = normalize(u.sunDir.xyz);
         float3 viewDir = normalize(u.cameraPos.xyz - in.worldPos);
         float3 sunLight = isAlpine ? float3(1.00, 0.97, 0.90) : float3(1.00, 0.94, 0.80);
-        float3 skyAmb = isAlpine
-            ? mix(float3(0.24, 0.30, 0.36), float3(0.42, 0.60, 0.84), n.y * 0.5 + 0.5)
-            : mix(float3(0.20, 0.26, 0.22), float3(0.42, 0.58, 0.76), n.y * 0.5 + 0.5);
 
-        float shadow = sampleShadow(in.worldPos, n, sunD, u.lightViewProjection, shadowMap, 0.065);
-        float riderShadow = mix(0.42, 1.0, shadow);
+        // Object-local coordinates lock procedural hide/fur/feather detail to the animal's anatomy (zero swimming!)
+        float3 lp = in.localPos;
+        float fwL = max(length(fwidth(lp)), 1e-4);
+        float cyYaw = cos(in.animYaw), syYaw = sin(in.animYaw);
 
-        // Organic per-individual coat/hide hue variation, biological countershading & procedural detail texture
+        // Organic per-individual coat/hide hue variation & biological countershading
         float3 baseCol = in.color.rgb;
-        baseCol *= float3(1.0 + in.hueShift * 0.09, 1.0 + in.hueShift * 0.04, 1.0 - in.hueShift * 0.07);
-        float bellyLift = smoothstep(0.15, -0.65, n.y) * 0.20;
-        baseCol = mix(baseCol, baseCol * 1.24 + float3(0.06, 0.05, 0.03), bellyLift);
-        float texCoarse = fbm3(in.worldPos * 2.2);
-        float texFine   = vnoise3(in.worldPos * 12.0);
-        float3 halfVec  = normalize(sunD + viewDir);
-        float rim = pow(1.0 - max(0.0, dot(n, viewDir)), 3.0);
+        float colLum = dot(baseCol, float3(0.299, 0.587, 0.114));
+        bool isGlossyEye = (finish > 0.85 && colLum < 0.075);
+        if (!isGlossyEye) {
+            baseCol *= float3(1.0 + in.hueShift * 0.08, 1.0 + in.hueShift * 0.03, 1.0 - in.hueShift * 0.06);
+        }
+
+        float shadow = sampleShadow(in.worldPos, nGeom, sunD, u.lightViewProjection, shadowMap, 0.065);
+        float riderShadow = mix(0.40, 1.0, shadow);
 
         float3 col;
         if (finish > 0.85) {
-            // Antlers, Ibex horns, beaks, claws, hooves (smooth keratin specular)
-            float ndl = max(0.0, dot(n, sunD)) * riderShadow;
-            float spec = pow(max(0.0, dot(n, halfVec)), 30.0) * 0.34 * shadow;
-            col = baseCol * (0.88 + 0.22 * texCoarse) * (skyAmb * 0.62 + sunLight * ndl * 0.88) * ao + sunLight * spec;
+            if (isGlossyEye) {
+                // Wet obsidian eye sphere with crisp corneal sun highlight & sky reflection
+                float3 halfVec = normalize(sunD + viewDir);
+                float rim = pow(1.0 - max(0.0, dot(n, viewDir)), 3.2);
+                float3 skyAmb = isAlpine ? float3(0.45, 0.62, 0.86) : float3(0.40, 0.56, 0.74);
+                float ndl = max(0.0, dot(n, sunD)) * riderShadow;
+                float glint = pow(max(0.0, dot(n, halfVec)), 96.0) * 0.92 * shadow;
+                col = baseCol * (0.28 + 0.72 * ndl) + sunLight * glint + skyAmb * rim * 0.34;
+            } else {
+                // Antlers, Ibex horns, beaks, claws, hooves, toenails: annular keratin growth rings + weathered tips
+                float ringFade = 1.0 - smoothstep(0.015, 0.06, fwL);
+                float ringPhase = (lp.y * 28.0 + lp.z * 22.0 + vnoise3(lp * 7.5) * 2.2);
+                float ring = 0.5 + 0.5 * sin(ringPhase);
+                if (ringFade > 0.02) {
+                    float dRing = cos(ringPhase) * 0.5 * ringFade;
+                    float3 gL = float3(0.0, dRing * 28.0, dRing * 22.0) * 0.014;
+                    float3 gW = float3(gL.x * cyYaw - gL.z * syYaw, gL.y, gL.x * syYaw + gL.z * cyYaw);
+                    n = normalize(n - (gW - n * dot(gW, n)));
+                }
+                float3 halfVec = normalize(sunD + viewDir);
+                float3 skyAmb = isAlpine
+                    ? mix(float3(0.24, 0.30, 0.36), float3(0.42, 0.60, 0.84), n.y * 0.5 + 0.5)
+                    : mix(float3(0.20, 0.26, 0.22), float3(0.42, 0.58, 0.76), n.y * 0.5 + 0.5);
+                float grain = fbm3(lp * 4.5);
+                float ringShade = mix(0.84, 1.08, mix(0.5, ring, ringFade));
+                float ndl = max(0.0, dot(n, sunD)) * riderShadow;
+                float spec = pow(max(0.0, dot(n, halfVec)), 26.0) * 0.24 * shadow;
+                col = baseCol * ringShade * (0.88 + 0.22 * grain) * (skyAmb * 0.62 + sunLight * ndl * 0.88) * ao + sunLight * spec;
+            }
         } else if (finish > 0.55) {
-            // Avian plumage (sleek feathered micro-variation + iridescent sheen)
-            float wrapNdl = clamp((dot(n, sunD) + 0.36) / 1.36, 0.0, 1.0) * riderShadow;
-            float spec = pow(max(0.0, dot(n, halfVec)), 22.0) * 0.18 * shadow;
-            float3 featherCol = baseCol * (0.86 + 0.26 * texFine);
-            col = featherCol * (skyAmb * 0.64 + sunLight * wrapNdl * 0.88) * ao + sunLight * spec + skyAmb * rim * 0.18;
+            // Avian plumage (Eagles, Ravens, Grouse): scalloped overlapping feather layers + barb bump relief
+            float barbFade = 1.0 - smoothstep(0.006, 0.025, fwL);
+            float scallopPhase = lp.z * 32.0 + sin(lp.x * 26.0 + lp.y * 14.0) * 1.4;
+            float scallop = 0.5 + 0.5 * sin(scallopPhase);
+            float fineBarb = (barbFade > 0.02) ? vnoise3(lp * float3(48.0, 24.0, 14.0)) : 0.5;
+            if (barbFade > 0.02) {
+                float dS = cos(scallopPhase) * 0.5 * barbFade;
+                float3 gL = float3(dS * 12.0, dS * 6.0, dS * 32.0) * 0.012;
+                float3 gW = float3(gL.x * cyYaw - gL.z * syYaw, gL.y, gL.x * syYaw + gL.z * cyYaw);
+                n = normalize(n - (gW - n * dot(gW, n)));
+            }
+            float3 halfVec = normalize(sunD + viewDir);
+            float rim = pow(1.0 - max(0.0, dot(n, viewDir)), 3.0);
+            float3 skyAmb = isAlpine
+                ? mix(float3(0.24, 0.30, 0.36), float3(0.42, 0.60, 0.84), n.y * 0.5 + 0.5)
+                : mix(float3(0.20, 0.26, 0.22), float3(0.42, 0.58, 0.76), n.y * 0.5 + 0.5);
+            float wrapNdl = clamp((dot(n, sunD) + 0.34) / 1.34, 0.0, 1.0) * riderShadow;
+            float spec = pow(max(0.0, dot(n, halfVec)), 22.0) * 0.16 * shadow;
+            float plumDetail = mix(1.0, 0.84 + 0.22 * scallop + 0.14 * (fineBarb - 0.5), barbFade);
+            float3 featherCol = baseCol * plumDetail;
+            col = featherCol * (skyAmb * 0.64 + sunLight * wrapNdl * 0.88) * ao + sunLight * spec + skyAmb * rim * 0.16;
         } else if (finish > 0.20) {
-            // Dinosaur hide & Pterodactyl wing membrane (mottled pebbly scales + warm backlit wing translucency!)
-            float scalePattern = 0.84 + 0.26 * texCoarse + 0.12 * (texFine - 0.5);
-            float wrapNdl = clamp((dot(n, sunD) + 0.32) / 1.32, 0.0, 1.0) * riderShadow;
-            float spec = pow(max(0.0, dot(n, halfVec)), 16.0) * 0.14 * shadow;
+            // DINOSAUR HIDE & PTERODACTYL MEMBRANE (Brachiosaurus, Triceratops, Pterodactyl):
+            // Weathered elephantine leather creases + fine cellular pebbled scales + organic mottled hide + matte BRDF!
+            float scaleF = (animMode == 4) ? 1.0 : ((animMode == 1) ? 3.2 : 2.1);
+            float creaseFade = 1.0 - smoothstep(0.08, 0.30, fwL * scaleF);
+            float pebbleFade = 1.0 - smoothstep(0.012, 0.045, fwL * scaleF);
+
+            // 1. Subtle organic branching elephantine skin creases (skipped completely at long range)
+            float hCrease = 0.62;
+            float3 gradLocal = float3(0.0);
+            if (creaseFade > 0.02) {
+                hCrease = evalHideCreases(lp, scaleF);
+                float eps = 0.065 / scaleF;
+                float hx = evalHideCreases(lp + float3(eps, 0.0, 0.0), scaleF);
+                float hy = evalHideCreases(lp + float3(0.0, eps, 0.0), scaleF);
+                float hz = evalHideCreases(lp + float3(0.0, 0.0, eps), scaleF);
+                float3 gCrease = float3(hx - hCrease, hy - hCrease, hz - hCrease) / eps;
+                gradLocal += gCrease * (0.11 / scaleF) * creaseFade;
+            }
+
+            // 2. Authentic fine pebbled osteoderm scales with analytical 3D bump gradient (band-limited below Nyquist!)
+            float scaleH = 0.62;
+            float grooveMask = 0.80;
+            if (pebbleFade > 0.02) {
+                float3 gScale;
+                float pebbleFreq = (animMode == 4) ? 6.2 : 5.8;
+                evalHideScales3D(lp * (pebbleFreq * scaleF), scaleH, grooveMask, gScale);
+                gradLocal += gScale * (0.14 * pebbleFade);
+            }
+
+            // Rotate local bump gradient into world space & project cleanly onto tangent plane of nGeom
+            float3 gradW = float3(gradLocal.x * cyYaw - gradLocal.z * syYaw, gradLocal.y, gradLocal.x * syYaw + gradLocal.z * cyYaw);
+            float3 surfGrad = gradW - nGeom * dot(gradW, nGeom);
+            n = normalize(nGeom - surfGrad);
+
+            // 3. Natural biological hide coloration: broad dappled camouflage mottling, warm pale countershaded belly,
+            //    subtle recessed crease & scale shading, and dusty earthy lower legs (grounding feet into terrain!)
+            float macroPatch = fbm3(lp * (0.42 * scaleF) + float3(3.1, 0.7, 5.4));
+            float medMottle  = fbm3(lp * (1.35 * scaleF) + float3(11.2, 4.3, 2.9));
+            float fineGrain  = vnoise3(lp * (3.6 * scaleF) + float3(5.7, 2.1, 8.3));
+            float dorsalMask = smoothstep(-0.10, 0.58, nGeom.y);
+            float bellyMask  = smoothstep(0.18, -0.58, nGeom.y);
+
+            float dapple = smoothstep(0.38, 0.68, macroPatch * 0.62 + medMottle * 0.38);
+            float3 darkDapple = baseCol * float3(0.73, 0.72, 0.66);
+            float3 warmTan    = baseCol * float3(1.18, 1.13, 1.00) + float3(0.045, 0.035, 0.02);
+            float3 hideCol = mix(baseCol, darkDapple, dapple * (0.36 + 0.30 * dorsalMask));
+            hideCol = mix(hideCol, warmTan, (1.0 - dapple) * 0.28 * (1.0 - dorsalMask * 0.45));
+
+            // Pale dusty countershaded underbelly
+            hideCol = mix(hideCol, hideCol * 1.24 + float3(0.06, 0.05, 0.03), bellyMask * 0.44);
+
+            // Subtle tactile leather crease + pebbled scale shading (organic pachyderm skin, never gravel!)
+            float creaseTex = mix(0.89, 1.05, mix(0.62, hCrease, creaseFade));
+            float pebbleTex = mix(0.89, 1.05, mix(0.70, grooveMask * 0.65 + scaleH * 0.35, pebbleFade));
+            float leatherGrain = mix(0.93, 1.07, fineGrain);
+            hideCol *= creaseTex * pebbleTex * leatherGrain;
+
+            // Ground-contact alpine dust/earth weathering up the lower legs & ankles
+            if (animMode == 4 || animMode == 0) {
+                float dustH = (animMode == 4) ? 1.85 : 0.72;
+                float dustMask = smoothstep(dustH, 0.06, lp.y) * (0.42 + 0.58 * medMottle);
+                float3 dustCol = isAlpine ? float3(0.46, 0.43, 0.36) : float3(0.38, 0.34, 0.26);
+                hideCol = mix(hideCol, dustCol, dustMask * 0.44);
+            }
+
+            // 4. Dry matte weathered-leather shading (eliminates plastic sheen!)
+            float3 halfVec = normalize(sunD + viewDir);
+            float rim = pow(1.0 - max(0.0, dot(n, viewDir)), 3.5);
+            float3 skyAmb = isAlpine
+                ? mix(float3(0.26, 0.31, 0.36), float3(0.42, 0.58, 0.82), n.y * 0.5 + 0.5)
+                : mix(float3(0.21, 0.27, 0.23), float3(0.42, 0.57, 0.74), n.y * 0.5 + 0.5);
+            float rawNdl = dot(n, sunD);
+            float wrapNdl = clamp((rawNdl + 0.26) / 1.26, 0.0, 1.0) * riderShadow;
+            float leatherSpec = pow(max(0.0, dot(n, halfVec)), 8.5) * 0.038 * (0.45 + 0.55 * scaleH) * shadow;
             float backLit = pow(max(0.0, dot(-viewDir, sunD)), 2.5) * 0.36 * shadow;
-            float3 sssWing = (int(round(in.extra.w)) == 1) ? (float3(0.50, 0.26, 0.12) * backLit) : float3(0.0);
-            col = baseCol * scalePattern * (skyAmb * 0.64 + sunLight * wrapNdl * 0.92) * ao + sunLight * spec + sssWing + skyAmb * rim * 0.14;
+            float3 sssWing = (animMode == 1) ? (float3(0.50, 0.26, 0.12) * backLit) : float3(0.0);
+            float3 dustRim = mix(skyAmb, sunLight * 0.85, 0.35) * rim * 0.085;
+            col = hideCol * (skyAmb * 0.66 + sunLight * wrapNdl * 0.94) * ao + sunLight * leatherSpec + sssWing + dustRim;
         } else {
-            // Mammalian fur / coat (soft wrap shading + subtle sunlit velvet rim fuzz!)
-            float coatTex = 0.85 + 0.24 * texCoarse + 0.10 * (texFine - 0.5);
-            float wrapNdl = clamp((dot(n, sunD) + 0.40) / 1.40, 0.0, 1.0) * riderShadow;
-            float3 furRim = mix(skyAmb, sunLight, 0.55) * rim * 0.26 * (0.45 + 0.55 * shadow);
-            col = baseCol * coatTex * (skyAmb * 0.64 + sunLight * wrapNdl * 0.90) * ao + furRim;
+            // MAMMALIAN FUR / COAT (Brown Bear, Red Deer Stag, Alpine Ibex):
+            // Directional clumped guard-hair strands with bump relief + natural coat mottling + warm velvet rim fuzz!
+            float furFade = 1.0 - smoothstep(0.008, 0.032, fwL);
+            float3 furP = float3(lp.x * 18.0, lp.y * 8.5 + lp.z * 3.5, lp.z * 16.0);
+            float tuft = (furFade > 0.02) ? vnoise3(furP) : 0.5;
+            float macroCoat = fbm3(lp * 2.4 + float3(2.3, 1.1, 4.7));
+            if (furFade > 0.02) {
+                float e = 0.022;
+                float tx = vnoise3(furP + float3(e * 18.0, 0.0, 0.0));
+                float ty = vnoise3(furP + float3(0.0, e * 8.5, 0.0));
+                float tz = vnoise3(furP + float3(0.0, e * 3.5, e * 16.0));
+                float3 gL = float3(tx - tuft, ty - tuft, tz - tuft) / e * (0.045 * furFade);
+                float3 gW = float3(gL.x * cyYaw - gL.z * syYaw, gL.y, gL.x * syYaw + gL.z * cyYaw);
+                n = normalize(nGeom - (gW - nGeom * dot(gW, nGeom)));
+            }
+            float bellyMask = smoothstep(0.15, -0.62, nGeom.y);
+            float dorsalMask = smoothstep(0.05, 0.72, nGeom.y);
+            float3 furCol = baseCol * mix(0.84, 1.12, macroCoat);
+            // Subtle darker spine/shoulder grizzling & lighter countershaded underside
+            furCol *= mix(1.0, 0.84, dorsalMask * 0.45);
+            furCol = mix(furCol, furCol * 1.24 + float3(0.05, 0.04, 0.025), bellyMask * 0.38);
+            furCol *= mix(1.0, 0.82 + 0.34 * tuft, furFade);
+
+            // Dusty lower legs / paws
+            float pawDust = smoothstep(0.32, 0.02, lp.y) * (0.4 + 0.6 * macroCoat);
+            furCol = mix(furCol, float3(0.30, 0.26, 0.21), pawDust * 0.32);
+
+            float rim = pow(1.0 - max(0.0, dot(n, viewDir)), 2.8);
+            float3 skyAmb = isAlpine
+                ? mix(float3(0.24, 0.30, 0.36), float3(0.42, 0.60, 0.84), n.y * 0.5 + 0.5)
+                : mix(float3(0.20, 0.26, 0.22), float3(0.42, 0.58, 0.76), n.y * 0.5 + 0.5);
+            float wrapNdl = clamp((dot(n, sunD) + 0.38) / 1.38, 0.0, 1.0) * riderShadow;
+            float3 furRim = mix(skyAmb, sunLight, 0.55) * rim * 0.24 * (0.45 + 0.55 * shadow);
+            col = furCol * (skyAmb * 0.64 + sunLight * wrapNdl * 0.90) * ao + furRim;
         }
 
         if (style == 4) {
@@ -2976,7 +3633,8 @@ public enum RideShaders {
 
         float3 wPos;
         float3 wNorm;
-        animateWildlifeVertex(in.position, in.normal, in.uv, in.extra.w, inst, u.cameraPos.w, wPos, wNorm);
+        float animYaw;
+        animateWildlifeVertex(in.position, in.normal, in.uv, in.extra.w, inst, u.cameraPos.w, wPos, wNorm, animYaw);
         out.clipPos = u.lightViewProjection * float4(wPos, 1.0);
         return out;
     }
