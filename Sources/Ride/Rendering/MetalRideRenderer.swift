@@ -36,9 +36,6 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private let shadowMapTexture: MTLTexture
     private let shadowMapSize = 2048
 
-    private var worldVertexBuffer: MTLBuffer?
-    private var worldVertexCount: Int = 0
-    private var uploadedCourseVersion: Int = -1
     private let emptyWaterObstacleBuffer: MTLBuffer
 
     // Articulated human cyclist + bike (triple-buffered shared vertex ring for zero-stall 120fps updates)
@@ -48,7 +45,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private var riderRingIndex: Int = 0
     private var riderScratchVerts: [RideVertex] = []
 
-    // Forest Valley (Style 3) reusable archetype meshes
+    // Shared reusable nature archetype meshes (Forest Valley & Alpine High)
     private var coniferMeshBuffer: MTLBuffer?
     private var coniferMeshCount: Int = 0
     private var broadleafMeshBuffer: MTLBuffer?
@@ -119,7 +116,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         var uploadedCourseVersion: Int = -1
     }
 
-    // Forest Valley (Style 3) and Alpine High (Style 4) per-course smooth terrain & distance-sorted instance buffers
+    // Forest Valley (Style 0) and Alpine High (Style 1) per-course smooth terrain & distance-sorted instance buffers
     private var forestValleyBuffers = NatureWorldBuffers()
     private var alpineHighBuffers = NatureWorldBuffers()
 
@@ -494,26 +491,10 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         view.delegate = self
     }
 
-    public func uploadCourse(_ course: Course, version: Int = 0) {
-        let mesh = CourseMeshBuilder.build(course: course)
-        worldVertexCount = mesh.worldVertices.count
-        if worldVertexCount > 0 {
-            worldVertexBuffer = device.makeBuffer(
-                bytes: mesh.worldVertices,
-                length: worldVertexCount * MemoryLayout<RideVertex>.stride,
-                options: .storageModeShared
-            )
-        }
-        uploadedCourseVersion = version
-    }
-
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     public func draw(in view: MTKView) {
         guard let engine else { return }
-        if uploadedCourseVersion != engine.courseVersion {
-            uploadCourse(engine.course, version: engine.courseVersion)
-        }
         if engine.visualStyle == .forestValley && forestValleyBuffers.uploadedCourseVersion != engine.courseVersion {
             uploadNatureCourse(engine.course, version: engine.courseVersion)
         }
@@ -551,9 +532,6 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
 
     /// Renders an offscreen PNG-ready NSImage using the exact live Metal pipeline.
     public func renderSnapshot(course: Course, snapshot: RideRenderSnapshot, width: Int = 1440, height: Int = 860) -> NSImage? {
-        if uploadedCourseVersion != -999 {
-            uploadCourse(course, version: -999)
-        }
         if snapshot.style == .forestValley && forestValleyBuffers.uploadedCourseVersion != -999 {
             uploadNatureCourse(course, version: -999)
         }
@@ -701,12 +679,6 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
 
         let sunDir: SIMD3<Float>
         switch snapshot.style {
-        case .neonHorizon:
-            sunDir = simd_normalize(SIMD3<Float>(0.15, 0.35, -0.92))
-        case .lowPolyAlpine:
-            sunDir = simd_normalize(SIMD3<Float>(0.55, 0.58, -0.60))
-        case .vectorGrid:
-            sunDir = simd_normalize(SIMD3<Float>(0.2, 0.6, -0.78))
         case .forestValley:
             // Golden late-afternoon 3/4 side-front sun to sculpt tree crowns & warm grass translucency
             sunDir = simd_normalize(SIMD3<Float>(0.62, 0.44, -0.65))
@@ -824,146 +796,137 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         }
 
         let riderDist = Float(riderSample.distance)
-        let usesShadows = (snapshot.style == .lowPolyAlpine || snapshot.style == .forestValley || snapshot.style == .alpineHigh)
+        let buffers = snapshot.style == .alpineHigh ? alpineHighBuffers : forestValleyBuffers
 
         // 0. Directional Sun Shadow Map Pass (depth-only 2048x2048)
-        if usesShadows {
-            let shadowPass = MTLRenderPassDescriptor()
-            shadowPass.depthAttachment.texture = shadowMapTexture
-            shadowPass.depthAttachment.loadAction = .clear
-            shadowPass.depthAttachment.storeAction = .store
-            shadowPass.depthAttachment.clearDepth = 1.0
+        let shadowPass = MTLRenderPassDescriptor()
+        shadowPass.depthAttachment.texture = shadowMapTexture
+        shadowPass.depthAttachment.loadAction = .clear
+        shadowPass.depthAttachment.storeAction = .store
+        shadowPass.depthAttachment.clearDepth = 1.0
 
-            if let shadowEnc = commandBuffer.makeRenderCommandEncoder(descriptor: shadowPass) {
-                shadowEnc.setDepthStencilState(worldDepthState)
-                shadowEnc.setCullMode(.none)
-                shadowEnc.setDepthBias(0.65, slopeScale: 1.45, clamp: 0.008)
+        if let shadowEnc = commandBuffer.makeRenderCommandEncoder(descriptor: shadowPass) {
+            shadowEnc.setDepthStencilState(worldDepthState)
+            shadowEnc.setCullMode(.none)
+            shadowEnc.setDepthBias(0.65, slopeScale: 1.45, clamp: 0.008)
 
-                // World geometry (terrain, stone bridges, gantry arches, Low-Poly pines)
-                shadowEnc.setRenderPipelineState(shadowWorldPipeline)
-                if snapshot.style == .forestValley || snapshot.style == .alpineHigh {
-                    let buffers = snapshot.style == .alpineHigh ? alpineHighBuffers : forestValleyBuffers
-                    shadowEnc.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
-                    if let natBuf = buffers.worldVertexBuffer, buffers.worldVertexCount > 0 {
-                        shadowEnc.setVertexBuffer(natBuf, offset: 0, index: 0)
-                        shadowEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.worldVertexCount)
-                    }
-                    drawIndexedMeshWindow(
-                        encoder: shadowEnc,
-                        vertexBuffer: buffers.terrainVertexBuffer,
-                        indexBuffer: buffers.terrainIndexBuffer,
-                        ringDistances: buffers.terrainRingDistances,
-                        indicesPerRingStrip: buffers.terrainIndicesPerRingStrip,
-                        minDist: riderDist - 120,
-                        maxDist: riderDist + 240
-                    )
-                    drawIndexedMeshWindow(
-                        encoder: shadowEnc,
-                        vertexBuffer: buffers.roadVertexBuffer,
-                        indexBuffer: buffers.roadIndexBuffer,
-                        ringDistances: buffers.roadRingDistances,
-                        indicesPerRingStrip: buffers.roadIndicesPerRingStrip,
-                        minDist: riderDist - 120,
-                        maxDist: riderDist + 240
-                    )
-
-                    // Feathered instanced trees & ferns cast crisp alpha-cutout shadows!
-                    shadowEnc.setRenderPipelineState(shadowNaturePipeline)
-                    shadowEnc.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
-                    drawInstancedWindow(
-                        encoder: shadowEnc,
-                        meshBuffer: coniferMeshBuffer,
-                        meshVertexCount: coniferMeshCount,
-                        instanceBuffer: buffers.coniferInstBuffer,
-                        distances: buffers.coniferDistances,
-                        minDist: riderDist - 65,
-                        maxDist: riderDist + 170
-                    )
-                    drawInstancedWindow(
-                        encoder: shadowEnc,
-                        meshBuffer: broadleafMeshBuffer,
-                        meshVertexCount: broadleafMeshCount,
-                        instanceBuffer: buffers.broadleafInstBuffer,
-                        distances: buffers.broadleafDistances,
-                        minDist: riderDist - 65,
-                        maxDist: riderDist + 170
-                    )
-                    drawInstancedWindow(
-                        encoder: shadowEnc,
-                        meshBuffer: birchMeshBuffer,
-                        meshVertexCount: birchMeshCount,
-                        instanceBuffer: buffers.birchInstBuffer,
-                        distances: buffers.birchDistances,
-                        minDist: riderDist - 65,
-                        maxDist: riderDist + 165
-                    )
-                    drawInstancedWindow(
-                        encoder: shadowEnc,
-                        meshBuffer: fernMeshBuffer,
-                        meshVertexCount: fernMeshCount,
-                        instanceBuffer: buffers.fernInstBuffer,
-                        distances: buffers.fernDistances,
-                        minDist: riderDist - 25,
-                        maxDist: riderDist + 100
-                    )
-                    drawInstancedWindow(
-                        encoder: shadowEnc,
-                        meshBuffer: shrubMeshBuffer,
-                        meshVertexCount: shrubMeshCount,
-                        instanceBuffer: buffers.shrubInstBuffer,
-                        distances: buffers.shrubDistances,
-                        minDist: riderDist - 35,
-                        maxDist: riderDist + 125
-                    )
-                    drawInstancedWindow(
-                        encoder: shadowEnc,
-                        meshBuffer: boulderMeshBuffer,
-                        meshVertexCount: boulderMeshCount,
-                        instanceBuffer: buffers.boulderInstBuffer,
-                        distances: buffers.boulderDistances,
-                        minDist: riderDist - 40,
-                        maxDist: riderDist + 160
-                    )
-
-                    // Animated wildlife, dinosaurs & soaring flyers cast real directional sun shadows (per-species density)!
-                    if snapshot.wildlifeDensities.anyEnabled {
-                        shadowEnc.setRenderPipelineState(shadowWildlifePipeline)
-                        drawWildlifeWindow(
-                            encoder: shadowEnc,
-                            buffers: buffers,
-                            uniforms: uniforms,
-                            densities: snapshot.wildlifeDensities,
-                            minDist: riderDist - 95,
-                            maxDist: riderDist + 190
-                        )
-                    }
-
-                    shadowEnc.setRenderPipelineState(shadowWorldPipeline)
-                } else if let worldBuf = worldVertexBuffer, worldVertexCount > 0 {
-                    shadowEnc.setVertexBuffer(worldBuf, offset: 0, index: 0)
-                    shadowEnc.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
-                    shadowEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: worldVertexCount)
-                }
-
-                // Compact 3D roadside section signs cast real directional shadows when Road Sign mode is active
-                if snapshot.sectionMarkerStyle == .roadSign,
-                   let signBuf = signVertexBuffer, signVertexCount > 0 {
-                    shadowEnc.setRenderPipelineState(shadowSignPipeline)
-                    shadowEnc.setVertexBuffer(signBuf, offset: 0, index: 0)
-                    shadowEnc.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
-                    shadowEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: signVertexCount)
-                    shadowEnc.setRenderPipelineState(shadowWorldPipeline)
-                }
-
-                // Articulated human cyclist + bike shadow on the road!
-                if let riderBuf = riderBufForFrame {
-                    shadowEnc.setVertexBuffer(riderBuf, offset: 0, index: 0)
-                    shadowEnc.setVertexBytes(&riderUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
-                    shadowEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: riderScratchVerts.count)
-                }
-
-                shadowEnc.endEncoding()
+            // World geometry (terrain, stone bridges, gantry arches)
+            shadowEnc.setRenderPipelineState(shadowWorldPipeline)
+            shadowEnc.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+            if let natBuf = buffers.worldVertexBuffer, buffers.worldVertexCount > 0 {
+                shadowEnc.setVertexBuffer(natBuf, offset: 0, index: 0)
+                shadowEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.worldVertexCount)
             }
+            drawIndexedMeshWindow(
+                encoder: shadowEnc,
+                vertexBuffer: buffers.terrainVertexBuffer,
+                indexBuffer: buffers.terrainIndexBuffer,
+                ringDistances: buffers.terrainRingDistances,
+                indicesPerRingStrip: buffers.terrainIndicesPerRingStrip,
+                minDist: riderDist - 120,
+                maxDist: riderDist + 240
+            )
+            drawIndexedMeshWindow(
+                encoder: shadowEnc,
+                vertexBuffer: buffers.roadVertexBuffer,
+                indexBuffer: buffers.roadIndexBuffer,
+                ringDistances: buffers.roadRingDistances,
+                indicesPerRingStrip: buffers.roadIndicesPerRingStrip,
+                minDist: riderDist - 120,
+                maxDist: riderDist + 240
+            )
+
+            // Feathered instanced trees & ferns cast crisp alpha-cutout shadows!
+            shadowEnc.setRenderPipelineState(shadowNaturePipeline)
+            shadowEnc.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+            drawInstancedWindow(
+                encoder: shadowEnc,
+                meshBuffer: coniferMeshBuffer,
+                meshVertexCount: coniferMeshCount,
+                instanceBuffer: buffers.coniferInstBuffer,
+                distances: buffers.coniferDistances,
+                minDist: riderDist - 65,
+                maxDist: riderDist + 170
+            )
+            drawInstancedWindow(
+                encoder: shadowEnc,
+                meshBuffer: broadleafMeshBuffer,
+                meshVertexCount: broadleafMeshCount,
+                instanceBuffer: buffers.broadleafInstBuffer,
+                distances: buffers.broadleafDistances,
+                minDist: riderDist - 65,
+                maxDist: riderDist + 170
+            )
+            drawInstancedWindow(
+                encoder: shadowEnc,
+                meshBuffer: birchMeshBuffer,
+                meshVertexCount: birchMeshCount,
+                instanceBuffer: buffers.birchInstBuffer,
+                distances: buffers.birchDistances,
+                minDist: riderDist - 65,
+                maxDist: riderDist + 165
+            )
+            drawInstancedWindow(
+                encoder: shadowEnc,
+                meshBuffer: fernMeshBuffer,
+                meshVertexCount: fernMeshCount,
+                instanceBuffer: buffers.fernInstBuffer,
+                distances: buffers.fernDistances,
+                minDist: riderDist - 25,
+                maxDist: riderDist + 100
+            )
+            drawInstancedWindow(
+                encoder: shadowEnc,
+                meshBuffer: shrubMeshBuffer,
+                meshVertexCount: shrubMeshCount,
+                instanceBuffer: buffers.shrubInstBuffer,
+                distances: buffers.shrubDistances,
+                minDist: riderDist - 35,
+                maxDist: riderDist + 125
+            )
+            drawInstancedWindow(
+                encoder: shadowEnc,
+                meshBuffer: boulderMeshBuffer,
+                meshVertexCount: boulderMeshCount,
+                instanceBuffer: buffers.boulderInstBuffer,
+                distances: buffers.boulderDistances,
+                minDist: riderDist - 40,
+                maxDist: riderDist + 160
+            )
+
+            // Animated wildlife, dinosaurs & soaring flyers cast real directional sun shadows (per-species density)!
+            if snapshot.wildlifeDensities.anyEnabled {
+                shadowEnc.setRenderPipelineState(shadowWildlifePipeline)
+                drawWildlifeWindow(
+                    encoder: shadowEnc,
+                    buffers: buffers,
+                    uniforms: uniforms,
+                    densities: snapshot.wildlifeDensities,
+                    minDist: riderDist - 95,
+                    maxDist: riderDist + 190
+                )
+            }
+
+            shadowEnc.setRenderPipelineState(shadowWorldPipeline)
+
+            // Compact 3D roadside section signs cast real directional shadows when Road Sign mode is active
+            if snapshot.sectionMarkerStyle == .roadSign,
+               let signBuf = signVertexBuffer, signVertexCount > 0 {
+                shadowEnc.setRenderPipelineState(shadowSignPipeline)
+                shadowEnc.setVertexBuffer(signBuf, offset: 0, index: 0)
+                shadowEnc.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                shadowEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: signVertexCount)
+                shadowEnc.setRenderPipelineState(shadowWorldPipeline)
+            }
+
+            // Articulated human cyclist + bike shadow on the road!
+            if let riderBuf = riderBufForFrame {
+                shadowEnc.setVertexBuffer(riderBuf, offset: 0, index: 0)
+                shadowEnc.setVertexBytes(&riderUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                shadowEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: riderScratchVerts.count)
+            }
+
+            shadowEnc.endEncoding()
         }
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else { return }
@@ -985,171 +948,161 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         encoder.setFragmentBuffer(emptyWaterObstacleBuffer, offset: 0, index: 1)
         encoder.setFragmentBytes(&zeroObsRange, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 2)
 
-        if snapshot.style == .forestValley || snapshot.style == .alpineHigh {
-            let buffers = snapshot.style == .alpineHigh ? alpineHighBuffers : forestValleyBuffers
-            encoder.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
-            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
-            if let natBuf = buffers.worldVertexBuffer, buffers.worldVertexCount > 0 {
-                encoder.setVertexBuffer(natBuf, offset: 0, index: 0)
-                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.worldVertexCount)
-            }
-            drawIndexedMeshWindow(
-                encoder: encoder,
-                vertexBuffer: buffers.roadVertexBuffer,
-                indexBuffer: buffers.roadIndexBuffer,
-                ringDistances: buffers.roadRingDistances,
-                indicesPerRingStrip: buffers.roadIndicesPerRingStrip,
-                minDist: riderDist - 110,
-                maxDist: riderDist + 1240
-            )
-            drawIndexedMeshWindow(
-                encoder: encoder,
-                vertexBuffer: buffers.terrainVertexBuffer,
-                indexBuffer: buffers.terrainIndexBuffer,
-                ringDistances: buffers.terrainRingDistances,
-                indicesPerRingStrip: buffers.terrainIndicesPerRingStrip,
-                minDist: riderDist - 110,
-                maxDist: riderDist + 1240
-            )
-            drawWaterChunksWindow(
-                encoder: encoder,
-                vertexBuffer: buffers.waterVertexBuffer,
-                indexBuffer: buffers.waterIndexBuffer,
-                obstacleBuffer: buffers.waterObstacleBuffer,
-                chunks: buffers.waterChunks,
-                minDist: riderDist - 140,
-                maxDist: riderDist + 1240
-            )
-            encoder.setFragmentBuffer(emptyWaterObstacleBuffer, offset: 0, index: 1)
-            encoder.setFragmentBytes(&zeroObsRange, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 2)
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
+        if let natBuf = buffers.worldVertexBuffer, buffers.worldVertexCount > 0 {
+            encoder.setVertexBuffer(natBuf, offset: 0, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.worldVertexCount)
+        }
+        drawIndexedMeshWindow(
+            encoder: encoder,
+            vertexBuffer: buffers.roadVertexBuffer,
+            indexBuffer: buffers.roadIndexBuffer,
+            ringDistances: buffers.roadRingDistances,
+            indicesPerRingStrip: buffers.roadIndicesPerRingStrip,
+            minDist: riderDist - 110,
+            maxDist: riderDist + 1240
+        )
+        drawIndexedMeshWindow(
+            encoder: encoder,
+            vertexBuffer: buffers.terrainVertexBuffer,
+            indexBuffer: buffers.terrainIndexBuffer,
+            ringDistances: buffers.terrainRingDistances,
+            indicesPerRingStrip: buffers.terrainIndicesPerRingStrip,
+            minDist: riderDist - 110,
+            maxDist: riderDist + 1240
+        )
+        drawWaterChunksWindow(
+            encoder: encoder,
+            vertexBuffer: buffers.waterVertexBuffer,
+            indexBuffer: buffers.waterIndexBuffer,
+            obstacleBuffer: buffers.waterObstacleBuffer,
+            chunks: buffers.waterChunks,
+            minDist: riderDist - 140,
+            maxDist: riderDist + 1240
+        )
+        encoder.setFragmentBuffer(emptyWaterObstacleBuffer, offset: 0, index: 1)
+        encoder.setFragmentBytes(&zeroObsRange, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 2)
 
-            // 2b. Instanced Detailed Forest & Swaying Meadow Pass (distance-culled window for 120fps on any workout length)
-            encoder.setRenderPipelineState(naturePipeline)
+        // 2b. Instanced Detailed Forest & Swaying Meadow Pass (distance-culled window for 120fps on any workout length)
+        encoder.setRenderPipelineState(naturePipeline)
+        encoder.setDepthStencilState(worldDepthState)
+        encoder.setCullMode(.none)
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
+        encoder.setFragmentTexture(shadowMapTexture, index: 0)
+
+        drawInstancedWindow(
+            encoder: encoder,
+            meshBuffer: coniferMeshBuffer,
+            meshVertexCount: coniferMeshCount,
+            instanceBuffer: buffers.coniferInstBuffer,
+            distances: buffers.coniferDistances,
+            minDist: riderDist - 35,
+            maxDist: riderDist + 700
+        )
+        drawInstancedWindow(
+            encoder: encoder,
+            meshBuffer: broadleafMeshBuffer,
+            meshVertexCount: broadleafMeshCount,
+            instanceBuffer: buffers.broadleafInstBuffer,
+            distances: buffers.broadleafDistances,
+            minDist: riderDist - 35,
+            maxDist: riderDist + 700
+        )
+        drawInstancedWindow(
+            encoder: encoder,
+            meshBuffer: birchMeshBuffer,
+            meshVertexCount: birchMeshCount,
+            instanceBuffer: buffers.birchInstBuffer,
+            distances: buffers.birchDistances,
+            minDist: riderDist - 35,
+            maxDist: riderDist + 685
+        )
+        drawInstancedWindow(
+            encoder: encoder,
+            meshBuffer: boulderMeshBuffer,
+            meshVertexCount: boulderMeshCount,
+            instanceBuffer: buffers.boulderInstBuffer,
+            distances: buffers.boulderDistances,
+            minDist: riderDist - 30,
+            maxDist: riderDist + 480
+        )
+        drawInstancedWindow(
+            encoder: encoder,
+            meshBuffer: shrubMeshBuffer,
+            meshVertexCount: shrubMeshCount,
+            instanceBuffer: buffers.shrubInstBuffer,
+            distances: buffers.shrubDistances,
+            minDist: riderDist - 24,
+            maxDist: riderDist + 360
+        )
+        drawInstancedWindow(
+            encoder: encoder,
+            meshBuffer: groundCoverMeshBuffer,
+            meshVertexCount: groundCoverMeshCount,
+            instanceBuffer: buffers.groundCoverInstBuffer,
+            distances: buffers.groundCoverDistances,
+            minDist: riderDist - 18,
+            maxDist: riderDist + 270
+        )
+        drawInstancedWindow(
+            encoder: encoder,
+            meshBuffer: fernMeshBuffer,
+            meshVertexCount: fernMeshCount,
+            instanceBuffer: buffers.fernInstBuffer,
+            distances: buffers.fernDistances,
+            minDist: riderDist - 20,
+            maxDist: riderDist + 245
+        )
+        drawInstancedWindow(
+            encoder: encoder,
+            meshBuffer: grassMeshBuffer,
+            meshVertexCount: grassMeshCount,
+            instanceBuffer: buffers.grassInstBuffer,
+            distances: buffers.grassDistances,
+            minDist: riderDist - 14,
+            maxDist: riderDist + 178
+        )
+        drawInstancedWindow(
+            encoder: encoder,
+            meshBuffer: lupineMeshBuffer,
+            meshVertexCount: lupineMeshCount,
+            instanceBuffer: buffers.lupineInstBuffer,
+            distances: buffers.lupineDistances,
+            minDist: riderDist - 18,
+            maxDist: riderDist + 258
+        )
+        drawInstancedWindow(
+            encoder: encoder,
+            meshBuffer: wildflowerMeshBuffer,
+            meshVertexCount: wildflowerMeshCount,
+            instanceBuffer: buffers.wildflowerInstBuffer,
+            distances: buffers.wildflowerDistances,
+            minDist: riderDist - 18,
+            maxDist: riderDist + 258
+        )
+
+        // 2c. Animated Wildlife, Birds, Dinosaurs & Pterodactyls Pass (per-species density filtering!)
+        if snapshot.wildlifeDensities.anyEnabled {
+            encoder.setRenderPipelineState(wildlifePipeline)
             encoder.setDepthStencilState(worldDepthState)
             encoder.setCullMode(.none)
-            encoder.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
             encoder.setFragmentTexture(shadowMapTexture, index: 0)
-
-            drawInstancedWindow(
+            drawWildlifeWindow(
                 encoder: encoder,
-                meshBuffer: coniferMeshBuffer,
-                meshVertexCount: coniferMeshCount,
-                instanceBuffer: buffers.coniferInstBuffer,
-                distances: buffers.coniferDistances,
-                minDist: riderDist - 35,
-                maxDist: riderDist + 700
+                buffers: buffers,
+                uniforms: uniforms,
+                densities: snapshot.wildlifeDensities,
+                minDist: riderDist - 90,
+                maxDist: riderDist + 680
             )
-            drawInstancedWindow(
-                encoder: encoder,
-                meshBuffer: broadleafMeshBuffer,
-                meshVertexCount: broadleafMeshCount,
-                instanceBuffer: buffers.broadleafInstBuffer,
-                distances: buffers.broadleafDistances,
-                minDist: riderDist - 35,
-                maxDist: riderDist + 700
-            )
-            drawInstancedWindow(
-                encoder: encoder,
-                meshBuffer: birchMeshBuffer,
-                meshVertexCount: birchMeshCount,
-                instanceBuffer: buffers.birchInstBuffer,
-                distances: buffers.birchDistances,
-                minDist: riderDist - 35,
-                maxDist: riderDist + 685
-            )
-            drawInstancedWindow(
-                encoder: encoder,
-                meshBuffer: boulderMeshBuffer,
-                meshVertexCount: boulderMeshCount,
-                instanceBuffer: buffers.boulderInstBuffer,
-                distances: buffers.boulderDistances,
-                minDist: riderDist - 30,
-                maxDist: riderDist + 480
-            )
-            drawInstancedWindow(
-                encoder: encoder,
-                meshBuffer: shrubMeshBuffer,
-                meshVertexCount: shrubMeshCount,
-                instanceBuffer: buffers.shrubInstBuffer,
-                distances: buffers.shrubDistances,
-                minDist: riderDist - 24,
-                maxDist: riderDist + 360
-            )
-            drawInstancedWindow(
-                encoder: encoder,
-                meshBuffer: groundCoverMeshBuffer,
-                meshVertexCount: groundCoverMeshCount,
-                instanceBuffer: buffers.groundCoverInstBuffer,
-                distances: buffers.groundCoverDistances,
-                minDist: riderDist - 18,
-                maxDist: riderDist + 270
-            )
-            drawInstancedWindow(
-                encoder: encoder,
-                meshBuffer: fernMeshBuffer,
-                meshVertexCount: fernMeshCount,
-                instanceBuffer: buffers.fernInstBuffer,
-                distances: buffers.fernDistances,
-                minDist: riderDist - 20,
-                maxDist: riderDist + 245
-            )
-            drawInstancedWindow(
-                encoder: encoder,
-                meshBuffer: grassMeshBuffer,
-                meshVertexCount: grassMeshCount,
-                instanceBuffer: buffers.grassInstBuffer,
-                distances: buffers.grassDistances,
-                minDist: riderDist - 14,
-                maxDist: riderDist + 178
-            )
-            drawInstancedWindow(
-                encoder: encoder,
-                meshBuffer: lupineMeshBuffer,
-                meshVertexCount: lupineMeshCount,
-                instanceBuffer: buffers.lupineInstBuffer,
-                distances: buffers.lupineDistances,
-                minDist: riderDist - 18,
-                maxDist: riderDist + 258
-            )
-            drawInstancedWindow(
-                encoder: encoder,
-                meshBuffer: wildflowerMeshBuffer,
-                meshVertexCount: wildflowerMeshCount,
-                instanceBuffer: buffers.wildflowerInstBuffer,
-                distances: buffers.wildflowerDistances,
-                minDist: riderDist - 18,
-                maxDist: riderDist + 258
-            )
-
-            // 2c. Animated Wildlife, Birds, Dinosaurs & Pterodactyls Pass (per-species density filtering!)
-            if snapshot.wildlifeDensities.anyEnabled {
-                encoder.setRenderPipelineState(wildlifePipeline)
-                encoder.setDepthStencilState(worldDepthState)
-                encoder.setCullMode(.none)
-                encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
-                encoder.setFragmentTexture(shadowMapTexture, index: 0)
-                drawWildlifeWindow(
-                    encoder: encoder,
-                    buffers: buffers,
-                    uniforms: uniforms,
-                    densities: snapshot.wildlifeDensities,
-                    minDist: riderDist - 90,
-                    maxDist: riderDist + 680
-                )
-            }
-
-            // Restore worldPipeline for cyclist avatar
-            encoder.setRenderPipelineState(worldPipeline)
-            encoder.setFragmentTexture(shadowMapTexture, index: 0)
-        } else {
-            if let worldBuf = worldVertexBuffer, worldVertexCount > 0 {
-                encoder.setVertexBuffer(worldBuf, offset: 0, index: 0)
-                encoder.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
-                encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
-                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: worldVertexCount)
-            }
         }
+
+        // Restore worldPipeline for cyclist avatar
+        encoder.setRenderPipelineState(worldPipeline)
+        encoder.setFragmentTexture(shadowMapTexture, index: 0)
 
         // 2d. Compact 3D Roadside Section Signs (when Road Sign marker style is selected)
         if snapshot.sectionMarkerStyle == .roadSign,

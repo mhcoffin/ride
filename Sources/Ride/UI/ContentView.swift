@@ -69,11 +69,8 @@ private struct KeyboardShortcutCatcher: View {
     var body: some View {
         ZStack {
             Button("") { engine.togglePlayPause() }.keyboardShortcut(.space, modifiers: [])
-            Button("") { engine.visualStyle = .neonHorizon }.keyboardShortcut("1", modifiers: [])
-            Button("") { engine.visualStyle = .lowPolyAlpine }.keyboardShortcut("2", modifiers: [])
-            Button("") { engine.visualStyle = .vectorGrid }.keyboardShortcut("3", modifiers: [])
-            Button("") { engine.visualStyle = .forestValley }.keyboardShortcut("4", modifiers: [])
-            Button("") { engine.visualStyle = .alpineHigh }.keyboardShortcut("5", modifiers: [])
+            Button("") { engine.visualStyle = .forestValley }.keyboardShortcut("1", modifiers: [])
+            Button("") { engine.visualStyle = .alpineHigh }.keyboardShortcut("2", modifiers: [])
             Button("") { engine.showMinimalHUD.toggle() }.keyboardShortcut("h", modifiers: [])
             Button("") { engine.adjustIntensity(delta: -0.05) }.keyboardShortcut("[", modifiers: [])
             Button("") { engine.adjustIntensity(delta: 0.05) }.keyboardShortcut("]", modifiers: [])

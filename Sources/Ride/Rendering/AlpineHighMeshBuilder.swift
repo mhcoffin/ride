@@ -2292,7 +2292,7 @@ private func alpineTerrainLateralDir(sampleRight: SIMD3<Float>, lat: Float) -> S
     return simd_normalize(sampleRight * (1.0 - bendBlend) + SIMD3<Float>(1, 0, 0) * bendBlend)
 }
 
-/// Smooth continuous evolution of `CourseMeshBuilder.buildTerrain`'s iconic Low-Poly Alpine terrain!
+/// Smooth continuous macro alpine terrain envelope with bold asymmetric snow-peak silhouettes.
 private func computeAlpineMacroRelH(
     courseDist: Float,
     drama: Float,

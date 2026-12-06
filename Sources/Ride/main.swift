@@ -138,13 +138,9 @@ enum SnapshotRunner {
         // t = 258s -> climbing the Threshold Pass approaching the Summit Kicker gate (+8-11% climb!)
         // t = 335s -> flying down the Alpine Descent (-4% downhill!)
         let shots: [(filename: String, style: VisualStyle, time: TimeInterval, cadence: Double?, visualTime: Double, wildlifeDensity: Double, isPaused: Bool, markerStyle: SectionMarkerStyle, ergMode: ErgControlMode, effort: Double)] = [
-            ("neon_horizon_climb.png", .neonHorizon, 258.0, nil, 12.4, 0.60, false, .overheadGate, .strictERG, 1.0),
-            ("low_poly_alpine_climb.png", .lowPolyAlpine, 258.0, nil, 12.4, 0.60, false, .overheadGate, .strictERG, 1.0),
-            ("vector_grid_climb.png", .vectorGrid, 258.0, nil, 12.4, 0.60, false, .overheadGate, .strictERG, 1.0),
             ("forest_valley_climb.png", .forestValley, 258.0, 91.0, 12.22, 0.85, false, .roadSign, .strictERG, 1.0),
             ("forest_valley_standing.png", .forestValley, 278.0, 42.0, 12.35, 0.85, false, .roadSign, .strictERG, 1.0),
             ("forest_valley_descent.png", .forestValley, 335.0, 84.0, 12.4, 0.85, false, .roadSign, .strictERG, 1.0),
-            ("low_poly_alpine_descent.png", .lowPolyAlpine, 335.0, 84.0, 12.4, 0.60, false, .roadSign, .strictERG, 1.0),
             ("alpine_high_climb.png", .alpineHigh, 258.0, 91.0, 12.22, 0.85, false, .roadSign, .strictERG, 1.0),
             ("alpine_high_descent.png", .alpineHigh, 335.0, 84.0, 12.4, 0.85, false, .roadSign, .strictERG, 1.0),
             ("alpine_high_bridge.png", .alpineHigh, bridgeApproachTime, 88.0, 12.4, 0.90, false, .roadSign, .strictERG, 1.0),
@@ -231,9 +227,6 @@ enum SnapshotRunner {
         let style: VisualStyle = switch styleName.lowercased() {
         case "forest", "forestvalley", "forest_valley": .forestValley
         case "alpine", "alpinehigh", "alpine_high": .alpineHigh
-        case "lowpoly", "low_poly": .lowPolyAlpine
-        case "neon": .neonHorizon
-        case "vector": .vectorGrid
         default: .alpineHigh
         }
 

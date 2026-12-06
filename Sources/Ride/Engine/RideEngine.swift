@@ -38,7 +38,7 @@ public final class RideEngine: ObservableObject {
     @Published public var intensityBias: Double = 1.0 { // 0.70 .. 1.30
         didSet { pushERGTarget() }
     }
-    @Published public var visualStyle: VisualStyle = .neonHorizon
+    @Published public var visualStyle: VisualStyle = .alpineHigh
     @Published public var playbackSpeed: Double = 1.0   // 1x, 4x, 12x for desk preview
     @Published public var showMinimalHUD: Bool = false
     /// Per-species wildlife density controls (0.0 = off, 1.0 = maximum density; instant GPU filtering).

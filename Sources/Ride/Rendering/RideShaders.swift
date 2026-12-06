@@ -11,7 +11,7 @@ public enum RideShaders {
         float4x4 modelMatrix;
         float4x4 lightViewProjection;
         float4 cameraPos;       // xyz = camera world pos, w = time
-        float4 forwardDir;      // xyz = camera forward dir, w = visualStyle (0..4)
+        float4 forwardDir;      // xyz = camera forward dir, w = visualStyle (0 = Forest Valley, 1 = Alpine High)
         float4 zoneColor;       // rgb = active PowerZone color, w = powerFraction
         float4 rideParams;      // x = riderDistance, y = speedMS, z = cadenceRPM, w = ergCompliance
         float4 sunDir;          // xyz = normalized sun direction, w = grade
@@ -1179,12 +1179,6 @@ public enum RideShaders {
         return mix(fogged, exactSky, horizonDissolve);
     }
 
-    float gridLine(float coord, float spacing, float width) {
-        float scaled = coord / spacing;
-        float dist = abs(fract(scaled - 0.5) - 0.5) / max(fwidth(scaled), 0.0005);
-        return 1.0 - smoothstep(width * 0.5, width * 1.4, dist);
-    }
-
     // Smooth 9-tap Poisson-disk PCF hardware directional shadow sampling with frustum-edge fade
     float sampleShadow(
         float3 worldPos,
@@ -1293,140 +1287,12 @@ public enum RideShaders {
         int style = int(round(u.forwardDir.w));
         float h = clamp(rayDir.y, -0.3, 1.0);
         float t = u.cameraPos.w;
-        float pFrac = u.zoneColor.w;
-        float3 zCol = u.zoneColor.rgb;
         float3 sunD = normalize(u.sunDir.xyz);
 
         // -----------------------------------------------------------
-        // STYLE 0: NEON HORIZON (Synthwave / OutRun Sunset)
+        // STYLE 0: FOREST VALLEY (Natural Sunlit Sky & Cumulus Clouds)
         // -----------------------------------------------------------
         if (style == 0) {
-            float3 zenith  = float3(0.03, 0.02, 0.11);
-            float3 midSky  = float3(0.18, 0.04, 0.30);
-            float3 horizon = mix(float3(0.95, 0.18, 0.52), float3(1.0, 0.38, 0.18), clamp((pFrac - 0.7) * 1.2, 0.0, 1.0));
-
-            float3 col = mix(horizon, midSky, smoothstep(-0.02, 0.24, h));
-            col = mix(col, zenith, smoothstep(0.18, 0.68, h));
-
-            // Glowing horizon mist band
-            float band = exp(-abs(h - 0.01) * 18.0);
-            col += float3(1.0, 0.30, 0.60) * band * 0.45;
-
-            // Giant OutRun retro segmented sun framed dramatically over the road ahead
-            float3 horizFwd = normalize(float3(u.forwardDir.x, 0.0, u.forwardDir.z));
-            float sunElev = max(0.16, u.forwardDir.y + 0.13);
-            float3 sunCenter = normalize(horizFwd + float3(0.0, sunElev, 0.0));
-            float sunCos = dot(rayDir, sunCenter);
-            float sunAngle = acos(clamp(sunCos, -1.0, 1.0));
-            float sunRadius = 0.135;
-
-            // Sun halo
-            col += float3(1.0, 0.26, 0.55) * exp(-sunAngle * 5.0) * 0.65;
-
-            if (sunAngle < sunRadius) {
-                float localY = clamp((rayDir.y - (sunCenter.y - sunRadius)) / (2.0 * sunRadius), 0.0, 1.0);
-                float3 sunTop = float3(1.00, 0.95, 0.45);
-                float3 sunBot = float3(1.00, 0.16, 0.54);
-                float3 sunCol = mix(sunBot, sunTop, localY);
-
-                // Classic horizontal OutRun scanline cutouts in lower 62% of sun
-                float cutMask = 1.0;
-                if (localY < 0.62) {
-                    float stripes = fract(localY * 13.0);
-                    float gapWidth = mix(0.46, 0.08, localY / 0.62);
-                    cutMask = smoothstep(gapWidth - 0.03, gapWidth + 0.03, stripes);
-                }
-                float edgeAA = smoothstep(sunRadius, sunRadius - 0.004, sunAngle);
-                col = mix(col, sunCol, edgeAA * cutMask);
-            }
-
-            // Crisp pinpoint stars in upper night sky
-            if (h > 0.12) {
-                float2 starGrid = float2(atan2(rayDir.x, -rayDir.z) * 180.0, rayDir.y * 240.0);
-                float2 cell = floor(starGrid);
-                float2 local = fract(starGrid) - 0.5;
-                float rnd = hash12(cell);
-                if (rnd > 0.985) {
-                    float d = length(local);
-                    float star = smoothstep(0.24, 0.04, d);
-                    float twinkle = 0.65 + 0.35 * sin(t * 2.5 + rnd * 90.0);
-                    col += float3(0.90, 0.95, 1.0) * star * twinkle * smoothstep(0.12, 0.34, h);
-                }
-            }
-
-            return float4(col, 1.0);
-        }
-
-        // -----------------------------------------------------------
-        // STYLE 1: LOW-POLY ALPINE (Crisp Mountain Sky + Golden Haze)
-        // -----------------------------------------------------------
-        if (style == 1) {
-            // Subtle atmospheric drama shift as intervals get harder
-            float heat = clamp((pFrac - 0.80) * 1.6, 0.0, 1.0);
-            float3 zenith  = mix(float3(0.10, 0.34, 0.70), float3(0.13, 0.22, 0.50), heat);
-            float3 midSky  = mix(float3(0.36, 0.66, 0.94), float3(0.56, 0.56, 0.80), heat);
-            float3 horizon = mix(float3(0.86, 0.93, 0.99), float3(0.99, 0.74, 0.54), heat * 0.80 + 0.12);
-
-            float3 col = mix(horizon, midSky, smoothstep(-0.02, 0.28, h));
-            col = mix(col, zenith, smoothstep(0.22, 0.72, h));
-
-            // Alpine sun disc + warm Mie scattering
-            float3 horizFwd = normalize(float3(u.forwardDir.x, 0.0, u.forwardDir.z));
-            float3 alpineSun = normalize(horizFwd + float3(0.28, 0.32, 0.0));
-            float sunDot = max(0.0, dot(rayDir, alpineSun));
-            col += float3(1.0, 0.88, 0.68) * pow(sunDot, 10.0) * 0.38;
-            col += float3(1.0, 0.98, 0.90) * smoothstep(0.9972, 0.9990, sunDot) * 1.15;
-
-            // Soft horizontal alpine cloud streaks
-            if (h > 0.04 && h < 0.45) {
-                float2 cloudUV = float2(atan2(rayDir.x, -rayDir.z) * 2.8 + t * 0.008, h * 11.0);
-                float wave = sin(cloudUV.x * 2.1 + sin(cloudUV.y * 1.6)) * cos(cloudUV.y * 2.3 + cloudUV.x * 0.7);
-                float bandFade = smoothstep(0.04, 0.14, h) * (1.0 - smoothstep(0.24, 0.44, h));
-                float cloudMask = smoothstep(0.35, 0.75, wave) * bandFade;
-                col = mix(col, float3(0.98, 0.98, 0.99), cloudMask * 0.32);
-            }
-
-            return float4(col, 1.0);
-        }
-
-        // -----------------------------------------------------------
-        // STYLE 2: VECTOR GRID (Retro Wireframe Arcade / Tron)
-        // -----------------------------------------------------------
-        if (style == 2) {
-            float3 zenith  = float3(0.01, 0.02, 0.04);
-            float3 horizon = zCol * 0.28 + float3(0.02, 0.08, 0.10);
-            float3 col = mix(horizon, zenith, smoothstep(0.0, 0.34, max(0.0, h)));
-
-            // Thin glowing horizon radar line
-            float hLine = exp(-abs(h - 0.005) * 90.0);
-            col += zCol * hLine * 0.9;
-
-            // Minimalist vector beacon circle framed above the pass ahead
-            float3 horizFwd = normalize(float3(u.forwardDir.x, 0.0, u.forwardDir.z));
-            float3 sunCenter = normalize(horizFwd + float3(0.0, max(0.17, u.forwardDir.y + 0.14), 0.0));
-            float ang = acos(clamp(dot(rayDir, sunCenter), -1.0, 1.0));
-            float ring = exp(-abs(ang - 0.105) * 190.0);
-            float innerRing = exp(-abs(ang - 0.072) * 210.0);
-            col += zCol * (ring * 0.9 + innerRing * 0.4);
-
-            // Crisp pinpoint vector stars
-            if (h > 0.08) {
-                float2 starGrid = float2(atan2(rayDir.x, -rayDir.z) * 170.0, rayDir.y * 220.0);
-                float2 cell = floor(starGrid);
-                float2 local = fract(starGrid) - 0.5;
-                float rnd = hash12(cell);
-                if (rnd > 0.988) {
-                    float star = smoothstep(0.22, 0.03, length(local));
-                    col += (zCol * 0.6 + 0.4) * star * smoothstep(0.08, 0.24, h);
-                }
-            }
-            return float4(col, 1.0);
-        }
-
-        // -----------------------------------------------------------
-        // STYLE 3: FOREST VALLEY (Natural Sunlit Sky & Cumulus Clouds)
-        // -----------------------------------------------------------
-        if (style == 3) {
             float3 zenith  = float3(0.14, 0.40, 0.76);
             float3 midSky  = float3(0.42, 0.68, 0.92);
             float3 horizon = float3(0.84, 0.90, 0.93);
@@ -1462,7 +1328,7 @@ public enum RideShaders {
         }
 
         // -----------------------------------------------------------
-        // STYLE 4: ALPINE HIGH (Crisp High-Altitude Cerulean Sky & Cirrus)
+        // STYLE 1: ALPINE HIGH (Crisp High-Altitude Cerulean Sky & Cirrus)
         // -----------------------------------------------------------
         {
             float3 zenith  = float3(0.06, 0.25, 0.64);
@@ -1535,7 +1401,6 @@ public enum RideShaders {
         int style = int(round(u.forwardDir.w));
         int matID = int(round(in.extra.x));
         float relH = in.extra.y;
-        float localPower = in.extra.z;
         float emissive = in.extra.w;
         float t = u.cameraPos.w;
         float3 n = normalize(in.worldNormal);
@@ -1544,232 +1409,13 @@ public enum RideShaders {
         float3 localZoneCol = in.color.rgb;
         float distAlongRoad = in.uv.y;
         float roadU = in.uv.x;
-        float cadencePulse = 0.78 + 0.22 * sin(t * (u.rideParams.z / 60.0) * 6.28318);
 
         float3 col = float3(0.5);
 
         // ===========================================================
-        // STYLE 0: NEON HORIZON (Synthwave / OutRun)
+        // STYLE 0: FOREST VALLEY (Detailed Natural Woodland & Meadows)
         // ===========================================================
         if (style == 0) {
-            float3 fogColor = mix(float3(0.35, 0.06, 0.34), float3(0.65, 0.14, 0.42), clamp((u.zoneColor.w - 0.65) * 1.1, 0.0, 1.0));
-
-            if (matID == 0) {
-                // Glossy midnight synthwave road
-                col = float3(0.06, 0.04, 0.14);
-                float laneGrid = gridLine(distAlongRoad, 8.0, 0.9) * 0.22;
-                col += float3(0.28, 0.12, 0.55) * laneGrid;
-
-                // Glowing cyan outer edge lines
-                float edgeStripe = smoothstep(0.90, 0.95, abs(roadU)) * (1.0 - smoothstep(0.98, 1.03, abs(roadU)));
-                col = mix(col, float3(0.15, 0.95, 1.0) * 1.25, edgeStripe);
-
-                // Dashed neon center line colored by local interval zone
-                float centerMask = 1.0 - smoothstep(0.025, 0.05, abs(roadU));
-                float dashMask = step(0.42, fract(distAlongRoad / 12.0));
-                col = mix(col, localZoneCol * 1.35, centerMask * dashMask);
-
-                // Forward-pointing climb chevrons painted on hard climbs (>= 86% FTP)
-                if (localPower > 0.86 && abs(roadU) < 0.72) {
-                    float chevCoord = fract((distAlongRoad + abs(roadU) * 4.2) / 14.0 - t * 0.45);
-                    float chev = smoothstep(0.0, 0.05, chevCoord) * (1.0 - smoothstep(0.10, 0.16, chevCoord));
-                    col += localZoneCol * chev * 0.65;
-                }
-            } else if (matID == 1) {
-                // Dark indigo faceted mountains with crisp magenta/cyan synthwave grid
-                float ndl = max(0.12, dot(n, sunD));
-                float3 baseMtn = mix(float3(0.06, 0.03, 0.16), float3(0.16, 0.05, 0.28), ndl);
-                float gx = gridLine(in.worldPos.x, 12.0, 1.15);
-                float gz = gridLine(in.worldPos.z, 12.0, 1.15);
-                float grid = max(gx, gz);
-                float ridgeGlow = smoothstep(18.0, 55.0, relH);
-                float3 gridCol = mix(float3(0.95, 0.18, 0.72), float3(0.15, 0.92, 1.0), ridgeGlow * 0.7);
-                col = baseMtn + gridCol * grid * (0.65 + ridgeGlow * 0.45);
-            } else if (matID == 2) {
-                // Glowing zone-colored summit arches & road rails
-                float pulse = 0.85 + 0.15 * sin(t * 4.0 + distAlongRoad * 0.1);
-                col = localZoneCol * (1.15 * pulse) + float3(0.20, 0.10, 0.28) * 0.3;
-            } else if (matID == 3) {
-                // Roadside stylized crystal neon spires
-                float ndl = max(0.2, dot(n, sunD));
-                col = mix(float3(0.12, 0.05, 0.30), float3(0.18, 0.85, 0.98), emissive * 0.65) * (0.6 + 0.6 * ndl);
-                col += float3(0.95, 0.20, 0.72) * smoothstep(2.0, 6.5, relH) * 0.35;
-            } else if (matID == 4) {
-                // Glowing neon speed bollards
-                col = mix(float3(0.12, 0.95, 1.0), localZoneCol, 0.5) * 1.25;
-            } else {
-                // Cyber cyclist avatar (Neon Horizon)
-                float ndl = max(0.18, dot(n, sunD));
-                float part = emissive;
-                if (part > 0.88) {
-                    col = in.color.rgb * 1.45;
-                } else if (part > 0.62) {
-                    col = mix(in.color.rgb * 0.25, activeZoneCol, 0.88) * (0.72 + 0.55 * ndl) * cadencePulse;
-                } else if (part > 0.38) {
-                    col = mix(in.color.rgb, float3(0.20, 0.24, 0.36), 0.35) * (0.55 + 0.75 * ndl) + activeZoneCol * 0.14;
-                } else if (part > 0.12) {
-                    col = in.color.rgb * (0.48 + 0.62 * ndl);
-                } else {
-                    col = in.color.rgb * (0.55 + 0.65 * ndl) + float3(0.03, 0.04, 0.09);
-                }
-            }
-
-            float fog = 1.0 - exp(-pow(in.viewDist * 0.0029, 1.45));
-            col = mix(col, fogColor, clamp(fog, 0.0, 0.96));
-        }
-
-        // ===========================================================
-        // STYLE 1: LOW-POLY ALPINE (Crisp Faceted Mountain Pass)
-        // ===========================================================
-        else if (style == 1) {
-            float heat = clamp((u.zoneColor.w - 0.80) * 1.5, 0.0, 1.0);
-            float3 fogColor = mix(float3(0.76, 0.86, 0.95), float3(0.95, 0.78, 0.64), heat * 0.75 + 0.1);
-            float shadow = sampleShadow(in.worldPos, n, sunD, u.lightViewProjection, shadowMap, (matID == 5) ? 0.045 : ((matID == 1) ? 0.16 : 0.08));
-            float ndl = max(0.0, dot(n, sunD)) * shadow;
-            float hemi = n.y * 0.5 + 0.5;
-            float3 sunLight = mix(float3(1.0, 0.96, 0.88), float3(1.0, 0.82, 0.60), heat);
-            float3 skyAmb = mix(float3(0.30, 0.42, 0.56), float3(0.45, 0.62, 0.82), hemi);
-            float3 lighting = skyAmb * 0.58 + sunLight * ndl * 0.82;
-
-            if (matID == 0) {
-                // Crisp alpine tarmac
-                float3 tarmac = (abs(roadU) > 1.0) ? float3(0.48, 0.46, 0.42) : float3(0.20, 0.22, 0.26);
-                col = tarmac * lighting;
-
-                // Painted crisp white edge stripes
-                float edgeStripe = smoothstep(0.89, 0.93, abs(roadU)) * (1.0 - smoothstep(0.97, 1.01, abs(roadU)));
-                col = mix(col, float3(0.96, 0.97, 0.98) * (0.75 + 0.35 * ndl), edgeStripe);
-
-                // Yellow dashed centerline
-                float centerMask = 1.0 - smoothstep(0.022, 0.045, abs(roadU));
-                float dashMask = step(0.45, fract(distAlongRoad / 11.0));
-                col = mix(col, float3(0.98, 0.78, 0.18) * (0.75 + 0.35 * ndl), centerMask * dashMask);
-
-                // Forward-pointing painted road chevrons on steep climbs
-                if (localPower > 0.90 && abs(roadU) < 0.6) {
-                    float paintCoord = fract((distAlongRoad + abs(roadU) * 3.5) / 18.0);
-                    float paint = smoothstep(0.0, 0.04, paintCoord) * (1.0 - smoothstep(0.08, 0.12, paintCoord));
-                    col = mix(col, mix(float3(0.96, 0.96, 0.96), localZoneCol, 0.55), paint * 0.42);
-                }
-                col *= bikeContactAO(roadU, 4.6, distAlongRoad, u.rideParams.x, u.wildlifeParams.z, u.wildlifeParams.w);
-            } else if (matID == 1) {
-                // Elevation & slope-based faceted alpine biome: meadow -> conifer -> granite -> snow!
-                float3 meadow  = float3(0.24, 0.54, 0.26);
-                float3 forest  = float3(0.16, 0.38, 0.24);
-                float3 granite = float3(0.42, 0.44, 0.48);
-                float3 snow    = float3(0.94, 0.96, 0.99);
-
-                float3 albedo = mix(meadow, forest, smoothstep(2.0, 12.0, relH));
-                // Steep cliffs show granite rock
-                float cliff = smoothstep(0.74, 0.48, n.y);
-                albedo = mix(albedo, granite, max(cliff * 0.85, smoothstep(14.0, 26.0, relH)));
-                // High peaks get bright crisp alpine snow caps
-                float snowLine = smoothstep(24.0, 38.0, relH) * smoothstep(0.32, 0.62, n.y);
-                albedo = mix(albedo, snow, snowLine);
-
-                col = albedo * lighting;
-            } else if (matID == 2) {
-                // Clean painted race gantry arches & low stone/painted guardrails
-                if (relH > 2.0) {
-                    // Summit gantry arch in crisp race colors
-                    col = mix(localZoneCol, float3(1.0), 0.18) * (0.65 + 0.55 * ndl);
-                } else {
-                    // Clean alpine road curb / guardrail (subtle red/white alternating)
-                    float stripe = step(0.5, fract(distAlongRoad / 5.0));
-                    float3 curbCol = mix(float3(0.92, 0.93, 0.94), localZoneCol, stripe * 0.75);
-                    col = curbCol * (0.62 + 0.48 * ndl);
-                }
-            } else if (matID == 3) {
-                // Stylized low-poly evergreen alpine pines
-                float3 pineBase = mix(float3(0.09, 0.30, 0.18), float3(0.16, 0.46, 0.25), emissive);
-                col = pineBase * lighting;
-            } else if (matID == 4) {
-                // Alpine roadside distance posts (white with red/orange reflector cap)
-                col = float3(0.95, 0.96, 0.97) * (0.7 + 0.4 * ndl);
-            } else {
-                // Racing cyclist in crisp team kit (Low-Poly Alpine)
-                float3 viewDir = normalize(u.cameraPos.xyz - in.worldPos);
-                float3 halfVec = normalize(sunD + viewDir);
-                float wrapNdl = clamp((dot(n, sunD) + 0.30) / 1.30, 0.0, 1.0) * mix(0.28, 1.0, shadow);
-                float part = emissive;
-                if (part > 0.88) {
-                    col = in.color.rgb * 1.25;
-                } else if (part > 0.62) {
-                    float3 kitCol = mix(in.color.rgb, activeZoneCol, 0.82);
-                    col = kitCol * (skyAmb * 0.52 + sunLight * wrapNdl * 0.85);
-                } else if (part > 0.38) {
-                    float spec = pow(max(0.0, dot(n, halfVec)), 32.0) * 0.28 * shadow;
-                    col = in.color.rgb * lighting + sunLight * spec;
-                } else if (part > 0.12) {
-                    col = in.color.rgb * (skyAmb * 0.48 + sunLight * wrapNdl * 0.84);
-                } else {
-                    col = in.color.rgb * (skyAmb * 0.50 + sunLight * ndl * 0.78);
-                }
-            }
-
-            float fog = 1.0 - exp(-pow(in.viewDist * 0.0022, 1.50));
-            col = mix(col, fogColor, clamp(fog, 0.0, 0.90));
-            // Match exact Low-Poly Alpine sky gradient before farZ so distant peaks never pop at horizon
-            float3 rayDir = normalize(in.worldPos - u.cameraPos.xyz);
-            float rh = clamp(rayDir.y, -0.3, 1.0);
-            float3 skyZ = mix(float3(0.10, 0.34, 0.70), float3(0.13, 0.22, 0.50), heat);
-            float3 skyM = mix(float3(0.36, 0.66, 0.94), float3(0.56, 0.56, 0.80), heat);
-            float3 skyH = mix(float3(0.86, 0.93, 0.99), float3(0.99, 0.74, 0.54), heat * 0.80 + 0.12);
-            float3 exactSky = mix(mix(skyH, skyM, smoothstep(-0.02, 0.28, rh)), skyZ, smoothstep(0.22, 0.72, rh));
-            col = mix(col, exactSky, smoothstep(680.0, 1080.0, in.viewDist));
-        }
-
-        // ===========================================================
-        // STYLE 2: VECTOR GRID (Tron / Battlezone Topographic Arcade)
-        // ===========================================================
-        else if (style == 2) {
-            float3 fogColor = float3(0.01, 0.03, 0.05) + activeZoneCol * 0.08;
-
-            if (matID == 0) {
-                col = float3(0.015, 0.025, 0.04);
-                float edge = smoothstep(0.92, 0.97, abs(roadU)) * (1.0 - smoothstep(0.99, 1.04, abs(roadU)));
-                float center = (1.0 - smoothstep(0.018, 0.038, abs(roadU))) * step(0.5, fract(distAlongRoad / 10.0));
-                float crossTicks = gridLine(distAlongRoad, 6.0, 0.85) * 0.35;
-                col += activeZoneCol * (edge * 1.4 + center * 1.1 + crossTicks);
-            } else if (matID == 1) {
-                // Dark obsidian terrain with glowing topographic elevation contours + grid!
-                col = float3(0.01, 0.018, 0.03);
-                float contour = gridLine(in.worldPos.y, 4.5, 1.15);
-                float gx = gridLine(in.worldPos.x, 16.0, 0.9);
-                float gz = gridLine(in.worldPos.z, 16.0, 0.9);
-                float wire = max(contour * 1.1, max(gx, gz) * 0.45);
-                float3 lineCol = mix(float3(0.08, 0.85, 0.72), localZoneCol, smoothstep(8.0, 42.0, relH));
-                col += lineCol * wire;
-            } else if (matID == 2) {
-                col = localZoneCol * 1.3;
-            } else if (matID == 3) {
-                // Wireframe beacon cones
-                float contour = gridLine(in.worldPos.y, 1.5, 1.2);
-                col = float3(0.02, 0.05, 0.07) + activeZoneCol * (0.25 + contour * 0.9);
-            } else if (matID == 4) {
-                col = activeZoneCol * 1.35;
-            } else {
-                float ndl = max(0.2, dot(n, sunD));
-                float part = emissive;
-                if (part > 0.88) {
-                    col = in.color.rgb * 1.35;
-                } else if (part > 0.62) {
-                    col = mix(float3(0.85), activeZoneCol, 0.75) * (0.75 + 0.45 * ndl) * cadencePulse;
-                } else if (part > 0.38) {
-                    col = float3(0.10, 0.16, 0.22) * (0.7 + 0.6 * ndl) + activeZoneCol * 0.28;
-                } else {
-                    col = float3(0.06, 0.10, 0.14) * (0.65 + 0.6 * ndl) + activeZoneCol * 0.14;
-                }
-            }
-
-            float fog = 1.0 - exp(-pow(in.viewDist * 0.0031, 1.4));
-            col = mix(col, fogColor, clamp(fog, 0.0, 0.96));
-        }
-
-        // ===========================================================
-        // STYLE 3: FOREST VALLEY (Detailed Natural Woodland & Meadows)
-        // ===========================================================
-        else if (style == 3) {
             float3 viewDir = normalize(u.cameraPos.xyz - in.worldPos);
             float3 sunLight = float3(1.00, 0.94, 0.80);
             float3 skyAmb = mix(float3(0.24, 0.30, 0.24), float3(0.42, 0.56, 0.74), n.y * 0.5 + 0.5);
@@ -2005,7 +1651,7 @@ public enum RideShaders {
         }
 
         // ===========================================================
-        // STYLE 4: ALPINE HIGH (Realistic High-Alpine Pass, Tarns & Stone Bridges)
+        // STYLE 1: ALPINE HIGH (Realistic High-Alpine Pass, Tarns & Stone Bridges)
         // ===========================================================
         else {
             float3 viewDir = normalize(u.cameraPos.xyz - in.worldPos);
@@ -2804,7 +2450,7 @@ public enum RideShaders {
         depth2d<float> shadowMap [[texture(0)]]
     ) {
         int style = int(round(u.forwardDir.w));
-        bool isAlpine = (style == 4);
+        bool isAlpine = (style == 1);
         int matID = int(round(in.extra.x));
         float hNorm = clamp(in.extra.y, 0.0, 1.0);
         float ao = clamp(in.extra.z, 0.2, 1.15);
@@ -3706,7 +3352,7 @@ public enum RideShaders {
         }
 
         int style = int(round(u.forwardDir.w));
-        bool isAlpine = (style == 4 || style == 1);
+        bool isAlpine = (style == 1);
         float finish = in.extra.y;
         int animMode = int(round(in.extra.w));
         float ao = clamp(in.extra.z, 0.45, 1.08);
@@ -3901,13 +3547,10 @@ public enum RideShaders {
             col = furCol * (skyAmb * 0.64 + sunLight * wrapNdl * 0.90) * ao + furRim;
         }
 
-        if (style == 4) {
+        if (isAlpine) {
             col = alpineAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD);
-        } else if (style == 3) {
-            col = naturalAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD);
         } else {
-            float fog = 1.0 - exp(-pow(in.viewDist * 0.0022, 1.50));
-            col = mix(col, float3(0.76, 0.86, 0.95), clamp(fog, 0.0, 0.90));
+            col = naturalAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD);
         }
         return float4(col, 1.0);
     }
@@ -3980,48 +3623,31 @@ public enum RideShaders {
         float3 halfVec = normalize(sunD + viewDir);
         float3 baseCol = isFace ? signTextures.sample(signSampler, in.uv, sliceIdx).rgb : in.color.rgb;
 
+        bool isAlpine = (style == 1);
+        float3 sunLight = isAlpine ? float3(1.00, 0.97, 0.90) : float3(1.00, 0.94, 0.80);
+        float3 skyAmb = isAlpine
+            ? mix(float3(0.30, 0.37, 0.44), float3(0.48, 0.66, 0.88), n.y * 0.5 + 0.5)
+            : mix(float3(0.26, 0.32, 0.28), float3(0.46, 0.62, 0.78), n.y * 0.5 + 0.5);
+        float shadow = sampleShadow(in.worldPos, n, sunD, u.lightViewProjection, shadowMap, 0.045);
+
         float3 col;
-        if (style == 0 || style == 2) {
-            // Stylized dark worlds (Neon Horizon / Vector Grid): crisp luminous reflective roadside display
-            float ndl = max(0.35, dot(n, sunD) * 0.5 + 0.5);
-            if (isFace) {
-                col = baseCol * (0.88 + 0.18 * ndl);
-            } else {
-                col = baseCol * 0.45 * ndl + u.zoneColor.rgb * 0.14;
-            }
-            float3 fogCol = (style == 0) ? float3(0.06, 0.03, 0.14) : (float3(0.01, 0.03, 0.05) + u.zoneColor.rgb * 0.08);
-            float fog = 1.0 - exp(-pow(in.viewDist * 0.0028, 1.4));
-            col = mix(col, fogCol, clamp(fog, 0.0, 0.94));
+        if (isFace) {
+            // Retro-reflective highway enamel stays crisp and easily readable even in canopy shade!
+            float wrapNdl = clamp((dot(n, sunD) + 0.55) / 1.55, 0.0, 1.0) * mix(0.55, 1.0, shadow);
+            float retroGlow = pow(max(0.0, dot(n, viewDir)), 1.6) * 0.14;
+            float spec = pow(max(0.0, dot(n, halfVec)), 36.0) * 0.12 * shadow;
+            col = baseCol * (skyAmb * 0.68 + sunLight * wrapNdl * 0.68 + retroGlow) + sunLight * spec;
         } else {
-            // Natural daylight worlds (Low-Poly Alpine, Forest Valley, Alpine High)
-            bool isAlpine = (style == 4 || style == 1);
-            float3 sunLight = isAlpine ? float3(1.00, 0.97, 0.90) : float3(1.00, 0.94, 0.80);
-            float3 skyAmb = isAlpine
-                ? mix(float3(0.30, 0.37, 0.44), float3(0.48, 0.66, 0.88), n.y * 0.5 + 0.5)
-                : mix(float3(0.26, 0.32, 0.28), float3(0.46, 0.62, 0.78), n.y * 0.5 + 0.5);
-            float shadow = sampleShadow(in.worldPos, n, sunD, u.lightViewProjection, shadowMap, 0.045);
+            // Brushed galvanized steel post & anodized aluminum backing
+            float ndl = max(0.0, dot(n, sunD)) * mix(0.38, 1.0, shadow);
+            float spec = pow(max(0.0, dot(n, halfVec)), 28.0) * 0.34 * shadow;
+            col = baseCol * (skyAmb * 0.56 + sunLight * ndl * 0.82) + sunLight * spec;
+        }
 
-            if (isFace) {
-                // Retro-reflective highway enamel stays crisp and easily readable even in canopy shade!
-                float wrapNdl = clamp((dot(n, sunD) + 0.55) / 1.55, 0.0, 1.0) * mix(0.55, 1.0, shadow);
-                float retroGlow = pow(max(0.0, dot(n, viewDir)), 1.6) * 0.14;
-                float spec = pow(max(0.0, dot(n, halfVec)), 36.0) * 0.12 * shadow;
-                col = baseCol * (skyAmb * 0.68 + sunLight * wrapNdl * 0.68 + retroGlow) + sunLight * spec;
-            } else {
-                // Brushed galvanized steel post & anodized aluminum backing
-                float ndl = max(0.0, dot(n, sunD)) * mix(0.38, 1.0, shadow);
-                float spec = pow(max(0.0, dot(n, halfVec)), 28.0) * 0.34 * shadow;
-                col = baseCol * (skyAmb * 0.56 + sunLight * ndl * 0.82) + sunLight * spec;
-            }
-
-            if (style == 4) {
-                col = alpineAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD);
-            } else if (style == 3) {
-                col = naturalAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD);
-            } else {
-                float fog = 1.0 - exp(-pow(in.viewDist * 0.0022, 1.50));
-                col = mix(col, float3(0.76, 0.86, 0.95), clamp(fog, 0.0, 0.90));
-            }
+        if (isAlpine) {
+            col = alpineAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD);
+        } else {
+            col = naturalAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD);
         }
         return float4(col, 1.0);
     }

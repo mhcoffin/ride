@@ -2,23 +2,16 @@ import Foundation
 import SwiftUI
 import simd
 
-/// Pluggable visual styles for Ride's Metal renderer.
-/// Each style shares the same Workout -> Course spline and live RideState,
-/// making it easy to experiment with new arcade aesthetics without touching trainer logic.
+/// Pluggable visual worlds for Ride's Metal renderer.
+/// Each world shares the same Workout -> Course spline and live RideState.
 public enum VisualStyle: Int, CaseIterable, Identifiable, Codable, Sendable {
-    case neonHorizon = 0
-    case lowPolyAlpine = 1
-    case vectorGrid = 2
-    case forestValley = 3
-    case alpineHigh = 4
+    case forestValley = 0
+    case alpineHigh = 1
 
     public var id: Int { rawValue }
 
     public var title: String {
         switch self {
-        case .neonHorizon: return "Neon Horizon"
-        case .lowPolyAlpine: return "Low-Poly Alpine"
-        case .vectorGrid: return "Vector Grid"
         case .forestValley: return "Forest Valley"
         case .alpineHigh: return "Alpine High"
         }
@@ -26,9 +19,6 @@ public enum VisualStyle: Int, CaseIterable, Identifiable, Codable, Sendable {
 
     public var subtitle: String {
         switch self {
-        case .neonHorizon: return "OutRun synthwave highway & sunset peaks"
-        case .lowPolyAlpine: return "Faceted alpine pass, pines & dynamic sky"
-        case .vectorGrid: return "Minimalist retro wireframe arcade"
         case .forestValley: return "Detailed sunlit woodland, natural trees & swaying meadows"
         case .alpineHigh: return "High-alpine pass, granite peaks, meadows, lakes & stone bridges"
         }
@@ -36,9 +26,6 @@ public enum VisualStyle: Int, CaseIterable, Identifiable, Codable, Sendable {
 
     public var iconName: String {
         switch self {
-        case .neonHorizon: return "sun.horizon.fill"
-        case .lowPolyAlpine: return "mountain.2.fill"
-        case .vectorGrid: return "square.grid.3x3.topleft.filled"
         case .forestValley: return "tree.fill"
         case .alpineHigh: return "snowflake"
         }
@@ -50,9 +37,6 @@ public enum VisualStyle: Int, CaseIterable, Identifiable, Codable, Sendable {
 
     public var accentColor: Color {
         switch self {
-        case .neonHorizon: return Color(red: 1.0, green: 0.25, blue: 0.65)
-        case .lowPolyAlpine: return Color(red: 0.25, green: 0.72, blue: 0.98)
-        case .vectorGrid: return Color(red: 0.15, green: 0.98, blue: 0.68)
         case .forestValley: return Color(red: 0.24, green: 0.66, blue: 0.34)
         case .alpineHigh: return Color(red: 0.28, green: 0.56, blue: 0.88)
         }

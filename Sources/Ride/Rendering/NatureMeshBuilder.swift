@@ -262,7 +262,7 @@ public enum NatureMeshBuilder {
         return IndexedTerrainMesh.build(ringSamples: ringSamples, offsets: offsets) { s, side, lat in
             let effRight = terrainLateralDir(sampleRight: s.right, lat: lat)
             let pt = hydrology.evaluate(sample: s, side: side, lateralDist: lat, lateralDir: effRight)
-            // Pack hydrology channels into vertex color for Style 3 terrain shader:
+            // Pack hydrology channels into vertex color for Forest Valley terrain shader:
             // r = wetness, g = gullyConcavity, b = sediment, a = ridgeExposure
             return (
                 position: pt.position,
