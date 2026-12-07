@@ -25,6 +25,8 @@ public struct RiderPoseState: Sendable {
     public var powerFraction: Float
     /// World visual clock (seconds) for subtle living idle breathing & head look-around while paused.
     public var idleTime: Float
+    /// Smoothed user-controlled rider glance yaw in radians (- = look left, + = look right).
+    public var lookYaw: Float
 
     public init(
         crankAngle: Float = 0,
@@ -36,7 +38,8 @@ public struct RiderPoseState: Sendable {
         unclipLean: Float = 0,
         steerAngle: Float = 0,
         powerFraction: Float = 0.75,
-        idleTime: Float = 0
+        idleTime: Float = 0,
+        lookYaw: Float = 0
     ) {
         self.crankAngle = crankAngle
         self.wheelAngle = wheelAngle
@@ -48,6 +51,7 @@ public struct RiderPoseState: Sendable {
         self.steerAngle = steerAngle
         self.powerFraction = powerFraction
         self.idleTime = idleTime
+        self.lookYaw = lookYaw
     }
 }
 
@@ -63,6 +67,11 @@ public final class RiderAnimator {
     public private(set) var standAmount: Float = 0.0
     public private(set) var unclipAmount: Float = 0.0
     public private(set) var smoothedCurveLean: Float = 0.0
+    public private(set) var smoothedLookYaw: Float = 0.0
+    /// Internal cascade states for exact frame-rate-independent 3rd-order critically-damped glance motion
+    /// (`v(t) = 0.5 * w^3 * t^2 * exp(-w*t) * delta`: smooth bell-shaped ease-in / ease-out rotation rate!).
+    private var lookStage1: Float = 0.0
+    private var lookStage2: Float = 0.0
     private var smoothedCadence: Double = 85.0
 
     public init() {}
@@ -76,7 +85,8 @@ public final class RiderAnimator {
         curvature: Float,
         powerFraction: Double,
         isPaused: Bool,
-        visualTime: Float = 0.0
+        visualTime: Float = 0.0,
+        lookYawTarget: Float = 0.0
     ) -> RiderPoseState {
         let clampedDt = max(0, min(0.1, dt))
         let safeCadence = isPaused ? 0.0 : max(0, min(200, cadenceRPM))
@@ -115,6 +125,25 @@ public final class RiderAnimator {
         let targetCurveLean = Self.computeCurveLean(curvature: curvature, speedMS: effectiveSpeed)
         smoothedCurveLean += (targetCurveLean - smoothedCurveLean) * (1.0 - exp(-clampedDt * 5.2))
 
+        // Exact analytical 3rd-order critically-damped glance integrator:
+        // Rotation rate starts tangentially at 0, accelerates smoothly to peak at t = 2/w (~0.17 s),
+        // and decelerates smoothly back to 0 with zero overshoot and seamless mid-turn reversal!
+        let clampedLookTarget = max(-1.15, min(1.15, lookYawTarget))
+        let lookOmega: Float = 12.0
+        let h = lookOmega * clampedDt
+        let decay = exp(-h)
+        let y1 = lookStage1 - clampedLookTarget
+        let y2 = lookStage2 - clampedLookTarget
+        let y3 = smoothedLookYaw - clampedLookTarget
+        lookStage1 = clampedLookTarget + y1 * decay
+        lookStage2 = clampedLookTarget + (y2 + y1 * h) * decay
+        smoothedLookYaw = clampedLookTarget + (y3 + y2 * h + 0.5 * y1 * h * h) * decay
+        if abs(smoothedLookYaw) < 0.0005 && abs(lookStage1) < 0.0005 && abs(lookStage2) < 0.0005 && abs(clampedLookTarget) < 0.0005 {
+            lookStage1 = 0.0
+            lookStage2 = 0.0
+            smoothedLookYaw = 0.0
+        }
+
         let unSmooth = unclipAmount * unclipAmount * (3.0 - 2.0 * unclipAmount)
         let unclipLean = unSmooth * 0.095 // gentle ~5.4 deg resting lean onto planted right foot
 
@@ -137,7 +166,8 @@ public final class RiderAnimator {
             unclipLean: unclipLean,
             steerAngle: steer,
             powerFraction: Float(powerFraction),
-            idleTime: visualTime
+            idleTime: visualTime,
+            lookYaw: smoothedLookYaw
         )
     }
 
@@ -150,7 +180,8 @@ public final class RiderAnimator {
         crankAngle: Float = 1.15,
         wheelAngle: Float = 0.4,
         isPaused: Bool = false,
-        visualTime: Float = 0.0
+        visualTime: Float = 0.0,
+        lookYaw: Float = 0.0
     ) -> RiderPoseState {
         let unclip: Float = (isPaused || (speedMS < 0.35 && cadenceRPM < 3.0)) ? 1.0 : 0.0
         let effectiveSpeed = isPaused ? 0.0 : speedMS
@@ -175,7 +206,8 @@ public final class RiderAnimator {
             unclipLean: unclipLean,
             steerAngle: steer,
             powerFraction: Float(powerFraction),
-            idleTime: visualTime
+            idleTime: visualTime,
+            lookYaw: max(-1.15, min(1.15, lookYaw))
         )
     }
 
@@ -480,11 +512,17 @@ public enum RiderMeshBuilder {
             into: &out
         )
 
-        // Head looks slightly into the curve while riding, or gently glances around at the scenery when stopped & unclipped!
+        // Head looks slightly into curves while riding, gently glances around when unclipped, and turns smoothly
+        // on demand when the user looks left/right (keyboard or future Zwift Click controllers)!
         let idleHeadYaw = sin(pose.idleTime * 0.55) * 0.34 * un
         let idleHeadPitch = (0.07 + 0.03 * sin(pose.idleTime * 0.38)) * un
-        let headYaw = pose.curveLean * 0.35 * rideMask + idleHeadYaw
-        let headFwd = simd_normalize(SIMD3<Float>(sin(headYaw), -0.07 + idleHeadPitch, -cos(headYaw)))
+        let activeLookBlend = min(1.0, abs(pose.lookYaw) * 2.5)
+        let rawHeadYaw = pose.curveLean * 0.35 * rideMask * (1.0 - activeLookBlend * 0.7)
+                       + idleHeadYaw * (1.0 - activeLookBlend)
+                       + pose.lookYaw * 1.08
+        let headYaw = max(-1.18, min(1.18, rawHeadYaw)) // comfortable human neck turn limit (~±68 deg)
+        let glanceChinLift = min(0.06, abs(pose.lookYaw) * 0.065)
+        let headFwd = simd_normalize(SIMD3<Float>(sin(headYaw), -0.07 + idleHeadPitch + glanceChinLift, -cos(headYaw)))
         let headUp  = simd_normalize(SIMD3<Float>(0, 1, 0) - headFwd * simd_dot(SIMD3<Float>(0, 1, 0), headFwd))
         let headRight = simd_normalize(simd_cross(headFwd, headUp))
 

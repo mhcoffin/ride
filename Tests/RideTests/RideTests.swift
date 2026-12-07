@@ -2338,4 +2338,124 @@ final class RideTests: XCTestCase {
         XCTAssertEqual(fallbackLib.albedoArray.arrayLength, 7)
         XCTAssertEqual(fallbackLib.foliageAlbedoArray.arrayLength, 3)
     }
+
+    @MainActor
+    func testRiderHeadTurnAndCameraGlanceLeftRight() throws {
+        // 1. RideEngine button-hold state machine (keyboard now, Zwift Click BLE buttons later)
+        let engine = RideEngine()
+        XCTAssertEqual(engine.lookYawTarget, 0.0, accuracy: 1e-5)
+
+        engine.setLookLeftHeld(true)
+        XCTAssertEqual(engine.lookYawTarget, -RideEngine.maxLookYawRadians, accuracy: 1e-5)
+        XCTAssertEqual(engine.makeRenderSnapshot(frameDelta: 1.0 / 60.0).lookYaw, -RideEngine.maxLookYawRadians, accuracy: 1e-5)
+
+        // Holding both left & right simultaneously cancels cleanly to straight ahead
+        engine.setLookRightHeld(true)
+        XCTAssertEqual(engine.lookYawTarget, 0.0, accuracy: 1e-5)
+
+        // Releasing left leaves right held
+        engine.setLookLeftHeld(false)
+        XCTAssertEqual(engine.lookYawTarget, RideEngine.maxLookYawRadians, accuracy: 1e-5)
+
+        engine.resetLook()
+        XCTAssertEqual(engine.lookYawTarget, 0.0, accuracy: 1e-5)
+
+        // 2. RiderAnimator 3rd-order critically-damped bell-curve velocity profile (smooth ease-in, peak, smooth ease-out, zero overshoot!)
+        let animator = RiderAnimator()
+        var pose = RiderPoseState()
+        var rates: [Float] = []
+        var prevYaw: Float = 0.0
+        let dt60: Float = 1.0 / 60.0
+        for stepIdx in 0..<60 {
+            pose = animator.step(
+                dt: dt60, cadenceRPM: 88, speedMS: 10.0, curvature: 0,
+                powerFraction: 0.8, isPaused: false, visualTime: Float(stepIdx) * dt60, lookYawTarget: 0.92
+            )
+            rates.append((pose.lookYaw - prevYaw) / dt60)
+            prevYaw = pose.lookYaw
+            XCTAssertLessThanOrEqual(pose.lookYaw, 0.9205, "Critically-damped look must never overshoot target")
+        }
+        let initialRate = rates.first!
+        let peakRate = rates.max()!
+        let peakIndex = rates.firstIndex(of: peakRate)!
+        let finalRate = rates.last!
+        XCTAssertLessThan(initialRate, peakRate * 0.12, "Rotation rate must ease in smoothly from ~0 (not jump immediately to peak)")
+        XCTAssertGreaterThan(peakIndex, 4, "Peak rotation rate should occur mid-turn after smooth ramp-up")
+        XCTAssertLessThan(peakIndex, 22, "Peak rotation rate should occur in the first half of the glance")
+        XCTAssertLessThan(finalRate, peakRate * 0.05, "Rotation rate must ease smoothly back down near 0 at the target")
+        XCTAssertGreaterThan(pose.lookYaw, 0.88, "Rider lookYaw should smoothly reach right glance target within 1s")
+
+        // Ease back smoothly to center and snap cleanly to 0.0
+        for stepIdx in 0..<120 {
+            pose = animator.step(
+                dt: dt60, cadenceRPM: 88, speedMS: 10.0, curvature: 0,
+                powerFraction: 0.8, isPaused: false, visualTime: 1.0 + Float(stepIdx) * dt60, lookYawTarget: 0.0
+            )
+            XCTAssertGreaterThanOrEqual(pose.lookYaw, -0.0005, "Returning to center must not overshoot past 0")
+        }
+        XCTAssertEqual(pose.lookYaw, 0.0, accuracy: 1e-4, "Releasing look should ease smoothly back to 0")
+
+        // Extreme out-of-range targets clamp to comfortable human neck bounds
+        let clampedSnap = RiderAnimator.snapPose(
+            cadenceRPM: 88, speedMS: 10.0, curvature: 0, powerFraction: 0.8, lookYaw: 4.5
+        )
+        XCTAssertEqual(clampedSnap.lookYaw, 1.15, accuracy: 1e-4)
+
+        // 3. RiderMeshBuilder physically turns the helmet nose (+X right for +lookYaw, -X left for -lookYaw)
+        func helmetNoseX(lookYaw: Float) -> Float {
+            let p = RiderAnimator.snapPose(
+                cadenceRPM: 88, speedMS: 10.0, curvature: 0, powerFraction: 0.8, lookYaw: lookYaw
+            )
+            var verts: [RideVertex] = []
+            RiderMeshBuilder.build(pose: p, into: &verts)
+            // Front-most vertex of the head/helmet assembly (minimum Z, since rider faces -Z)
+            let headVerts = verts.filter { $0.position.y > 1.48 }
+            XCTAssertGreaterThan(headVerts.count, 50)
+            let noseVert = headVerts.min(by: { $0.position.z < $1.position.z })!
+            return noseVert.position.x
+        }
+        let leftNoseX = helmetNoseX(lookYaw: -0.92)
+        let centerNoseX = helmetNoseX(lookYaw: 0.0)
+        let rightNoseX = helmetNoseX(lookYaw: 0.92)
+        XCTAssertGreaterThan(rightNoseX, centerNoseX + 0.02, "Positive lookYaw must turn head/helmet nose toward +X (right)")
+        XCTAssertLessThan(leftNoseX, centerNoseX - 0.02, "Negative lookYaw must turn head/helmet nose toward -X (left)")
+        XCTAssertEqual(leftNoseX + rightNoseX, centerNoseX * 2.0, accuracy: 0.015, "Left and right head turns should be symmetric")
+
+        // 4. Signed chase-camera orbit & gaze direction check (positive yaw looks +right, orbits camera -right)
+        let riderPos = SIMD3<Float>(0, 10, 0)
+        let riderFwd = SIMD3<Float>(0, 0, -1)
+        let riderRight = SIMD3<Float>(1, 0, 0)
+        let lookPos = SIMD3<Float>(0, 10, -34)
+        let camZero = MetalRideRenderer.computeChaseCamera(riderPosition: riderPos, riderTangent: riderFwd, lookPosition: lookPos, lookYaw: 0.0)
+        let camTiny = MetalRideRenderer.computeChaseCamera(riderPosition: riderPos, riderTangent: riderFwd, lookPosition: lookPos, lookYaw: 0.001)
+        let camRight = MetalRideRenderer.computeChaseCamera(riderPosition: riderPos, riderTangent: riderFwd, lookPosition: lookPos, lookYaw: 0.92)
+        let camLeft  = MetalRideRenderer.computeChaseCamera(riderPosition: riderPos, riderTangent: riderFwd, lookPosition: lookPos, lookYaw: -0.92)
+        XCTAssertLessThan(simd_length(camTiny.camPos - camZero.camPos), 0.02, "Camera orbit must be continuous across the 0.0005 threshold")
+        XCTAssertGreaterThan(simd_dot(camRight.forward, riderRight), 0.55, "Positive lookYaw must pan camera gaze toward +right")
+        XCTAssertLessThan(simd_dot(camRight.camPos - riderPos, riderRight), -3.0, "Positive lookYaw must orbit camera behind-left of rider")
+        XCTAssertGreaterThan(simd_dot(camRight.gazeHorizFwd, riderRight), 0.55, "Shadow cascade forward must rotate right with gaze")
+        XCTAssertLessThan(simd_dot(camLeft.forward, riderRight), -0.55, "Negative lookYaw must pan camera gaze toward -right (left)")
+        XCTAssertGreaterThan(simd_dot(camLeft.camPos - riderPos, riderRight), 3.0, "Negative lookYaw must orbit camera behind-right of rider")
+
+        // 5. End-to-end Metal renderer smoke test with lookYaw left, center, and right
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            throw XCTSkip("No Metal GPU available in this environment")
+        }
+        let renderer = try XCTUnwrap(MetalRideRenderer(loadCustomAssets: false))
+        let course = CourseGenerator.generate(from: Workout.arcadeShowcase)
+        func renderLook(_ yaw: Float) -> NSImage? {
+            let snap = RideRenderSnapshot(
+                elapsed: 120.0, distance: 450.0, physicalElevation: 12.0, grade: 0.04, speedMS: 9.5,
+                targetWatts: 200.0, actualWatts: 200.0, ftp: 250.0, cadenceRPM: 86.0, zone: .tempo,
+                style: .alpineHigh, isPaused: false, visualTime: 120.0, lookYaw: yaw
+            )
+            return renderer.renderSnapshot(course: course, snapshot: snap, width: 320, height: 180)
+        }
+        let imgCenter = try XCTUnwrap(renderLook(0.0))
+        let imgLeft   = try XCTUnwrap(renderLook(-0.92))
+        let imgRight  = try XCTUnwrap(renderLook(0.92))
+        XCTAssertNotEqual(imgCenter.tiffRepresentation, imgLeft.tiffRepresentation, "Looking left must visibly pan the camera")
+        XCTAssertNotEqual(imgCenter.tiffRepresentation, imgRight.tiffRepresentation, "Looking right must visibly pan the camera")
+        XCTAssertNotEqual(imgLeft.tiffRepresentation, imgRight.tiffRepresentation, "Looking left and right must produce distinct views")
+    }
 }

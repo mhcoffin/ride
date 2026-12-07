@@ -1,8 +1,10 @@
+import AppKit
 import SwiftUI
 
 public struct ContentView: View {
     @ObservedObject var engine: RideEngine
     @State private var showSetupSheet = false
+    @StateObject private var lookKeyMonitor = HoldToLookKeyMonitor()
 
     public init(engine: RideEngine) {
         self.engine = engine
@@ -58,7 +60,139 @@ public struct ContentView: View {
         .sheet(isPresented: $showSetupSheet) {
             SetupSheetView(engine: engine)
         }
+        .onChange(of: showSetupSheet) { _, isPresented in
+            lookKeyMonitor.isDisabled = isPresented
+        }
+        .onAppear {
+            lookKeyMonitor.attach(to: engine)
+            lookKeyMonitor.isDisabled = showSetupSheet
+        }
+        .onDisappear {
+            lookKeyMonitor.detach()
+        }
         .background(KeyboardShortcutCatcher(engine: engine))
+    }
+}
+
+/// Captures hold-to-look Left/Right arrow and A/D key events cleanly (no system beep, ignores text fields
+/// and modifier combos like Option+Arrow, and resets automatically on focus loss).
+@MainActor
+private final class HoldToLookKeyMonitor: ObservableObject {
+    var isDisabled: Bool = false {
+        didSet {
+            if isDisabled {
+                clearAll()
+            }
+        }
+    }
+    private weak var engine: RideEngine?
+    private var keyMonitor: Any?
+    private var resignActiveObserver: NSObjectProtocol?
+    private var resignKeyObserver: NSObjectProtocol?
+    private var leftArrowHeld = false
+    private var rightArrowHeld = false
+    private var keyAHeld = false
+    private var keyDHeld = false
+
+    func attach(to engine: RideEngine) {
+        detach()
+        self.engine = engine
+
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+            guard let self else { return event }
+            return self.handleKeyEvent(event)
+        }
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.clearAll() }
+        }
+        resignKeyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.clearAll() }
+        }
+    }
+
+    func detach() {
+        clearAll()
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
+        if let obs = resignActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+            resignActiveObserver = nil
+        }
+        if let obs = resignKeyObserver {
+            NotificationCenter.default.removeObserver(obs)
+            resignKeyObserver = nil
+        }
+        engine = nil
+    }
+
+    deinit {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+        if let obs = resignActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let obs = resignKeyObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    private func clearAll() {
+        leftArrowHeld = false
+        rightArrowHeld = false
+        keyAHeld = false
+        keyDHeld = false
+        engine?.resetLook()
+    }
+
+    private func syncEngine() {
+        engine?.setLookLeftHeld(leftArrowHeld || keyAHeld)
+        engine?.setLookRightHeld(rightArrowHeld || keyDHeld)
+    }
+
+    private func handleKeyEvent(_ event: NSEvent) -> NSEvent? {
+        let isLeftArrow = (event.keyCode == 123)
+        let isRightArrow = (event.keyCode == 124)
+        let ch = event.charactersIgnoringModifiers?.lowercased()
+        let isA = (ch == "a")
+        let isD = (ch == "d")
+        guard isLeftArrow || isRightArrow || isA || isD else { return event }
+
+        if event.type == .keyUp {
+            var wasHeld = false
+            if isLeftArrow && leftArrowHeld { leftArrowHeld = false; wasHeld = true }
+            if isRightArrow && rightArrowHeld { rightArrowHeld = false; wasHeld = true }
+            if isA && keyAHeld { keyAHeld = false; wasHeld = true }
+            if isD && keyDHeld { keyDHeld = false; wasHeld = true }
+            if wasHeld {
+                syncEngine()
+                return nil
+            }
+            return event
+        }
+
+        // Key-down: ignore when a modal sheet is open, a text input is focused, or Cmd/Opt/Ctrl is held.
+        guard !isDisabled else { return event }
+        if NSApp.keyWindow?.firstResponder is NSTextView { return event }
+        let blockedMods: NSEvent.ModifierFlags = [.command, .option, .control]
+        guard event.modifierFlags.intersection(blockedMods).isEmpty else { return event }
+
+        if isLeftArrow { leftArrowHeld = true }
+        if isRightArrow { rightArrowHeld = true }
+        if isA { keyAHeld = true }
+        if isD { keyDHeld = true }
+        syncEngine()
+        return nil
     }
 }
 

@@ -1069,6 +1069,44 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         return buf
     }
 
+    /// Pure chase-camera framing helper with smooth horizontal glance-left/right orbit around the rider.
+    /// Positive `lookYaw` turns the gaze right (+right) while orbiting the camera slightly left-rear so the rider
+    /// stays nicely framed in profile looking out over the scenery.
+    static func computeChaseCamera(
+        riderPosition: SIMD3<Float>,
+        riderTangent: SIMD3<Float>,
+        lookPosition: SIMD3<Float>,
+        lookYaw: Float
+    ) -> (camPos: SIMD3<Float>, lookTarget: SIMD3<Float>, forward: SIMD3<Float>, gazeHorizFwd: SIMD3<Float>, camYaw: Float) {
+        func rotateHoriz(_ v: SIMD3<Float>, yaw: Float) -> SIMD3<Float> {
+            let c = cos(yaw), s = sin(yaw)
+            return SIMD3<Float>(v.x * c - v.z * s, v.y, v.x * s + v.z * c)
+        }
+
+        let camYaw = lookYaw * 0.82
+        let baseCamBack = riderTangent * 6.3
+        let baseLookVec = (lookPosition + SIMD3<Float>(0, 2.15, 0)) - riderPosition
+        let camPos: SIMD3<Float>
+        let lookTarget: SIMD3<Float>
+        if abs(camYaw) > 0.0005 {
+            let panBack = rotateHoriz(baseCamBack, yaw: camYaw)
+            let rawPanLook = rotateHoriz(baseLookVec, yaw: camYaw)
+            // Gently level vertical look pitch toward horizon when gazing sideways so steep climbs look across the valley
+            let sideBlend = min(1.0, abs(camYaw) / 0.75)
+            let leveledY = rawPanLook.y * (1.0 - sideBlend * 0.65) + 2.15 * (sideBlend * 0.65)
+            camPos = riderPosition - panBack + SIMD3<Float>(0, 2.85, 0)
+            lookTarget = riderPosition + SIMD3<Float>(rawPanLook.x, leveledY, rawPanLook.z)
+        } else {
+            camPos = riderPosition - baseCamBack + SIMD3<Float>(0, 2.85, 0)
+            lookTarget = lookPosition + SIMD3<Float>(0, 2.15, 0)
+        }
+        let forward = simd_normalize(lookTarget - camPos)
+        let rawHorizFwd = SIMD3<Float>(riderTangent.x, 0, riderTangent.z)
+        let horizFwd = simd_length_squared(rawHorizFwd) > 1e-6 ? simd_normalize(rawHorizFwd) : SIMD3<Float>(0, 0, -1)
+        let gazeHorizFwd = abs(camYaw) > 0.0005 ? simd_normalize(rotateHoriz(horizFwd, yaw: camYaw)) : horizFwd
+        return (camPos, lookTarget, forward, gazeHorizFwd, camYaw)
+    }
+
     private func encodeFrame(
         commandBuffer: MTLCommandBuffer,
         finalPassDescriptor: MTLRenderPassDescriptor,
@@ -1090,11 +1128,49 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         let curveBehind = course.sample(atDistance: dBehind)
         let curveAhead = course.sample(atDistance: dAhead)
 
-        // Chase camera behind and above rider, looking down the road ahead
-        let camBack = riderSample.tangent * 6.3
-        let camPos = riderSample.position - camBack + SIMD3<Float>(0, 2.85, 0)
-        let lookTarget = lookSample.position + SIMD3<Float>(0, 2.15, 0)
-        let forward = simd_normalize(lookTarget - camPos)
+        // Advance articulated rider pose FIRST so head turn, chase-camera glance pan, and shadow cascades stay 100% in sync!
+        let arcSpan = Float(max(1.0, dAhead - dBehind))
+        let tBehindH = simd_normalize(SIMD2<Float>(curveBehind.tangent.x, curveBehind.tangent.z))
+        let tAheadH = simd_normalize(SIMD2<Float>(curveAhead.tangent.x, curveAhead.tangent.z))
+        let rightH = simd_normalize(SIMD2<Float>(riderSample.right.x, riderSample.right.z))
+        let signedCurvature = simd_dot(tAheadH - tBehindH, rightH) / arcSpan
+        let pose: RiderPoseState
+        if let dt = frameDelta {
+            pose = riderAnimator.step(
+                dt: dt,
+                cadenceRPM: snapshot.cadenceRPM,
+                speedMS: snapshot.speedMS,
+                curvature: signedCurvature,
+                powerFraction: snapshot.powerFraction,
+                isPaused: snapshot.isPaused,
+                visualTime: Float(snapshot.visualTime),
+                lookYawTarget: snapshot.lookYaw
+            )
+        } else {
+            let snapCrank = Float(snapshot.visualTime * (snapshot.cadenceRPM / 60.0) * .pi * 2.0)
+                .truncatingRemainder(dividingBy: .pi * 2.0)
+            pose = RiderAnimator.snapPose(
+                cadenceRPM: snapshot.cadenceRPM,
+                speedMS: snapshot.speedMS,
+                curvature: signedCurvature,
+                powerFraction: snapshot.powerFraction,
+                crankAngle: snapshot.isPaused ? 1.05 : snapCrank,
+                isPaused: snapshot.isPaused,
+                visualTime: Float(snapshot.visualTime),
+                lookYaw: snapshot.lookYaw
+            )
+        }
+
+        let cam = Self.computeChaseCamera(
+            riderPosition: riderSample.position,
+            riderTangent: riderSample.tangent,
+            lookPosition: lookSample.position,
+            lookYaw: pose.lookYaw
+        )
+        let camPos = cam.camPos
+        let lookTarget = cam.lookTarget
+        let forward = cam.forward
+        let camYaw = cam.camYaw
 
         // Dynamic FOV widens slightly on fast descents for exhilarating speed sense;
         // deep farZ (1150m) + sky-matched horizon dissolve eliminates distant mountain pop-in!
@@ -1116,14 +1192,12 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         }
 
         // Build 3 texel-snapped orthographic directional shadow cascades (Near 2.15cm/tx, Mid 7.8cm/tx, Far 24.4cm/tx)
-        let rawHorizFwd = SIMD3<Float>(riderSample.tangent.x, 0, riderSample.tangent.z)
-        let horizFwd = simd_length_squared(rawHorizFwd) > 1e-6 ? simd_normalize(rawHorizFwd) : SIMD3<Float>(0, 0, -1)
         let cascadeSpecs = ShadowCascadeBuilder.specs
         let cascadeVPs = cascadeSpecs.map { spec in
             ShadowCascadeBuilder.buildLightVP(
                 spec: spec,
                 riderPosition: riderSample.position,
-                horizForward: horizFwd,
+                horizForward: cam.gazeHorizFwd,
                 sunDir: sunDir,
                 shadowMapSize: shadowMapSize
             )
@@ -1167,38 +1241,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             )
         )
 
-        // Build articulated cyclist + bicycle geometry up front so it casts real shadows AND renders cleanly.
-        // Compute exact signed horizontal road curvature kappa = 1 / R (rad/m):
-        let arcSpan = Float(max(1.0, dAhead - dBehind))
-        let tBehindH = simd_normalize(SIMD2<Float>(curveBehind.tangent.x, curveBehind.tangent.z))
-        let tAheadH = simd_normalize(SIMD2<Float>(curveAhead.tangent.x, curveAhead.tangent.z))
-        let rightH = simd_normalize(SIMD2<Float>(riderSample.right.x, riderSample.right.z))
-        let signedCurvature = simd_dot(tAheadH - tBehindH, rightH) / arcSpan
-        let pose: RiderPoseState
-        if let dt = frameDelta {
-            pose = riderAnimator.step(
-                dt: dt,
-                cadenceRPM: snapshot.cadenceRPM,
-                speedMS: snapshot.speedMS,
-                curvature: signedCurvature,
-                powerFraction: snapshot.powerFraction,
-                isPaused: snapshot.isPaused,
-                visualTime: Float(snapshot.visualTime)
-            )
-        } else {
-            let snapCrank = Float(snapshot.visualTime * (snapshot.cadenceRPM / 60.0) * .pi * 2.0)
-                .truncatingRemainder(dividingBy: .pi * 2.0)
-            pose = RiderAnimator.snapPose(
-                cadenceRPM: snapshot.cadenceRPM,
-                speedMS: snapshot.speedMS,
-                curvature: signedCurvature,
-                powerFraction: snapshot.powerFraction,
-                crankAngle: snapshot.isPaused ? 1.05 : snapCrank,
-                isPaused: snapshot.isPaused,
-                visualTime: Float(snapshot.visualTime)
-            )
-        }
-
+        // Build articulated cyclist + bicycle geometry using the synchronized frame pose so it casts real shadows AND renders cleanly.
         RiderMeshBuilder.build(pose: pose, into: &riderScratchVerts)
         // Forward rider unclip & lean into wildlifeParams.zw so the road shader adds crisp ground contact occlusion under tires & planted shoe!
         uniforms.wildlifeParams.z = pose.unclipAmount * pose.unclipAmount * (3.0 - 2.0 * pose.unclipAmount)
@@ -1426,13 +1469,16 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             encoder.setVertexBuffer(natBuf, offset: 0, index: 0)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.worldVertexCount)
         }
+        // When glancing sideways, expand behind-rider course draw windows so side-edge trees/shrubs/terrain stay lush!
+        let glanceBackExtra: Float = min(1.0, abs(camYaw) / 0.75) * 95.0
+
         drawIndexedMeshWindow(
             encoder: encoder,
             vertexBuffer: buffers.roadVertexBuffer,
             indexBuffer: buffers.roadIndexBuffer,
             ringDistances: buffers.roadRingDistances,
             indicesPerRingStrip: buffers.roadIndicesPerRingStrip,
-            minDist: riderDist - 110,
+            minDist: riderDist - 110 - glanceBackExtra,
             maxDist: riderDist + 1240
         )
         drawIndexedMeshWindow(
@@ -1441,7 +1487,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             indexBuffer: buffers.terrainIndexBuffer,
             ringDistances: buffers.terrainRingDistances,
             indicesPerRingStrip: buffers.terrainIndicesPerRingStrip,
-            minDist: riderDist - 110,
+            minDist: riderDist - 110 - glanceBackExtra,
             maxDist: riderDist + 1240
         )
         drawWaterChunksWindow(
@@ -1450,7 +1496,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             indexBuffer: buffers.waterIndexBuffer,
             obstacleBuffer: buffers.waterObstacleBuffer,
             chunks: buffers.waterChunks,
-            minDist: riderDist - 140,
+            minDist: riderDist - 140 - glanceBackExtra,
             maxDist: riderDist + 1240
         )
         encoder.setFragmentBuffer(emptyWaterObstacleBuffer, offset: 0, index: 1)
@@ -1469,7 +1515,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             encoder: encoder, slot: .conifer,
             fallbackMesh: coniferMeshBuffer, fallbackCount: coniferMeshCount,
             instanceBuffer: buffers.coniferInstBuffer, distances: buffers.coniferDistances,
-            minDist: riderDist - 35, maxDist: riderDist + 700,
+            minDist: riderDist - 35 - glanceBackExtra, maxDist: riderDist + 700,
             isShadowPass: false,
             restorePipeline: naturePipeline
         )
@@ -1477,7 +1523,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             encoder: encoder, slot: .broadleaf,
             fallbackMesh: broadleafMeshBuffer, fallbackCount: broadleafMeshCount,
             instanceBuffer: buffers.broadleafInstBuffer, distances: buffers.broadleafDistances,
-            minDist: riderDist - 35, maxDist: riderDist + 700,
+            minDist: riderDist - 35 - glanceBackExtra, maxDist: riderDist + 700,
             isShadowPass: false,
             restorePipeline: naturePipeline
         )
@@ -1485,7 +1531,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             encoder: encoder, slot: .birch,
             fallbackMesh: birchMeshBuffer, fallbackCount: birchMeshCount,
             instanceBuffer: buffers.birchInstBuffer, distances: buffers.birchDistances,
-            minDist: riderDist - 35, maxDist: riderDist + 685,
+            minDist: riderDist - 35 - glanceBackExtra, maxDist: riderDist + 685,
             isShadowPass: false,
             restorePipeline: naturePipeline
         )
@@ -1493,7 +1539,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             encoder: encoder, slot: .boulder,
             fallbackMesh: boulderMeshBuffer, fallbackCount: boulderMeshCount,
             instanceBuffer: buffers.boulderInstBuffer, distances: buffers.boulderDistances,
-            minDist: riderDist - 30, maxDist: riderDist + 480,
+            minDist: riderDist - 30 - glanceBackExtra, maxDist: riderDist + 480,
             isShadowPass: false,
             restorePipeline: naturePipeline
         )
@@ -1501,7 +1547,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             encoder: encoder, slot: .shrub,
             fallbackMesh: shrubMeshBuffer, fallbackCount: shrubMeshCount,
             instanceBuffer: buffers.shrubInstBuffer, distances: buffers.shrubDistances,
-            minDist: riderDist - 24, maxDist: riderDist + 360,
+            minDist: riderDist - 24 - glanceBackExtra * 0.65, maxDist: riderDist + 360,
             isShadowPass: false,
             restorePipeline: naturePipeline
         )
@@ -1511,14 +1557,14 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             meshVertexCount: groundCoverMeshCount,
             instanceBuffer: buffers.groundCoverInstBuffer,
             distances: buffers.groundCoverDistances,
-            minDist: riderDist - 18,
+            minDist: riderDist - 18 - glanceBackExtra * 0.45,
             maxDist: riderDist + 270
         )
         drawNatureSlot(
             encoder: encoder, slot: .fern,
             fallbackMesh: fernMeshBuffer, fallbackCount: fernMeshCount,
             instanceBuffer: buffers.fernInstBuffer, distances: buffers.fernDistances,
-            minDist: riderDist - 20, maxDist: riderDist + 245,
+            minDist: riderDist - 20 - glanceBackExtra * 0.45, maxDist: riderDist + 245,
             isShadowPass: false,
             restorePipeline: naturePipeline
         )
@@ -1528,7 +1574,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             meshVertexCount: grassMeshCount,
             instanceBuffer: buffers.grassInstBuffer,
             distances: buffers.grassDistances,
-            minDist: riderDist - 14,
+            minDist: riderDist - 14 - glanceBackExtra * 0.35,
             maxDist: riderDist + 178
         )
         drawInstancedWindow(
@@ -1537,7 +1583,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             meshVertexCount: lupineMeshCount,
             instanceBuffer: buffers.lupineInstBuffer,
             distances: buffers.lupineDistances,
-            minDist: riderDist - 18,
+            minDist: riderDist - 18 - glanceBackExtra * 0.45,
             maxDist: riderDist + 258
         )
         drawInstancedWindow(
@@ -1546,7 +1592,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             meshVertexCount: wildflowerMeshCount,
             instanceBuffer: buffers.wildflowerInstBuffer,
             distances: buffers.wildflowerDistances,
-            minDist: riderDist - 18,
+            minDist: riderDist - 18 - glanceBackExtra * 0.45,
             maxDist: riderDist + 258
         )
 

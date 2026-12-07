@@ -121,6 +121,8 @@ public struct RideRenderSnapshot: Sendable {
     public var sectionMarkerStyle: SectionMarkerStyle = .roadSign
     public var ergControlMode: ErgControlMode = .strictERG
     public var intensityBias: Double = 1.0
+    /// Target rider head & chase-camera glance yaw in radians (- = look left, + = look right, 0 = straight ahead).
+    public var lookYaw: Float = 0.0
 
     public var powerFraction: Double {
         targetWatts / max(1, ftp)

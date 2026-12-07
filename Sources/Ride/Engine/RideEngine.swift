@@ -110,6 +110,45 @@ public final class RideEngine: ObservableObject {
 
     // Ride state
     @Published public private(set) var isPlaying: Bool = true
+    /// Maximum scenic head-turn & chase-camera glance angle in radians (~53 deg).
+    public static let maxLookYawRadians: Float = 0.92
+    /// Target rider head & camera glance yaw (- = look left, + = look right, 0 = straight ahead).
+    /// Driven by hold-to-look keyboard controls (`←`/`→` or `A`/`D`) and ready for Zwift Click BLE buttons!
+    @Published public private(set) var lookYawTarget: Float = 0.0
+    private var lookLeftHeld: Bool = false
+    private var lookRightHeld: Bool = false
+
+    public func setLookLeftHeld(_ held: Bool) {
+        guard lookLeftHeld != held else { return }
+        lookLeftHeld = held
+        updateLookYawFromButtons()
+    }
+
+    public func setLookRightHeld(_ held: Bool) {
+        guard lookRightHeld != held else { return }
+        lookRightHeld = held
+        updateLookYawFromButtons()
+    }
+
+    public func resetLook() {
+        lookLeftHeld = false
+        lookRightHeld = false
+        if lookYawTarget != 0.0 {
+            lookYawTarget = 0.0
+        }
+    }
+
+    private func updateLookYawFromButtons() {
+        let next: Float
+        if lookLeftHeld == lookRightHeld {
+            next = 0.0
+        } else {
+            next = lookLeftHeld ? -Self.maxLookYawRadians : Self.maxLookYawRadians
+        }
+        if lookYawTarget != next {
+            lookYawTarget = next
+        }
+    }
     /// True when the workout automatically paused because the rider stopped pedaling on a live trainer.
     @Published public private(set) var isAutoPaused: Bool = false
     /// Effective pause state (either manually paused or auto-paused due to 0 cadence/power).
@@ -533,7 +572,8 @@ public final class RideEngine: ObservableObject {
             wildlifeDensities: wildlifeDensities,
             sectionMarkerStyle: sectionMarkerStyle,
             ergControlMode: ergControlMode,
-            intensityBias: intensityBias
+            intensityBias: intensityBias,
+            lookYaw: lookYawTarget
         )
     }
 
