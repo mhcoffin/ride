@@ -3562,7 +3562,8 @@ public enum RideShaders {
         float t,
         thread float3& outWorldPos,
         thread float3& outWorldNorm,
-        thread float& outYaw
+        thread float& outYaw,
+        thread float& outWingOpen
     ) {
         float scale = inst.positionAndScale.w;
         float baseYaw = inst.motionParams.x;
@@ -3578,6 +3579,7 @@ public enum RideShaders {
         float yaw = baseYaw;
         float bankRoll = 0.0;
         float pitch = 0.0;
+        outWingOpen = 1.0;
         const float TWO_PI = 6.2831853;
 
         int mode = int(round(animMode));
@@ -3725,7 +3727,7 @@ public enum RideShaders {
                     p.y += sin(fmod(t * 0.72 * speed + phase + 1.0, TWO_PI)) * 0.35 * w;
                 }
             }
-        } else {
+        } else if (mode == 0) {
             // QUADRUPED (Red Deer Stag, Alpine Ibex, Brown Bear, Triceratops): smooth contour oval walk or alert grazing!
             if (orbitOrWalk > 0.15) {
                 float L = orbitOrWalk;
@@ -3779,9 +3781,151 @@ public enum RideShaders {
                     p.x += sin(fmod(t * 1.8 + phase, TWO_PI)) * 0.08 * w;
                 }
             }
+        } else if (mode == 5) {
+            // FLOCKING CORVIDS (Crows & Mountain Jays): perched on road/trees -> startled burst -> wheeling flight -> alight!
+            float flightBlend = clamp(inst.behaviorParams.w, 0.0, 1.0);
+            float wingOpen = smoothstep(0.0, 0.22, flightBlend);
+            outWingOpen = wingOpen;
+            pitch = orbitOrWalk;
+            bankRoll = speed;
+
+            if (wingOpen < 0.98) {
+                float hop = pow(max(0.0, sin(fmod(t * 1.15 + phase * 1.7, TWO_PI))), 14.0) * 0.055 * (1.0 - wingOpen);
+                p.y += hop;
+            }
+            if (abs(chan) > 0.5 && abs(chan) < 1.5) {
+                float wingSign = (chan > 0.0) ? -1.0 : 1.0;
+                // Preserve wing chord & camber along the flank when folded so perched birds keep visible folded wings!
+                float chordRel = clamp(p.z, -0.14, 0.18);
+                float camberRel = p.y - 0.24;
+                float3 foldedP = float3(
+                    wingSign * (0.086 - 0.020 * w + max(0.0, camberRel) * 0.45),
+                    0.23 - 0.075 * w - chordRel * 0.36,
+                    0.04 + 0.24 * w + chordRel * 0.42
+                );
+                float3 foldedN = normalize(float3(wingSign * 0.85, 0.52, 0.0));
+                p = mix(foldedP, p, wingOpen);
+                n = normalize(mix(foldedN, n, wingOpen));
+                if (wingOpen > 0.01) {
+                    float glideDip = 0.65 + 0.35 * sin(fmod(t * 1.45 + phase, TWO_PI));
+                    float flapAng = fmod(t * 11.2 + phase * 2.3, TWO_PI);
+                    float flapWave = sin(flapAng) * 0.82 * glideDip * wingOpen;
+                    p.y += flapWave * w * w * (abs(p.x) * 0.68 + 0.12);
+                    p.x -= wingSign * abs(flapWave) * w * 0.06;
+                    n = normalize(n + float3(-wingSign * flapWave * 0.35 * w, 0.0, 0.0));
+                }
+            } else if (chan > 2.5) {
+                // Tuck legs back cleanly against belly in flight
+                p.y += 0.11 * w * wingOpen;
+                p.z += 0.14 * w * wingOpen;
+            } else if (chan > 1.5 && chan < 2.5) {
+                // Curious perched head-tilts & pecking dips when calm on road/branches
+                float perchFactor = 1.0 - wingOpen;
+                float lookYaw = sin(fmod(t * 1.5 + phase, TWO_PI)) * 0.44 * perchFactor;
+                float peckDip = pow(max(0.0, sin(fmod(t * 0.72 + phase * 2.1, TWO_PI))), 10.0) * 0.13 * perchFactor;
+                float3 pivot = float3(0.0, 0.28, -0.09);
+                float3 d = p - pivot;
+                float cyH = cos(lookYaw * w), syH = sin(lookYaw * w);
+                d = float3(d.x * cyH - d.z * syH, d.y - peckDip * w, d.x * syH + d.z * cyH);
+                p = pivot + d;
+            } else if (chan < -1.5 && chan > -2.5) {
+                p.y += sin(fmod(t * 2.4 + phase, TWO_PI)) * 0.016 * w * (1.0 - wingOpen);
+            }
+        } else if (mode == 6) {
+            // SMALL SONGBIRDS (Bluebirds & Alpine Wrens): perched hops/tail-bobs + periodic undulating flit-arcs!
+            float flitAmp = max(0.0, orbitOrWalk);
+            float cycleT = fract(t * (0.14 * max(0.3, speed)) + phase * 0.159155);
+            float flitU = clamp((cycleT - 0.62) / 0.38, 0.0, 1.0);
+            float inFlight = (flitAmp > 0.3) ? (smoothstep(0.0, 0.07, flitU) * (1.0 - smoothstep(0.93, 1.0, flitU))) : 0.0;
+            float wingOpen = smoothstep(0.0, 0.20, inFlight);
+            outWingOpen = wingOpen;
+
+            if (inFlight > 0.001) {
+                float ang = flitU * TWO_PI;
+                float2 fwdBase = float2(sin(baseYaw), -cos(baseYaw));
+                float2 rightBase = float2(cos(baseYaw), sin(baseYaw));
+                float fwdOff = (1.0 - cos(ang)) * 0.50 * flitAmp;
+                float sideOff = sin(ang) * 0.42 * flitAmp;
+                float arcY = sin(flitU * 3.14159265) * (0.95 + 0.24 * flitAmp) + sin(flitU * 18.84955) * 0.12 * inFlight;
+                worldCenter.xz += fwdBase * fwdOff + rightBase * sideOff;
+                worldCenter.y += arcY;
+
+                float dfwd = sin(ang) * 0.50 * flitAmp;
+                float dside = cos(ang) * 0.42 * flitAmp;
+                float2 velXZ = fwdBase * dfwd + rightBase * dside;
+                float horizSpd = length(velXZ);
+                if (horizSpd > 0.05) {
+                    yaw = atan2(velXZ.x, -velXZ.y);
+                }
+                float dy = cos(flitU * 3.14159265) * (0.48 + 0.12 * flitAmp);
+                pitch = clamp(atan2(dy, max(0.4, horizSpd)), -0.45, 0.50) * inFlight;
+                bankRoll = -0.26 * inFlight;
+            } else {
+                float hop = pow(max(0.0, sin(fmod(t * 2.1 * speed + phase, TWO_PI))), 10.0) * 0.042;
+                p.y += hop;
+            }
+
+            if (abs(chan) > 0.5 && abs(chan) < 1.5) {
+                float wingSign = (chan > 0.0) ? -1.0 : 1.0;
+                // Preserve chord & camber when folded against flanks so perched bluebirds/wrens show crisp folded wings
+                float chordRel = clamp(p.z, -0.09, 0.12);
+                float camberRel = p.y - 0.18;
+                float3 foldedP = float3(
+                    wingSign * (0.058 - 0.014 * w + max(0.0, camberRel) * 0.40),
+                    0.18 - 0.045 * w - chordRel * 0.38,
+                    0.02 + 0.15 * w + chordRel * 0.45
+                );
+                float3 foldedN = normalize(float3(wingSign * 0.85, 0.52, 0.0));
+                p = mix(foldedP, p, wingOpen);
+                n = normalize(mix(foldedN, n, wingOpen));
+                if (wingOpen > 0.01) {
+                    float flapAng = fmod(t * 22.0 + phase * 3.1, TWO_PI);
+                    float flapWave = sin(flapAng) * 0.92 * wingOpen;
+                    p.y += flapWave * w * w * (abs(p.x) * 0.78 + 0.08);
+                    n = normalize(n + float3(-wingSign * flapWave * 0.35 * w, 0.0, 0.0));
+                }
+            } else if (chan > 2.5) {
+                p.y += 0.08 * w * wingOpen;
+                p.z += 0.10 * w * wingOpen;
+            } else if (chan > 1.5 && chan < 2.5) {
+                float perchFactor = 1.0 - wingOpen;
+                float lookYaw = sin(fmod(t * 2.2 * speed + phase, TWO_PI)) * 0.46 * perchFactor;
+                float3 pivot = float3(0.0, 0.21, -0.06);
+                float3 d = p - pivot;
+                float cyH = cos(lookYaw * w), syH = sin(lookYaw * w);
+                d = float3(d.x * cyH - d.z * syH, d.y + sin(fmod(t * 3.1 + phase, TWO_PI)) * 0.015 * w * perchFactor, d.x * syH + d.z * cyH);
+                p = pivot + d;
+            } else if (chan < -1.5 && chan > -2.5) {
+                // Jaunty songbird/wren tail bob!
+                p.y += sin(fmod(t * 4.2 * speed + phase, TWO_PI)) * 0.022 * w * (1.0 - wingOpen);
+            }
+        } else if (mode == 7) {
+            // HIGH-SOARING VULTURES: lazy wide thermal kettles, pronounced V-dihedral rocking glide & rare heavy wingbeats!
+            float orbitR = max(20.0, orbitOrWalk);
+            float angSpeed = (speed * 7.0) / orbitR;
+            float orbitAng = fmod(baseYaw + t * angSpeed + phase, TWO_PI);
+            worldCenter.x += cos(orbitAng) * orbitR;
+            worldCenter.z += sin(orbitAng) * orbitR;
+            float bobT = fmod(t * 0.36 + phase, TWO_PI);
+            worldCenter.y += sin(bobT) * 2.2;
+            float2 skyVel = float2(-sin(orbitAng), cos(orbitAng));
+            yaw = atan2(skyVel.x, -skyVel.y);
+            // Characteristic Turkey Vulture teetering dihedral roll in rising thermals!
+            bankRoll = -(0.18 + 0.14 * sin(fmod(t * 1.15 + phase * 1.9, TWO_PI)));
+            pitch = cos(bobT) * 0.04;
+
+            // Almost pure effortless soaring with rare slow lazy flaps
+            float flapBurst = pow(max(0.0, sin(fmod(t * 0.24 + phase * 1.3, TWO_PI))), 6.0);
+            float flapWave = sin(fmod(t * 2.6 + phase, TWO_PI)) * (0.36 * flapBurst + 0.025);
+            if (abs(chan) > 0.5 && abs(chan) < 1.5) {
+                float wingSign = (chan > 0.0) ? -1.0 : 1.0;
+                p.y += flapWave * w * w * (abs(p.x) * 0.55 + 0.25);
+                p.x -= wingSign * abs(flapWave) * w * 0.07;
+                n = normalize(n + float3(-wingSign * flapWave * 0.28 * w, 0.0, 0.0));
+            }
         }
 
-        // Apply banking roll & pitch (primarily for soaring eagles & pterodactyls)
+        // Apply banking roll & pitch (primarily for soaring eagles, vultures, flocking birds & pterodactyls)
         if (abs(bankRoll) > 1e-4) {
             float cr = cos(bankRoll), sr = sin(bankRoll);
             p = float3(p.x * cr - p.y * sr, p.x * sr + p.y * cr, p.z);
@@ -3814,9 +3958,11 @@ public enum RideShaders {
         WildlifeOut out;
 
         // Instant zero-stutter GPU density & prehistoric toggle filtering!
+        int animModeInt = int(round(in.extra.w));
         float density = u.wildlifeParams.x;
         bool allowPrehistoric = (u.wildlifeParams.y > 0.5);
-        if (inst.behaviorParams.x > density || (inst.behaviorParams.w > 0.5 && !allowPrehistoric)) {
+        bool isPrehistoricGated = (animModeInt != 5) && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
+        if (inst.behaviorParams.x > density || isPrehistoricGated) {
             out.clipPos = float4(2.0, 2.0, 2.0, 1.0);
             out.worldPos = float3(0);
             out.localPos = float3(0);
@@ -3834,16 +3980,17 @@ public enum RideShaders {
         float3 wPos;
         float3 wNorm;
         float animYaw;
-        animateWildlifeVertex(in.position, in.normal, in.uv, in.extra.w, inst, u.cameraPos.w, wPos, wNorm, animYaw);
+        float wingOpen;
+        animateWildlifeVertex(in.position, in.normal, in.uv, in.extra.w, inst, u.cameraPos.w, wPos, wNorm, animYaw, wingOpen);
 
         float aheadDist = inst.motionParams.w - u.rideParams.x;
         float distFade = 1.0 - smoothstep(460.0, 650.0, aheadDist);
 
-        // Identify single-surface cambered wing/tail membranes on soaring flyers (eagles & pterodactyls)
-        // so only open sheets flip normals via [[front_facing]], never closed torso/crest/leg tubes.
-        bool isFlyer = (abs(in.extra.w - 1.0) < 0.25);
-        bool isWing = isFlyer && (abs(abs(in.uv.x) - 1.0) < 0.15);
-        bool isEagleTail = isFlyer && (abs(in.uv.x + 2.0) < 0.15) && (in.extra.y > 0.55);
+        // Identify open single-surface cambered wing/tail sheets on winged birds & pterodactyls
+        // so only open sheets flip normals via [[front_facing]], never closed torso/crest/leg tubes or folded wings.
+        bool isWingedMode = (animModeInt == 1 || animModeInt == 5 || animModeInt == 6 || animModeInt == 7);
+        bool isWing = isWingedMode && (abs(abs(in.uv.x) - 1.0) < 0.15);
+        bool isFeatherTail = isWingedMode && (abs(in.uv.x + 2.0) < 0.15) && (in.extra.y > 0.55);
 
         out.worldPos = wPos;
         out.localPos = in.position;
@@ -3855,7 +4002,7 @@ public enum RideShaders {
         out.hueShift = inst.behaviorParams.y;
         out.distFade = distFade;
         out.animYaw = animYaw;
-        out.isWingSheet = (isWing || isEagleTail) ? 1.0 : 0.0;
+        out.isWingSheet = ((isWing && wingOpen > 0.10) || isFeatherTail) ? 1.0 : 0.0;
         return out;
     }
 
@@ -3906,11 +4053,16 @@ public enum RideShaders {
             }
         }
 
-        // Offset shadow lookup 90cm toward the sun for soaring flyers so thin flapping wings never self-shadow
-        // across coarse mid/far cascade texels, while large mountain/valley shadows still darken shaded flyers!
-        float shadow = (animMode == 1)
-            ? sampleShadow(in.worldPos + sunD * 0.90, nGeom, sunD, in.viewDist, u, shadowMap, 0.04)
-            : sampleShadow(in.worldPos, nGeom, sunD, in.viewDist, u, shadowMap, 0.065);
+        // Offset shadow lookup toward the sun for winged/soaring birds so thin single-sheet wings never
+        // self-shadow across coarse cascade texels, while tree/mountain shadows still shade them naturally!
+        float shadow;
+        if (animMode == 1 || animMode == 7) {
+            shadow = sampleShadow(in.worldPos + sunD * 0.90, nGeom, sunD, in.viewDist, u, shadowMap, 0.04);
+        } else if (animMode == 5 || animMode == 6) {
+            shadow = sampleShadow(in.worldPos + sunD * 0.40, nGeom, sunD, in.viewDist, u, shadowMap, 0.035);
+        } else {
+            shadow = sampleShadow(in.worldPos, nGeom, sunD, in.viewDist, u, shadowMap, 0.065);
+        }
         float riderShadow = mix(0.40, 1.0, shadow);
 
         float3 col;
@@ -4091,9 +4243,11 @@ public enum RideShaders {
     ) {
         WildlifeInstance inst = instances[iid];
         ShadowWorldOut out;
+        int animModeInt = int(round(in.extra.w));
         float density = u.wildlifeParams.x;
         bool allowPrehistoric = (u.wildlifeParams.y > 0.5);
-        if (inst.behaviorParams.x > density || (inst.behaviorParams.w > 0.5 && !allowPrehistoric)) {
+        bool isPrehistoricGated = (animModeInt != 5) && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
+        if (inst.behaviorParams.x > density || isPrehistoricGated) {
             out.clipPos = float4(2.0, 2.0, 2.0, 1.0);
             return out;
         }
@@ -4101,7 +4255,8 @@ public enum RideShaders {
         float3 wPos;
         float3 wNorm;
         float animYaw;
-        animateWildlifeVertex(in.position, in.normal, in.uv, in.extra.w, inst, u.cameraPos.w, wPos, wNorm, animYaw);
+        float wingOpen;
+        animateWildlifeVertex(in.position, in.normal, in.uv, in.extra.w, inst, u.cameraPos.w, wPos, wNorm, animYaw, wingOpen);
         out.clipPos = u.lightViewProjection * float4(wPos, 1.0);
         return out;
     }
@@ -4536,10 +4691,12 @@ public enum RideShaders {
 
     inline void evalPBRWildlifeRigidPose(
         WildlifeInstance inst,
+        int pbrAnimKind,
         float t,
         thread float3& outCenter,
         thread float& outYaw,
-        thread float& outRoll
+        thread float& outRoll,
+        thread float& outPitch
     ) {
         const float TWO_PI = 6.283185307;
         float baseYaw = inst.motionParams.x;
@@ -4550,9 +4707,37 @@ public enum RideShaders {
         outCenter = inst.positionAndScale.xyz;
         outYaw = baseYaw;
         outRoll = 0.0;
+        outPitch = 0.0;
 
-        if (orbitOrWalk > 12.0) {
-            // Soaring thermal flyer (eagle / pterodactyl)
+        if (pbrAnimKind == 1) {
+            // Dynamic CPU-simulated flocking corvid (crow / jay): live position, pitch & bankRoll already computed on CPU!
+            outPitch = orbitOrWalk;
+            outRoll = speed;
+        } else if (pbrAnimKind == 2) {
+            // Small songbird (bluebird / wren): perched hops + periodic undulating flit-arcs (never walks ovals in mid-air!)
+            float flitAmp = max(0.0, orbitOrWalk);
+            float cycleT = fract(t * (0.14 * max(0.3, speed)) + phase * 0.159155);
+            float flitU = clamp((cycleT - 0.62) / 0.38, 0.0, 1.0);
+            float inFlight = (flitAmp > 0.3) ? (smoothstep(0.0, 0.07, flitU) * (1.0 - smoothstep(0.93, 1.0, flitU))) : 0.0;
+            if (inFlight > 0.001) {
+                float ang = flitU * TWO_PI;
+                float2 fwdBase = float2(sin(baseYaw), -cos(baseYaw));
+                float2 rightBase = float2(cos(baseYaw), sin(baseYaw));
+                outCenter.xz += fwdBase * ((1.0 - cos(ang)) * 0.50 * flitAmp) + rightBase * (sin(ang) * 0.42 * flitAmp);
+                outCenter.y += sin(flitU * 3.14159265) * (0.95 + 0.24 * flitAmp) + sin(flitU * 18.84955) * 0.12 * inFlight;
+                float2 velXZ = fwdBase * (sin(ang) * 0.50 * flitAmp) + rightBase * (cos(ang) * 0.42 * flitAmp);
+                float horizSpd = length(velXZ);
+                if (horizSpd > 0.05) {
+                    outYaw = atan2(velXZ.x, -velXZ.y);
+                }
+                float dy = cos(flitU * 3.14159265) * (0.48 + 0.12 * flitAmp);
+                outPitch = clamp(atan2(dy, max(0.4, horizSpd)), -0.45, 0.50) * inFlight;
+                outRoll = -0.26 * inFlight;
+            } else {
+                outCenter.y += pow(max(0.0, sin(fmod(t * 2.1 * max(0.3, speed) + phase, TWO_PI))), 10.0) * 0.042;
+            }
+        } else if (orbitOrWalk > 12.0) {
+            // Soaring thermal flyer (eagle / pterodactyl / vulture)
             float ang = fmod(t * 0.34 * speed + phase, TWO_PI);
             outCenter.x += cos(ang) * orbitOrWalk;
             outCenter.z += sin(ang) * orbitOrWalk;
@@ -4687,7 +4872,9 @@ public enum RideShaders {
         PBRAssetOut out;
         float density = u.wildlifeParams.x;
         bool allowPrehistoric = (u.wildlifeParams.y > 0.5);
-        if (inst.behaviorParams.x > density || (inst.behaviorParams.w > 0.5 && !allowPrehistoric)) {
+        int pbrAnimKind = int(round(u.wildlifeParams.z));
+        bool isPrehistoricGated = (pbrAnimKind != 1) && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
+        if (inst.behaviorParams.x > density || isPrehistoricGated) {
             out.clipPos = float4(2.0, 2.0, 2.0, 1.0);
             out.worldPos = float3(0);
             out.worldNormal = float3(0, 1, 0);
@@ -4704,7 +4891,8 @@ public enum RideShaders {
         float3 center;
         float yaw;
         float roll;
-        evalPBRWildlifeRigidPose(inst, u.cameraPos.w, center, yaw, roll);
+        float pitch;
+        evalPBRWildlifeRigidPose(inst, pbrAnimKind, u.cameraPos.w, center, yaw, roll, pitch);
         float scale = inst.positionAndScale.w;
 
         float cr = cos(roll), sr = sin(roll);
@@ -4712,6 +4900,13 @@ public enum RideShaders {
         p = float3(p.x * cr - p.y * sr, p.x * sr + p.y * cr, p.z);
         float3 nL = float3(in.normal.x * cr - in.normal.y * sr, in.normal.x * sr + in.normal.y * cr, in.normal.z);
         float3 tL = float3(in.tangent.x * cr - in.tangent.y * sr, in.tangent.x * sr + in.tangent.y * cr, in.tangent.z);
+
+        if (abs(pitch) > 1e-4) {
+            float cp = cos(pitch), sp = sin(pitch);
+            p  = float3(p.x,  p.y  * cp - p.z  * sp, p.y  * sp + p.z  * cp);
+            nL = float3(nL.x, nL.y * cp - nL.z * sp, nL.y * sp + nL.z * cp);
+            tL = float3(tL.x, tL.y * cp - tL.z * sp, tL.y * sp + tL.z * cp);
+        }
 
         float cy = cos(yaw), sy = sin(yaw);
         float3 worldPos = center + float3(p.x * cy - p.z * sy, p.y, p.x * sy + p.z * cy);
@@ -4744,7 +4939,9 @@ public enum RideShaders {
         ShadowPBRAssetOut out;
         float density = u.wildlifeParams.x;
         bool allowPrehistoric = (u.wildlifeParams.y > 0.5);
-        if (inst.behaviorParams.x > density || (inst.behaviorParams.w > 0.5 && !allowPrehistoric)) {
+        int pbrAnimKind = int(round(u.wildlifeParams.z));
+        bool isPrehistoricGated = (pbrAnimKind != 1) && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
+        if (inst.behaviorParams.x > density || isPrehistoricGated) {
             out.clipPos = float4(2.0, 2.0, 2.0, 1.0);
             out.uv = float2(0);
             out.colorAlpha = 1.0;
@@ -4753,11 +4950,16 @@ public enum RideShaders {
         float3 center;
         float yaw;
         float roll;
-        evalPBRWildlifeRigidPose(inst, u.cameraPos.w, center, yaw, roll);
+        float pitch;
+        evalPBRWildlifeRigidPose(inst, pbrAnimKind, u.cameraPos.w, center, yaw, roll, pitch);
         float scale = inst.positionAndScale.w;
         float cr = cos(roll), sr = sin(roll);
         float3 p = in.position * scale;
         p = float3(p.x * cr - p.y * sr, p.x * sr + p.y * cr, p.z);
+        if (abs(pitch) > 1e-4) {
+            float cp = cos(pitch), sp = sin(pitch);
+            p = float3(p.x, p.y * cp - p.z * sp, p.y * sp + p.z * cp);
+        }
         float cy = cos(yaw), sy = sin(yaw);
         float3 worldPos = center + float3(p.x * cy - p.z * sy, p.y, p.x * sy + p.z * cy);
         out.clipPos = u.lightViewProjection * float4(worldPos, 1.0);

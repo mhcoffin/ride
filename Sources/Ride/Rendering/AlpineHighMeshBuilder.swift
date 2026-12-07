@@ -1326,6 +1326,13 @@ public enum AlpineHighMeshBuilder {
         lupines.sort { $0.params.w < $1.params.w }
         wildflowers.sort { $0.params.w < $1.params.w }
 
+        let perchSites = WildlifeSystem.extractPerchSites(
+            course: course,
+            conifers: conifers,
+            broadleaves: broadleaves,
+            birches: birches,
+            shrubs: shrubs
+        )
         let wildlifeQuery = WildlifeTerrainQuery(
             evaluate: { s, side, lat in
                 let dir = alpineTerrainLateralDir(sampleRight: s.right, lat: lat)
@@ -1336,7 +1343,8 @@ public enum AlpineHighMeshBuilder {
             },
             bridgeCrossings: terrain.bridgeCrossings,
             tarns: terrain.tarns,
-            hasRoadsidePosts: false
+            hasRoadsidePosts: false,
+            perchSites: perchSites
         )
         let wildlife = WildlifeSystem.populate(course: course, query: wildlifeQuery)
 

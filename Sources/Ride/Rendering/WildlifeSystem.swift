@@ -41,6 +41,11 @@ public enum WildlifeSpecies: Int, CaseIterable, Identifiable, Codable, Hashable,
     case brachiosaurus = 6
     case triceratops = 7
     case pterodactyl = 8
+    case crow = 9
+    case jay = 10
+    case bluebird = 11
+    case wren = 12
+    case vulture = 13
 
     public var id: Int { rawValue }
 
@@ -56,6 +61,11 @@ public enum WildlifeSpecies: Int, CaseIterable, Identifiable, Codable, Hashable,
         case .brachiosaurus: return "brachiosaurus"
         case .triceratops: return "triceratops"
         case .pterodactyl: return "pterodactyl"
+        case .crow: return "crow"
+        case .jay: return "jay"
+        case .bluebird: return "bluebird"
+        case .wren: return "wren"
+        case .vulture: return "vulture"
         }
     }
 
@@ -70,13 +80,18 @@ public enum WildlifeSpecies: Int, CaseIterable, Identifiable, Codable, Hashable,
         case .brachiosaurus: return "Brachiosaurus"
         case .triceratops: return "Triceratops"
         case .pterodactyl: return "Pterodactyls"
+        case .crow: return "Crow Flocks"
+        case .jay: return "Mountain Jays"
+        case .bluebird: return "Bluebirds"
+        case .wren: return "Alpine Wrens"
+        case .vulture: return "Vultures"
         }
     }
 
     public var category: WildlifeCategory {
         switch self {
         case .stag, .ibex, .bear: return .mammals
-        case .eagle, .roostedBird, .walkingBird: return .birds
+        case .eagle, .roostedBird, .walkingBird, .crow, .jay, .bluebird, .wren, .vulture: return .birds
         case .brachiosaurus, .triceratops, .pterodactyl: return .prehistoric
         }
     }
@@ -88,7 +103,12 @@ public enum WildlifeSpecies: Int, CaseIterable, Identifiable, Codable, Hashable,
     }
 
     public var isFlying: Bool {
-        self == .eagle || self == .pterodactyl
+        self == .eagle || self == .pterodactyl || self == .vulture
+    }
+
+    /// True for dynamic flock species (corvids) that perch, flush when alarmed, and alight on a new perch.
+    public var isDynamicFlock: Bool {
+        self == .crow || self == .jay
     }
 }
 
@@ -160,8 +180,8 @@ public struct WildlifeDensitySettings: Equatable, Codable, Sendable {
 /// 48-byte GPU per-instance payload shared with `wildlifeVertex` / `shadowWildlifeVertex`.
 public struct WildlifeInstance {
     public var positionAndScale: SIMD4<Float> // xyz = world anchor pos, w = uniform scale
-    public var motionParams: SIMD4<Float>     // x = baseYaw, y = orbitRadiusOrWalkAmp, z = phase, w = courseDistance
-    public var behaviorParams: SIMD4<Float>   // x = densityThreshold (0.01..1.0), y = hueShift (-1..1), z = animSpeed, w = isPrehistoric (0/1)
+    public var motionParams: SIMD4<Float>     // x = baseYaw, y = orbitRadiusOrWalkAmp (or pitch for dynamic flocks), z = phase, w = courseDistance
+    public var behaviorParams: SIMD4<Float>   // x = densityThreshold (0.01..1.0), y = hueShift (-1..1), z = animSpeed (or bankRoll for dynamic flocks), w = isPrehistoric (0/1) or flightBlend (0..1) for dynamic flocks
 
     public init(
         position: SIMD3<Float>,
@@ -186,9 +206,53 @@ public struct WildlifeArchetypeMeshes {
     public let meshes: [WildlifeSpecies: [RideVertex]]
 }
 
-/// Per-course distance-sorted wildlife instance buckets for instant GPU density filtering.
+/// Real placed tree or shrub crown perch site passed from course mesh builders so birds perch on actual vegetation.
+public struct WildlifePerchSite: Sendable {
+    public let basePosition: SIMD3<Float>
+    public let crownHeight: Float
+    public let crownRadius: Float
+    public let courseDistance: Float
+    public let lateralDistance: Float
+    public let side: Float
+    public let isShrub: Bool
+}
+
+/// Deterministic flight plan for an individual flocking bird (crow / jay) that perches on the road or in a tree,
+/// flushes into a cohesive wheeling burst when alarmed by the approaching cyclist, and alights on a destination perch.
+public struct FlockBirdFlightPlan: Sendable {
+    public let perchPosition: SIMD3<Float>
+    public let alightPosition: SIMD3<Float>
+    public let control1: SIMD3<Float>
+    public let control2: SIMD3<Float>
+    public let perchYaw: Float
+    public let alightYaw: Float
+    public let scale: Float
+    public let courseDistance: Float
+    public let alightCourseDistance: Float
+    public let alarmDistance: Float
+    public let reactionDelay: Float
+    public let flightDuration: Float
+    public let densityThreshold: Float
+    public let hueShift: Float
+    public let animSpeed: Float
+    public let phase: Float
+    public let flockID: Int
+    public let isRoadPerch: Bool
+    public let isTreePerch: Bool
+}
+
+/// Per-course distance-sorted wildlife instance buckets & dynamic corvid flock plans.
 public struct WildlifeCourseData {
     public let instances: [WildlifeSpecies: [WildlifeInstance]]
+    public let flockPlans: [WildlifeSpecies: [FlockBirdFlightPlan]]
+
+    public init(
+        instances: [WildlifeSpecies: [WildlifeInstance]],
+        flockPlans: [WildlifeSpecies: [FlockBirdFlightPlan]] = [:]
+    ) {
+        self.instances = instances
+        self.flockPlans = flockPlans
+    }
 
     public var totalCount: Int {
         instances.values.reduce(0) { $0 + $1.count }
@@ -201,6 +265,21 @@ public struct WildlifeTerrainQuery {
     public let bridgeCrossings: [AlpineBridgeCrossing]
     public let tarns: [AlpineTarn]
     public let hasRoadsidePosts: Bool
+    public let perchSites: [WildlifePerchSite]
+
+    public init(
+        evaluate: @escaping (_ sample: CourseSample, _ side: Float, _ lat: Float) -> (position: SIMD3<Float>, relH: Float, isWetOrWater: Bool, slope: Float),
+        bridgeCrossings: [AlpineBridgeCrossing],
+        tarns: [AlpineTarn],
+        hasRoadsidePosts: Bool,
+        perchSites: [WildlifePerchSite] = []
+    ) {
+        self.evaluate = evaluate
+        self.bridgeCrossings = bridgeCrossings
+        self.tarns = tarns
+        self.hasRoadsidePosts = hasRoadsidePosts
+        self.perchSites = perchSites
+    }
 }
 
 public enum WildlifeSystem {
@@ -218,8 +297,11 @@ public enum WildlifeSystem {
     private static let animRoosted: Float    = 2.0
     private static let animWalkBird: Float   = 3.0
     private static let animSauropod: Float   = 4.0
+    private static let animFlockBird: Float  = 5.0
+    private static let animSongbird: Float   = 6.0
+    private static let animVulture: Float    = 7.0
 
-    // MARK: - Build All 9 Anatomically Sculpted Archetype Meshes (Once at Startup)
+    // MARK: - Build All 14 Anatomically Sculpted Archetype Meshes (Once at Startup)
 
     public static func buildArchetypes() -> WildlifeArchetypeMeshes {
         var map: [WildlifeSpecies: [RideVertex]] = [:]
@@ -232,7 +314,59 @@ public enum WildlifeSystem {
         map[.brachiosaurus] = buildBrachiosaurusMesh()
         map[.triceratops]   = buildTriceratopsMesh()
         map[.pterodactyl]   = buildPterodactylMesh()
+        map[.crow]          = buildCrowMesh()
+        map[.jay]           = buildJayMesh()
+        map[.bluebird]      = buildBluebirdMesh()
+        map[.wren]          = buildWrenMesh()
+        map[.vulture]       = buildVultureMesh()
         return WildlifeArchetypeMeshes(meshes: map)
+    }
+
+    /// Extracts roadside tree & shrub crown perch sites from placed vegetation instances for feature-affinity bird placement.
+    public static func extractPerchSites(
+        course: Course,
+        conifers: [NatureInstance],
+        broadleaves: [NatureInstance],
+        birches: [NatureInstance],
+        shrubs: [NatureInstance]
+    ) -> [WildlifePerchSite] {
+        var trees: [WildlifePerchSite] = []
+        var shrubList: [WildlifePerchSite] = []
+        trees.reserveCapacity(1024)
+        shrubList.reserveCapacity(640)
+
+        func collect(_ list: [NatureInstance], crownH: Float, crownR: Float, maxLat: Float, isShrub: Bool, into dest: inout [WildlifePerchSite], maxCount: Int) {
+            guard !list.isEmpty else { return }
+            let strideStep = max(1, list.count / max(1, maxCount * 2))
+            for idx in stride(from: 0, to: list.count, by: strideStep) {
+                let inst = list[idx]
+                let d = inst.params.w
+                let s = course.sample(atDistance: Double(d))
+                let p = SIMD3<Float>(inst.positionAndScale.x, inst.positionAndScale.y, inst.positionAndScale.z)
+                let scale = max(0.5, inst.positionAndScale.w)
+                let signedLat = simd_dot(p - s.position, s.right)
+                let absLat = abs(signedLat)
+                guard absLat >= 5.5 && absLat <= maxLat else { continue }
+                dest.append(WildlifePerchSite(
+                    basePosition: p,
+                    crownHeight: crownH * scale,
+                    crownRadius: crownR * scale,
+                    courseDistance: d,
+                    lateralDistance: absLat,
+                    side: signedLat >= 0 ? 1.0 : -1.0,
+                    isShrub: isShrub
+                ))
+            }
+        }
+
+        collect(conifers,    crownH: 9.2, crownR: 1.45, maxLat: 46.0, isShrub: false, into: &trees, maxCount: 500)
+        collect(broadleaves, crownH: 7.4, crownR: 2.05, maxLat: 46.0, isShrub: false, into: &trees, maxCount: 400)
+        collect(birches,     crownH: 7.8, crownR: 1.15, maxLat: 46.0, isShrub: false, into: &trees, maxCount: 350)
+        collect(shrubs,      crownH: 0.78, crownR: 0.48, maxLat: 22.0, isShrub: true,  into: &shrubList, maxCount: 700)
+
+        var combined = trees + shrubList
+        combined.sort { $0.courseDistance < $1.courseDistance }
+        return combined
     }
 
     // MARK: - Terrain-Aware Wildlife & Prehistoric Encounter Placement
@@ -620,11 +754,518 @@ public enum WildlifeSystem {
             skySeed += 1.0
         }
 
-        // Ensure every species bucket is strictly sorted by courseDistance for binary-search windowing!
+        // Pre-split real tree & shrub crown perch sites for feature-affinity placement
+        let treeSites = query.perchSites.filter { !$0.isShrub }
+        let shrubSites = query.perchSites.filter { $0.isShrub }
+
+        func findPerchSite(in sites: [WildlifePerchSite], minDist: Float, maxDist: Float, preferredSide: Float?, seed: Float) -> WildlifePerchSite? {
+            guard !sites.isEmpty else { return nil }
+            var lo = 0, hi = sites.count
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if sites[mid].courseDistance < minDist { lo = mid + 1 } else { hi = mid }
+            }
+            var preferred: [WildlifePerchSite] = []
+            var fallback: [WildlifePerchSite] = []
+            var i = lo
+            while i < sites.count && sites[i].courseDistance <= maxDist {
+                let st = sites[i]
+                if let pref = preferredSide, st.side * pref > 0 {
+                    preferred.append(st)
+                } else {
+                    fallback.append(st)
+                }
+                i += 1
+            }
+            let pool = !preferred.isEmpty ? preferred : fallback
+            guard !pool.isEmpty else { return nil }
+            let pick = min(pool.count - 1, Int(hash21(seed * 7.3, minDist * 0.017) * Float(pool.count)))
+            return pool[pick]
+        }
+
+        func sampleBranchPerch(_ site: WildlifePerchSite, seed: Float, topBias: Float = 0.0) -> SIMD3<Float> {
+            let ang = hash21(seed * 3.1, site.courseDistance * 0.031) * .pi * 2.0
+            let hFrac: Float = site.isShrub
+                ? (0.86 + hash21(seed * 5.3, 17.1) * 0.16)
+                : min(1.04, 0.72 + topBias * 0.14 + hash21(seed * 5.3, 17.1) * 0.28)
+            let rFrac: Float = site.isShrub
+                ? (0.18 + hash21(seed * 8.9, 29.3) * 0.42)
+                : (0.28 + (1.0 - min(1.0, hFrac)) * 0.75 + hash21(seed * 8.9, 29.3) * 0.32)
+            let r = site.crownRadius * rFrac
+            return site.basePosition + SIMD3<Float>(cos(ang) * r, site.crownHeight * hFrac, sin(ang) * r)
+        }
+
+        var flockPlans: [WildlifeSpecies: [FlockBirdFlightPlan]] = [.crow: [], .jay: []]
+        var nextFlockID = 1
+
+        func emitCorvidFlock(
+            species: WildlifeSpecies,
+            anchorDist: Float,
+            flockSize: Int,
+            preferRoad: Bool,
+            preferSide: Float,
+            flockSeed: Float,
+            priorityBoost: Float
+        ) {
+            let flockID = nextFlockID
+            nextFlockID += 1
+            let sAnchor = course.sample(atDistance: Double(anchorDist))
+            let roadYaw = atan2(sAnchor.tangent.x, -sAnchor.tangent.z)
+
+            // 1. Choose start perch: asphalt/road verge OR real roadside tree crown
+            let startTree = preferRoad ? nil : findPerchSite(
+                in: treeSites,
+                minDist: anchorDist - 12.0,
+                maxDist: anchorDist + 14.0,
+                preferredSide: preferSide,
+                seed: flockSeed * 2.1
+            )
+            let isRoadFlock = (startTree == nil) && !isNearBridge(anchorDist, margin: 14.0)
+            let escapeSide: Float = startTree?.side ?? preferSide
+
+            // 2. Choose destination alight perch 42..90m down the road (prefer a real tree crown!)
+            let alightMinD = min(Float(totalDist) - 24.0, anchorDist + 42.0)
+            let alightMaxD = min(Float(totalDist) - 18.0, anchorDist + 92.0)
+            let destTree = alightMaxD > alightMinD + 4.0
+                ? findPerchSite(in: treeSites, minDist: alightMinD, maxDist: alightMaxD, preferredSide: escapeSide, seed: flockSeed * 5.7)
+                : nil
+
+            let fallbackDestD = min(Float(totalDist) - 18.0, anchorDist + 52.0 + hash21(flockSeed * 3.9, 41.7) * 28.0)
+            let fallbackDestS = course.sample(atDistance: Double(fallbackDestD))
+            let fallbackLat: Float = 11.5 + hash21(flockSeed * 6.1, 13.3) * 11.0
+            let fallbackDestEval = query.evaluate(fallbackDestS, escapeSide, fallbackLat)
+            let fallbackDestBase = fallbackDestEval.isWetOrWater
+                ? (fallbackDestS.position + fallbackDestS.right * (escapeSide * 8.5) + SIMD3<Float>(0, 0.25, 0))
+                : (fallbackDestEval.position + SIMD3<Float>(0, 0.02, 0))
+
+            let baseThresh = nextThreshold(for: species, seed: flockSeed * 4.3, priorityBoost: priorityBoost)
+            let baseAlarmDist: Float = isRoadFlock ? 31.0 : 27.0
+            // Shared flock alarm threshold so the whole flock erupts together in a tight reactionDelay cascade!
+            let flockTriggerDist = anchorDist - baseAlarmDist
+            let arcApexExtra: Float = isRoadFlock ? (9.0 + hash21(flockSeed * 9.7, 7.1) * 5.5) : (7.5 + hash21(flockSeed * 9.7, 7.1) * 6.0)
+            let arcSideSwing: Float = escapeSide * (7.5 + hash21(flockSeed * 4.7, 23.9) * 8.5)
+
+            for k in 0..<flockSize {
+                let fk = Float(k)
+                let h1 = hash21(flockSeed * 11.3 + fk * 3.7, 19.1)
+                let h2 = hash21(flockSeed * 13.7 + fk * 5.9, 31.7)
+                let h3 = hash21(flockSeed * 17.1 + fk * 7.3, 47.9)
+
+                let perchPos: SIMD3<Float>
+                let birdDist: Float
+                let perchYaw: Float
+                if let tree = startTree {
+                    perchPos = sampleBranchPerch(tree, seed: flockSeed * 19.0 + fk * 5.3, topBias: species == .crow ? 0.5 : 0.2)
+                    birdDist = tree.courseDistance
+                    perchYaw = roadYaw + (tree.side > 0 ? -.pi * 0.45 : .pi * 0.45) + (h2 - 0.5) * 1.1
+                } else if isRoadFlock {
+                    // Clustered organically across the road surface & verge pecking at gravel/asphalt!
+                    let alongOff = (fk - Float(flockSize - 1) * 0.5) * 1.15 + (h1 - 0.5) * 1.2
+                    birdDist = max(18.0, min(Float(totalDist) - 30.0, anchorDist + alongOff))
+                    let bs = course.sample(atDistance: Double(birdDist))
+                    let roadLat = (h2 - 0.5) * 4.8 + escapeSide * 0.55
+                    perchPos = bs.position + bs.right * roadLat + SIMD3<Float>(0, 0.015, 0)
+                    perchYaw = roadYaw + (h3 - 0.5) * .pi * 1.8
+                } else {
+                    let alongOff = (fk - Float(flockSize - 1) * 0.5) * 1.4
+                    birdDist = max(18.0, min(Float(totalDist) - 30.0, anchorDist + alongOff))
+                    let bs = course.sample(atDistance: Double(birdDist))
+                    let lat = 7.2 + h1 * 4.2
+                    var eval = query.evaluate(bs, escapeSide, lat)
+                    if eval.isWetOrWater || eval.slope > 0.45 {
+                        let altEval = query.evaluate(bs, -escapeSide, lat)
+                        if !altEval.isWetOrWater && altEval.slope <= 0.45 {
+                            eval = altEval
+                        } else {
+                            // Never perch ground corvids on water/gorges beside bridges
+                            continue
+                        }
+                    }
+                    perchPos = eval.position + SIMD3<Float>(0, 0.02, 0)
+                    perchYaw = roadYaw + (h2 - 0.5) * .pi * 1.5
+                }
+
+                let alightPos: SIMD3<Float>
+                let alightDist: Float
+                let alightYaw: Float
+                if let dTree = destTree {
+                    alightPos = sampleBranchPerch(dTree, seed: flockSeed * 29.0 + fk * 8.1, topBias: 0.35)
+                    alightDist = dTree.courseDistance
+                    let dS = course.sample(atDistance: Double(alightDist))
+                    let dRoadYaw = atan2(dS.tangent.x, -dS.tangent.z)
+                    alightYaw = dRoadYaw + (dTree.side > 0 ? -.pi * 0.48 : .pi * 0.48) + (h3 - 0.5) * 0.8
+                } else {
+                    let spreadAng = fk * 1.7 + h1 * 1.2
+                    let spreadR: Float = 0.85 + h2 * 1.8
+                    alightPos = fallbackDestBase + SIMD3<Float>(cos(spreadAng) * spreadR, 0, sin(spreadAng) * spreadR)
+                    alightDist = fallbackDestD
+                    alightYaw = roadYaw + (h1 - 0.5) * .pi * 1.4
+                }
+
+                // Cohesive wheeling flight arc: explosive upward launch -> banking swoop -> flare onto destination perch,
+                // verified against intermediate terrain elevation so flight curves never clip through rising hills/switchbacks!
+                let midSpan = alightPos - perchPos
+                let highestY = max(perchPos.y, alightPos.y)
+                let perpRight = SIMD3<Float>(sAnchor.right.x, 0, sAnchor.right.z)
+                var c1 = perchPos + midSpan * 0.24 + perpRight * (arcSideSwing * (0.65 + h1 * 0.45)) + SIMD3<Float>(0, (highestY - perchPos.y) + arcApexExtra + (h2 - 0.5) * 2.4, 0)
+                var c2 = perchPos + midSpan * 0.76 + perpRight * (arcSideSwing * (0.45 + h3 * 0.35)) + SIMD3<Float>(0, (highestY - perchPos.y) + arcApexExtra * 0.65 + (h1 - 0.5) * 2.0, 0)
+
+                for (frac, isFirst) in [(Float(0.32), true), (Float(0.68), false)] {
+                    let midD = max(5.0, min(Float(totalDist) - 5.0, birdDist + (alightDist - birdDist) * frac))
+                    let ms = course.sample(atDistance: Double(midD))
+                    let ctrl = isFirst ? c1 : c2
+                    let signedLat = simd_dot(ctrl - ms.position, ms.right)
+                    let terrY = query.evaluate(ms, signedLat >= 0 ? 1.0 : -1.0, max(6.0, abs(signedLat))).position.y
+                    let minClearY = max(ms.position.y, terrY) + 5.5
+                    if isFirst { c1.y = max(c1.y, minClearY) } else { c2.y = max(c2.y, minClearY) }
+                }
+
+                // Closest bird in flock triggers first (0.0s), flockmates burst out in a natural 0.08..0.44s cascade!
+                let reactionDelay = Float(k) * 0.065 + h3 * 0.08
+                let flightDuration: Float = 4.2 + h2 * 1.5
+                let scale: Float = (species == .crow) ? (1.02 + h1 * 0.22) : (0.96 + h1 * 0.22)
+                let birdThresh = min(0.99, baseThresh + (k == 0 ? 0.0 : Float(k) * 0.035))
+                let phase = flockSeed * 2.9 + fk * 1.37
+
+                let plan = FlockBirdFlightPlan(
+                    perchPosition: perchPos,
+                    alightPosition: alightPos,
+                    control1: c1,
+                    control2: c2,
+                    perchYaw: perchYaw,
+                    alightYaw: alightYaw,
+                    scale: scale,
+                    courseDistance: birdDist,
+                    alightCourseDistance: alightDist,
+                    alarmDistance: max(12.0, birdDist - flockTriggerDist),
+                    reactionDelay: reactionDelay,
+                    flightDuration: flightDuration,
+                    densityThreshold: birdThresh,
+                    hueShift: (h2 - 0.5) * 0.85,
+                    animSpeed: 0.92 + h3 * 0.22,
+                    phase: phase,
+                    flockID: flockID,
+                    isRoadPerch: isRoadFlock,
+                    isTreePerch: startTree != nil
+                )
+                flockPlans[species]?.append(plan)
+                buckets[species]?.append(WildlifeInstance(
+                    position: perchPos,
+                    scale: scale,
+                    yaw: perchYaw,
+                    orbitOrWalk: 0.0,
+                    phase: phase,
+                    courseDistance: birdDist,
+                    densityThreshold: birdThresh,
+                    hueShift: plan.hueShift,
+                    animSpeed: 0.0, // bankRoll = 0 when perched
+                    isPrehistoric: false // flightBlend = 0 when perched
+                ))
+            }
+        }
+
+        // 6A. Tarn-Affinity Mountain Jay Flocks (lively blue jays roosting in trees beside every glacial tarn!)
+        for (tIdx, tarn) in query.tarns.enumerated() {
+            let td = max(25.0, min(Float(totalDist) - 45.0, tarn.courseDist - 8.0))
+            let fSeed = 700.0 + Float(tIdx) * 13.7
+            let count = 4 + Int(hash21(fSeed, 3.1) * 2.0)
+            emitCorvidFlock(
+                species: .jay,
+                anchorDist: td,
+                flockSize: count,
+                preferRoad: false,
+                preferSide: tarn.side,
+                flockSeed: fSeed,
+                priorityBoost: 0.22
+            )
+        }
+
+        // 6B. Course-Wide Corvid Flocks (Road & Tree Crows + Tree-Canopy Mountain Jays)
+        var flockD: Double = 58.0
+        var flockSeed: Float = 1.0
+        while flockD < totalDist - 55.0 {
+            let hSpec = hash21(flockSeed * 3.3, 19.7)
+            let hRoad = hash21(flockSeed * 5.1, 37.3)
+            let hSide = hash21(flockSeed * 7.7, 53.9)
+            let hCnt  = hash21(flockSeed * 9.3, 71.1)
+
+            let isCrow = hSpec < 0.55
+            let species: WildlifeSpecies = isCrow ? .crow : .jay
+            let flockSize = isCrow ? (4 + Int(hCnt * 3.5)) : (3 + Int(hCnt * 3.2))
+            let preferRoad = isCrow ? (hRoad < 0.52) : (hRoad < 0.16)
+            let side: Float = hSide > 0.5 ? 1.0 : -1.0
+
+            emitCorvidFlock(
+                species: species,
+                anchorDist: Float(flockD),
+                flockSize: flockSize,
+                preferRoad: preferRoad,
+                preferSide: side,
+                flockSeed: flockSeed,
+                priorityBoost: 0.12
+            )
+
+            flockD += 76.0 + Double(hash21(flockSeed * 2.9, 11.3)) * 42.0
+            flockSeed += 1.0
+        }
+
+        // 7. Small Songbirds (Pairs & Singletons of Bluebirds and Alpine Wrens with Tree, Shrub, Post & Tarn Affinity!)
+        func emitSongbirdGroup(
+            species: WildlifeSpecies,
+            anchorPos: SIMD3<Float>,
+            matePos: SIMD3<Float>?,
+            courseDist: Float,
+            baseYaw: Float,
+            mateYaw: Float? = nil,
+            flitRadius: Float,
+            gSeed: Float,
+            priorityBoost: Float
+        ) {
+            let hScale = hash21(gSeed * 4.1, 17.3)
+            let hHue   = hash21(gSeed * 6.7, 29.1)
+            let hSpd   = hash21(gSeed * 8.3, 43.7)
+            let baseScale: Float = (species == .bluebird) ? (0.86 + hScale * 0.22) : (0.78 + hScale * 0.20)
+            let animSpd: Float = (species == .bluebird) ? (0.88 + hSpd * 0.28) : (1.12 + hSpd * 0.34)
+            let thresh = nextThreshold(for: species, seed: gSeed * 5.9, priorityBoost: priorityBoost)
+
+            buckets[species]?.append(WildlifeInstance(
+                position: anchorPos,
+                scale: baseScale,
+                yaw: baseYaw,
+                orbitOrWalk: flitRadius,
+                phase: gSeed * 2.31,
+                courseDistance: courseDist,
+                densityThreshold: thresh,
+                hueShift: (hHue - 0.5) * 0.7,
+                animSpeed: animSpd,
+                isPrehistoric: false
+            ))
+
+            if let matePosition = matePos {
+                // Bonded mate perched on a real verified branch, opposite post, or dry ground spot (never floating!)
+                buckets[species]?.append(WildlifeInstance(
+                    position: matePosition,
+                    scale: baseScale * 0.92,
+                    yaw: mateYaw ?? (baseYaw + 0.55),
+                    orbitOrWalk: flitRadius * 0.88,
+                    phase: gSeed * 2.31 + 2.85,
+                    courseDistance: courseDist,
+                    densityThreshold: min(0.99, thresh + 0.06),
+                    hueShift: (hHue - 0.5) * 0.7 - 0.25,
+                    animSpeed: animSpd * 1.04,
+                    isPrehistoric: false
+                ))
+            }
+        }
+
+        // 7A. Tarn Shoreline Bluebird Pairs & Wrens (Feature Affinity!)
+        for (tIdx, tarn) in query.tarns.enumerated() {
+            let td = max(20.0, min(Float(totalDist) - 25.0, tarn.courseDist + 4.0))
+            let s = course.sample(atDistance: Double(td))
+            let roadYaw = atan2(s.tangent.x, -s.tangent.z)
+            let tSeed = 900.0 + Float(tIdx) * 17.3
+
+            if let shrub = findPerchSite(in: shrubSites, minDist: td - 28.0, maxDist: td + 28.0, preferredSide: tarn.side, seed: tSeed) {
+                emitSongbirdGroup(
+                    species: .bluebird,
+                    anchorPos: sampleBranchPerch(shrub, seed: tSeed * 1.7),
+                    matePos: sampleBranchPerch(shrub, seed: tSeed * 5.3 + 11.1),
+                    courseDist: shrub.courseDistance,
+                    baseYaw: roadYaw + (tarn.side > 0 ? -.pi * 0.4 : .pi * 0.4),
+                    flitRadius: 3.8,
+                    gSeed: tSeed,
+                    priorityBoost: 0.22
+                )
+            } else {
+                let bankLat = max(6.8, min(18.0, 9.5 + hash21(tSeed, 5.1) * 5.0))
+                let bankEval = query.evaluate(s, tarn.side, bankLat)
+                if !bankEval.isWetOrWater {
+                    let mateS = course.sample(atDistance: min(totalDist - 12.0, Double(td) + 1.4))
+                    let mateEval = query.evaluate(mateS, tarn.side, bankLat + 0.9)
+                    let matePos: SIMD3<Float>? = (!mateEval.isWetOrWater && mateEval.slope < 0.42)
+                        ? (mateEval.position + SIMD3<Float>(0, 0.03, 0))
+                        : nil
+                    emitSongbirdGroup(
+                        species: .bluebird,
+                        anchorPos: bankEval.position + SIMD3<Float>(0, 0.03, 0),
+                        matePos: matePos,
+                        courseDist: td,
+                        baseYaw: roadYaw,
+                        flitRadius: 4.2,
+                        gSeed: tSeed,
+                        priorityBoost: 0.22
+                    )
+                }
+            }
+
+            if let wrenShrub = findPerchSite(in: shrubSites, minDist: td - 24.0, maxDist: td + 32.0, preferredSide: tarn.side, seed: tSeed + 5.1) {
+                let wantPair = hash21(tSeed, 11.7) > 0.55
+                emitSongbirdGroup(
+                    species: .wren,
+                    anchorPos: sampleBranchPerch(wrenShrub, seed: tSeed * 2.9),
+                    matePos: wantPair ? sampleBranchPerch(wrenShrub, seed: tSeed * 7.1 + 19.3) : nil,
+                    courseDist: wrenShrub.courseDistance,
+                    baseYaw: roadYaw + 0.6,
+                    flitRadius: 2.3,
+                    gSeed: tSeed + 31.0,
+                    priorityBoost: 0.20
+                )
+            }
+        }
+
+        // 7B. Roadside Post Bluebirds (Forest Valley cedar posts not used by ravens; pair mate sits on opposite post!)
+        if query.hasRoadsidePosts {
+            var nextPostDist: Double = 22.0
+            var postIdx = 0
+            for s in course.samples {
+                if s.distance >= nextPostDist {
+                    nextPostDist += 32.0
+                    if postIdx % 5 == 2 && postIdx % 3 != 1 && s.distance < totalDist - 20.0 {
+                        let pSeed = 1100.0 + Float(postIdx) * 3.7
+                        let side: Float = hash21(pSeed, 7.1) > 0.5 ? 1.0 : -1.0
+                        let perchPos = s.position + s.right * (side * 5.18) + SIMD3<Float>(0, 0.62, 0)
+                        let oppPostPos = s.position - s.right * (side * 5.18) + SIMD3<Float>(0, 0.62, 0)
+                        let roadYaw = atan2(-s.tangent.x, -s.tangent.z)
+                        let wantPair = hash21(pSeed, 19.3) > 0.52
+                        emitSongbirdGroup(
+                            species: .bluebird,
+                            anchorPos: perchPos,
+                            matePos: wantPair ? oppPostPos : nil,
+                            courseDist: Float(s.distance),
+                            baseYaw: roadYaw + (side > 0 ? -.pi * 0.35 : .pi * 0.35),
+                            mateYaw: roadYaw + (side > 0 ? .pi * 0.35 : -.pi * 0.35),
+                            flitRadius: 3.4,
+                            gSeed: pSeed,
+                            priorityBoost: 0.14
+                        )
+                    }
+                    postIdx += 1
+                }
+            }
+        }
+
+        // 7C. Course-Wide Bluebirds & Alpine Wrens (Pairs & Singletons on Shrubs, Low Tree Boughs & Meadow Banks)
+        var songD: Double = 34.0
+        var songSeed: Float = 1.0
+        while songD < totalDist - 22.0 {
+            let df = Float(songD)
+            if !isNearBridge(df, margin: 10.0) {
+                let hSpec = hash21(songSeed * 2.9, 13.7)
+                let hSide = hash21(songSeed * 4.7, 29.3)
+                let hPair = hash21(songSeed * 6.3, 47.1)
+                let side: Float = hSide > 0.5 ? 1.0 : -1.0
+                let isBluebird = hSpec < 0.52
+                let species: WildlifeSpecies = isBluebird ? .bluebird : .wren
+                let isPair = isBluebird ? (hPair > 0.45) : (hPair > 0.65)
+                let s = course.sample(atDistance: songD)
+                let roadYaw = atan2(s.tangent.x, -s.tangent.z)
+
+                // Wrens strongly favor roadside shrubs; Bluebirds love shrubs & sunny low tree boughs
+                let site: WildlifePerchSite?
+                if species == .wren {
+                    site = findPerchSite(in: shrubSites, minDist: df - 14.0, maxDist: df + 14.0, preferredSide: side, seed: songSeed * 3.1)
+                        ?? findPerchSite(in: treeSites, minDist: df - 12.0, maxDist: df + 12.0, preferredSide: side, seed: songSeed * 5.3)
+                } else {
+                    let tryTree = hash21(songSeed * 8.1, 61.7) > 0.48
+                    site = tryTree
+                        ? (findPerchSite(in: treeSites, minDist: df - 14.0, maxDist: df + 14.0, preferredSide: side, seed: songSeed * 3.1)
+                           ?? findPerchSite(in: shrubSites, minDist: df - 14.0, maxDist: df + 14.0, preferredSide: side, seed: songSeed * 5.3))
+                        : (findPerchSite(in: shrubSites, minDist: df - 14.0, maxDist: df + 14.0, preferredSide: side, seed: songSeed * 3.1)
+                           ?? findPerchSite(in: treeSites, minDist: df - 14.0, maxDist: df + 14.0, preferredSide: side, seed: songSeed * 5.3))
+                }
+
+                if let st = site {
+                    let topBias: Float = species == .bluebird ? 0.25 : -0.15
+                    let perchPos = sampleBranchPerch(st, seed: songSeed * 7.9, topBias: topBias)
+                    let matePos: SIMD3<Float>? = isPair ? sampleBranchPerch(st, seed: songSeed * 13.3 + 27.1, topBias: topBias) : nil
+                    emitSongbirdGroup(
+                        species: species,
+                        anchorPos: perchPos,
+                        matePos: matePos,
+                        courseDist: st.courseDistance,
+                        baseYaw: roadYaw + (st.side > 0 ? -.pi * 0.42 : .pi * 0.42),
+                        flitRadius: isBluebird ? (3.0 + hPair * 2.4) : (1.7 + hPair * 1.5),
+                        gSeed: songSeed + 1500.0,
+                        priorityBoost: 0.10
+                    )
+                } else {
+                    let lat: Float = 6.4 + hash21(songSeed * 9.7, 73.1) * 7.2
+                    let eval = query.evaluate(s, side, lat)
+                    if !eval.isWetOrWater && eval.slope < 0.42 {
+                        var matePos: SIMD3<Float>? = nil
+                        if isPair {
+                            let mateS = course.sample(atDistance: min(totalDist - 12.0, songD + 1.3))
+                            let mateEval = query.evaluate(mateS, side, lat + 0.9)
+                            if !mateEval.isWetOrWater && mateEval.slope < 0.42 {
+                                matePos = mateEval.position + SIMD3<Float>(0, 0.03, 0)
+                            }
+                        }
+                        emitSongbirdGroup(
+                            species: species,
+                            anchorPos: eval.position + SIMD3<Float>(0, 0.03, 0),
+                            matePos: matePos,
+                            courseDist: df,
+                            baseYaw: roadYaw + (hSide - 0.5) * 1.6,
+                            flitRadius: isBluebird ? 3.5 : 2.1,
+                            gSeed: songSeed + 1500.0,
+                            priorityBoost: 0.08
+                        )
+                    }
+                }
+            }
+            songD += 38.0 + Double(hash21(songSeed * 3.7, 23.1)) * 22.0
+            songSeed += 1.0
+        }
+
+        // 8. High-Soaring Vultures in Lazy Thermal Kettles (38..78m Overhead Over High Passes & Valleys!)
+        var vultD: Double = 115.0
+        var vultSeed: Float = 1.0
+        while vultD < totalDist - 55.0 {
+            let s = course.sample(atDistance: vultD)
+            let hLat = hash21(vultSeed * 3.9, 17.3)
+            let hAlt = hash21(vultSeed * 5.7, 31.1)
+            let hRad = hash21(vultSeed * 7.1, 47.9)
+            let hCnt = hash21(vultSeed * 9.3, 61.7)
+
+            // Bigger thermal kettles (2..4 vultures) on climbs & high mountain passes!
+            let climbBonus = s.grade > 0.035 ? 1 : 0
+            let kettleSize = min(4, 1 + climbBonus + Int(hCnt * 2.6))
+            let latOff: Float = (hLat - 0.5) * 64.0
+            let baseAlt: Float = 38.0 + hAlt * 34.0
+            let baseOrbitR: Float = 32.0 + hRad * 28.0
+            let kettleCenter = s.position + s.right * latOff + SIMD3<Float>(0, baseAlt, 0)
+            let baseThresh = nextThreshold(for: .vulture, seed: vultSeed * 6.3, priorityBoost: 0.16)
+
+            for k in 0..<kettleSize {
+                let fk = Float(k)
+                let hk = hash21(vultSeed * 11.1 + fk * 4.3, 29.7)
+                let altStep = fk * 3.8 + hk * 2.5
+                let rStep = baseOrbitR + (hk - 0.5) * 7.5
+                let phaseOffset = fk * (.pi * 2.0 / Float(max(1, kettleSize))) + (hk - 0.5) * 0.45
+                buckets[.vulture]?.append(WildlifeInstance(
+                    position: kettleCenter + SIMD3<Float>(0, altStep, 0),
+                    scale: 1.10 + hk * 0.28,
+                    yaw: hLat * .pi * 2.0,
+                    orbitOrWalk: rStep,
+                    phase: vultSeed * 1.91 + phaseOffset,
+                    courseDistance: Float(vultD),
+                    densityThreshold: min(0.99, baseThresh + Float(k) * 0.09),
+                    hueShift: (hk - 0.5) * 0.8,
+                    animSpeed: 0.28 + hk * 0.11,
+                    isPrehistoric: false
+                ))
+            }
+
+            vultD += 130.0 + Double(hash21(vultSeed * 4.1, 13.9)) * 68.0
+            vultSeed += 1.0
+        }
+
+        // Ensure every species bucket & flock plan list is strictly sorted by courseDistance for binary-search windowing!
         for sp in WildlifeSpecies.allCases {
             buckets[sp]?.sort { $0.motionParams.w < $1.motionParams.w }
+            flockPlans[sp]?.sort { $0.courseDistance < $1.courseDistance }
         }
-        return WildlifeCourseData(instances: buckets)
+        return WildlifeCourseData(instances: buckets, flockPlans: flockPlans)
     }
 
     // MARK: - 1. Red Deer Stag (Chestnut Coat, Graceful Neck, Branching Crown Antlers)
@@ -1307,6 +1948,290 @@ public enum WildlifeSystem {
         return out
     }
 
+    // MARK: - 10. Flocking Crow (Glossy Obsidian Corvid with Folding/Flapping Broad Wings!)
+
+    private static func buildCrowMesh() -> [RideVertex] {
+        var out: [RideVertex] = []
+        let obsidian  = SIMD4<Float>(0.10, 0.11, 0.14, 1.0)
+        let blueSheen = SIMD4<Float>(0.15, 0.17, 0.24, 1.0)
+        let billDark  = SIMD4<Float>(0.17, 0.17, 0.19, 1.0)
+        let legDark   = SIMD4<Float>(0.14, 0.14, 0.15, 1.0)
+
+        // Sleek corvid torso, neck, head & stout bill (feet stand cleanly at y = 0.0)
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.16,  0.22), 0.042, 0.036, obsidian,  finFeather, 0.86,  0, 0.00),
+                (SIMD3<Float>(0, 0.21,  0.07), 0.086, 0.078, obsidian,  finFeather, 0.95,  0, 0.00),
+                (SIMD3<Float>(0, 0.26, -0.07), 0.088, 0.082, blueSheen, finFeather, 1.00,  0, 0.00),
+                (SIMD3<Float>(0, 0.33, -0.15), 0.056, 0.056, obsidian,  finFeather, 1.02,  2, 0.45),
+                (SIMD3<Float>(0, 0.38, -0.19), 0.048, 0.050, obsidian,  finFeather, 1.04,  2, 0.82),
+                (SIMD3<Float>(0, 0.36, -0.30), 0.014, 0.015, billDark,  finHorn,    1.00,  2, 1.00)
+            ],
+            sides: 8, animMode: animFlockBird, capStart: true, capEnd: true, into: &out
+        )
+        // Slender corvid legs (chan = 3.0 -> tucked back neatly in flight, gripping perch at y = 0 when landed)
+        for side: Float in [-1, 1] {
+            addSimpleLimb(
+                from: SIMD3<Float>(side * 0.038, 0.16, 0.02),
+                to:   SIMD3<Float>(side * 0.040, 0.00, -0.01),
+                r0: 0.011, r1: 0.009, sides: 5, color: legDark, finish: finHorn, chan: 3.0, w0: 0.0, w1: 1.0, animMode: animFlockBird, into: &out
+            )
+        }
+        // Tapered wedge corvid tail fan (monotonic left-to-right CCW sheet)
+        addWingSheet(
+            spans: [
+                (x: -0.08, y: 0.14, zLead: 0.22, zTrail: 0.41, thick: 0.010, w: 0.85, col: obsidian),
+                (x: -0.04, y: 0.15, zLead: 0.19, zTrail: 0.44, thick: 0.014, w: 0.65, col: blueSheen),
+                (x:  0.00, y: 0.16, zLead: 0.18, zTrail: 0.46, thick: 0.015, w: 0.70, col: obsidian),
+                (x:  0.04, y: 0.15, zLead: 0.19, zTrail: 0.44, thick: 0.014, w: 0.65, col: blueSheen),
+                (x:  0.08, y: 0.14, zLead: 0.22, zTrail: 0.41, thick: 0.010, w: 0.85, col: obsidian)
+            ],
+            channel: -2, finish: finFeather, animMode: animFlockBird, into: &out
+        )
+        // Broad 1.15m wingspan articulated corvid wings (folded against flanks when perched, flapping in flight!)
+        for side: Float in [-1, 1] {
+            let chan: Float = side < 0 ? 1 : -1
+            addWingSheet(
+                spans: [
+                    (x: side * 0.06, y: 0.24, zLead: -0.10, zTrail: 0.16, thick: 0.028, w: 0.00, col: obsidian),
+                    (x: side * 0.24, y: 0.26, zLead: -0.13, zTrail: 0.17, thick: 0.024, w: 0.36, col: blueSheen),
+                    (x: side * 0.43, y: 0.27, zLead: -0.09, zTrail: 0.15, thick: 0.016, w: 0.72, col: obsidian),
+                    (x: side * 0.58, y: 0.29, zLead: -0.01, zTrail: 0.12, thick: 0.009, w: 1.00, col: obsidian)
+                ],
+                channel: chan, finish: finFeather, animMode: animFlockBird, into: &out
+            )
+        }
+        return out
+    }
+
+    // MARK: - 11. Mountain Jay / Steller's Jay (Crested Cobalt-Blue & Charcoal Flocking Corvid!)
+
+    private static func buildJayMesh() -> [RideVertex] {
+        var out: [RideVertex] = []
+        let charcoal   = SIMD4<Float>(0.13, 0.14, 0.17, 1.0)
+        let cobaltBlue = SIMD4<Float>(0.15, 0.42, 0.86, 1.0)
+        let azureWing  = SIMD4<Float>(0.18, 0.50, 0.94, 1.0)
+        let indigoTip  = SIMD4<Float>(0.09, 0.20, 0.46, 1.0)
+        let billDark   = SIMD4<Float>(0.15, 0.15, 0.17, 1.0)
+
+        // Charcoal hooded head & chest transitioning to vivid cobalt back & belly
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.15,  0.20), 0.038, 0.034, cobaltBlue, finFeather, 0.88,  0, 0.00),
+                (SIMD3<Float>(0, 0.20,  0.06), 0.076, 0.070, cobaltBlue, finFeather, 0.96,  0, 0.00),
+                (SIMD3<Float>(0, 0.25, -0.06), 0.078, 0.074, charcoal,   finFeather, 1.00,  0, 0.00),
+                (SIMD3<Float>(0, 0.31, -0.13), 0.050, 0.052, charcoal,   finFeather, 1.02,  2, 0.45),
+                (SIMD3<Float>(0, 0.36, -0.16), 0.044, 0.046, charcoal,   finFeather, 1.04,  2, 0.82),
+                (SIMD3<Float>(0, 0.34, -0.25), 0.012, 0.013, billDark,   finHorn,    1.00,  2, 1.00)
+            ],
+            sides: 8, animMode: animFlockBird, capStart: true, capEnd: true, into: &out
+        )
+        // Iconic pointed Steller's Jay head crest!
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.38, -0.15), 0.028, 0.032, charcoal, finFeather, 1.02, 2, 0.82),
+                (SIMD3<Float>(0, 0.44, -0.10), 0.018, 0.022, charcoal, finFeather, 1.04, 2, 0.90),
+                (SIMD3<Float>(0, 0.48, -0.05), 0.006, 0.008, charcoal, finFeather, 1.05, 2, 0.98)
+            ],
+            sides: 6, animMode: animFlockBird, capStart: false, capEnd: true, into: &out
+        )
+        for side: Float in [-1, 1] {
+            addSimpleLimb(
+                from: SIMD3<Float>(side * 0.034, 0.15, 0.01),
+                to:   SIMD3<Float>(side * 0.036, 0.00, -0.01),
+                r0: 0.010, r1: 0.008, sides: 5, color: billDark, finish: finHorn, chan: 3.0, w0: 0.0, w1: 1.0, animMode: animFlockBird, into: &out
+            )
+        }
+        // Long vivid cobalt jay tail
+        addWingSheet(
+            spans: [
+                (x: -0.065, y: 0.14, zLead: 0.19, zTrail: 0.44, thick: 0.009, w: 0.85, col: indigoTip),
+                (x: -0.030, y: 0.15, zLead: 0.17, zTrail: 0.47, thick: 0.012, w: 0.65, col: cobaltBlue),
+                (x:  0.000, y: 0.16, zLead: 0.16, zTrail: 0.49, thick: 0.013, w: 0.70, col: azureWing),
+                (x:  0.030, y: 0.15, zLead: 0.17, zTrail: 0.47, thick: 0.012, w: 0.65, col: cobaltBlue),
+                (x:  0.065, y: 0.14, zLead: 0.19, zTrail: 0.44, thick: 0.009, w: 0.85, col: indigoTip)
+            ],
+            channel: -2, finish: finFeather, animMode: animFlockBird, into: &out
+        )
+        // Bright cobalt-blue articulated jay wings (0.96m wingspan)
+        for side: Float in [-1, 1] {
+            let chan: Float = side < 0 ? 1 : -1
+            addWingSheet(
+                spans: [
+                    (x: side * 0.05, y: 0.23, zLead: -0.09, zTrail: 0.14, thick: 0.024, w: 0.00, col: cobaltBlue),
+                    (x: side * 0.20, y: 0.25, zLead: -0.11, zTrail: 0.15, thick: 0.020, w: 0.36, col: azureWing),
+                    (x: side * 0.36, y: 0.26, zLead: -0.08, zTrail: 0.13, thick: 0.014, w: 0.72, col: azureWing),
+                    (x: side * 0.48, y: 0.27, zLead: -0.01, zTrail: 0.10, thick: 0.008, w: 1.00, col: indigoTip)
+                ],
+                channel: chan, finish: finFeather, animMode: animFlockBird, trailColor: indigoTip, into: &out
+            )
+        }
+        return out
+    }
+
+    // MARK: - 12. Western / Mountain Bluebird (Vivid Cerulean Back & Warm Rust-Orange Breast!)
+
+    private static func buildBluebirdMesh() -> [RideVertex] {
+        var out: [RideVertex] = []
+        let skyBlue   = SIMD4<Float>(0.16, 0.52, 0.94, 1.0)
+        let deepBlue  = SIMD4<Float>(0.12, 0.36, 0.78, 1.0)
+        let rustChest = SIMD4<Float>(0.84, 0.40, 0.16, 1.0)
+        let billDark  = SIMD4<Float>(0.14, 0.14, 0.16, 1.0)
+
+        // Plump songbird silhouette with warm rufous-orange breast & cerulean head/back
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.12,  0.14), 0.030, 0.028, deepBlue,  finFeather, 0.88,  0, 0.00),
+                (SIMD3<Float>(0, 0.16,  0.04), 0.062, 0.058, rustChest, finFeather, 0.96,  0, 0.00),
+                (SIMD3<Float>(0, 0.20, -0.05), 0.064, 0.062, rustChest, finFeather, 1.00,  0, 0.00),
+                (SIMD3<Float>(0, 0.25, -0.09), 0.046, 0.046, skyBlue,   finFeather, 1.02,  2, 0.45),
+                (SIMD3<Float>(0, 0.28, -0.11), 0.042, 0.042, skyBlue,   finFeather, 1.04,  2, 0.85),
+                (SIMD3<Float>(0, 0.27, -0.18), 0.009, 0.009, billDark,  finHorn,    1.00,  2, 1.00)
+            ],
+            sides: 8, animMode: animSongbird, capStart: true, capEnd: true, into: &out
+        )
+        // Bright cerulean dorsal mantle cap over back so blue back contrasts with warm orange breast
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.17,  0.12), 0.036, 0.024, deepBlue, finFeather, 0.96, 0, 0.0),
+                (SIMD3<Float>(0, 0.22,  0.02), 0.056, 0.034, skyBlue,  finFeather, 1.02, 0, 0.0),
+                (SIMD3<Float>(0, 0.25, -0.06), 0.048, 0.030, skyBlue,  finFeather, 1.04, 2, 0.3)
+            ],
+            sides: 7, animMode: animSongbird, capStart: true, capEnd: true, into: &out
+        )
+        for side: Float in [-1, 1] {
+            addSimpleLimb(
+                from: SIMD3<Float>(side * 0.026, 0.12, 0.01),
+                to:   SIMD3<Float>(side * 0.028, 0.00, -0.01),
+                r0: 0.008, r1: 0.006, sides: 5, color: billDark, finish: finHorn, chan: 3.0, w0: 0.0, w1: 1.0, animMode: animSongbird, into: &out
+            )
+        }
+        // Cerulean tail fan
+        addWingSheet(
+            spans: [
+                (x: -0.045, y: 0.11, zLead: 0.13, zTrail: 0.30, thick: 0.007, w: 0.85, col: deepBlue),
+                (x:  0.000, y: 0.12, zLead: 0.12, zTrail: 0.32, thick: 0.009, w: 0.70, col: skyBlue),
+                (x:  0.045, y: 0.11, zLead: 0.13, zTrail: 0.30, thick: 0.007, w: 0.85, col: deepBlue)
+            ],
+            channel: -2, finish: finFeather, animMode: animSongbird, into: &out
+        )
+        // Agile cerulean wings (0.64m wingspan, folded when perched, rapid flutter during flit-arcs!)
+        for side: Float in [-1, 1] {
+            let chan: Float = side < 0 ? 1 : -1
+            addWingSheet(
+                spans: [
+                    (x: side * 0.04, y: 0.19, zLead: -0.06, zTrail: 0.10, thick: 0.018, w: 0.00, col: skyBlue),
+                    (x: side * 0.15, y: 0.21, zLead: -0.08, zTrail: 0.11, thick: 0.014, w: 0.42, col: skyBlue),
+                    (x: side * 0.26, y: 0.22, zLead: -0.05, zTrail: 0.09, thick: 0.009, w: 0.78, col: deepBlue),
+                    (x: side * 0.33, y: 0.23, zLead:  0.00, zTrail: 0.07, thick: 0.006, w: 1.00, col: deepBlue)
+                ],
+                channel: chan, finish: finFeather, animMode: animSongbird, into: &out
+            )
+        }
+        return out
+    }
+
+    // MARK: - 13. Alpine / Woodland Wren (Warm Cinnamon Songbird with Jaunty Cocked-Up Tail!)
+
+    private static func buildWrenMesh() -> [RideVertex] {
+        var out: [RideVertex] = []
+        let russet    = SIMD4<Float>(0.54, 0.30, 0.16, 1.0)
+        let darkBrown = SIMD4<Float>(0.34, 0.19, 0.11, 1.0)
+        let warmBuff  = SIMD4<Float>(0.84, 0.72, 0.56, 1.0)
+        let legTan    = SIMD4<Float>(0.48, 0.36, 0.24, 1.0)
+
+        // Round compact wren body with pale buff throat/chest & slender slightly decurved bill
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.12,  0.11), 0.032, 0.030, russet,    finFeather, 0.88,  0, 0.00),
+                (SIMD3<Float>(0, 0.15,  0.03), 0.058, 0.056, russet,    finFeather, 0.96,  0, 0.00),
+                (SIMD3<Float>(0, 0.18, -0.04), 0.056, 0.054, warmBuff,  finFeather, 1.00,  0, 0.00),
+                (SIMD3<Float>(0, 0.22, -0.09), 0.042, 0.040, russet,    finFeather, 1.02,  2, 0.48),
+                (SIMD3<Float>(0, 0.24, -0.11), 0.038, 0.036, russet,    finFeather, 1.04,  2, 0.85),
+                (SIMD3<Float>(0, 0.22, -0.19), 0.007, 0.007, darkBrown, finHorn,    1.00,  2, 1.00)
+            ],
+            sides: 8, animMode: animSongbird, capStart: true, capEnd: true, into: &out
+        )
+        for side: Float in [-1, 1] {
+            addSimpleLimb(
+                from: SIMD3<Float>(side * 0.024, 0.11, 0.00),
+                to:   SIMD3<Float>(side * 0.026, 0.00, -0.01),
+                r0: 0.007, r1: 0.005, sides: 5, color: legTan, finish: finHorn, chan: 3.0, w0: 0.0, w1: 1.0, animMode: animSongbird, into: &out
+            )
+        }
+        // Signature jauntily cocked-up wren tail (+44 deg upward fan, monotonic CCW!)
+        addWingSheet(
+            spans: [
+                (x: -0.036, y: 0.21, zLead: 0.10, zTrail: 0.23, thick: 0.007, w: 0.90, col: darkBrown),
+                (x:  0.000, y: 0.23, zLead: 0.09, zTrail: 0.24, thick: 0.009, w: 0.80, col: russet),
+                (x:  0.036, y: 0.21, zLead: 0.10, zTrail: 0.23, thick: 0.007, w: 0.90, col: darkBrown)
+            ],
+            channel: -2, finish: finFeather, animMode: animSongbird, into: &out
+        )
+        // Compact buzzing russet wings (0.50m wingspan)
+        for side: Float in [-1, 1] {
+            let chan: Float = side < 0 ? 1 : -1
+            addWingSheet(
+                spans: [
+                    (x: side * 0.035, y: 0.17, zLead: -0.05, zTrail: 0.08, thick: 0.015, w: 0.00, col: russet),
+                    (x: side * 0.130, y: 0.18, zLead: -0.06, zTrail: 0.09, thick: 0.012, w: 0.45, col: russet),
+                    (x: side * 0.250, y: 0.19, zLead: -0.02, zTrail: 0.07, thick: 0.007, w: 1.00, col: darkBrown)
+                ],
+                channel: chan, finish: finFeather, animMode: animSongbird, trailColor: darkBrown, into: &out
+            )
+        }
+        return out
+    }
+
+    // MARK: - 14. High-Soaring Vulture (3.0m Two-Tone Dihedral Wings & Naked Crimson Head!)
+
+    private static func buildVultureMesh() -> [RideVertex] {
+        var out: [RideVertex] = []
+        let bodyDark    = SIMD4<Float>(0.15, 0.12, 0.10, 1.0)
+        let covertDark  = SIMD4<Float>(0.17, 0.14, 0.11, 1.0)
+        let silverRemig = SIMD4<Float>(0.56, 0.55, 0.52, 1.0) // classic Turkey Vulture silvery-gray trailing flight feathers!
+        let bareRed     = SIMD4<Float>(0.70, 0.18, 0.16, 1.0)
+        let beakPale    = SIMD4<Float>(0.85, 0.79, 0.66, 1.0)
+
+        // Broad dark vulture torso tapering to small bare crimson head & pale hooked bill
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0,  0.00,  0.56), 0.08, 0.06, bodyDark, finFeather, 0.88, 0, 0),
+                (SIMD3<Float>(0,  0.02,  0.16), 0.18, 0.16, bodyDark, finFeather, 0.96, 0, 0),
+                (SIMD3<Float>(0,  0.04, -0.28), 0.17, 0.15, bodyDark, finFeather, 1.00, 0, 0),
+                (SIMD3<Float>(0,  0.05, -0.52), 0.09, 0.09, bodyDark, finFeather, 1.00, 2, 0.40),
+                (SIMD3<Float>(0,  0.05, -0.68), 0.058, 0.058, bareRed, finReptile, 1.02, 2, 0.80),
+                (SIMD3<Float>(0,  0.01, -0.80), 0.022, 0.024, beakPale, finHorn,   1.00, 2, 1.00)
+            ],
+            sides: 9, animMode: animVulture, capStart: true, capEnd: true, into: &out
+        )
+        // Broad dark vulture tail fan (strictly monotonic left-to-right CCW)
+        addWingSheet(
+            spans: [
+                (x: -0.24, y: 0.00, zLead: 0.56, zTrail: 0.94, thick: 0.014, w: 0.85, col: bodyDark),
+                (x: -0.10, y: 0.01, zLead: 0.46, zTrail: 0.98, thick: 0.018, w: 0.55, col: bodyDark),
+                (x:  0.00, y: 0.02, zLead: 0.44, zTrail: 1.00, thick: 0.020, w: 0.60, col: covertDark),
+                (x:  0.10, y: 0.01, zLead: 0.46, zTrail: 0.98, thick: 0.018, w: 0.55, col: bodyDark),
+                (x:  0.24, y: 0.00, zLead: 0.56, zTrail: 0.94, thick: 0.014, w: 0.85, col: bodyDark)
+            ],
+            channel: -2, finish: finFeather, animMode: animVulture, into: &out
+        )
+        // Massive 3.0m two-tone wings with unmistakable upward V-shaped soaring dihedral!
+        for side: Float in [-1, 1] {
+            let chan: Float = side < 0 ? 1 : -1
+            addWingSheet(
+                spans: [
+                    (x: side * 0.12, y: 0.06, zLead: -0.38, zTrail: 0.34, thick: 0.065, w: 0.00, col: covertDark),
+                    (x: side * 0.62, y: 0.19, zLead: -0.40, zTrail: 0.36, thick: 0.052, w: 0.34, col: covertDark),
+                    (x: side * 1.15, y: 0.36, zLead: -0.32, zTrail: 0.32, thick: 0.036, w: 0.70, col: covertDark),
+                    (x: side * 1.54, y: 0.54, zLead: -0.14, zTrail: 0.24, thick: 0.020, w: 1.00, col: silverRemig)
+                ],
+                channel: chan, finish: finFeather, animMode: animVulture, trailColor: silverRemig, into: &out
+            )
+        }
+        return out
+    }
+
     // MARK: - Smooth 3D Organic Lofting & Wing Geometry Helpers
 
     private static func addOrganicLoft(
@@ -1479,6 +2404,7 @@ public enum WildlifeSystem {
         channel: Float,
         finish: Float,
         animMode: Float,
+        trailColor: SIMD4<Float>? = nil,
         into out: inout [RideVertex]
     ) {
         guard spans.count >= 2 else { return }
@@ -1502,16 +2428,23 @@ public enum WildlifeSystem {
             let uvB = SIMD2<Float>(channel, b.w)
             let exA = SIMD4<Float>(matWildlife, finish, 0.96, animMode)
             let exB = SIMD4<Float>(matWildlife, finish, 1.00, animMode)
+            let aTrailCol = trailColor ?? a.col
+            let bTrailCol = trailColor ?? b.col
 
             // Keep outward geometric winding consistently CCW when viewed from above (+Y)
             // regardless of whether the span walks toward -X (left wing) or +X (right wing / tail).
             let flipWinding = (b.x > a.x)
 
-            func quad(_ p0: SIMD3<Float>, _ p1: SIMD3<Float>, _ p2: SIMD3<Float>, _ p3: SIMD3<Float>, _ n: SIMD3<Float>, _ cA: SIMD4<Float>, _ cB: SIMD4<Float>, _ eA: SIMD4<Float>, _ eB: SIMD4<Float>) {
-                let v0 = RideVertex(position: p0, normal: n, color: cA, uv: uvA, extra: eA)
-                let v1 = RideVertex(position: p1, normal: n, color: cB, uv: uvB, extra: eB)
-                let v2 = RideVertex(position: p2, normal: n, color: cB, uv: uvB, extra: eB)
-                let v3 = RideVertex(position: p3, normal: n, color: cA, uv: uvA, extra: eA)
+            func quad(
+                _ p0: SIMD3<Float>, _ p1: SIMD3<Float>, _ p2: SIMD3<Float>, _ p3: SIMD3<Float>,
+                _ n: SIMD3<Float>,
+                _ c0: SIMD4<Float>, _ c1: SIMD4<Float>, _ c2: SIMD4<Float>, _ c3: SIMD4<Float>,
+                _ eA: SIMD4<Float>, _ eB: SIMD4<Float>
+            ) {
+                let v0 = RideVertex(position: p0, normal: n, color: c0, uv: uvA, extra: eA)
+                let v1 = RideVertex(position: p1, normal: n, color: c1, uv: uvB, extra: eB)
+                let v2 = RideVertex(position: p2, normal: n, color: c2, uv: uvB, extra: eB)
+                let v3 = RideVertex(position: p3, normal: n, color: c3, uv: uvA, extra: eA)
                 if flipWinding {
                     out.append(v0); out.append(v2); out.append(v1)
                     out.append(v0); out.append(v3); out.append(v2)
@@ -1521,10 +2454,266 @@ public enum WildlifeSystem {
                 }
             }
 
-            // Single cambered wing surface (leading camber + trailing membrane)
-            quad(aL, bL, bMT, aMT, simd_normalize(upN + SIMD3<Float>(0, 0, -0.25)), a.col, b.col, exA, exB)
-            quad(aMT, bMT, bT, aT, simd_normalize(upN + SIMD3<Float>(0, 0, 0.18)), a.col, b.col, exA, exB)
+            // Single cambered wing surface (leading coverts + trailing flight feathers)
+            quad(aL, bL, bMT, aMT, simd_normalize(upN + SIMD3<Float>(0, 0, -0.25)), a.col, b.col, b.col, a.col, exA, exB)
+            quad(aMT, bMT, bT, aT, simd_normalize(upN + SIMD3<Float>(0, 0, 0.18)), a.col, b.col, bTrailCol, aTrailCol, exA, exB)
         }
+    }
+}
+
+/// Real-time interactive state machine for flocking corvids (crows & mountain jays):
+/// perched on road/trees -> startled by approaching cyclist -> staggered burst takeoff ->
+/// wheeling flight arc -> flare & alight onto destination tree/perch (never freezes if rider pauses!).
+public final class WildlifeFlockSimulator {
+    public enum BirdFlightPhase: Equatable, Sendable {
+        case perched
+        case reacting
+        case flying
+        case alit
+    }
+
+    private enum BirdState {
+        case perched
+        case reacting(elapsed: Float)
+        case flying(elapsed: Float)
+        case alit
+    }
+
+    private var statesBySpecies: [WildlifeSpecies: [BirdState]] = [:]
+
+    public init() {}
+
+    public func reset() {
+        statesBySpecies.removeAll(keepingCapacity: true)
+    }
+
+    public func phases(for species: WildlifeSpecies) -> [BirdFlightPhase] {
+        guard let arr = statesBySpecies[species] else { return [] }
+        return arr.map { st in
+            switch st {
+            case .perched: return .perched
+            case .reacting: return .reacting
+            case .flying: return .flying
+            case .alit: return .alit
+            }
+        }
+    }
+
+    /// Advances visible corvid flocks in real time (`dt`) and populates `outInstances` for GPU upload.
+    public func step(
+        species: WildlifeSpecies,
+        plans: [FlockBirdFlightPlan],
+        riderDist: Float,
+        dt: Float,
+        minDist: Float,
+        maxDist: Float,
+        into outInstances: inout [WildlifeInstance]
+    ) {
+        outInstances.removeAll(keepingCapacity: true)
+        guard !plans.isEmpty else { return }
+
+        var states = statesBySpecies[species] ?? []
+        if states.count != plans.count {
+            states = [BirdState](repeating: .perched, count: plans.count)
+        }
+
+        let clampedDt = max(0.0, min(0.1, dt))
+        let scanMin = minDist - 120.0
+
+        // Binary search first plan whose courseDistance >= scanMin
+        var lo = 0, hi = plans.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if plans[mid].courseDistance < scanMin { lo = mid + 1 } else { hi = mid }
+        }
+
+        var idx = lo
+        while idx < plans.count && plans[idx].courseDistance <= maxDist {
+            let plan = plans[idx]
+            var st = states[idx]
+
+            // If the cyclist scrubbed far back before this flock, reset it to perched so it replays naturally!
+            if riderDist < plan.courseDistance - plan.alarmDistance - 35.0 {
+                st = .perched
+            } else {
+                switch st {
+                case .perched:
+                    if riderDist >= plan.courseDistance - plan.alarmDistance && riderDist <= plan.courseDistance + 16.0 {
+                        if plan.reactionDelay <= 1e-4 {
+                            st = .flying(elapsed: 0.0)
+                        } else {
+                            st = .reacting(elapsed: 0.0)
+                        }
+                    }
+                case .reacting(let elapsed):
+                    let next = elapsed + clampedDt
+                    if next >= plan.reactionDelay {
+                        st = .flying(elapsed: next - plan.reactionDelay)
+                    } else {
+                        st = .reacting(elapsed: next)
+                    }
+                case .flying(let elapsed):
+                    let next = elapsed + clampedDt
+                    if next >= plan.flightDuration {
+                        st = .alit
+                    } else {
+                        st = .flying(elapsed: next)
+                    }
+                case .alit:
+                    break
+                }
+            }
+            states[idx] = st
+
+            let inst = Self.makeInstance(plan: plan, state: st)
+            let liveDist = inst.motionParams.w
+            if liveDist >= minDist && liveDist <= maxDist {
+                outInstances.append(inst)
+            }
+            idx += 1
+        }
+
+        statesBySpecies[species] = states
+    }
+
+    /// Pure deterministic evaluator for offline snapshots (no mutable live state).
+    public static func evaluateSnapshot(
+        plans: [FlockBirdFlightPlan],
+        riderDist: Float,
+        minDist: Float,
+        maxDist: Float,
+        into outInstances: inout [WildlifeInstance]
+    ) {
+        outInstances.removeAll(keepingCapacity: true)
+        guard !plans.isEmpty else { return }
+
+        let scanMin = minDist - 120.0
+        var lo = 0, hi = plans.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if plans[mid].courseDistance < scanMin { lo = mid + 1 } else { hi = mid }
+        }
+
+        var idx = lo
+        while idx < plans.count && plans[idx].courseDistance <= maxDist {
+            let plan = plans[idx]
+            let triggerDist = plan.courseDistance - plan.alarmDistance
+            let state: BirdState
+            if riderDist < triggerDist {
+                state = .perched
+            } else {
+                let syntheticElapsed = (riderDist - triggerDist) / 10.5
+                if syntheticElapsed < plan.reactionDelay {
+                    state = .reacting(elapsed: syntheticElapsed)
+                } else {
+                    let flightElapsed = syntheticElapsed - plan.reactionDelay
+                    state = flightElapsed >= plan.flightDuration ? .alit : .flying(elapsed: flightElapsed)
+                }
+            }
+            let inst = makeInstance(plan: plan, state: state)
+            let liveDist = inst.motionParams.w
+            if liveDist >= minDist && liveDist <= maxDist {
+                outInstances.append(inst)
+            }
+            idx += 1
+        }
+    }
+
+    private static func makeInstance(plan: FlockBirdFlightPlan, state: BirdState) -> WildlifeInstance {
+        switch state {
+        case .perched, .reacting:
+            return WildlifeInstance(
+                position: plan.perchPosition,
+                scale: plan.scale,
+                yaw: plan.perchYaw,
+                orbitOrWalk: 0.0, // pitch = 0
+                phase: plan.phase,
+                courseDistance: plan.courseDistance,
+                densityThreshold: plan.densityThreshold,
+                hueShift: plan.hueShift,
+                animSpeed: 0.0,   // bankRoll = 0
+                isPrehistoric: false
+            )
+        case .alit:
+            return WildlifeInstance(
+                position: plan.alightPosition,
+                scale: plan.scale,
+                yaw: plan.alightYaw,
+                orbitOrWalk: 0.0,
+                phase: plan.phase,
+                courseDistance: plan.alightCourseDistance,
+                densityThreshold: plan.densityThreshold,
+                hueShift: plan.hueShift,
+                animSpeed: 0.0,
+                isPrehistoric: false
+            )
+        case .flying(let elapsed):
+            let u = max(0.0, min(1.0, elapsed / max(0.5, plan.flightDuration)))
+            // Brisk takeoff acceleration + smooth braking flare into alight perch
+            let s = 0.25 * u + 0.75 * (u * u * (3.0 - 2.0 * u))
+            let omt = 1.0 - s
+            let omt2 = omt * omt
+            let s2 = s * s
+
+            let p0 = plan.perchPosition
+            let p1 = plan.control1
+            let p2 = plan.control2
+            let p3 = plan.alightPosition
+
+            let pos = p0 * (omt2 * omt)
+                    + p1 * (3.0 * omt2 * s)
+                    + p2 * (3.0 * omt * s2)
+                    + p3 * (s2 * s)
+
+            let vel = (p1 - p0) * (3.0 * omt2)
+                    + (p2 - p1) * (6.0 * omt * s)
+                    + (p3 - p2) * (3.0 * s2)
+
+            let acc = (p2 - p1 * 2.0 + p0) * (6.0 * omt)
+                    + (p3 - p2 * 2.0 + p1) * (6.0 * s)
+
+            let horizSpd = hypot(vel.x, vel.z)
+            let rawYaw = horizSpd > 1e-3 ? atan2(vel.x, -vel.z) : plan.alightYaw
+            let launchBlend = smoothstep01(0.0, 0.09, u)
+            let landBlend = smoothstep01(0.88, 1.0, u)
+            let yawAfterLaunch = lerpAngle(plan.perchYaw, rawYaw, launchBlend)
+            let yaw = lerpAngle(yawAfterLaunch, plan.alightYaw, landBlend)
+
+            let rawPitch = atan2(vel.y, max(0.5, horizSpd))
+            let flareBoost = 0.34 * smoothstep01(0.75, 0.94, u) * (1.0 - smoothstep01(0.95, 1.0, u))
+            let pitch = max(-0.55, min(0.68, rawPitch + flareBoost)) * (1.0 - landBlend)
+
+            let turnCross = (vel.x * acc.z - vel.z * acc.x) / max(1.0, horizSpd * horizSpd)
+            let bankRoll = max(-0.52, min(0.52, -turnCross * 0.42)) * launchBlend * (1.0 - landBlend)
+
+            let flightBlend = smoothstep01(0.0, 0.08, u) * (1.0 - smoothstep01(0.90, 1.0, u))
+            let liveDist = plan.courseDistance + (plan.alightCourseDistance - plan.courseDistance) * s
+
+            var inst = WildlifeInstance(
+                position: pos,
+                scale: plan.scale,
+                yaw: yaw,
+                orbitOrWalk: pitch,
+                phase: plan.phase,
+                courseDistance: liveDist,
+                densityThreshold: plan.densityThreshold,
+                hueShift: plan.hueShift,
+                animSpeed: bankRoll,
+                isPrehistoric: false
+            )
+            inst.behaviorParams.w = flightBlend
+            return inst
+        }
+    }
+
+    private static func smoothstep01(_ edge0: Float, _ edge1: Float, _ x: Float) -> Float {
+        let t = max(0.0, min(1.0, (x - edge0) / max(1e-5, edge1 - edge0)))
+        return t * t * (3.0 - 2.0 * t)
+    }
+
+    private static func lerpAngle(_ a: Float, _ b: Float, _ t: Float) -> Float {
+        let diff = atan2(sin(b - a), cos(b - a))
+        return a + diff * t
     }
 }
 

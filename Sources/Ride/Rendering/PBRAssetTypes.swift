@@ -321,6 +321,11 @@ public enum AssetSlot: String, CaseIterable, Codable, Hashable, Sendable {
     case brachiosaurus
     case triceratops
     case pterodactyl
+    case crow
+    case jay
+    case bluebird
+    case wren
+    case vulture
 
     /// Default archetype target height (meters) matching Ride's procedural archetype scale before per-instance scaling.
     public var defaultTargetHeight: Float {
@@ -340,13 +345,18 @@ public enum AssetSlot: String, CaseIterable, Codable, Hashable, Sendable {
         case .brachiosaurus: return 11.0
         case .triceratops: return 3.2
         case .pterodactyl: return 1.2
+        case .crow: return 0.36
+        case .jay: return 0.32
+        case .bluebird: return 0.22
+        case .wren: return 0.18
+        case .vulture: return 0.95
         }
     }
 
     /// Whether the asset should sit flush on `y = 0` (false for flying birds/pterodactyls).
     public var groundAlign: Bool {
         switch self {
-        case .eagle, .pterodactyl: return false
+        case .eagle, .pterodactyl, .vulture: return false
         default: return true
         }
     }
@@ -371,6 +381,11 @@ public enum AssetSlot: String, CaseIterable, Codable, Hashable, Sendable {
         case .brachiosaurus: self = .brachiosaurus
         case .triceratops: self = .triceratops
         case .pterodactyl: self = .pterodactyl
+        case .crow: self = .crow
+        case .jay: self = .jay
+        case .bluebird: self = .bluebird
+        case .wren: self = .wren
+        case .vulture: self = .vulture
         }
     }
 }

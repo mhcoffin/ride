@@ -178,6 +178,13 @@ public enum NatureMeshBuilder {
             wildflowers: &wildflowers
         )
 
+        let perchSites = WildlifeSystem.extractPerchSites(
+            course: course,
+            conifers: conifers,
+            broadleaves: broadleaves,
+            birches: birches,
+            shrubs: shrubs
+        )
         let wildlifeQuery = WildlifeTerrainQuery(
             evaluate: { s, side, lat in
                 let dir = terrainLateralDir(sampleRight: s.right, lat: lat)
@@ -188,7 +195,8 @@ public enum NatureMeshBuilder {
             },
             bridgeCrossings: [],
             tarns: [],
-            hasRoadsidePosts: true
+            hasRoadsidePosts: true,
+            perchSites: perchSites
         )
         let wildlife = WildlifeSystem.populate(course: course, query: wildlifeQuery)
 

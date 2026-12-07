@@ -2661,4 +2661,152 @@ final class RideTests: XCTestCase {
         XCTAssertEqual(renderer.taaResetCount, 2, "Camera teleport / style switch must reset TAA history")
         XCTAssertNotEqual(rgbaBytes(from: movingImg), rgbaBytes(from: cutImg))
     }
+
+    @MainActor
+    func testNewBirdSpeciesFlockAlarmAlightAndFeatureAffinity() throws {
+        let newBirds: [WildlifeSpecies] = [.crow, .jay, .bluebird, .wren, .vulture]
+
+        // 1. Category membership, AssetSlot mapping, WildlifeDensitySettings control & upward CCW single-sheet wings/tails
+        var settings = WildlifeDensitySettings.default
+        for sp in newBirds {
+            XCTAssertEqual(sp.category, .birds)
+            XCTAssertNotNil(AssetSlot(wildlifeSpecies: sp))
+            settings[sp] = 0.75
+            XCTAssertEqual(settings[sp], 0.75, accuracy: 1e-6)
+        }
+        settings.setCategory(.birds, to: 0.0)
+        for sp in newBirds {
+            XCTAssertEqual(settings[sp], 0.0, accuracy: 1e-6)
+        }
+
+        let archetypes = WildlifeSystem.buildArchetypes().meshes
+        for sp in newBirds {
+            let verts = try XCTUnwrap(archetypes[sp])
+            XCTAssertGreaterThan(verts.count, 120, "\(sp) should have detailed sculpted geometry")
+            XCTAssertEqual(verts.count % 3, 0)
+            var sheetTris = 0
+            for t in stride(from: 0, to: verts.count, by: 3) {
+                let v0 = verts[t], v1 = verts[t + 1], v2 = verts[t + 2]
+                let chan = v0.uv.x
+                let isWingOrTail = abs(abs(chan) - 1.0) < 0.01 || abs(chan + 2.0) < 0.01
+                if isWingOrTail {
+                    sheetTris += 1
+                    XCTAssertGreaterThan(v0.normal.y, 0.0, "\(sp) wing/tail must use single dorsal sheet")
+                    let geoN = simd_cross(v1.position - v0.position, v2.position - v0.position)
+                    XCTAssertGreaterThan(geoN.y, 0.0, "\(sp) wing/tail triangle must be wound upward CCW")
+                }
+            }
+            XCTAssertGreaterThanOrEqual(sheetTris, 12, "\(sp) must include single-sheet wings & tail")
+        }
+
+        // 2. Feature affinity across both Alpine High and Forest Valley
+        let course = CourseGenerator.generate(from: Workout.arcadeShowcase)
+        let alpineData = AlpineHighMeshBuilder.buildCourseData(course: course)
+        let forestData = NatureMeshBuilder.buildCourseData(course: course)
+
+        for (label, data) in [("Alpine High", alpineData), ("Forest Valley", forestData)] {
+            let crowPlans = data.wildlife.flockPlans[.crow] ?? []
+            let jayPlans  = data.wildlife.flockPlans[.jay] ?? []
+            XCTAssertGreaterThan(crowPlans.count, 10, "\(label) should spawn crow flocks")
+            XCTAssertGreaterThan(jayPlans.count, 10, "\(label) should spawn mountain jay flocks")
+            XCTAssertTrue(crowPlans.contains(where: { $0.isRoadPerch }), "\(label) should have road-perched crow flocks")
+            XCTAssertTrue((crowPlans + jayPlans).contains(where: { $0.isTreePerch }), "\(label) should perch corvid flocks in real tree crowns")
+
+            for plan in crowPlans + jayPlans {
+                let span = simd_length(plan.alightPosition - plan.perchPosition)
+                XCTAssertGreaterThan(span, 20.0, "\(label) flushed corvid must fly to a distinct destination perch")
+            }
+
+            let bluebirds = data.wildlife.instances[.bluebird] ?? []
+            let wrens     = data.wildlife.instances[.wren] ?? []
+            let vultures  = data.wildlife.instances[.vulture] ?? []
+            XCTAssertGreaterThan(bluebirds.count, 8, "\(label) should populate bluebird pairs & singletons")
+            XCTAssertGreaterThan(wrens.count, 8, "\(label) should populate alpine wren pairs & singletons")
+            XCTAssertGreaterThan(vultures.count, 4, "\(label) should populate high-soaring vulture kettles")
+
+            // Vultures must soar high above the road in wide thermal orbits
+            for v in vultures {
+                let s = course.sample(atDistance: Double(v.motionParams.w))
+                let altAboveRoad = v.positionAndScale.y - s.position.y
+                XCTAssertGreaterThan(altAboveRoad, 35.0, "\(label) vultures must soar high overhead")
+                XCTAssertGreaterThan(v.motionParams.y, 24.0, "\(label) vultures must circle wide thermal orbits")
+            }
+        }
+
+        // 3. Interactive WildlifeFlockSimulator alarm -> staggered flush -> pause-proof flight -> alight -> scrub reset
+        let testPlans = try XCTUnwrap(forestData.wildlife.flockPlans[.crow]).filter { $0.flockID == (forestData.wildlife.flockPlans[.crow]?.first?.flockID ?? -1) }
+        XCTAssertGreaterThanOrEqual(testPlans.count, 3)
+        let firstPlan = testPlans[0]
+        let sim = WildlifeFlockSimulator()
+        var out: [WildlifeInstance] = []
+
+        // Far ahead -> all birds remain perched with folded wings (flightBlend == 0)
+        let farDist = firstPlan.courseDistance - firstPlan.alarmDistance - 40.0
+        sim.step(species: .crow, plans: testPlans, riderDist: farDist, dt: 0.016, minDist: farDist - 50, maxDist: farDist + 300, into: &out)
+        XCTAssertEqual(out.count, testPlans.count)
+        XCTAssertTrue(sim.phases(for: .crow).allSatisfy { $0 == .perched })
+        XCTAssertTrue(out.allSatisfy { $0.behaviorParams.w == 0.0 })
+
+        // Rider enters alarm distance -> birds start flushing, then PAUSE rider (riderDist stays constant!) and advance dt
+        let triggerDist = firstPlan.courseDistance - firstPlan.alarmDistance + 4.0
+        sim.step(species: .crow, plans: testPlans, riderDist: triggerDist, dt: 0.016, minDist: triggerDist - 50, maxDist: triggerDist + 300, into: &out)
+        XCTAssertFalse(out.isEmpty)
+        XCTAssertTrue(sim.phases(for: .crow).contains(where: { $0 == .flying || $0 == .reacting }))
+
+        // Advance 1.5s while cyclist is completely stopped -> birds MUST keep flying in mid-air (never freeze!)
+        for _ in 0..<30 {
+            sim.step(species: .crow, plans: testPlans, riderDist: triggerDist, dt: 0.05, minDist: triggerDist - 50, maxDist: triggerDist + 300, into: &out)
+        }
+        XCTAssertFalse(out.isEmpty)
+        XCTAssertTrue(sim.phases(for: .crow).contains(.flying), "Flushed corvids must keep flying even if cyclist pauses")
+        let airborneCount = out.filter { $0.behaviorParams.w > 0.5 }.count
+        XCTAssertGreaterThan(airborneCount, 0, "Mid-flight corvids must unfold wings (flightBlend > 0.5)")
+
+        // Advance another 8s -> every bird finishes its arc and alights cleanly at alightPosition
+        for _ in 0..<160 {
+            sim.step(species: .crow, plans: testPlans, riderDist: triggerDist, dt: 0.05, minDist: triggerDist - 50, maxDist: triggerDist + 300, into: &out)
+        }
+        XCTAssertEqual(out.count, testPlans.count)
+        XCTAssertTrue(sim.phases(for: .crow).allSatisfy { $0 == .alit }, "All flushed birds must alight cleanly at their destination perch")
+        XCTAssertTrue(out.allSatisfy { $0.behaviorParams.w == 0.0 }, "Alit birds must fold wings cleanly")
+        let firstOut = try XCTUnwrap(out.first)
+        let pOut = SIMD3<Float>(firstOut.positionAndScale.x, firstOut.positionAndScale.y, firstOut.positionAndScale.z)
+        XCTAssertLessThan(simd_length(pOut - firstPlan.alightPosition), 0.01)
+
+        // Stateless evaluateSnapshot must agree on perched -> flying -> alit lifecycle
+        var snapOut: [WildlifeInstance] = []
+        WildlifeFlockSimulator.evaluateSnapshot(plans: testPlans, riderDist: farDist, minDist: farDist - 50, maxDist: farDist + 300, into: &snapOut)
+        XCTAssertEqual(snapOut.count, testPlans.count)
+        XCTAssertTrue(snapOut.allSatisfy { $0.behaviorParams.w == 0.0 })
+        let midSnapDist = firstPlan.courseDistance - firstPlan.alarmDistance + 24.0
+        WildlifeFlockSimulator.evaluateSnapshot(plans: testPlans, riderDist: midSnapDist, minDist: midSnapDist - 50, maxDist: midSnapDist + 300, into: &snapOut)
+        XCTAssertTrue(snapOut.contains(where: { $0.behaviorParams.w > 0.5 }), "evaluateSnapshot should show mid-flight birds after alarm trigger")
+
+        // Scrubbing far backward resets flock to perched cleanly
+        sim.step(species: .crow, plans: testPlans, riderDist: farDist - 10.0, dt: 0.016, minDist: farDist - 60, maxDist: farDist + 300, into: &out)
+        XCTAssertTrue(sim.phases(for: .crow).allSatisfy { $0 == .perched })
+
+        // 4. End-to-end Metal render check: enabling a road-perched crow flock visibly draws birds onto the frame!
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            throw XCTSkip("No Metal GPU available in this environment")
+        }
+        let renderer = try XCTUnwrap(MetalRideRenderer(loadCustomAssets: false))
+        let roadCrow = try XCTUnwrap(forestData.wildlife.flockPlans[.crow]?.first(where: { $0.isRoadPerch }))
+        let viewDist = max(0.0, Double(roadCrow.courseDistance - roadCrow.alarmDistance - 12.0))
+        var allBirds = WildlifeDensitySettings.uniform(0.0)
+        for sp in newBirds { allBirds[sp] = 1.0 }
+        let snapOff = RideRenderSnapshot(
+            elapsed: 40.0, distance: viewDist, physicalElevation: 12.0, grade: 0.03, speedMS: 10.5,
+            targetWatts: 200.0, actualWatts: 200.0, ftp: 250.0, cadenceRPM: 88.0, zone: .tempo,
+            style: .forestValley, isPaused: false, visualTime: 40.0, wildlifeDensities: .uniform(0.0)
+        )
+        let snapOn = RideRenderSnapshot(
+            elapsed: 40.0, distance: viewDist, physicalElevation: 12.0, grade: 0.03, speedMS: 10.5,
+            targetWatts: 200.0, actualWatts: 200.0, ftp: 250.0, cadenceRPM: 88.0, zone: .tempo,
+            style: .forestValley, isPaused: false, visualTime: 40.0, wildlifeDensities: allBirds
+        )
+        let imgOff = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snapOff, width: 320, height: 180))
+        let imgOn  = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snapOn, width: 320, height: 180))
+        XCTAssertNotEqual(imgOff.tiffRepresentation, imgOn.tiffRepresentation, "Enabling new bird species must visibly render birds in the scene")
+    }
 }

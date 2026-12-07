@@ -238,6 +238,12 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     // Wildlife & prehistoric reusable archetype meshes (uploaded once at startup)
     private var wildlifeMeshes: [WildlifeSpecies: (buffer: MTLBuffer, count: Int)] = [:]
 
+    // Dynamic corvid flock simulation (triple-buffered shared GPU instance rings for zero-stall per-frame flight updates)
+    private let forestFlockSimulator = WildlifeFlockSimulator()
+    private let alpineFlockSimulator = WildlifeFlockSimulator()
+    private var dynamicFlockRings: [WildlifeSpecies: (buffers: [MTLBuffer], capacity: Int, ringIndex: Int)] = [:]
+    private var dynamicFlockScratch: [WildlifeInstance] = []
+
     // Compact 3D roadside section sign mesh & high-DPI mipmapped texture array (refreshes when course/FTP/bias changes)
     private var signVertexBuffer: MTLBuffer?
     private var signVertexCount: Int = 0
@@ -282,6 +288,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         var boulderInstBuffer: MTLBuffer?
         var boulderDistances: [Float] = []
         var wildlifeInstances: [WildlifeSpecies: (buffer: MTLBuffer, distances: [Float])] = [:]
+        var flockPlans: [WildlifeSpecies: [FlockBirdFlightPlan]] = [:]
         var uploadedCourseVersion: Int = -1
     }
 
@@ -843,6 +850,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         (out.boulderInstBuffer, out.boulderDistances) = makeIBuf(data.boulderInstances)
 
         for species in WildlifeSpecies.allCases {
+            // Dynamic corvid flocks stream per-frame via triple-buffered shared rings; skip redundant static GPU buffer
+            if species.isDynamicFlock { continue }
             guard let instances = data.wildlife.instances[species], !instances.isEmpty else { continue }
             if let buf = device.makeBuffer(
                 bytes: instances,
@@ -852,6 +861,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 out.wildlifeInstances[species] = (buf, instances.map { $0.motionParams.w })
             }
         }
+        out.flockPlans = data.wildlife.flockPlans
 
         out.uploadedCourseVersion = version
         return out
@@ -860,11 +870,33 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private func uploadNatureCourse(_ course: Course, version: Int) {
         let data = NatureMeshBuilder.buildCourseData(course: course)
         forestValleyBuffers = makeNatureWorldBuffers(from: data, version: version)
+        forestFlockSimulator.reset()
     }
 
     private func uploadAlpineHighCourse(_ course: Course, version: Int) {
         let data = AlpineHighMeshBuilder.buildCourseData(course: course)
         alpineHighBuffers = makeNatureWorldBuffers(from: data, version: version)
+        alpineFlockSimulator.reset()
+    }
+
+    private func ensureDynamicFlockBuffer(for species: WildlifeSpecies, instanceCount: Int) -> MTLBuffer? {
+        guard instanceCount > 0 else { return nil }
+        let needed = max(instanceCount, 64)
+        var entry = dynamicFlockRings[species] ?? (buffers: [], capacity: 0, ringIndex: 0)
+        if entry.buffers.count < 3 || needed > entry.capacity {
+            let allocCount = Int(Double(needed) * 1.35)
+            let byteLen = allocCount * MemoryLayout<WildlifeInstance>.stride
+            var bufs: [MTLBuffer] = []
+            for _ in 0..<3 {
+                guard let b = device.makeBuffer(length: byteLen, options: .storageModeShared) else { return nil }
+                bufs.append(b)
+            }
+            entry = (buffers: bufs, capacity: allocCount, ringIndex: 0)
+        }
+        let buf = entry.buffers[entry.ringIndex % entry.buffers.count]
+        entry.ringIndex = (entry.ringIndex + 1) % entry.buffers.count
+        dynamicFlockRings[species] = entry
+        return buf
     }
 
     private func ensureSectionSigns(course: Course, version: Int, ftp: Double, intensityBias: Double, ergMode: ErgControlMode) {
@@ -1383,6 +1415,46 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         let riderDist = Float(riderSample.distance)
         let buffers = snapshot.style == .alpineHigh ? alpineHighBuffers : forestValleyBuffers
 
+        // Update visible dynamic corvid flocks (crows & mountain jays) once per frame before shadow & main passes
+        var dynamicFlocksForFrame: [WildlifeSpecies: (buffer: MTLBuffer, count: Int)] = [:]
+        if snapshot.wildlifeDensities.anyEnabled {
+            let flockSim = snapshot.style == .alpineHigh ? alpineFlockSimulator : forestFlockSimulator
+            let flockMinDist = riderDist - 120.0 - Float(abs(camYaw) > 0.0005 ? 50.0 : 0.0)
+            let flockMaxDist = riderDist + 680.0
+            for species in WildlifeSpecies.allCases where species.isDynamicFlock {
+                guard snapshot.wildlifeDensities[species] > 0.005,
+                      let plans = buffers.flockPlans[species], !plans.isEmpty else { continue }
+                if let dt = frameDelta {
+                    flockSim.step(
+                        species: species,
+                        plans: plans,
+                        riderDist: riderDist,
+                        dt: dt,
+                        minDist: flockMinDist,
+                        maxDist: flockMaxDist,
+                        into: &dynamicFlockScratch
+                    )
+                } else {
+                    WildlifeFlockSimulator.evaluateSnapshot(
+                        plans: plans,
+                        riderDist: riderDist,
+                        minDist: flockMinDist,
+                        maxDist: flockMaxDist,
+                        into: &dynamicFlockScratch
+                    )
+                }
+                if !dynamicFlockScratch.isEmpty,
+                   let buf = ensureDynamicFlockBuffer(for: species, instanceCount: dynamicFlockScratch.count) {
+                    dynamicFlockScratch.withUnsafeBytes { raw in
+                        if let src = raw.baseAddress {
+                            memcpy(buf.contents(), src, raw.count)
+                        }
+                    }
+                    dynamicFlocksForFrame[species] = (buf, dynamicFlockScratch.count)
+                }
+            }
+        }
+
         // 0. 3-Cascade Directional Sun Shadow Map Passes (depth-only 2048x2048 x 3 array slices)
         for (cascadeIdx, spec) in cascadeSpecs.enumerated() {
             var cascadeUniforms = uniforms
@@ -1505,6 +1577,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 drawWildlifeWindow(
                     encoder: shadowEnc,
                     buffers: buffers,
+                    dynamicFlocks: dynamicFlocksForFrame,
                     uniforms: cascadeUniforms,
                     densities: snapshot.wildlifeDensities,
                     minDist: minTreeDist,
@@ -1722,9 +1795,10 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             drawWildlifeWindow(
                 encoder: encoder,
                 buffers: buffers,
+                dynamicFlocks: dynamicFlocksForFrame,
                 uniforms: uniforms,
                 densities: snapshot.wildlifeDensities,
-                minDist: riderDist - 90,
+                minDist: riderDist - 90 - glanceBackExtra * 0.5,
                 maxDist: riderDist + 680,
                 isShadowPass: false
             )
@@ -2304,6 +2378,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private func drawWildlifeWindow(
         encoder: MTLRenderCommandEncoder,
         buffers: NatureWorldBuffers,
+        dynamicFlocks: [WildlifeSpecies: (buffer: MTLBuffer, count: Int)],
         uniforms: RideUniforms,
         densities: WildlifeDensitySettings,
         minDist: Float,
@@ -2316,21 +2391,43 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         for species in WildlifeSpecies.allCases {
             let density = densities[species]
             guard density > 0.005 else { continue }
-            guard let bucket = buffers.wildlifeInstances[species], !bucket.distances.isEmpty else { continue }
-            let range = distanceWindowRange(distances: bucket.distances, minDist: minDist, maxDist: maxDist)
-            guard range.count > 0 else { continue }
+
+            let instBuffer: MTLBuffer
+            let instOffsetBytes: Int
+            let instCount: Int
+            if species.isDynamicFlock {
+                guard let dyn = dynamicFlocks[species], dyn.count > 0 else { continue }
+                instBuffer = dyn.buffer
+                instOffsetBytes = 0
+                instCount = dyn.count
+            } else {
+                guard let bucket = buffers.wildlifeInstances[species], !bucket.distances.isEmpty else { continue }
+                let range = distanceWindowRange(distances: bucket.distances, minDist: minDist, maxDist: maxDist)
+                guard range.count > 0 else { continue }
+                instBuffer = bucket.buffer
+                instOffsetBytes = range.start * strideBytes
+                instCount = range.count
+            }
 
             spUniforms.wildlifeParams.x = Float(density)
             spUniforms.wildlifeParams.y = 1.0
+            // Explicit PBR rigid-pose mode hint: 1 = dynamic CPU flock (crow/jay), 2 = songbird flit (bluebird/wren), 0 = default
+            if species.isDynamicFlock {
+                spUniforms.wildlifeParams.z = 1.0
+            } else if species == .bluebird || species == .wren {
+                spUniforms.wildlifeParams.z = 2.0
+            } else {
+                spUniforms.wildlifeParams.z = 0.0
+            }
             encoder.setVertexBytes(&spUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
 
             if let slot = AssetSlot(wildlifeSpecies: species), let pbrModel = pbrAssets[slot] {
                 drawPBRGPUModelInstanced(
                     encoder: encoder,
                     model: pbrModel,
-                    instanceBuffer: bucket.buffer,
-                    instanceOffsetBytes: range.start * strideBytes,
-                    instanceCount: range.count,
+                    instanceBuffer: instBuffer,
+                    instanceOffsetBytes: instOffsetBytes,
+                    instanceCount: instCount,
                     isShadowPass: isShadowPass,
                     scenePipeline: pbrWildlifePipeline,
                     shadowOpaquePipeline: shadowPBRWildlifeOpaquePipeline,
@@ -2342,12 +2439,12 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
 
             guard let mesh = wildlifeMeshes[species], mesh.count > 0 else { continue }
             if !isShadowPass {
-                // Single-sheet soaring wings are wound CCW from above so [[front_facing]] identifies dorsal vs. ventral sides
+                // Single-sheet wings & tail fans are wound CCW from above so [[front_facing]] identifies dorsal vs. ventral sides
                 encoder.setFrontFacing(.counterClockwise)
             }
             encoder.setVertexBuffer(mesh.buffer, offset: 0, index: 0)
-            encoder.setVertexBuffer(bucket.buffer, offset: range.start * strideBytes, index: 2)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.count, instanceCount: range.count)
+            encoder.setVertexBuffer(instBuffer, offset: instOffsetBytes, index: 2)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.count, instanceCount: instCount)
         }
         if !isShadowPass {
             encoder.setFrontFacing(.clockwise)
