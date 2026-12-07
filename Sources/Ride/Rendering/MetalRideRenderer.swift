@@ -132,11 +132,20 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private let naturePipeline: MTLRenderPipelineState
     private let wildlifePipeline: MTLRenderPipelineState
     private let sectionSignPipeline: MTLRenderPipelineState
+    private let pbrStaticPipeline: MTLRenderPipelineState
+    private let pbrNaturePipeline: MTLRenderPipelineState
+    private let pbrWildlifePipeline: MTLRenderPipelineState
     private let shadowWorldPipeline: MTLRenderPipelineState
     private let shadowNaturePipeline: MTLRenderPipelineState
     private let shadowNatureOpaquePipeline: MTLRenderPipelineState
     private let shadowWildlifePipeline: MTLRenderPipelineState
     private let shadowSignPipeline: MTLRenderPipelineState
+    private let shadowPBRStaticOpaquePipeline: MTLRenderPipelineState
+    private let shadowPBRStaticMaskPipeline: MTLRenderPipelineState
+    private let shadowPBRNatureOpaquePipeline: MTLRenderPipelineState
+    private let shadowPBRNatureMaskPipeline: MTLRenderPipelineState
+    private let shadowPBRWildlifeOpaquePipeline: MTLRenderPipelineState
+    private let shadowPBRWildlifeMaskPipeline: MTLRenderPipelineState
     private let bloomPrefilterPipeline: MTLRenderPipelineState
     private let bloomDownsamplePipeline: MTLRenderPipelineState
     private let bloomUpsamplePipeline: MTLRenderPipelineState
@@ -145,6 +154,9 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private let worldDepthState: MTLDepthStencilState
     private let shadowMapTexture: MTLTexture
     private let shadowMapSize = 2048
+    private let pbrDefaultTextures: PBRAssetDefaultTextures
+    private var pbrAssets: [AssetSlot: PBRAssetGPUModel] = [:]
+    private var reloadAssetsObserver: NSObjectProtocol?
 
     private struct HDRRenderTargets {
         let width: Int
@@ -245,7 +257,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private let sampleCount = 4
     internal var lastSnapshotGPUTimeMS: Double = 0
 
-    public init?(engine: RideEngine? = nil) {
+    public init?(engine: RideEngine? = nil, loadCustomAssets: Bool = true) {
         guard let device = MTLCreateSystemDefaultDevice(),
               let queue = device.makeCommandQueue() else {
             return nil
@@ -275,7 +287,15 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                   let bloomPrefilterFrag = library.makeFunction(name: "bloomPrefilterFragment"),
                   let bloomDownsampleFrag = library.makeFunction(name: "bloomDownsampleFragment"),
                   let bloomUpsampleFrag = library.makeFunction(name: "bloomUpsampleFragment"),
-                  let tonemapFrag = library.makeFunction(name: "tonemapFragment") else {
+                  let tonemapFrag = library.makeFunction(name: "tonemapFragment"),
+                  let pbrStaticVert = library.makeFunction(name: "pbrStaticVertex"),
+                  let pbrNatureVert = library.makeFunction(name: "pbrNatureVertex"),
+                  let pbrWildlifeVert = library.makeFunction(name: "pbrWildlifeVertex"),
+                  let pbrFrag = library.makeFunction(name: "pbrAssetFragment"),
+                  let shadowPBRStaticVert = library.makeFunction(name: "shadowPBRStaticVertex"),
+                  let shadowPBRNatureVert = library.makeFunction(name: "shadowPBRNatureVertex"),
+                  let shadowPBRWildlifeVert = library.makeFunction(name: "shadowPBRWildlifeVertex"),
+                  let shadowPBRMaskFrag = library.makeFunction(name: "shadowPBRAssetMaskFragment") else {
                 return nil
             }
 
@@ -433,6 +453,61 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             shadowSignDesc.rasterSampleCount = 1
             self.shadowSignPipeline = try device.makeRenderPipelineState(descriptor: shadowSignDesc)
 
+            // USDZ / glTF 2.0 External PBR Asset Pipelines (Cook-Torrance GGX + 3-Cascade CSM Shadows)
+            let pbrVDesc = MTLVertexDescriptor()
+            pbrVDesc.attributes[0].format = .float3
+            pbrVDesc.attributes[0].offset = MemoryLayout<PBRAssetVertex>.offset(of: \.position)!
+            pbrVDesc.attributes[0].bufferIndex = 0
+            pbrVDesc.attributes[1].format = .float3
+            pbrVDesc.attributes[1].offset = MemoryLayout<PBRAssetVertex>.offset(of: \.normal)!
+            pbrVDesc.attributes[1].bufferIndex = 0
+            pbrVDesc.attributes[2].format = .float4
+            pbrVDesc.attributes[2].offset = MemoryLayout<PBRAssetVertex>.offset(of: \.tangent)!
+            pbrVDesc.attributes[2].bufferIndex = 0
+            pbrVDesc.attributes[3].format = .float4
+            pbrVDesc.attributes[3].offset = MemoryLayout<PBRAssetVertex>.offset(of: \.color)!
+            pbrVDesc.attributes[3].bufferIndex = 0
+            pbrVDesc.attributes[4].format = .float2
+            pbrVDesc.attributes[4].offset = MemoryLayout<PBRAssetVertex>.offset(of: \.uv)!
+            pbrVDesc.attributes[4].bufferIndex = 0
+            pbrVDesc.layouts[0].stride = MemoryLayout<PBRAssetVertex>.stride
+            pbrVDesc.layouts[0].stepFunction = .perVertex
+
+            let msaaCount = 4
+            func makePBRScenePipeline(vert: MTLFunction, alphaToCoverage: Bool) throws -> MTLRenderPipelineState {
+                let d = MTLRenderPipelineDescriptor()
+                d.vertexFunction = vert
+                d.fragmentFunction = pbrFrag
+                d.vertexDescriptor = pbrVDesc
+                d.colorAttachments[0].pixelFormat = hdrPixelFormat
+                d.depthAttachmentPixelFormat = depthFormat
+                d.rasterSampleCount = msaaCount
+                d.isAlphaToCoverageEnabled = alphaToCoverage
+                return try device.makeRenderPipelineState(descriptor: d)
+            }
+            func makePBRShadowPipeline(vert: MTLFunction, frag: MTLFunction?) throws -> MTLRenderPipelineState {
+                let d = MTLRenderPipelineDescriptor()
+                d.vertexFunction = vert
+                d.fragmentFunction = frag
+                d.vertexDescriptor = pbrVDesc
+                d.depthAttachmentPixelFormat = depthFormat
+                d.rasterSampleCount = 1
+                return try device.makeRenderPipelineState(descriptor: d)
+            }
+
+            self.pbrStaticPipeline = try makePBRScenePipeline(vert: pbrStaticVert, alphaToCoverage: false)
+            self.pbrNaturePipeline = try makePBRScenePipeline(vert: pbrNatureVert, alphaToCoverage: true)
+            self.pbrWildlifePipeline = try makePBRScenePipeline(vert: pbrWildlifeVert, alphaToCoverage: false)
+            self.shadowPBRStaticOpaquePipeline = try makePBRShadowPipeline(vert: shadowPBRStaticVert, frag: nil)
+            self.shadowPBRStaticMaskPipeline = try makePBRShadowPipeline(vert: shadowPBRStaticVert, frag: shadowPBRMaskFrag)
+            self.shadowPBRNatureOpaquePipeline = try makePBRShadowPipeline(vert: shadowPBRNatureVert, frag: nil)
+            self.shadowPBRNatureMaskPipeline = try makePBRShadowPipeline(vert: shadowPBRNatureVert, frag: shadowPBRMaskFrag)
+            self.shadowPBRWildlifeOpaquePipeline = try makePBRShadowPipeline(vert: shadowPBRWildlifeVert, frag: nil)
+            self.shadowPBRWildlifeMaskPipeline = try makePBRShadowPipeline(vert: shadowPBRWildlifeVert, frag: shadowPBRMaskFrag)
+
+            guard let defaultTex = PBRAssetDefaultTextures(device: device) else { return nil }
+            self.pbrDefaultTextures = defaultTex
+
             let shadowTexDesc = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: depthFormat,
                 width: shadowMapSize,
@@ -473,6 +548,124 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         super.init()
         uploadNatureArchetypes()
         uploadWildlifeArchetypes()
+        if loadCustomAssets {
+            reloadCustomAssetsAsync()
+            reloadAssetsObserver = NotificationCenter.default.addObserver(
+                forName: Self.reloadAssetsNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.reloadCustomAssetsAsync()
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let observer = reloadAssetsObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    public static let reloadAssetsNotification = Notification.Name("RideReloadCustomPBRAssets")
+
+    public var loadedCustomAssetSlots: Set<AssetSlot> {
+        Set(pbrAssets.keys)
+    }
+
+    /// Parses and normalizes external USDZ / glTF assets off the main thread, then uploads GPU textures on MainActor.
+    public func reloadCustomAssetsAsync(searchDirectories: [URL]? = nil) {
+        let entries = AssetCatalog.discoverAssets(searchDirectories: searchDirectories)
+        guard !entries.isEmpty else {
+            pbrAssets = [:]
+            return
+        }
+        Task.detached(priority: .utility) { [weak self] in
+            var decoded: [(AssetSlot, PBRModelData, Float)] = []
+            for (slot, entry) in entries {
+                do {
+                    let raw = try PBRAssetLoader.loadModel(from: entry.url)
+                    let normalized = raw.normalized(
+                        targetHeight: entry.targetHeight,
+                        yawDegrees: entry.yawDegrees,
+                        yOffset: entry.yOffset,
+                        groundAlign: slot.groundAlign
+                    )
+                    decoded.append((slot, normalized, entry.hueVariation))
+                } catch {
+                    NSLog("Ride PBR asset load failed for slot '\(slot.rawValue)' (\(entry.url.lastPathComponent)): \(error)")
+                }
+            }
+            let finished = decoded
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                var uploaded: [AssetSlot: PBRAssetGPUModel] = [:]
+                for (slot, model, hueVar) in finished {
+                    do {
+                        uploaded[slot] = try PBRAssetLoader.uploadToGPU(
+                            model: model,
+                            device: self.device,
+                            defaults: self.pbrDefaultTextures,
+                            hueVariation: hueVar
+                        )
+                    } catch {
+                        NSLog("Ride PBR GPU upload failed for slot '\(slot.rawValue)': \(error)")
+                    }
+                }
+                self.pbrAssets = uploaded
+            }
+        }
+    }
+
+    /// Synchronously scans `AssetCatalog` directories and uploads any `.usdz`, `.glb`, `.gltf`, `.usda`, `.usdc`, or `.obj` overrides.
+    @discardableResult
+    public func reloadCustomAssets(searchDirectories: [URL]? = nil) -> Int {
+        let entries = AssetCatalog.discoverAssets(searchDirectories: searchDirectories)
+        var loaded: [AssetSlot: PBRAssetGPUModel] = [:]
+        for (slot, entry) in entries {
+            do {
+                let raw = try PBRAssetLoader.loadModel(from: entry.url)
+                let normalized = raw.normalized(
+                    targetHeight: entry.targetHeight,
+                    yawDegrees: entry.yawDegrees,
+                    yOffset: entry.yOffset,
+                    groundAlign: slot.groundAlign
+                )
+                let gpuModel = try PBRAssetLoader.uploadToGPU(
+                    model: normalized,
+                    device: device,
+                    defaults: pbrDefaultTextures,
+                    hueVariation: entry.hueVariation
+                )
+                loaded[slot] = gpuModel
+            } catch {
+                NSLog("Ride PBR asset load failed for slot '\(slot.rawValue)' (\(entry.url.lastPathComponent)): \(error)")
+            }
+        }
+        pbrAssets = loaded
+        return loaded.count
+    }
+
+    /// Programmatically uploads and binds a loaded `PBRModelData` onto a semantic `AssetSlot`.
+    public func installCustomAsset(_ model: PBRModelData, for slot: AssetSlot, hueVariation: Float? = nil) throws {
+        let normalized = model.normalized(
+            targetHeight: slot.defaultTargetHeight,
+            yawDegrees: 0,
+            yOffset: 0,
+            groundAlign: slot.groundAlign
+        )
+        let gpuModel = try PBRAssetLoader.uploadToGPU(
+            model: normalized,
+            device: device,
+            defaults: pbrDefaultTextures,
+            hueVariation: hueVariation ?? slot.defaultHueVariation
+        )
+        pbrAssets[slot] = gpuModel
+    }
+
+    public func clearCustomAsset(for slot: AssetSlot) {
+        pbrAssets.removeValue(forKey: slot)
     }
 
     private func uploadWildlifeArchetypes() {
@@ -1095,67 +1288,62 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             }
 
             // Instanced trees: feathered alpha-cutout in Cascades 0 & 1; fast depth-only HSR in Cascade 2 (24 cm/tx)
-            shadowEnc.setRenderPipelineState(spec.useAlphaCutoutTrees ? shadowNaturePipeline : shadowNatureOpaquePipeline)
+            let treeShadowPipeline = spec.useAlphaCutoutTrees ? shadowNaturePipeline : shadowNatureOpaquePipeline
+            shadowEnc.setRenderPipelineState(treeShadowPipeline)
             shadowEnc.setVertexBytes(&cascadeUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
-            drawInstancedWindow(
-                encoder: shadowEnc,
-                meshBuffer: coniferMeshBuffer,
-                meshVertexCount: coniferMeshCount,
-                instanceBuffer: buffers.coniferInstBuffer,
-                distances: buffers.coniferDistances,
-                minDist: minTreeDist,
-                maxDist: maxTreeDist
+            drawNatureSlot(
+                encoder: shadowEnc, slot: .conifer,
+                fallbackMesh: coniferMeshBuffer, fallbackCount: coniferMeshCount,
+                instanceBuffer: buffers.coniferInstBuffer, distances: buffers.coniferDistances,
+                minDist: minTreeDist, maxDist: maxTreeDist,
+                isShadowPass: true,
+                restorePipeline: treeShadowPipeline
             )
-            drawInstancedWindow(
-                encoder: shadowEnc,
-                meshBuffer: broadleafMeshBuffer,
-                meshVertexCount: broadleafMeshCount,
-                instanceBuffer: buffers.broadleafInstBuffer,
-                distances: buffers.broadleafDistances,
-                minDist: minTreeDist,
-                maxDist: maxTreeDist
+            drawNatureSlot(
+                encoder: shadowEnc, slot: .broadleaf,
+                fallbackMesh: broadleafMeshBuffer, fallbackCount: broadleafMeshCount,
+                instanceBuffer: buffers.broadleafInstBuffer, distances: buffers.broadleafDistances,
+                minDist: minTreeDist, maxDist: maxTreeDist,
+                isShadowPass: true,
+                restorePipeline: treeShadowPipeline
             )
-            drawInstancedWindow(
-                encoder: shadowEnc,
-                meshBuffer: birchMeshBuffer,
-                meshVertexCount: birchMeshCount,
-                instanceBuffer: buffers.birchInstBuffer,
-                distances: buffers.birchDistances,
-                minDist: minTreeDist,
-                maxDist: maxTreeDist
+            drawNatureSlot(
+                encoder: shadowEnc, slot: .birch,
+                fallbackMesh: birchMeshBuffer, fallbackCount: birchMeshCount,
+                instanceBuffer: buffers.birchInstBuffer, distances: buffers.birchDistances,
+                minDist: minTreeDist, maxDist: maxTreeDist,
+                isShadowPass: true,
+                restorePipeline: treeShadowPipeline
             )
             if spec.includeFineCasters {
-                drawInstancedWindow(
-                    encoder: shadowEnc,
-                    meshBuffer: fernMeshBuffer,
-                    meshVertexCount: fernMeshCount,
-                    instanceBuffer: buffers.fernInstBuffer,
-                    distances: buffers.fernDistances,
-                    minDist: riderDist - 25,
-                    maxDist: riderDist + 65
+                drawNatureSlot(
+                    encoder: shadowEnc, slot: .fern,
+                    fallbackMesh: fernMeshBuffer, fallbackCount: fernMeshCount,
+                    instanceBuffer: buffers.fernInstBuffer, distances: buffers.fernDistances,
+                    minDist: riderDist - 25, maxDist: riderDist + 65,
+                    isShadowPass: true,
+                    restorePipeline: treeShadowPipeline
                 )
             }
             if spec.includeMediumCasters {
-                drawInstancedWindow(
-                    encoder: shadowEnc,
-                    meshBuffer: shrubMeshBuffer,
-                    meshVertexCount: shrubMeshCount,
-                    instanceBuffer: buffers.shrubInstBuffer,
-                    distances: buffers.shrubDistances,
-                    minDist: minTreeDist,
-                    maxDist: min(maxTreeDist, riderDist + 165)
+                drawNatureSlot(
+                    encoder: shadowEnc, slot: .shrub,
+                    fallbackMesh: shrubMeshBuffer, fallbackCount: shrubMeshCount,
+                    instanceBuffer: buffers.shrubInstBuffer, distances: buffers.shrubDistances,
+                    minDist: minTreeDist, maxDist: min(maxTreeDist, riderDist + 165),
+                    isShadowPass: true,
+                    restorePipeline: treeShadowPipeline
                 )
             }
             // River & shoreline boulders are opaque solid rock -> always use zero-fragment HSR pipeline across all 3 cascades!
             shadowEnc.setRenderPipelineState(shadowNatureOpaquePipeline)
-            drawInstancedWindow(
-                encoder: shadowEnc,
-                meshBuffer: boulderMeshBuffer,
-                meshVertexCount: boulderMeshCount,
-                instanceBuffer: buffers.boulderInstBuffer,
-                distances: buffers.boulderDistances,
-                minDist: minTreeDist,
-                maxDist: min(maxTreeDist, riderDist + 480)
+            drawNatureSlot(
+                encoder: shadowEnc, slot: .boulder,
+                fallbackMesh: boulderMeshBuffer, fallbackCount: boulderMeshCount,
+                instanceBuffer: buffers.boulderInstBuffer, distances: buffers.boulderDistances,
+                minDist: minTreeDist, maxDist: min(maxTreeDist, riderDist + 480),
+                isShadowPass: true,
+                restorePipeline: shadowNatureOpaquePipeline
             )
 
             // Animated wildlife, dinosaurs & soaring flyers cast real directional sun shadows across all cascades!
@@ -1167,7 +1355,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                     uniforms: cascadeUniforms,
                     densities: snapshot.wildlifeDensities,
                     minDist: minTreeDist,
-                    maxDist: maxTreeDist
+                    maxDist: maxTreeDist,
+                    isShadowPass: true
                 )
             }
 
@@ -1261,7 +1450,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         encoder.setFragmentBuffer(emptyWaterObstacleBuffer, offset: 0, index: 1)
         encoder.setFragmentBytes(&zeroObsRange, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 2)
 
-        // 2b. Instanced Detailed Forest & Swaying Meadow Pass (distance-culled window for 120fps on any workout length)
+        // 2b. Instanced Detailed Forest & Swaying Meadow Pass (with automatic USDZ / glTF PBR slot overrides!)
         encoder.setRenderPipelineState(naturePipeline)
         encoder.setDepthStencilState(worldDepthState)
         encoder.setCullMode(.none)
@@ -1269,50 +1458,45 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
         encoder.setFragmentTexture(shadowMapTexture, index: 0)
 
-        drawInstancedWindow(
-            encoder: encoder,
-            meshBuffer: coniferMeshBuffer,
-            meshVertexCount: coniferMeshCount,
-            instanceBuffer: buffers.coniferInstBuffer,
-            distances: buffers.coniferDistances,
-            minDist: riderDist - 35,
-            maxDist: riderDist + 700
+        drawNatureSlot(
+            encoder: encoder, slot: .conifer,
+            fallbackMesh: coniferMeshBuffer, fallbackCount: coniferMeshCount,
+            instanceBuffer: buffers.coniferInstBuffer, distances: buffers.coniferDistances,
+            minDist: riderDist - 35, maxDist: riderDist + 700,
+            isShadowPass: false,
+            restorePipeline: naturePipeline
         )
-        drawInstancedWindow(
-            encoder: encoder,
-            meshBuffer: broadleafMeshBuffer,
-            meshVertexCount: broadleafMeshCount,
-            instanceBuffer: buffers.broadleafInstBuffer,
-            distances: buffers.broadleafDistances,
-            minDist: riderDist - 35,
-            maxDist: riderDist + 700
+        drawNatureSlot(
+            encoder: encoder, slot: .broadleaf,
+            fallbackMesh: broadleafMeshBuffer, fallbackCount: broadleafMeshCount,
+            instanceBuffer: buffers.broadleafInstBuffer, distances: buffers.broadleafDistances,
+            minDist: riderDist - 35, maxDist: riderDist + 700,
+            isShadowPass: false,
+            restorePipeline: naturePipeline
         )
-        drawInstancedWindow(
-            encoder: encoder,
-            meshBuffer: birchMeshBuffer,
-            meshVertexCount: birchMeshCount,
-            instanceBuffer: buffers.birchInstBuffer,
-            distances: buffers.birchDistances,
-            minDist: riderDist - 35,
-            maxDist: riderDist + 685
+        drawNatureSlot(
+            encoder: encoder, slot: .birch,
+            fallbackMesh: birchMeshBuffer, fallbackCount: birchMeshCount,
+            instanceBuffer: buffers.birchInstBuffer, distances: buffers.birchDistances,
+            minDist: riderDist - 35, maxDist: riderDist + 685,
+            isShadowPass: false,
+            restorePipeline: naturePipeline
         )
-        drawInstancedWindow(
-            encoder: encoder,
-            meshBuffer: boulderMeshBuffer,
-            meshVertexCount: boulderMeshCount,
-            instanceBuffer: buffers.boulderInstBuffer,
-            distances: buffers.boulderDistances,
-            minDist: riderDist - 30,
-            maxDist: riderDist + 480
+        drawNatureSlot(
+            encoder: encoder, slot: .boulder,
+            fallbackMesh: boulderMeshBuffer, fallbackCount: boulderMeshCount,
+            instanceBuffer: buffers.boulderInstBuffer, distances: buffers.boulderDistances,
+            minDist: riderDist - 30, maxDist: riderDist + 480,
+            isShadowPass: false,
+            restorePipeline: naturePipeline
         )
-        drawInstancedWindow(
-            encoder: encoder,
-            meshBuffer: shrubMeshBuffer,
-            meshVertexCount: shrubMeshCount,
-            instanceBuffer: buffers.shrubInstBuffer,
-            distances: buffers.shrubDistances,
-            minDist: riderDist - 24,
-            maxDist: riderDist + 360
+        drawNatureSlot(
+            encoder: encoder, slot: .shrub,
+            fallbackMesh: shrubMeshBuffer, fallbackCount: shrubMeshCount,
+            instanceBuffer: buffers.shrubInstBuffer, distances: buffers.shrubDistances,
+            minDist: riderDist - 24, maxDist: riderDist + 360,
+            isShadowPass: false,
+            restorePipeline: naturePipeline
         )
         drawInstancedWindow(
             encoder: encoder,
@@ -1323,14 +1507,13 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             minDist: riderDist - 18,
             maxDist: riderDist + 270
         )
-        drawInstancedWindow(
-            encoder: encoder,
-            meshBuffer: fernMeshBuffer,
-            meshVertexCount: fernMeshCount,
-            instanceBuffer: buffers.fernInstBuffer,
-            distances: buffers.fernDistances,
-            minDist: riderDist - 20,
-            maxDist: riderDist + 245
+        drawNatureSlot(
+            encoder: encoder, slot: .fern,
+            fallbackMesh: fernMeshBuffer, fallbackCount: fernMeshCount,
+            instanceBuffer: buffers.fernInstBuffer, distances: buffers.fernDistances,
+            minDist: riderDist - 20, maxDist: riderDist + 245,
+            isShadowPass: false,
+            restorePipeline: naturePipeline
         )
         drawInstancedWindow(
             encoder: encoder,
@@ -1360,7 +1543,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             maxDist: riderDist + 258
         )
 
-        // 2c. Animated Wildlife, Birds, Dinosaurs & Pterodactyls Pass (per-species density filtering!)
+        // 2c. Animated Wildlife, Birds, Dinosaurs & Pterodactyls Pass (with automatic USDZ / glTF PBR slot overrides!)
         if snapshot.wildlifeDensities.anyEnabled {
             encoder.setRenderPipelineState(wildlifePipeline)
             encoder.setDepthStencilState(worldDepthState)
@@ -1373,7 +1556,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 uniforms: uniforms,
                 densities: snapshot.wildlifeDensities,
                 minDist: riderDist - 90,
-                maxDist: riderDist + 680
+                maxDist: riderDist + 680,
+                isShadowPass: false
             )
         }
 
@@ -1565,19 +1749,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         }
     }
 
-    private func drawInstancedWindow(
-        encoder: MTLRenderCommandEncoder,
-        meshBuffer: MTLBuffer?,
-        meshVertexCount: Int,
-        instanceBuffer: MTLBuffer?,
-        distances: [Float],
-        minDist: Float,
-        maxDist: Float
-    ) {
-        guard let meshBuf = meshBuffer, meshVertexCount > 0,
-              let instBuf = instanceBuffer, !distances.isEmpty else { return }
-
-        // Binary search [minDist, maxDist] in sorted distance array
+    private func distanceWindowRange(distances: [Float], minDist: Float, maxDist: Float) -> (start: Int, count: Int) {
+        guard !distances.isEmpty else { return (0, 0) }
         var lo = 0
         var hi = distances.count
         while lo < hi {
@@ -1589,7 +1762,6 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             }
         }
         let startIdx = lo
-
         lo = startIdx
         hi = distances.count
         while lo < hi {
@@ -1600,13 +1772,260 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 hi = mid
             }
         }
-        let count = lo - startIdx
-        guard count > 0 else { return }
+        return (startIdx, max(0, lo - startIdx))
+    }
 
-        let instOffset = startIdx * MemoryLayout<NatureInstance>.stride
+    private func drawPBRGPUModelInstanced(
+        encoder: MTLRenderCommandEncoder,
+        model: PBRAssetGPUModel,
+        instanceBuffer: MTLBuffer,
+        instanceOffsetBytes: Int,
+        instanceCount: Int,
+        isShadowPass: Bool,
+        scenePipeline: MTLRenderPipelineState,
+        shadowOpaquePipeline: MTLRenderPipelineState,
+        shadowMaskPipeline: MTLRenderPipelineState
+    ) {
+        // glTF 2.0, USDZ, and OBJ assets all use right-handed counter-clockwise front-face winding!
+        encoder.setFrontFacing(.counterClockwise)
+        encoder.setVertexBuffer(instanceBuffer, offset: instanceOffsetBytes, index: 2)
+        for sub in model.submeshes {
+            var matUniforms = sub.materialUniforms
+            if isShadowPass {
+                // Always honor alpha-masked cutouts in every cascade so leaf cards never cast solid rectangle shadows!
+                let useMask = sub.isAlphaMasked
+                encoder.setRenderPipelineState(useMask ? shadowMaskPipeline : shadowOpaquePipeline)
+                if useMask {
+                    encoder.setFragmentBytes(&matUniforms, length: MemoryLayout<PBRMaterialUniforms>.stride, index: 1)
+                    encoder.setFragmentTexture(sub.baseColorTex, index: 1)
+                }
+            } else {
+                encoder.setRenderPipelineState(scenePipeline)
+                encoder.setCullMode(sub.isDoubleSided ? .none : .back)
+                encoder.setFragmentBytes(&matUniforms, length: MemoryLayout<PBRMaterialUniforms>.stride, index: 1)
+                encoder.setFragmentTexture(sub.baseColorTex, index: 1)
+                encoder.setFragmentTexture(sub.normalTex, index: 2)
+                encoder.setFragmentTexture(sub.metallicRoughnessTex, index: 3)
+                encoder.setFragmentTexture(sub.occlusionTex, index: 4)
+                encoder.setFragmentTexture(sub.emissiveTex, index: 5)
+            }
+            encoder.setVertexBuffer(sub.vertexBuffer, offset: 0, index: 0)
+            encoder.drawIndexedPrimitives(
+                type: .triangle,
+                indexCount: sub.indexCount,
+                indexType: .uint32,
+                indexBuffer: sub.indexBuffer,
+                indexBufferOffset: 0,
+                instanceCount: instanceCount
+            )
+        }
+        encoder.setFrontFacing(.clockwise)
+        if !isShadowPass {
+            encoder.setCullMode(.none)
+            encoder.setFragmentBuffer(emptyWaterObstacleBuffer, offset: 0, index: 1)
+        }
+    }
+
+    /// Renders a single standalone `PBRModelData` through the static PBR Cook-Torrance GGX + HDR + ACES pipeline.
+    internal func renderStandalonePBRModel(
+        _ model: PBRModelData,
+        cameraPos: SIMD3<Float>,
+        lookTarget: SIMD3<Float>,
+        sunDir: SIMD3<Float>,
+        width: Int = 128,
+        height: Int = 128
+    ) -> NSImage? {
+        guard width > 0, height > 0,
+              let gpuModel = try? PBRAssetLoader.uploadToGPU(model: model, device: device, defaults: pbrDefaultTextures),
+              let targets = ensureHDRTargets(width: width, height: height),
+              targets.bloomMips.count == 4 else { return nil }
+
+        let outputDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
+        )
+        outputDesc.usage = [.renderTarget]
+        outputDesc.storageMode = .shared
+        guard let outputTex = device.makeTexture(descriptor: outputDesc),
+              let cmdBuf = commandQueue.makeCommandBuffer() else { return nil }
+
+        let aspect = Float(width) / Float(height)
+        let proj = perspectiveRightHanded(fovYRadians: 50.0 * .pi / 180.0, aspect: aspect, nearZ: 0.1, farZ: 200.0)
+        let view = lookAtRightHanded(eye: cameraPos, target: lookTarget, up: SIMD3<Float>(0, 1, 0))
+        let vp = proj * view
+        let nSun = simd_normalize(sunDir)
+        let cascadeVPs = ShadowCascadeBuilder.specs.map {
+            ShadowCascadeBuilder.buildLightVP(spec: $0, riderPosition: lookTarget, horizForward: SIMD3<Float>(0, 0, -1), sunDir: nSun, shadowMapSize: shadowMapSize)
+        }
+        var uniforms = RideUniforms(
+            viewProjection: vp,
+            invViewProjection: simd_inverse(vp),
+            modelMatrix: matrix_identity_float4x4,
+            lightViewProjection: cascadeVPs[0],
+            shadowLightVP0: cascadeVPs[0],
+            shadowLightVP1: cascadeVPs[1],
+            shadowLightVP2: cascadeVPs[2],
+            shadowCascadeParams: SIMD4<Float>(32, 132, 445, 0),
+            cameraPos: SIMD4<Float>(cameraPos, 0),
+            forwardDir: SIMD4<Float>(simd_normalize(lookTarget - cameraPos), 1.0),
+            zoneColor: SIMD4<Float>(1, 1, 1, 1),
+            rideParams: .zero,
+            sunDir: SIMD4<Float>(nSun, 0),
+            wildlifeParams: SIMD4<Float>(1, 1, 0, 0),
+            markerParams: .zero
+        )
+
+        // Shadow pass into slice 0 (and clear slices 1..2)
+        for slice in 0..<ShadowCascadeBuilder.cascadeCount {
+            let sp = MTLRenderPassDescriptor()
+            sp.depthAttachment.texture = shadowMapTexture
+            sp.depthAttachment.slice = slice
+            sp.depthAttachment.loadAction = .clear
+            sp.depthAttachment.storeAction = .store
+            sp.depthAttachment.clearDepth = 1.0
+            if let sEnc = cmdBuf.makeRenderCommandEncoder(descriptor: sp) {
+                if slice == 0 {
+                    sEnc.setDepthStencilState(worldDepthState)
+                    sEnc.setFrontFacing(.counterClockwise)
+                    sEnc.setCullMode(.none)
+                    sEnc.setDepthClipMode(.clamp)
+                    sEnc.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                    for sub in gpuModel.submeshes {
+                        var matU = sub.materialUniforms
+                        sEnc.setRenderPipelineState(sub.isAlphaMasked ? shadowPBRStaticMaskPipeline : shadowPBRStaticOpaquePipeline)
+                        if sub.isAlphaMasked {
+                            sEnc.setFragmentBytes(&matU, length: MemoryLayout<PBRMaterialUniforms>.stride, index: 1)
+                            sEnc.setFragmentTexture(sub.baseColorTex, index: 1)
+                        }
+                        sEnc.setVertexBuffer(sub.vertexBuffer, offset: 0, index: 0)
+                        sEnc.drawIndexedPrimitives(type: .triangle, indexCount: sub.indexCount, indexType: .uint32, indexBuffer: sub.indexBuffer, indexBufferOffset: 0)
+                    }
+                }
+                sEnc.endEncoding()
+            }
+        }
+
+        // HDR scene pass with black background so any visible pixel is strictly from the PBR model!
+        let hdrPass = MTLRenderPassDescriptor()
+        hdrPass.colorAttachments[0].texture = targets.hdrMSAATex
+        hdrPass.colorAttachments[0].resolveTexture = targets.hdrResolveTex
+        hdrPass.colorAttachments[0].loadAction = .clear
+        hdrPass.colorAttachments[0].storeAction = .multisampleResolve
+        hdrPass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        hdrPass.depthAttachment.texture = targets.hdrDepthTex
+        hdrPass.depthAttachment.loadAction = .clear
+        hdrPass.depthAttachment.storeAction = .dontCare
+        hdrPass.depthAttachment.clearDepth = 1.0
+        guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: hdrPass) else { return nil }
+        enc.setRenderPipelineState(pbrStaticPipeline)
+        enc.setDepthStencilState(worldDepthState)
+        enc.setFrontFacing(.counterClockwise)
+        enc.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+        enc.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
+        enc.setFragmentTexture(shadowMapTexture, index: 0)
+        for sub in gpuModel.submeshes {
+            var matU = sub.materialUniforms
+            enc.setCullMode(sub.isDoubleSided ? .none : .back)
+            enc.setVertexBuffer(sub.vertexBuffer, offset: 0, index: 0)
+            enc.setFragmentBytes(&matU, length: MemoryLayout<PBRMaterialUniforms>.stride, index: 1)
+            enc.setFragmentTexture(sub.baseColorTex, index: 1)
+            enc.setFragmentTexture(sub.normalTex, index: 2)
+            enc.setFragmentTexture(sub.metallicRoughnessTex, index: 3)
+            enc.setFragmentTexture(sub.occlusionTex, index: 4)
+            enc.setFragmentTexture(sub.emissiveTex, index: 5)
+            enc.drawIndexedPrimitives(type: .triangle, indexCount: sub.indexCount, indexType: .uint32, indexBuffer: sub.indexBuffer, indexBufferOffset: 0)
+        }
+        enc.endEncoding()
+
+        // Tonemap directly to sRGB output (bloomStrength = 0 so pixel colors stay crisp & exact for inspection)
+        let finalPass = MTLRenderPassDescriptor()
+        finalPass.colorAttachments[0].texture = outputTex
+        finalPass.colorAttachments[0].loadAction = .dontCare
+        finalPass.colorAttachments[0].storeAction = .store
+        guard let tEnc = cmdBuf.makeRenderCommandEncoder(descriptor: finalPass) else { return nil }
+        var tp = TonemapParams(exposure: 1.0, bloomStrength: 0.0, pad0: 0, pad1: 0)
+        tEnc.setRenderPipelineState(tonemapPipeline)
+        tEnc.setFragmentTexture(targets.hdrResolveTex, index: 0)
+        tEnc.setFragmentTexture(targets.bloomMips[0], index: 1)
+        tEnc.setFragmentBytes(&tp, length: MemoryLayout<TonemapParams>.stride, index: 0)
+        tEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        tEnc.endEncoding()
+
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+
+        let bytesPerRow = width * 4
+        var pixels = [UInt8](repeating: 0, count: bytesPerRow * height)
+        outputTex.getBytes(&pixels, bytesPerRow: bytesPerRow, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            let b = pixels[i]; pixels[i] = pixels[i + 2]; pixels[i + 2] = b
+        }
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let provider = CGDataProvider(data: Data(pixels) as CFData),
+              let cg = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: bytesPerRow,
+                               space: srgb, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                               provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: width, height: height))
+    }
+
+    private func drawNatureSlot(
+        encoder: MTLRenderCommandEncoder,
+        slot: AssetSlot,
+        fallbackMesh: MTLBuffer?,
+        fallbackCount: Int,
+        instanceBuffer: MTLBuffer?,
+        distances: [Float],
+        minDist: Float,
+        maxDist: Float,
+        isShadowPass: Bool,
+        restorePipeline: MTLRenderPipelineState
+    ) {
+        if let pbrModel = pbrAssets[slot] {
+            guard let instBuf = instanceBuffer else { return }
+            let range = distanceWindowRange(distances: distances, minDist: minDist, maxDist: maxDist)
+            guard range.count > 0 else { return }
+            drawPBRGPUModelInstanced(
+                encoder: encoder,
+                model: pbrModel,
+                instanceBuffer: instBuf,
+                instanceOffsetBytes: range.start * MemoryLayout<NatureInstance>.stride,
+                instanceCount: range.count,
+                isShadowPass: isShadowPass,
+                scenePipeline: pbrNaturePipeline,
+                shadowOpaquePipeline: shadowPBRNatureOpaquePipeline,
+                shadowMaskPipeline: shadowPBRNatureMaskPipeline
+            )
+            encoder.setRenderPipelineState(restorePipeline)
+            return
+        }
+        drawInstancedWindow(
+            encoder: encoder,
+            meshBuffer: fallbackMesh,
+            meshVertexCount: fallbackCount,
+            instanceBuffer: instanceBuffer,
+            distances: distances,
+            minDist: minDist,
+            maxDist: maxDist
+        )
+    }
+
+    private func drawInstancedWindow(
+        encoder: MTLRenderCommandEncoder,
+        meshBuffer: MTLBuffer?,
+        meshVertexCount: Int,
+        instanceBuffer: MTLBuffer?,
+        distances: [Float],
+        minDist: Float,
+        maxDist: Float
+    ) {
+        guard let meshBuf = meshBuffer, meshVertexCount > 0,
+              let instBuf = instanceBuffer, !distances.isEmpty else { return }
+        let range = distanceWindowRange(distances: distances, minDist: minDist, maxDist: maxDist)
+        guard range.count > 0 else { return }
+
+        let instOffset = range.start * MemoryLayout<NatureInstance>.stride
         encoder.setVertexBuffer(meshBuf, offset: 0, index: 0)
         encoder.setVertexBuffer(instBuf, offset: instOffset, index: 2)
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: meshVertexCount, instanceCount: count)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: meshVertexCount, instanceCount: range.count)
     }
 
     private func drawWildlifeWindow(
@@ -1615,49 +2034,43 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         uniforms: RideUniforms,
         densities: WildlifeDensitySettings,
         minDist: Float,
-        maxDist: Float
+        maxDist: Float,
+        isShadowPass: Bool
     ) {
         let strideBytes = MemoryLayout<WildlifeInstance>.stride
         var spUniforms = uniforms
+        let restorePipeline = isShadowPass ? shadowWildlifePipeline : wildlifePipeline
         for species in WildlifeSpecies.allCases {
             let density = densities[species]
             guard density > 0.005 else { continue }
-            guard let mesh = wildlifeMeshes[species], mesh.count > 0,
-                  let bucket = buffers.wildlifeInstances[species], !bucket.distances.isEmpty else {
-                continue
-            }
-            let distances = bucket.distances
-            var lo = 0
-            var hi = distances.count
-            while lo < hi {
-                let mid = (lo + hi) >> 1
-                if distances[mid] < minDist {
-                    lo = mid + 1
-                } else {
-                    hi = mid
-                }
-            }
-            let startIdx = lo
-
-            lo = startIdx
-            hi = distances.count
-            while lo < hi {
-                let mid = (lo + hi) >> 1
-                if distances[mid] <= maxDist {
-                    lo = mid + 1
-                } else {
-                    hi = mid
-                }
-            }
-            let count = lo - startIdx
-            guard count > 0 else { continue }
+            guard let bucket = buffers.wildlifeInstances[species], !bucket.distances.isEmpty else { continue }
+            let range = distanceWindowRange(distances: bucket.distances, minDist: minDist, maxDist: maxDist)
+            guard range.count > 0 else { continue }
 
             spUniforms.wildlifeParams.x = Float(density)
             spUniforms.wildlifeParams.y = 1.0
             encoder.setVertexBytes(&spUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+
+            if let slot = AssetSlot(wildlifeSpecies: species), let pbrModel = pbrAssets[slot] {
+                drawPBRGPUModelInstanced(
+                    encoder: encoder,
+                    model: pbrModel,
+                    instanceBuffer: bucket.buffer,
+                    instanceOffsetBytes: range.start * strideBytes,
+                    instanceCount: range.count,
+                    isShadowPass: isShadowPass,
+                    scenePipeline: pbrWildlifePipeline,
+                    shadowOpaquePipeline: shadowPBRWildlifeOpaquePipeline,
+                    shadowMaskPipeline: shadowPBRWildlifeMaskPipeline
+                )
+                encoder.setRenderPipelineState(restorePipeline)
+                continue
+            }
+
+            guard let mesh = wildlifeMeshes[species], mesh.count > 0 else { continue }
             encoder.setVertexBuffer(mesh.buffer, offset: 0, index: 0)
-            encoder.setVertexBuffer(bucket.buffer, offset: startIdx * strideBytes, index: 2)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.count, instanceCount: count)
+            encoder.setVertexBuffer(bucket.buffer, offset: range.start * strideBytes, index: 2)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.count, instanceCount: range.count)
         }
     }
 }

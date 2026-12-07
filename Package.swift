@@ -19,6 +19,8 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("Metal"),
                 .linkedFramework("MetalKit"),
+                .linkedFramework("ModelIO"),
+                .linkedFramework("ImageIO"),
                 .linkedFramework("CoreBluetooth"),
                 .linkedFramework("WebKit"),
                 .linkedFramework("AppKit"),

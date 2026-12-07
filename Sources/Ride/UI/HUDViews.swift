@@ -875,6 +875,39 @@ public struct RideSettingsPopover: View {
                     }
                 }
                 .toggleStyle(.switch)
+
+                Divider()
+
+                // Section 4: Custom 3D Assets (USDZ / glTF / GLB PBR drop-in folder)
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Custom 3D Assets (.usdz / .glb)", systemImage: "cube.transparent.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("Drop named models (e.g. bear.usdz, stag.glb, conifer.glb) into the Assets folder to override procedural meshes with PBR textures.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Button {
+                            let dir = AssetCatalog.userAssetsDirectory
+                            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                            NSWorkspace.shared.open(dir)
+                        } label: {
+                            Label("Open Folder", systemImage: "folder")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button {
+                            NotificationCenter.default.post(name: MetalRideRenderer.reloadAssetsNotification, object: nil)
+                        } label: {
+                            Label("Reload", systemImage: "arrow.clockwise")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
             }
             .padding(16)
         }

@@ -14,6 +14,12 @@ mkdir -p "$MACOS_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/Ride"
 chmod +x "$MACOS_DIR/Ride"
 
+rm -rf "$CONTENTS_DIR/Resources/Assets"
+if [[ -d "$ROOT_DIR/Assets" ]]; then
+    mkdir -p "$CONTENTS_DIR/Resources/Assets"
+    cp -R "$ROOT_DIR/Assets/." "$CONTENTS_DIR/Resources/Assets/"
+fi
+
 cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

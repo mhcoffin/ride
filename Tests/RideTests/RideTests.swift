@@ -1,5 +1,8 @@
 import XCTest
 import Metal
+import ModelIO
+import ImageIO
+import UniformTypeIdentifiers
 import simd
 @testable import Ride
 
@@ -570,6 +573,14 @@ final class RideTests: XCTestCase {
         XCTAssertNotNil(library.makeFunction(name: "bloomDownsampleFragment"))
         XCTAssertNotNil(library.makeFunction(name: "bloomUpsampleFragment"))
         XCTAssertNotNil(library.makeFunction(name: "tonemapFragment"))
+        XCTAssertNotNil(library.makeFunction(name: "pbrStaticVertex"))
+        XCTAssertNotNil(library.makeFunction(name: "pbrNatureVertex"))
+        XCTAssertNotNil(library.makeFunction(name: "pbrWildlifeVertex"))
+        XCTAssertNotNil(library.makeFunction(name: "pbrAssetFragment"))
+        XCTAssertNotNil(library.makeFunction(name: "shadowPBRStaticVertex"))
+        XCTAssertNotNil(library.makeFunction(name: "shadowPBRNatureVertex"))
+        XCTAssertNotNil(library.makeFunction(name: "shadowPBRWildlifeVertex"))
+        XCTAssertNotNil(library.makeFunction(name: "shadowPBRAssetMaskFragment"))
     }
 
     @MainActor
@@ -581,7 +592,7 @@ final class RideTests: XCTestCase {
         guard MTLCreateSystemDefaultDevice() != nil else {
             throw XCTSkip("No Metal GPU available in this environment")
         }
-        guard let renderer = MetalRideRenderer() else {
+        guard let renderer = MetalRideRenderer(loadCustomAssets: false) else {
             XCTFail("MetalRideRenderer failed to initialize HDR + Bloom + ACES pipelines")
             return
         }
@@ -1759,5 +1770,399 @@ final class RideTests: XCTestCase {
                 XCTAssertGreaterThan(minRoadDist - boulderRadius, 4.6, "\(label) boulder outer surface must stay clear of road surface")
             }
         }
+    }
+
+    @MainActor
+    func testGLBAndUSDZAssetLoadingPBRTexturesAndMetalRendering() throws {
+        // 1. Verify exact 64-byte Swift <-> MSL PBRMaterialUniforms layout parity
+        XCTAssertEqual(MemoryLayout<PBRMaterialUniforms>.stride, 64)
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RidePBRAssetTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Helper: encode a tiny 4x4 RGBA PNG in memory
+        func makePNG(r: UInt8, g: UInt8, b: UInt8, a: UInt8) throws -> Data {
+            let w = 4, h = 4
+            var bytes = [UInt8](repeating: 0, count: w * h * 4)
+            for i in 0..<(w * h) {
+                bytes[i * 4 + 0] = r
+                bytes[i * 4 + 1] = g
+                bytes[i * 4 + 2] = b
+                bytes[i * 4 + 3] = a
+            }
+            let cs = CGColorSpaceCreateDeviceRGB()
+            let provider = try XCTUnwrap(CGDataProvider(data: Data(bytes) as CFData))
+            let cg = try XCTUnwrap(CGImage(
+                width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
+                space: cs, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+            ))
+            let outData = NSMutableData()
+            let dest = try XCTUnwrap(CGImageDestinationCreateWithData(outData, UTType.png.identifier as CFString, 1, nil))
+            CGImageDestinationAddImage(dest, cg, nil)
+            XCTAssertTrue(CGImageDestinationFinalize(dest))
+            return outData as Data
+        }
+
+        // 2. Build a real binary GLB 2.0 file with indexed quad + embedded baseColor, normal & metallicRoughness PNGs
+        //    plus a mirrored (-X scale) second node to test negative-determinant winding & tangent flip!
+        let albedoPNG = try makePNG(r: 64, g: 160, b: 80, a: 255)
+        let normalPNG = try makePNG(r: 128, g: 128, b: 255, a: 255)
+        let mrPNG     = try makePNG(r: 255, g: 180, b: 30, a: 255) // G=roughness ~0.71, B=metallic ~0.12
+
+        var bin = Data()
+        func appendAligned(_ chunk: Data) -> (offset: Int, length: Int) {
+            while bin.count % 4 != 0 { bin.append(0) }
+            let start = bin.count
+            bin.append(chunk)
+            return (start, chunk.count)
+        }
+        func floatsData(_ vals: [Float]) -> Data {
+            vals.withUnsafeBytes { Data($0) }
+        }
+        func u16Data(_ vals: [UInt16]) -> Data {
+            vals.withUnsafeBytes { Data($0) }
+        }
+
+        let posSpan = appendAligned(floatsData([
+            -0.5, 0.0, 0.0,
+             0.5, 0.0, 0.0,
+             0.5, 2.0, 0.0,
+            -0.5, 2.0, 0.0
+        ]))
+        let uvSpan = appendAligned(floatsData([
+            0, 1, 1, 1, 1, 0, 0, 0
+        ]))
+        let idxSpan = appendAligned(u16Data([0, 1, 2, 0, 2, 3]))
+        let img0Span = appendAligned(albedoPNG)
+        let img1Span = appendAligned(normalPNG)
+        let img2Span = appendAligned(mrPNG)
+        while bin.count % 4 != 0 { bin.append(0) }
+
+        let gltfJSON: [String: Any] = [
+            "asset": ["version": "2.0"],
+            "scene": 0,
+            "scenes": [["nodes": [0, 1]]],
+            "nodes": [
+                ["mesh": 0, "translation": [0.0, 0.5, 0.0]],
+                ["mesh": 0, "scale": [-1.0, 1.0, 1.0], "translation": [0.2, 0.5, 0.1]]
+            ],
+            "meshes": [[
+                "name": "TestGLBTree",
+                "primitives": [[
+                    "attributes": ["POSITION": 0, "TEXCOORD_0": 1],
+                    "indices": 2,
+                    "material": 0
+                ]]
+            ]],
+            "materials": [[
+                "name": "FoliagePBR",
+                "alphaMode": "MASK",
+                "alphaCutoff": 0.45,
+                "doubleSided": true,
+                "pbrMetallicRoughness": [
+                    "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                    "baseColorTexture": ["index": 0],
+                    "metallicFactor": 0.8,
+                    "roughnessFactor": 0.9,
+                    "metallicRoughnessTexture": ["index": 2]
+                ],
+                "normalTexture": ["index": 1, "scale": 1.0]
+            ]],
+            "textures": [["source": 0], ["source": 1], ["source": 2]],
+            "images": [
+                ["mimeType": "image/png", "bufferView": 3],
+                ["mimeType": "image/png", "bufferView": 4],
+                ["mimeType": "image/png", "bufferView": 5]
+            ],
+            "buffers": [["byteLength": bin.count]],
+            "bufferViews": [
+                ["buffer": 0, "byteOffset": posSpan.offset, "byteLength": posSpan.length],
+                ["buffer": 0, "byteOffset": uvSpan.offset, "byteLength": uvSpan.length],
+                ["buffer": 0, "byteOffset": idxSpan.offset, "byteLength": idxSpan.length],
+                ["buffer": 0, "byteOffset": img0Span.offset, "byteLength": img0Span.length],
+                ["buffer": 0, "byteOffset": img1Span.offset, "byteLength": img1Span.length],
+                ["buffer": 0, "byteOffset": img2Span.offset, "byteLength": img2Span.length]
+            ],
+            "accessors": [
+                ["bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"],
+                ["bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC2"],
+                ["bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR"]
+            ]
+        ]
+
+        var jsonBytes = try JSONSerialization.data(withJSONObject: gltfJSON, options: [])
+        while jsonBytes.count % 4 != 0 { jsonBytes.append(0x20) } // space-pad JSON chunk per GLB spec
+
+        var glb = Data()
+        func appendU32(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { glb.append(contentsOf: $0) }
+        }
+        let totalLen = UInt32(12 + 8 + jsonBytes.count + 8 + bin.count)
+        appendU32(0x46546C67) // "glTF"
+        appendU32(2)          // version 2
+        appendU32(totalLen)
+        appendU32(UInt32(jsonBytes.count))
+        appendU32(0x4E4F534A) // "JSON"
+        glb.append(jsonBytes)
+        appendU32(UInt32(bin.count))
+        appendU32(0x004E4942) // "BIN\0"
+        glb.append(bin)
+
+        let glbURL = tempDir.appendingPathComponent("conifer.glb")
+        try glb.write(to: glbURL)
+
+        let loadedGLB = try PBRAssetLoader.loadModel(from: glbURL)
+        XCTAssertEqual(loadedGLB.submeshes.count, 2, "Both regular and mirrored glTF nodes should emit submeshes")
+        XCTAssertEqual(loadedGLB.totalTriangleCount, 4)
+        XCTAssertEqual(loadedGLB.submeshes[0].material.alphaMode, .mask)
+        XCTAssertTrue(loadedGLB.submeshes[0].material.doubleSided)
+        XCTAssertNotNil(loadedGLB.submeshes[0].material.baseColorTexture)
+        XCTAssertNotNil(loadedGLB.submeshes[0].material.normalTexture)
+        XCTAssertNotNil(loadedGLB.submeshes[0].material.metallicRoughnessTexture)
+
+        let normGLB = loadedGLB.normalized(targetHeight: AssetSlot.conifer.defaultTargetHeight, groundAlign: true)
+        XCTAssertEqual(normGLB.boundsMin.y, 0.0, accuracy: 1e-4, "Ground-aligned model must seat minY at 0")
+        XCTAssertEqual(normGLB.size.y, AssetSlot.conifer.defaultTargetHeight, accuracy: 1e-3)
+        // Verify P0-3 tangent handedness: unmirrored +Z quad with top-left UV must produce tangent (+1,0,0) with w == +1.0!
+        XCTAssertEqual(loadedGLB.submeshes[0].vertices[0].normal.z, 1.0, accuracy: 1e-3)
+        XCTAssertEqual(loadedGLB.submeshes[0].vertices[0].tangent.x, 1.0, accuracy: 1e-3)
+        XCTAssertEqual(loadedGLB.submeshes[0].vertices[0].tangent.w, 1.0, accuracy: 1e-3, "glTF/OpenGL generated tangent handedness must be +1")
+        // Verify mirrored (-X) node flipped winding so its geometric normal still points +Z AND flipped tangent handedness!
+        let mSub = loadedGLB.submeshes[1]
+        let mE1 = mSub.vertices[Int(mSub.indices[1])].position - mSub.vertices[Int(mSub.indices[0])].position
+        let mE2 = mSub.vertices[Int(mSub.indices[2])].position - mSub.vertices[Int(mSub.indices[0])].position
+        XCTAssertGreaterThan(simd_cross(mE1, mE2).z, 0.0, "Mirrored glTF node must flip triangle winding to preserve outward +Z front face")
+        XCTAssertEqual(mSub.vertices[0].tangent.w, -1.0, accuracy: 1e-3, "Mirrored glTF node must flip tangent handedness")
+        for sub in normGLB.submeshes {
+            for v in sub.vertices {
+                XCTAssertEqual(simd_length(v.normal), 1.0, accuracy: 1e-3)
+                let t3 = SIMD3<Float>(v.tangent.x, v.tangent.y, v.tangent.z)
+                XCTAssertEqual(simd_length(t3), 1.0, accuracy: 1e-3)
+                XCTAssertLessThan(abs(simd_dot(v.normal, t3)), 1e-3, "Generated tangents must be orthogonal to normals")
+            }
+        }
+
+        // Verify Data subslice safety (non-zero startIndex must not trap)
+        var prefixedGLB = Data([0xAA, 0xBB, 0xCC, 0xDD])
+        prefixedGLB.append(glb)
+        let subsliceGLB = try GLTF2Parser.parseGLB(data: prefixedGLB.dropFirst(4), name: "SliceTest")
+        XCTAssertEqual(subsliceGLB.totalTriangleCount, 4)
+
+        // Verify P1-6 flat model normalization does not explode scale 10,000x
+        let flatModel = PBRModelData(name: "FlatPlane", submeshes: [PBRSubmeshData(
+            vertices: [
+                PBRAssetVertex(position: SIMD3<Float>(-1, 0, -1), normal: SIMD3<Float>(0, 1, 0)),
+                PBRAssetVertex(position: SIMD3<Float>( 1, 0, -1), normal: SIMD3<Float>(0, 1, 0)),
+                PBRAssetVertex(position: SIMD3<Float>( 1, 0,  1), normal: SIMD3<Float>(0, 1, 0))
+            ],
+            indices: [0, 1, 2],
+            material: PBRMaterialData()
+        )])
+        let normFlat = flatModel.normalized(targetHeight: 2.0, groundAlign: true)
+        XCTAssertEqual(normFlat.size.x, 2.0, accuracy: 1e-3, "Flat model should normalize using max horizontal extent")
+
+        // 3. Build a real USDA 1.0 UsdPreviewSurface + UsdUVTexture asset with real texture-backed PBR maps
+        //    (exercises MDLTexture.imageFromTexture() + takeUnretainedValue() across repeated autoreleasepools -> P0-1!)
+        let basePNGURL = tempDir.appendingPathComponent("bear_base.png")
+        let roughPNGURL = tempDir.appendingPathComponent("bear_rough.png")
+        let metalPNGURL = tempDir.appendingPathComponent("bear_metal.png")
+        try albedoPNG.write(to: basePNGURL)
+        try makePNG(r: 80, g: 80, b: 80, a: 255).write(to: roughPNGURL)
+        try makePNG(r: 200, g: 200, b: 200, a: 255).write(to: metalPNGURL)
+
+        let usdaText = """
+        #usda 1.0
+        (
+            defaultPrim = "BearRoot"
+            upAxis = "Y"
+        )
+
+        def Xform "BearRoot"
+        {
+            def Mesh "BearBox" (
+                prepend apiSchemas = ["MaterialBindingAPI"]
+            )
+            {
+                rel material:binding = </BearRoot/Materials/BearPBR>
+                int[] faceVertexCounts = [3, 3]
+                int[] faceVertexIndices = [0, 1, 2, 0, 2, 3]
+                point3f[] points = [(-0.5, 0.0, 0.0), (0.5, 0.0, 0.0), (0.5, 1.5, 0.0), (-0.5, 1.5, 0.0)]
+                normal3f[] normals = [(0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0, 1)]
+                texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+                    interpolation = "vertex"
+                )
+            }
+
+            def Scope "Materials"
+            {
+                def Material "BearPBR"
+                {
+                    token outputs:surface.connect = </BearRoot/Materials/BearPBR/PreviewSurface.outputs:surface>
+
+                    def Shader "PreviewSurface"
+                    {
+                        uniform token info:id = "UsdPreviewSurface"
+                        color3f inputs:diffuseColor.connect = </BearRoot/Materials/BearPBR/DiffuseTex.outputs:rgb>
+                        float inputs:roughness.connect = </BearRoot/Materials/BearPBR/RoughTex.outputs:r>
+                        float inputs:metallic.connect = </BearRoot/Materials/BearPBR/MetalTex.outputs:r>
+                        token outputs:surface
+                    }
+
+                    def Shader "STReader"
+                    {
+                        uniform token info:id = "UsdPrimvarReader_float2"
+                        string inputs:varname = "st"
+                        float2 outputs:result
+                    }
+
+                    def Shader "DiffuseTex"
+                    {
+                        uniform token info:id = "UsdUVTexture"
+                        asset inputs:file = @./bear_base.png@
+                        float2 inputs:st.connect = </BearRoot/Materials/BearPBR/STReader.outputs:result>
+                        float3 outputs:rgb
+                    }
+
+                    def Shader "RoughTex"
+                    {
+                        uniform token info:id = "UsdUVTexture"
+                        asset inputs:file = @./bear_rough.png@
+                        float2 inputs:st.connect = </BearRoot/Materials/BearPBR/STReader.outputs:result>
+                        float outputs:r
+                    }
+
+                    def Shader "MetalTex"
+                    {
+                        uniform token info:id = "UsdUVTexture"
+                        asset inputs:file = @./bear_metal.png@
+                        float2 inputs:st.connect = </BearRoot/Materials/BearPBR/STReader.outputs:result>
+                        float outputs:r
+                    }
+                }
+            }
+        }
+        """
+        let usdaURL = tempDir.appendingPathComponent("bear.usda")
+        try usdaText.data(using: .utf8)!.write(to: usdaURL)
+
+        // Repeatedly load textured USD inside autoreleasepool to prove zero takeRetainedValue over-release crash (P0-1)!
+        var loadedUSD: PBRModelData?
+        for _ in 0..<12 {
+            autoreleasepool {
+                loadedUSD = try? PBRAssetLoader.loadModel(from: usdaURL)
+            }
+        }
+        let usdModel = try XCTUnwrap(loadedUSD, "Textured USD asset must load cleanly without over-release")
+        XCTAssertEqual(usdModel.totalTriangleCount, 2, "USDA mesh should load both triangles")
+        XCTAssertNotNil(usdModel.submeshes[0].material.baseColorTexture, "USD baseColor texture must be extracted")
+        XCTAssertNotNil(usdModel.submeshes[0].material.metallicRoughnessTexture, "USD metallic+roughness must be packed")
+        let normUSD = usdModel.normalized(targetHeight: AssetSlot.bear.defaultTargetHeight, groundAlign: true)
+        XCTAssertEqual(normUSD.boundsMin.y, 0.0, accuracy: 1e-4)
+        XCTAssertEqual(normUSD.size.y, AssetSlot.bear.defaultTargetHeight, accuracy: 1e-3)
+
+        // Verify packMetallicRoughness actual G (roughness) and B (metallic) pixel bytes for BOTH grayscale & ORM-packed textures!
+        let metalCG = try XCTUnwrap(CGImageSourceCreateImageAtIndex(XCTUnwrap(CGImageSourceCreateWithData(try makePNG(r: 200, g: 200, b: 200, a: 255) as CFData, nil)), 0, nil))
+        let roughCG = try XCTUnwrap(CGImageSourceCreateImageAtIndex(XCTUnwrap(CGImageSourceCreateWithData(try makePNG(r: 80, g: 80, b: 80, a: 255) as CFData, nil)), 0, nil))
+        let packedGray = try XCTUnwrap(PBRAssetLoader.packMetallicRoughness(
+            metallicImage: metalCG, roughnessImage: roughCG, defaultMetallic: 0, defaultRoughness: 1
+        ))
+        let ormCG = try XCTUnwrap(CGImageSourceCreateImageAtIndex(XCTUnwrap(CGImageSourceCreateWithData(try makePNG(r: 255, g: 90, b: 210, a: 255) as CFData, nil)), 0, nil))
+        let packedORM = try XCTUnwrap(PBRAssetLoader.packMetallicRoughness(
+            metallicImage: ormCG, roughnessImage: ormCG, defaultMetallic: 0, defaultRoughness: 1
+        ))
+        func samplePixel(_ img: CGImage) -> (r: UInt8, g: UInt8, b: UInt8) {
+            var px = [UInt8](repeating: 0, count: 4)
+            let ctx = CGContext(data: &px, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue).rawValue)!
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            return (px[0], px[1], px[2])
+        }
+        let grayPx = samplePixel(packedGray)
+        XCTAssertEqual(Int(grayPx.g), 80, accuracy: 3, "Packed G channel must carry roughness")
+        XCTAssertEqual(Int(grayPx.b), 200, accuracy: 3, "Packed B channel must carry metallic")
+        let ormPx = samplePixel(packedORM)
+        XCTAssertEqual(Int(ormPx.g), 90, accuracy: 3, "ORM-packed roughness must read G channel directly")
+        XCTAssertEqual(Int(ormPx.b), 210, accuracy: 3, "ORM-packed metallic must read B channel directly")
+
+        // 4. Malformed glTF / GLB safety tests (P0-4: must throw cleanly instead of trapping!)
+        XCTAssertThrowsError(try GLTF2Parser.parseGLB(data: Data([0x67, 0x6C, 0x54, 0x46, 2, 0, 0, 0, 99, 0, 0, 0])))
+        let overflowJSON: [String: Any] = [
+            "asset": ["version": "2.0"],
+            "scenes": [["nodes": [0]]],
+            "nodes": [["mesh": 0, "children": [0]]], // cyclic self-child + overflowing accessor count!
+            "meshes": [["primitives": [["attributes": ["POSITION": 0]]]]],
+            "buffers": [["byteLength": 16, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAAAAAA=="]],
+            "bufferViews": [["buffer": 0, "byteOffset": 0, "byteLength": 16], ["buffer": 0, "byteOffset": 0, "byteLength": -8]],
+            "images": [["bufferView": 1]],
+            "accessors": [["bufferView": 0, "componentType": 5126, "count": 4611686018427387904, "type": "VEC3"]]
+        ]
+        let overflowURL = tempDir.appendingPathComponent("malformed.gltf")
+        try JSONSerialization.data(withJSONObject: overflowJSON).write(to: overflowURL)
+        XCTAssertThrowsError(try PBRAssetLoader.loadModel(from: overflowURL), "Overflowing accessor count must throw, not trap")
+
+        // 5. Verify AssetCatalog discovery + manifest overrides + path-traversal protection
+        let manifestJSON = """
+        {
+          "conifer": { "targetHeight": 12.0, "yawDegrees": 45.0 },
+          "stag": { "file": "../../etc/passwd" }
+        }
+        """
+        try manifestJSON.data(using: .utf8)!.write(to: tempDir.appendingPathComponent("assets.json"))
+        let discovered = AssetCatalog.discoverAssets(searchDirectories: [tempDir])
+        XCTAssertEqual(discovered[.conifer]?.url.lastPathComponent, "conifer.glb")
+        XCTAssertEqual(discovered[.conifer]?.targetHeight, 12.0)
+        XCTAssertEqual(discovered[.conifer]?.yawDegrees, 45.0)
+        XCTAssertEqual(discovered[.bear]?.url.lastPathComponent, "bear.usda")
+        XCTAssertNil(discovered[.stag], "Path traversal entries in assets.json must be rejected")
+
+        // 6. End-to-end GPU upload, P0-2 front-face CCW culling pixel check, AND full HDR + 3-Cascade CSM scene render!
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            throw XCTSkip("No Metal GPU available in this environment")
+        }
+        let renderer = try XCTUnwrap(MetalRideRenderer(loadCustomAssets: false))
+
+        // Render a single-sided CCW quad facing +Z from front (must be brightly lit!) AND from back (must be culled black!)
+        let singleSidedQuad = PBRModelData(name: "SingleSidedQuad", submeshes: [PBRSubmeshData(
+            vertices: [
+                PBRAssetVertex(position: SIMD3<Float>(-1, -1, 0), normal: SIMD3<Float>(0, 0, 1), tangent: SIMD4<Float>(1, 0, 0, 1), uv: SIMD2<Float>(0, 1)),
+                PBRAssetVertex(position: SIMD3<Float>( 1, -1, 0), normal: SIMD3<Float>(0, 0, 1), tangent: SIMD4<Float>(1, 0, 0, 1), uv: SIMD2<Float>(1, 1)),
+                PBRAssetVertex(position: SIMD3<Float>( 1,  1, 0), normal: SIMD3<Float>(0, 0, 1), tangent: SIMD4<Float>(1, 0, 0, 1), uv: SIMD2<Float>(1, 0)),
+                PBRAssetVertex(position: SIMD3<Float>(-1,  1, 0), normal: SIMD3<Float>(0, 0, 1), tangent: SIMD4<Float>(1, 0, 0, 1), uv: SIMD2<Float>(0, 0))
+            ],
+            indices: [0, 1, 2, 0, 2, 3],
+            material: PBRMaterialData(baseColorFactor: SIMD4<Float>(0.85, 0.85, 0.85, 1.0), metallicFactor: 0.0, roughnessFactor: 0.7, doubleSided: false)
+        )])
+        func centerLuma(_ img: NSImage?) -> Double {
+            guard let tiff = img?.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+                  let c = rep.colorAt(x: rep.pixelsWide / 2, y: rep.pixelsHigh / 2)?.usingColorSpace(.sRGB) else { return -1 }
+            return 0.2126 * Double(c.redComponent) + 0.7152 * Double(c.greenComponent) + 0.0722 * Double(c.blueComponent)
+        }
+        let frontImg = renderer.renderStandalonePBRModel(
+            singleSidedQuad, cameraPos: SIMD3<Float>(0, 0, 2.5), lookTarget: .zero, sunDir: SIMD3<Float>(0, 0.5, 1.0), width: 64, height: 64
+        )
+        let backImg = renderer.renderStandalonePBRModel(
+            singleSidedQuad, cameraPos: SIMD3<Float>(0, 0, -2.5), lookTarget: .zero, sunDir: SIMD3<Float>(0, 0.5, -1.0), width: 64, height: 64
+        )
+        XCTAssertGreaterThan(centerLuma(frontImg), 0.35, "Single-sided CCW front face must be drawn and brightly lit (P0-2)")
+        XCTAssertLessThan(centerLuma(backImg), 0.03, "Single-sided CCW back face must be culled cleanly (P0-2)")
+
+        let loadedCount = renderer.reloadCustomAssets(searchDirectories: [tempDir])
+        XCTAssertEqual(loadedCount, 2)
+        XCTAssertTrue(renderer.loadedCustomAssetSlots.contains(.conifer))
+        XCTAssertTrue(renderer.loadedCustomAssetSlots.contains(.bear))
+
+        let course = CourseGenerator.generate(from: Workout.arcadeShowcase)
+        let snap = RideRenderSnapshot(
+            elapsed: 120.0, distance: 450.0, physicalElevation: 12.0, grade: 0.04, speedMS: 9.5,
+            targetWatts: 200.0, actualWatts: 200.0, ftp: 250.0, cadenceRPM: 86.0, zone: .tempo,
+            style: .alpineHigh, isPaused: false, visualTime: 120.0
+        )
+        let rendered = renderer.renderSnapshot(course: course, snapshot: snap, width: 320, height: 180)
+        XCTAssertNotNil(rendered, "Live HDR + 3-Cascade CSM render with active GLB + USD PBR overrides should succeed")
     }
 }
