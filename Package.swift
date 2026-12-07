@@ -13,6 +13,9 @@ let package = Package(
         .executableTarget(
             name: "Ride",
             path: "Sources/Ride",
+            resources: [
+                .copy("Resources/Textures")
+            ],
             swiftSettings: [
                 .swiftLanguageMode(.v5)
             ],

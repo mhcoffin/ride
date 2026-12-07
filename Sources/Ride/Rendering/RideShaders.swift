@@ -1518,12 +1518,228 @@ public enum RideShaders {
         return out;
     }
 
+    // MARK: - Bundled Photographic World PBR Texture Array Helpers
+
+    constant uint W_MAT_ASPHALT = 0u;
+    constant uint W_MAT_GRAVEL  = 1u;
+    constant uint W_MAT_GRASS   = 2u;
+    constant uint W_MAT_ROCK    = 3u;
+    constant uint W_MAT_SNOW    = 4u;
+    constant uint W_MAT_BARK    = 5u;
+    constant uint W_MAT_MASONRY = 6u;
+
+    constant uint F_MAT_CONIFER   = 0u;
+    constant uint F_MAT_DECIDUOUS = 1u;
+    constant uint F_MAT_SHRUB     = 2u;
+
+    constexpr sampler worldPBRSampler(
+        address::repeat,
+        filter::linear,
+        mip_filter::linear,
+        max_anisotropy(4)
+    );
+
+    constexpr sampler worldPBRTrilinearSampler(
+        address::repeat,
+        filter::linear,
+        mip_filter::linear
+    );
+
+    constexpr sampler foliageAnisoSampler(
+        address::clamp_to_edge,
+        filter::linear,
+        mip_filter::linear,
+        max_anisotropy(4)
+    );
+
+    constexpr sampler foliageTrilinearSampler(
+        address::clamp_to_edge,
+        filter::linear,
+        mip_filter::linear
+    );
+
+    struct WorldPBRSample {
+        float3 albedo;    // Linear RGB (hardware sRGB decoded from .rgba8Unorm_srgb)
+        float3 normalTS;  // Tangent-space OpenGL normal in [-1, 1]
+        float ao;         // ARM.r
+        float roughness;  // ARM.g
+    };
+
+    inline float2 rot2D(float2 v, float c, float s) {
+        return float2(c * v.x - s * v.y, s * v.x + c * v.y);
+    }
+
+    inline WorldPBRSample sampleWorldPBRGrad(
+        texture2d_array<float> albedoArray,
+        texture2d_array<float> normalArray,
+        texture2d_array<float> armArray,
+        uint slice,
+        float2 uv,
+        float2 dUVdx,
+        float2 dUVdy,
+        bool useAniso = true
+    ) {
+        WorldPBRSample s;
+        gradient2d grad = gradient2d(dUVdx, dUVdy);
+        if (useAniso) {
+            s.albedo = albedoArray.sample(worldPBRSampler, uv, slice, grad).rgb;
+            float3 nRaw = normalArray.sample(worldPBRSampler, uv, slice, grad).xyz * 2.0 - 1.0;
+            s.normalTS = normalize(float3(nRaw.xy, max(0.15, nRaw.z)));
+        } else {
+            s.albedo = albedoArray.sample(worldPBRTrilinearSampler, uv, slice, grad).rgb;
+            float3 nRaw = normalArray.sample(worldPBRTrilinearSampler, uv, slice, grad).xyz * 2.0 - 1.0;
+            s.normalTS = normalize(float3(nRaw.xy, max(0.15, nRaw.z)));
+        }
+        float3 arm = armArray.sample(worldPBRTrilinearSampler, uv, slice, grad).rgb;
+        s.ao = clamp(arm.r, 0.15, 1.0);
+        s.roughness = clamp(arm.g, 0.08, 1.0);
+        return s;
+    }
+
+    // Dual-octave rotated anti-tiling PBR lookup (explicit gradients -> zero tiling repetition, zero mip seams, skips zero-weight octave)
+    inline WorldPBRSample sampleWorldPBRNoTile(
+        texture2d_array<float> albedoArray,
+        texture2d_array<float> normalArray,
+        texture2d_array<float> armArray,
+        uint slice,
+        float2 uv,
+        float2 dUVdx,
+        float2 dUVdy,
+        float blendNoise,
+        bool useAniso = true
+    ) {
+        float w = smoothstep(0.28, 0.72, blendNoise);
+        if (w <= 0.01) {
+            return sampleWorldPBRGrad(albedoArray, normalArray, armArray, slice, uv, dUVdx, dUVdy, useAniso);
+        }
+        // 37-degree irrational-scale second octave eliminates visible repetition on long roads & wide meadows
+        constexpr float c37 = 0.7986355;
+        constexpr float s37 = 0.6018150;
+        constexpr float scaleB = 0.59;
+        float2 uvB = rot2D(uv * scaleB, c37, s37) + float2(0.37, 0.71);
+        float2 dBdx = rot2D(dUVdx * scaleB, c37, s37);
+        float2 dBdy = rot2D(dUVdy * scaleB, c37, s37);
+        WorldPBRSample b = sampleWorldPBRGrad(albedoArray, normalArray, armArray, slice, uvB, dBdx, dBdy, useAniso);
+        // Un-rotate octave B tangent-space XY normal back into primary UV tangent frame
+        float2 nBxy = rot2D(b.normalTS.xy, c37, s37);
+        b.normalTS = normalize(float3(nBxy, b.normalTS.z));
+        if (w >= 0.99) {
+            return b;
+        }
+        WorldPBRSample a = sampleWorldPBRGrad(albedoArray, normalArray, armArray, slice, uv, dUVdx, dUVdy, useAniso);
+        WorldPBRSample out;
+        out.albedo = mix(a.albedo, b.albedo, w);
+        out.normalTS = normalize(mix(a.normalTS, b.normalTS, w));
+        out.ao = mix(a.ao, b.ao, w);
+        out.roughness = mix(a.roughness, b.roughness, w);
+        return out;
+    }
+
+    // Perturb a mostly-horizontal road/ground normal using an OpenGL tangent-space normal sampled from uv = wp.xz * scale
+    inline float3 perturbHorizontalNormal(float3 baseN, float3 tsN, float strength) {
+        if (strength <= 0.001) { return baseN; }
+        float3 tRaw = float3(1.0, 0.0, 0.0) - baseN * baseN.x;
+        float tLenSq = dot(tRaw, tRaw);
+        float3 T = (tLenSq > 1e-6) ? (tRaw * rsqrt(tLenSq)) : normalize(cross(float3(0.0, 0.0, 1.0), baseN));
+        float3 B = normalize(cross(baseN, T)); // points along -Z = -V = OpenGL +Y
+        float3 nWorld = T * (tsN.x * strength) + B * (tsN.y * strength) + baseN * mix(1.0, max(0.15, tsN.z), strength);
+        return normalize(nWorld);
+    }
+
+    // Exact screen-space Jacobian cotangent frame for OpenGL tangent-space normal maps (+X = +U, +Y = -V, +Z = +N).
+    // Automatically handles arbitrary orientations, cylindrical tubes/branches, and mirrored UVs with zero NaN risk.
+    inline float3 perturbNormalCotangent(
+        float3 baseN,
+        float3 tsN,
+        float3 dPdx,
+        float3 dPdy,
+        float2 dUVdx,
+        float2 dUVdy,
+        float strength
+    ) {
+        if (strength <= 0.001) { return baseN; }
+        float det = dUVdx.x * dUVdy.y - dUVdx.y * dUVdy.x;
+        if (abs(det) < 1e-10) { return baseN; }
+        float invDet = 1.0 / det;
+        // dP/du along +U, dP/dv along +V; OpenGL +Y bitangent points along -V
+        float3 tRaw = (dPdx * dUVdy.y - dPdy * dUVdx.y) * invDet;
+        float3 bRaw = (dPdx * dUVdy.x - dPdy * dUVdx.x) * invDet; // = -dP/dv = +(-V)
+        tRaw -= baseN * dot(tRaw, baseN);
+        bRaw -= baseN * dot(bRaw, baseN);
+        float tLenSq = dot(tRaw, tRaw);
+        float bLenSq = dot(bRaw, bRaw);
+        if (tLenSq < 1e-10 || bLenSq < 1e-10) { return baseN; }
+        float3 T = tRaw * rsqrt(tLenSq);
+        float3 B = bRaw * rsqrt(bLenSq);
+        float3 nWorld = T * (tsN.x * strength) + B * (tsN.y * strength) + baseN * mix(1.0, max(0.15, tsN.z), strength);
+        return normalize(nWorld);
+    }
+
+    // Derivative-safe world-space triplanar PBR sampler (skips negligible planes via explicit gradients!)
+    struct TriplanarPBRSample {
+        float3 albedo;
+        float3 worldNormalDelta;
+        float ao;
+        float roughness;
+    };
+
+    inline TriplanarPBRSample sampleWorldPBRTriplanar(
+        texture2d_array<float> albedoArray,
+        texture2d_array<float> normalArray,
+        texture2d_array<float> armArray,
+        uint slice,
+        float3 worldPos,
+        float3 dPdx,
+        float3 dPdy,
+        float3 baseN,
+        float scale
+    ) {
+        float3 w = pow(abs(baseN), 4.0);
+        w = max(w - 0.04, float3(0.0));
+        w /= max(1e-5, w.x + w.y + w.z);
+        float3 p = worldPos * scale;
+        float3 dx = dPdx * scale;
+        float3 dy = dPdy * scale;
+
+        TriplanarPBRSample out;
+        out.albedo = float3(0.0);
+        out.worldNormalDelta = float3(0.0);
+        out.ao = 0.0;
+        out.roughness = 0.0;
+
+        if (w.x > 0.0) {
+            WorldPBRSample sx = sampleWorldPBRGrad(albedoArray, normalArray, armArray, slice, float2(p.z, -p.y), float2(dx.z, -dx.y), float2(dy.z, -dy.y), false);
+            out.albedo += sx.albedo * w.x;
+            out.ao += sx.ao * w.x;
+            out.roughness += sx.roughness * w.x;
+            out.worldNormalDelta += float3(0.0, sx.normalTS.y, sx.normalTS.x) * w.x;
+        }
+        if (w.y > 0.0) {
+            WorldPBRSample sy = sampleWorldPBRGrad(albedoArray, normalArray, armArray, slice, float2(p.x,  p.z), float2(dx.x,  dx.z), float2(dy.x,  dy.z), false);
+            out.albedo += sy.albedo * w.y;
+            out.ao += sy.ao * w.y;
+            out.roughness += sy.roughness * w.y;
+            out.worldNormalDelta += float3(sy.normalTS.x, 0.0, -sy.normalTS.y) * w.y;
+        }
+        if (w.z > 0.0) {
+            WorldPBRSample sz = sampleWorldPBRGrad(albedoArray, normalArray, armArray, slice, float2(p.x, -p.y), float2(dx.x, -dx.y), float2(dy.x, -dy.y), false);
+            out.albedo += sz.albedo * w.z;
+            out.ao += sz.ao * w.z;
+            out.roughness += sz.roughness * w.z;
+            out.worldNormalDelta += float3(sz.normalTS.x, sz.normalTS.y, 0.0) * w.z;
+        }
+        return out;
+    }
+
     fragment float4 worldFragment(
         WorldOut in [[stage_in]],
         constant RideUniforms& u [[buffer(0)]],
         const device float4* waterObstacles [[buffer(1)]],
         constant uint4& waterObsRange [[buffer(2)]],
-        depth2d_array<float> shadowMap [[texture(0)]]
+        depth2d_array<float> shadowMap [[texture(0)]],
+        texture2d_array<float> worldAlbedoArray [[texture(1)]],
+        texture2d_array<float> worldNormalArray [[texture(2)]],
+        texture2d_array<float> worldArmArray [[texture(3)]]
     ) {
         int style = int(round(u.forwardDir.w));
         int matID = int(round(in.extra.x));
@@ -1536,6 +1752,10 @@ public enum RideShaders {
         float3 localZoneCol = in.color.rgb;
         float distAlongRoad = in.uv.y;
         float roadU = in.uv.x;
+        float3 dPdxW = dfdx(in.worldPos);
+        float3 dPdyW = dfdy(in.worldPos);
+        float2 dUVdxW = dfdx(in.uv);
+        float2 dUVdyW = dfdy(in.uv);
 
         float3 col = float3(0.5);
 
@@ -1610,18 +1830,32 @@ public enum RideShaders {
                 float gC = vnoise2(wp * 11.5) * 0.55 + medGravel * 0.45;
                 float gX = vnoise2((wp + float2(bEps, 0.0)) * 11.5) * 0.55 + fbm2((wp + float2(bEps, 0.0)) * 1.45) * 0.45;
                 float gZ = vnoise2((wp + float2(0.0, bEps)) * 11.5) * 0.55 + fbm2((wp + float2(0.0, bEps)) * 1.45) * 0.45;
+                // Photographic 1K mipmapped crushed-gravel PBR detail (dual-octave anti-tiled)
+                float gravelScale = 0.52;
+                WorldPBRSample pbrGravel = sampleWorldPBRNoTile(
+                    worldAlbedoArray, worldNormalArray, worldArmArray, W_MAT_GRAVEL,
+                    wp * gravelScale, dPdxW.xz * gravelScale, dPdyW.xz * gravelScale, macroTone
+                );
+                float gravelTexW = (1.0 - bankT * 0.85);
                 float bumpStrength = mix(0.24, 0.52, looseness) * (1.0 - bankT * 0.5);
                 float3 gravelN = normalize(n + float3((gC - gX) * bumpStrength, 0.0, (gC - gZ) * bumpStrength));
+                gravelN = perturbHorizontalNormal(gravelN, pbrGravel.normalTS, mix(0.46, 0.82, looseness) * gravelTexW);
 
                 // Gentle dappled sunlight + soft roadside shadows + real directional tree/rider shadows
                 float treeEdgeShade = smoothstep(0.55, 1.02, abs(roadU)) * (0.14 * fbm2(wp * 0.18));
                 float ndl = max(0.0, dot(gravelN, sunD)) * sunVis * (1.0 - treeEdgeShade);
                 float3 halfVec = normalize(sunD + viewDir);
-                float spec = pow(max(0.0, dot(gravelN, halfVec)), 18.0) * (0.018 + 0.026 * trackMask) * (1.0 - bankT) * shadow;
+                float pbrRough = clamp(pbrGravel.roughness, 0.45, 0.96);
+                float spec = pow(max(0.0, dot(gravelN, halfVec)), mix(28.0, 12.0, pbrRough))
+                           * (0.018 + 0.032 * trackMask + (1.0 - pbrRough) * 0.025) * (1.0 - bankT) * shadow;
                 float contactAO = bikeContactAO(roadU, 4.6, distAlongRoad, u.rideParams.x, u.wildlifeParams.z, u.wildlifeParams.w);
                 float3 roadLin = srgbToLinear(roadAlbedo);
+                // Preserve dual compacted tire tracks & warm sunlit tone while blending crisp real gravel aggregate
+                float3 gravelTint = mix(float3(0.92, 0.88, 0.80), float3(1.12, 1.08, 0.98), looseness) * mix(1.0, 0.78, trackMask * 0.65);
+                roadLin = mix(roadLin, pbrGravel.albedo * gravelTint, 0.62 * gravelTexW);
+                float gravelAO = mix(1.0, pbrGravel.ao, 0.48 * gravelTexW);
                 float3 roadIBL = evalDiffuseIBL(gravelN, false);
-                col = (roadLin * (roadIBL + sunLight * ndl) + sunLight * spec) * contactAO;
+                col = (roadLin * (roadIBL + sunLight * ndl) * gravelAO + sunLight * spec) * contactAO;
             } else if (matID == 1) {
                 // Hydrology-first geomorphological terrain: river cobble bars, floodplain meadows,
                 // mossy tributary gullies, stratified eroded granite cliffs, & alpine snow couloirs!
@@ -1699,12 +1933,57 @@ public enum RideShaders {
                 float grassSurface = clamp((1.0 - rockMask) * (1.0 - cobbleMask) * (1.0 - snowMask), 0.0, 1.0);
                 float3 groundN = normalize(mix(bumpN, turfN, grassSurface));
                 float3 shadeN  = normalize(mix(groundN, snowN, snowMask));
+                float3 albedoLin = srgbToLinear(albedo);
+                float pbrTerrainAO = 1.0;
+                float snowRoughMod = 1.0;
+
+                // Photographic 1K PBR micro-surface detail (meadow grass, triplanar fractured rock, wind-sculpted snow)
+                float grassPBRW = grassSurface * (1.0 - smoothstep(55.0, 160.0, in.viewDist));
+                if (grassPBRW > 0.01) {
+                    float gScale = 0.30;
+                    WorldPBRSample pbrGrass = sampleWorldPBRNoTile(
+                        worldAlbedoArray, worldNormalArray, worldArmArray, W_MAT_GRASS,
+                        wp * gScale, dPdxW.xz * gScale, dPdyW.xz * gScale, macroPatch, in.viewDist < 65.0
+                    );
+                    float gLuma = dot(pbrGrass.albedo, float3(0.2126, 0.7152, 0.0722));
+                    float gDetail = clamp(gLuma / 0.145, 0.56, 1.48);
+                    float3 grassBlended = mix(albedoLin * gDetail, pbrGrass.albedo * float3(0.84, 1.08, 0.72), 0.32);
+                    albedoLin = mix(albedoLin, grassBlended, grassPBRW * 0.72);
+                    shadeN = perturbHorizontalNormal(shadeN, pbrGrass.normalTS, 0.62 * grassPBRW);
+                    pbrTerrainAO *= mix(1.0, pbrGrass.ao, 0.42 * grassPBRW);
+                }
+                float rockPBRW = rockMask * (1.0 - smoothstep(220.0, 480.0, in.viewDist));
+                if (rockPBRW > 0.01) {
+                    TriplanarPBRSample pbrRock = sampleWorldPBRTriplanar(
+                        worldAlbedoArray, worldNormalArray, worldArmArray, W_MAT_ROCK,
+                        in.worldPos, dPdxW, dPdyW, n, 0.11
+                    );
+                    float rLuma = dot(pbrRock.albedo, float3(0.2126, 0.7152, 0.0722));
+                    float rDetail = clamp(rLuma / 0.155, 0.50, 1.62);
+                    float3 coolRock = mix(float3(rLuma) * float3(0.92, 0.94, 0.98), pbrRock.albedo, 0.52);
+                    float3 rockBlended = mix(albedoLin * rDetail, coolRock * 0.95, 0.42);
+                    albedoLin = mix(albedoLin, rockBlended, rockPBRW * 0.78);
+                    shadeN = normalize(shadeN + pbrRock.worldNormalDelta * (0.72 * rockPBRW));
+                    pbrTerrainAO *= mix(1.0, pbrRock.ao, 0.52 * rockPBRW);
+                }
+                float snowPBRW = snowMask * (1.0 - smoothstep(85.0, 240.0, in.viewDist));
+                if (snowPBRW > 0.01) {
+                    float sScale = 0.16;
+                    WorldPBRSample pbrSnow = sampleWorldPBRNoTile(
+                        worldAlbedoArray, worldNormalArray, worldArmArray, W_MAT_SNOW,
+                        wp * sScale, dPdxW.xz * sScale, dPdyW.xz * sScale, macroPatch, false
+                    );
+                    float sLuma = dot(pbrSnow.albedo, float3(0.2126, 0.7152, 0.0722));
+                    albedoLin *= mix(1.0, clamp(sLuma / 0.46, 0.88, 1.08), 0.50 * snowPBRW);
+                    shadeN = perturbHorizontalNormal(shadeN, pbrSnow.normalTS, 0.52 * snowPBRW);
+                    snowRoughMod = clamp(1.22 - pbrSnow.roughness * 0.55, 0.65, 1.25);
+                }
+
                 float rawNdl = max(0.0, dot(shadeN, sunD));
                 float snowNdl = clamp((dot(shadeN, sunD) + 0.10) / 1.10, 0.0, 1.0);
                 float ndl = mix(rawNdl, snowNdl, snowMask) * sunVis;
                 // Deep ambient occlusion inside carved drainage ravines, rock fissures, snow-lip undercuts & tussock hollows
-                float valleyAO = (1.0 - gully * 0.18) * rockAO * snowLipShadow * mix(1.0, turfAO, grassSurface);
-                float3 albedoLin = srgbToLinear(albedo);
+                float valleyAO = (1.0 - gully * 0.18) * rockAO * snowLipShadow * mix(1.0, turfAO, grassSurface) * pbrTerrainAO;
                 float3 terrainIBL = evalDiffuseIBL(shadeN, false);
                 float3 snowIBL = terrainIBL * float3(0.84, 1.06, 1.44);
                 float3 skyFill = mix(terrainIBL, snowIBL, snowMask);
@@ -1719,7 +1998,7 @@ public enum RideShaders {
                     wetRefl = evalSpecularIBL(reflect(-viewDir, shadeN), 0.24, sunD, false) * (fresW * wetMask * mix(0.45, 1.0, shadow));
                 }
                 float glintFade = 1.0 - smoothstep(0.015, 0.06, fw3);
-                float snowGlint = pow(max(0.0, dot(shadeN, halfVec)), 52.0) * snowMask * (0.14 + 0.32 * vnoise2(wp * 14.0) * glintFade) * shadow;
+                float snowGlint = pow(max(0.0, dot(shadeN, halfVec)), 52.0) * snowMask * (0.14 + 0.32 * vnoise2(wp * 14.0) * glintFade) * snowRoughMod * shadow;
                 float ndvGrass = clamp(dot(shadeN, viewDir), 0.0, 1.0);
                 float3 grassVelvet = float3(0.11, 0.17, 0.025) * pow(max(0.0, 1.0 - ndvGrass), 3.4) * grassSurface * ndl;
                 col = albedoLin * (skyFill + sunLight * ndl) * valleyAO + sunLight * (wetSpec + snowGlint) + wetRefl + grassVelvet;
@@ -2049,6 +2328,36 @@ public enum RideShaders {
                 float3 lipTilt = roadOutDir * (brokenLip * 0.28);
                 float3 roadN = normalize(n + float3((gC - gX) * bumpStr, crackBump * 0.06, (gC - gZ) * bumpStr) + aggPerturb + lipTilt);
 
+                // Photographic 1K mipmapped alpine asphalt + crushed-granite shoulder PBR detail (anti-tiled)
+                float asphScale = 0.42;
+                WorldPBRSample pbrAsphalt = sampleWorldPBRNoTile(
+                    worldAlbedoArray, worldNormalArray, worldArmArray, W_MAT_ASPHALT,
+                    wp * asphScale, dPdxW.xz * asphScale, dPdyW.xz * asphScale, macroWeather
+                );
+                float asphTexW = (1.0 - shoulderT) * (1.0 - clamp(crackTar + crackOpen * 0.75, 0.0, 0.92));
+                roadN = perturbHorizontalNormal(roadN, pbrAsphalt.normalTS, 0.56 * asphTexW * (1.0 - tarGlossMask * 0.85));
+                roughness = mix(roughness, clamp(pbrAsphalt.roughness * 0.90, 0.46, 0.94), 0.44 * asphTexW * (1.0 - tarGlossMask));
+                float roadTexAO = mix(1.0, pbrAsphalt.ao, 0.40 * asphTexW);
+
+                float3 roadLin = srgbToLinear(roadAlbedo);
+                float asphLuma = dot(pbrAsphalt.albedo, float3(0.2126, 0.7152, 0.0722));
+                float asphMicroDetail = clamp(asphLuma / 0.195, 0.58, 1.48);
+                // Blend photographic stone aggregate luminance + subtle true aggregate chroma while keeping tire tracks, patches & tar snakes crisp
+                float3 asphEnhanced = mix(roadLin * asphMicroDetail, pbrAsphalt.albedo * 0.42, 0.34);
+                roadLin = mix(roadLin, asphEnhanced, asphTexW * 0.88);
+
+                if (shoulderT > 0.02) {
+                    float shScale = 0.55;
+                    WorldPBRSample pbrShoulder = sampleWorldPBRNoTile(
+                        worldAlbedoArray, worldNormalArray, worldArmArray, W_MAT_GRAVEL,
+                        wp * shScale, dPdxW.xz * shScale, dPdyW.xz * shScale, medWeather
+                    );
+                    float shW = shoulderT * (1.0 - grassT * 0.70);
+                    roadLin = mix(roadLin, pbrShoulder.albedo * float3(0.95, 0.94, 0.90), shW * 0.58);
+                    roadN = perturbHorizontalNormal(roadN, pbrShoulder.normalTS, 0.65 * shW);
+                    roadTexAO *= mix(1.0, pbrShoulder.ao, 0.45 * shW);
+                }
+
                 // 7. Dry Worn Asphalt Microfacet Lighting (Linear HDR GGX + Analytical Sky/Mountain Specular IBL!)
                 float ndl = max(0.0, dot(roadN, sunD)) * sunVis;
                 float ndv = clamp(dot(roadN, viewDir), 0.03, 1.0);
@@ -2078,9 +2387,8 @@ public enum RideShaders {
                 }
 
                 float contactAO = bikeContactAO(roadU, halfRoadM, distAlongRoad, u.rideParams.x, u.wildlifeParams.z, u.wildlifeParams.w);
-                float3 roadLin = srgbToLinear(roadAlbedo);
                 float3 roadIBL = evalDiffuseIBL(roadN, true);
-                float3 diffuse = roadLin * (roadIBL + sunLight * ndl);
+                float3 diffuse = roadLin * (roadIBL + sunLight * ndl) * roadTexAO;
                 col = (diffuse * (1.0 - reflStrength * 0.45) + envSpec * reflStrength + sunLight * (sunSpec + quartzGlint)) * contactAO;
             } else if (matID == 1) {
                 // Smooth High-Alpine Terrain: sunlit alpine meadows -> sub-alpine turf -> weathered granite cliffs -> luminous snow peaks!
@@ -2166,11 +2474,58 @@ public enum RideShaders {
                 float grassSurface = clamp((1.0 - rockMask) * (1.0 - cobbleMask) * (1.0 - snowMask), 0.0, 1.0);
                 float3 groundN = normalize(mix(bumpN, turfN, grassSurface));
                 float3 shadeN  = normalize(mix(groundN, snowN, snowMask));
+                float3 albedoLin = srgbToLinear(albedo);
+                float pbrTerrainAO = 1.0;
+                float snowRoughMod = 1.0;
+
+                // Photographic 1K PBR micro-surface detail (sunlit alpine meadow, triplanar fractured granite, wind-sculpted snow)
+                float grassPBRW = grassSurface * (1.0 - smoothstep(55.0, 160.0, in.viewDist));
+                if (grassPBRW > 0.01) {
+                    float gScale = 0.30;
+                    WorldPBRSample pbrGrass = sampleWorldPBRNoTile(
+                        worldAlbedoArray, worldNormalArray, worldArmArray, W_MAT_GRASS,
+                        wp * gScale, dPdxW.xz * gScale, dPdyW.xz * gScale, macroPatch, in.viewDist < 65.0
+                    );
+                    float gLuma = dot(pbrGrass.albedo, float3(0.2126, 0.7152, 0.0722));
+                    float gDetail = clamp(gLuma / 0.145, 0.58, 1.48);
+                    // Preserve vibrant sunlit alpine meadow greens while adding real photographic turf blades & soil relief
+                    float3 grassBlended = mix(albedoLin * gDetail, pbrGrass.albedo * float3(0.70, 1.16, 0.64), 0.22);
+                    albedoLin = mix(albedoLin, grassBlended, grassPBRW * 0.70);
+                    shadeN = perturbHorizontalNormal(shadeN, pbrGrass.normalTS, 0.62 * grassPBRW);
+                    pbrTerrainAO *= mix(1.0, pbrGrass.ao, 0.40 * grassPBRW);
+                }
+                float rockPBRW = rockMask * (1.0 - smoothstep(220.0, 480.0, in.viewDist));
+                if (rockPBRW > 0.01) {
+                    TriplanarPBRSample pbrRock = sampleWorldPBRTriplanar(
+                        worldAlbedoArray, worldNormalArray, worldArmArray, W_MAT_ROCK,
+                        in.worldPos, dPdxW, dPdyW, n, 0.11
+                    );
+                    float rLuma = dot(pbrRock.albedo, float3(0.2126, 0.7152, 0.0722));
+                    float rDetail = clamp(rLuma / 0.155, 0.48, 1.64);
+                    // Cool slightly toward high-alpine granite while retaining real fractured rock crevices & warm mineral pockets
+                    float3 alpineRock = mix(float3(rLuma) * float3(0.92, 0.96, 1.05), pbrRock.albedo, 0.40);
+                    float3 rockBlended = mix(albedoLin * rDetail, alpineRock, 0.44);
+                    albedoLin = mix(albedoLin, rockBlended, rockPBRW * 0.78);
+                    shadeN = normalize(shadeN + pbrRock.worldNormalDelta * (0.74 * rockPBRW));
+                    pbrTerrainAO *= mix(1.0, pbrRock.ao, 0.52 * rockPBRW);
+                }
+                float snowPBRW = snowMask * (1.0 - smoothstep(85.0, 240.0, in.viewDist));
+                if (snowPBRW > 0.01) {
+                    float sScale = 0.16;
+                    WorldPBRSample pbrSnow = sampleWorldPBRNoTile(
+                        worldAlbedoArray, worldNormalArray, worldArmArray, W_MAT_SNOW,
+                        wp * sScale, dPdxW.xz * sScale, dPdyW.xz * sScale, macroPatch, false
+                    );
+                    float sLuma = dot(pbrSnow.albedo, float3(0.2126, 0.7152, 0.0722));
+                    albedoLin *= mix(1.0, clamp(sLuma / 0.46, 0.88, 1.08), 0.50 * snowPBRW);
+                    shadeN = perturbHorizontalNormal(shadeN, pbrSnow.normalTS, 0.54 * snowPBRW);
+                    snowRoughMod = clamp(1.24 - pbrSnow.roughness * 0.55, 0.65, 1.25);
+                }
+
                 float rawNdl = max(0.0, dot(shadeN, sunD));
                 float snowNdl = clamp((dot(shadeN, sunD) + 0.10) / 1.10, 0.0, 1.0);
                 float ndl = mix(rawNdl, snowNdl, snowMask) * sunVis;
-                float valleyAO = (1.0 - gully * 0.16) * rockAO * snowLipShadow * mix(1.0, turfAO, grassSurface);
-                float3 albedoLin = srgbToLinear(albedo);
+                float valleyAO = (1.0 - gully * 0.16) * rockAO * snowLipShadow * mix(1.0, turfAO, grassSurface) * pbrTerrainAO;
                 float3 halfVec = normalize(sunD + viewDir);
                 float wetMask = smoothstep(0.48, 0.90, wetness) * cobbleMask;
                 float wetSpec = pow(max(0.0, dot(shadeN, halfVec)), 36.0) * wetMask * 0.28 * shadow;
@@ -2181,7 +2536,7 @@ public enum RideShaders {
                     wetRefl = evalSpecularIBL(reflect(-viewDir, shadeN), 0.22, sunD, true) * (fresW * wetMask * mix(0.45, 1.0, shadow));
                 }
                 float glintFade = 1.0 - smoothstep(0.015, 0.06, fw3);
-                float snowGlint = pow(max(0.0, dot(shadeN, halfVec)), 54.0) * snowMask * (0.16 + 0.36 * vnoise2(wp * 16.0) * glintFade) * shadow;
+                float snowGlint = pow(max(0.0, dot(shadeN, halfVec)), 54.0) * snowMask * (0.16 + 0.36 * vnoise2(wp * 16.0) * glintFade) * snowRoughMod * shadow;
                 // Subtle sunlit velvety grass-tip rim sheen on grassy alpine slopes
                 float ndvGrass = clamp(dot(shadeN, viewDir), 0.0, 1.0);
                 float3 grassVelvet = float3(0.12, 0.18, 0.028) * pow(max(0.0, 1.0 - ndvGrass), 3.4) * grassSurface * ndl;
@@ -2257,12 +2612,37 @@ public enum RideShaders {
                 float3 mortarCol = float3(0.32, 0.32, 0.31);
                 float3 finalStone = mix(stoneCol, mortarCol, mortarMask * 0.72);
 
+                // Photographic 1K coursed stone masonry PBR maps (real chiseled block relief, recessed mortar AO & weathered granite)
+                float masonryScale = (stoneKind > 0.75) ? 0.36 : ((stoneKind > 0.25) ? 0.44 : 0.48);
+                float2 mUV = float2(stUV.x, -stUV.y) * masonryScale;
+                float2 dMUVdx = float2(dUVdxW.x, -dUVdxW.y) * masonryScale;
+                float2 dMUVdy = float2(dUVdyW.x, -dUVdyW.y) * masonryScale;
+                WorldPBRSample pbrMasonry = sampleWorldPBRGrad(
+                    worldAlbedoArray, worldNormalArray, worldArmArray, W_MAT_MASONRY,
+                    mUV, dMUVdx, dMUVdy
+                );
+                // Exact Jacobian cotangent frame aligns masonry normal relief on all 4 walls, coping slabs, voussoirs & vault soffit
+                float mStr = (stoneKind > 0.75) ? 0.60 : 0.85;
+                float3 bridgeN = perturbNormalCotangent(n, pbrMasonry.normalTS, dPdxW, dPdyW, dMUVdx, dMUVdy, mStr);
+
+                float3 stoneLin = srgbToLinear(finalStone);
+                float3 masonryGranite = pbrMasonry.albedo * float3(0.95, 0.97, 1.03);
+                float masonryBlend = (stoneKind > 0.75) ? 0.48 : ((stoneKind > 0.25) ? 0.56 : 0.70);
+                stoneLin = mix(stoneLin, masonryGranite * mix(1.0, 0.72, mortarMask * 0.5), masonryBlend);
+                // Preserve damp creekside darkening lower down near the glacial stream
+                if (stoneKind <= 0.25) {
+                    float dampLow = smoothstep(-0.8, -3.6, stUV.y);
+                    stoneLin = mix(stoneLin, stoneLin * float3(0.55, 0.62, 0.54), dampLow * 0.42);
+                }
+
                 // Darken underside arch barrel vault for realistic ambient occlusion over the stream
-                float vaultAO = (n.y < -0.3) ? 0.58 : 1.0;
-                float wrapStoneNdl = clamp((dot(n, sunD) + 0.22) / 1.22, 0.0, 1.0) * sunVis;
+                float vaultAO = ((n.y < -0.3) ? 0.58 : 1.0) * mix(1.0, pbrMasonry.ao, 0.62);
+                float wrapStoneNdl = clamp((dot(bridgeN, sunD) + 0.22) / 1.22, 0.0, 1.0) * sunVis;
                 float3 halfVec = normalize(sunD + viewDir);
-                float spec = pow(max(0.0, dot(n, halfVec)), 22.0) * 0.07 * (1.0 - mortarMask) * shadow;
-                col = srgbToLinear(finalStone) * (skyAmb + sunLight * wrapStoneNdl * 0.96) * vaultAO + sunLight * spec;
+                float stoneSpec = pow(max(0.0, dot(bridgeN, halfVec)), mix(30.0, 14.0, pbrMasonry.roughness))
+                                * (0.04 + 0.08 * (1.0 - pbrMasonry.roughness)) * (1.0 - mortarMask * 0.7) * shadow;
+                float3 bridgeIBL = evalDiffuseIBL(bridgeN, true);
+                col = stoneLin * (bridgeIBL + sunLight * wrapStoneNdl * 0.96) * vaultAO + sunLight * stoneSpec;
             } else if (matID == 2) {
                 // Clean weathered alpine timber gantry pillars + crisp zone banner crossbar
                 float ndl = max(0.0, dot(n, sunD)) * shadow;
@@ -2431,140 +2811,6 @@ public enum RideShaders {
         return out;
     }
 
-    // Pointed organic serrated leaf signed-distance helper in local leaf space
-    float singleLeafSDF(float2 p, float2 center, float angle, float size) {
-        float2 d = p - center;
-        float ca = cos(angle);
-        float sa = sin(angle);
-        float2 q = float2(d.x * ca + d.y * sa, -d.x * sa + d.y * ca) / size;
-        // Taper gracefully into a pointed leaf tip (+y) and narrow base (-y)
-        float pinch = clamp(1.0 - max(0.0, q.y) * 0.52 - max(0.0, -q.y) * 0.30, 0.24, 1.0);
-        float serrate = sin(q.y * 16.0) * 0.045;
-        float2 s = float2(q.x * 1.55 / pinch, q.y * 0.92);
-        return (length(s) - 0.88 - serrate) * size;
-    }
-
-    // Evaluates a lush 9-leaf twig spray in UV [0..1]^2; returns alpha coverage [0..1]
-    float evalLeafSpray(float2 uv, thread float& leafShade, thread float& veinMask, thread float& isTwig) {
-        // 9 overlapping leaves radiating along an organic twig spray
-        const float2 centers[9] = {
-            float2(0.50, 0.80), // terminal tip leaf
-            float2(0.28, 0.67), // upper-left
-            float2(0.72, 0.66), // upper-right
-            float2(0.22, 0.45), // mid-left
-            float2(0.78, 0.44), // mid-right
-            float2(0.50, 0.53), // center fill leaf
-            float2(0.32, 0.25), // lower-left
-            float2(0.68, 0.24), // lower-right
-            float2(0.50, 0.28)  // lower-center fill
-        };
-        const float angles[9] = {
-             0.05,  0.62, -0.64,  1.02, -1.04, -0.14,  0.82, -0.80,  0.18
-        };
-        const float sizes[9] = {
-            0.20, 0.19, 0.19, 0.20, 0.20, 0.21, 0.18, 0.18, 0.17
-        };
-        const float shades[9] = {
-            1.14, 0.96, 1.06, 0.88, 1.02, 1.08, 0.82, 0.92, 0.86
-        };
-
-        float minD = 10.0;
-        leafShade = 1.0;
-        veinMask = 0.0;
-        isTwig = 0.0;
-
-        for (int i = 0; i < 9; i++) {
-            float ld = singleLeafSDF(uv, centers[i], angles[i], sizes[i]);
-            if (ld < minD) {
-                minD = ld;
-                leafShade = shades[i];
-                // Midrib vein highlight down the center of the winning leaf
-                float2 dv = uv - centers[i];
-                float ca = cos(angles[i]);
-                float sa = sin(angles[i]);
-                float lx = abs(dv.x * ca + dv.y * sa);
-                veinMask = 1.0 - smoothstep(0.005, 0.022, lx);
-            }
-        }
-
-        // Thin central woody twig connecting the leaves
-        float twigDist = abs(uv.x - 0.50 - sin(uv.y * 5.0) * 0.02);
-        if (uv.y > 0.04 && uv.y < 0.72 && twigDist < 0.018 && minD > 0.0) {
-            minD = min(minD, twigDist - 0.015);
-            isTwig = 1.0;
-        }
-
-        return smoothstep(0.024, -0.018, minD);
-    }
-
-    // Fine-scale 13-leaf woody mountain shrub twig spray (compact miniature shrub leaves + forked woody stem + tip accents)
-    float evalShrubLeafSpray(float2 uv, thread float& leafShade, thread float& veinMask, thread float& isTwig, thread float& isAccent) {
-        const float2 centers[13] = {
-            float2(0.50, 0.85), // apex shoot
-            float2(0.32, 0.78), float2(0.68, 0.77),
-            float2(0.19, 0.62), float2(0.81, 0.60),
-            float2(0.42, 0.64), float2(0.59, 0.62),
-            float2(0.24, 0.43), float2(0.76, 0.42),
-            float2(0.50, 0.44),
-            float2(0.33, 0.25), float2(0.67, 0.24),
-            float2(0.50, 0.23)
-        };
-        const float angles[13] = {
-             0.04,  0.52, -0.54,  0.94, -0.96,  0.22, -0.26,  0.88, -0.84, -0.10,  0.72, -0.74,  0.14
-        };
-        const float sizes[13] = {
-            0.13, 0.125, 0.125, 0.13, 0.13, 0.135, 0.135, 0.13, 0.13, 0.14, 0.12, 0.12, 0.125
-        };
-        const float shades[13] = {
-            1.16, 1.06, 1.12, 0.96, 1.04, 1.10, 1.02, 0.88, 0.94, 0.98, 0.80, 0.86, 0.84
-        };
-
-        float minD = 10.0;
-        leafShade = 1.0;
-        veinMask = 0.0;
-        isTwig = 0.0;
-        isAccent = 0.0;
-
-        for (int i = 0; i < 13; i++) {
-            float ld = singleLeafSDF(uv, centers[i], angles[i], sizes[i]);
-            if (ld < minD) {
-                minD = ld;
-                leafShade = shades[i];
-                float2 dv = uv - centers[i];
-                float ca = cos(angles[i]);
-                float sa = sin(angles[i]);
-                float lx = abs(dv.x * ca + dv.y * sa);
-                veinMask = 1.0 - smoothstep(0.004, 0.016, lx);
-            }
-        }
-
-        // Tiny subtle alpine berry / rose-bud clusters tucked near upper leaf axils
-        const float2 buds[3] = { float2(0.41, 0.72), float2(0.61, 0.69), float2(0.35, 0.50) };
-        for (int b = 0; b < 3; b++) {
-            float bd = length(uv - buds[b]) - 0.036;
-            if (bd < minD && bd < 0.0) {
-                minD = bd;
-                isAccent = 1.0;
-                leafShade = 1.08;
-            }
-        }
-
-        // Forked dark woody stems connecting the shrub foliage
-        float mainTwig = abs(uv.x - 0.50 - sin(uv.y * 6.0) * 0.02);
-        float leftFork = abs((uv.x - 0.50) + (uv.y - 0.34) * 0.62);
-        float rightFork = abs((uv.x - 0.50) - (uv.y - 0.38) * 0.60);
-        float twigD = 10.0;
-        if (uv.y > 0.02 && uv.y < 0.76) { twigD = min(twigD, mainTwig - 0.014); }
-        if (uv.y > 0.32 && uv.y < 0.64 && uv.x < 0.52) { twigD = min(twigD, leftFork - 0.011); }
-        if (uv.y > 0.36 && uv.y < 0.66 && uv.x > 0.48) { twigD = min(twigD, rightFork - 0.011); }
-        if (twigD < 0.0 && minD > 0.0) {
-            minD = min(minD, twigD);
-            isTwig = 1.0;
-        }
-
-        return smoothstep(0.020, -0.015, minD);
-    }
-
     // Feathery low alpine heath / creeping juniper / wild thyme sprig cutout in UV [0..1]^2
     float evalHeathSprig(float2 uv, thread float& sprigShade, thread float& isWood, thread float& tipMask) {
         float minD = 10.0;
@@ -2605,7 +2851,13 @@ public enum RideShaders {
     fragment float4 natureFragment(
         NatureOut in [[stage_in]],
         constant RideUniforms& u [[buffer(0)]],
-        depth2d_array<float> shadowMap [[texture(0)]]
+        depth2d_array<float> shadowMap [[texture(0)]],
+        texture2d_array<float> worldAlbedoArray [[texture(1)]],
+        texture2d_array<float> worldNormalArray [[texture(2)]],
+        texture2d_array<float> worldArmArray [[texture(3)]],
+        texture2d_array<float> foliageAlbedoArray [[texture(4)]],
+        texture2d_array<float> foliageNormalArray [[texture(5)]],
+        texture2d_array<float> foliageArmArray [[texture(6)]]
     ) {
         int style = int(round(u.forwardDir.w));
         bool isAlpine = (style == 1);
@@ -2614,6 +2866,10 @@ public enum RideShaders {
         float ao = clamp(in.extra.z, 0.2, 1.15);
         float flagW = in.extra.w;
         float t = u.cameraPos.w;
+        float3 dPdxN = dfdx(in.worldPos);
+        float3 dPdyN = dfdy(in.worldPos);
+        float2 dUVdxN = dfdx(in.uv);
+        float2 dUVdyN = dfdy(in.uv);
 
         float3 n = normalize(in.worldNormal);
         float3 sunD = normalize(u.sunDir.xyz);
@@ -2634,7 +2890,7 @@ public enum RideShaders {
         float alpha = 1.0;
 
         if (matID == 6) {
-            // Furrowed dark cedar / oak bark with mossy lower roots (scaled cleanly for woody shrub stems via flagW > 1.5!)
+            // Furrowed Scots pine / cedar / oak bark with photographic 1K PBR bark maps + mossy lower roots
             float furrow = fbm2(float2(in.uv.x * 16.0, in.localPos.y * 2.2));
             float fineBark = vnoise2(float2(in.uv.x * 38.0, in.localPos.y * 8.0));
             float3 darkBark = float3(0.18, 0.12, 0.08);
@@ -2642,13 +2898,35 @@ public enum RideShaders {
             float3 bark = mix(darkBark, warmBark, furrow * 0.75 + fineBark * 0.25);
             float mossTop = (flagW > 1.5) ? 0.22 : 1.6;
             float mossMask = (1.0 - smoothstep(0.0, mossTop, in.localPos.y)) * smoothstep(0.35, 0.72, furrow);
-            bark = mix(bark, float3(0.16, 0.28, 0.12), mossMask * (flagW > 1.5 ? 0.35 : 0.65));
 
-            float ndl = max(0.0, dot(n, sunD)) * sunVis;
-            float baseAO = (flagW > 1.5)
+            // Integer circumferential wrap (zero vertical UV seam) + arc-length in.uv.y (zero branch smearing)
+            float barkUScale = (flagW > 1.5) ? 1.0 : 2.0;
+            float barkVScale = (flagW > 1.5) ? 1.4 : 0.52;
+            float2 barkUV = float2(in.uv.x * barkUScale, -in.uv.y * barkVScale);
+            float2 dBarkUVdx = float2(dUVdxN.x * barkUScale, -dUVdxN.y * barkVScale);
+            float2 dBarkUVdy = float2(dUVdyN.x * barkUScale, -dUVdyN.y * barkVScale);
+            float barkPBRW = 1.0 - smoothstep(95.0, 165.0, in.viewDist);
+            float3 barkN = n;
+            float3 barkLin = srgbToLinear(bark);
+            float barkTexAO = 1.0;
+            if (barkPBRW > 0.01) {
+                WorldPBRSample pbrBark = sampleWorldPBRGrad(
+                    worldAlbedoArray, worldNormalArray, worldArmArray, W_MAT_BARK,
+                    barkUV, dBarkUVdx, dBarkUVdy, false
+                );
+                float barkNStr = ((flagW > 1.5) ? 0.52 : 0.78) * barkPBRW;
+                barkN = perturbNormalCotangent(n, pbrBark.normalTS, dPdxN, dPdyN, dBarkUVdx, dBarkUVdy, barkNStr);
+                barkLin = mix(barkLin, pbrBark.albedo * float3(0.84, 0.78, 0.72), 0.74 * barkPBRW);
+                barkTexAO = mix(1.0, pbrBark.ao, 0.55 * barkPBRW);
+            }
+            barkLin = mix(barkLin, srgbToLinear(float3(0.16, 0.28, 0.12)), mossMask * (flagW > 1.5 ? 0.35 : 0.65));
+
+            float ndl = max(0.0, dot(barkN, sunD)) * sunVis;
+            float baseAO = ((flagW > 1.5)
                 ? (smoothstep(-0.08, 0.45, in.localPos.y) * 0.38 + 0.62)
-                : (smoothstep(-0.3, 1.4, in.localPos.y) * 0.45 + 0.55);
-            col = srgbToLinear(bark) * (skyAmb * 0.94 + sunLight * ndl * 0.92) * baseAO;
+                : (smoothstep(-0.3, 1.4, in.localPos.y) * 0.45 + 0.55)) * barkTexAO;
+            float3 barkIBL = evalDiffuseIBL(barkN, isAlpine);
+            col = barkLin * (barkIBL * 0.94 + sunLight * ndl * 0.92) * baseAO;
         } else if (matID == 9) {
             // Silver birch pale bark with iconic dark horizontal lenticel stripes & rough dark base
             float band = vnoise2(float2(in.uv.x * 5.0, in.localPos.y * 7.5));
@@ -2661,46 +2939,58 @@ public enum RideShaders {
             float ndl = max(0.0, dot(n, sunD)) * sunVis;
             col = srgbToLinear(bark) * (skyAmb * 0.94 + sunLight * ndl * 0.92);
         } else if (matID == 7) {
-            // Feathered Douglas Fir / Alpine Spruce boughs with procedural alpha-cutout pine needle shoots!
-            float cx = abs(in.uv.x - 0.5) * 2.0; // 0 = branch stem, 1 = outer fringe
-            float vy = clamp(in.uv.y, 0.0, 1.0);
-            float shootPhase = (vy - cx * 0.24) * 26.0;
-            float shoots = 0.52 + 0.48 * pow(abs(sin(shootPhase)), 0.75);
-            float needleNoise = vnoise2(float2(in.uv.x * 24.0, vy * 44.0));
-            float tipTaper = 1.0 - pow(vy, 1.9) * 0.55;
-            float fringeLimit = (0.34 + 0.68 * shoots * (0.76 + 0.34 * needleNoise)) * tipTaper;
-            alpha = smoothstep(fringeLimit + 0.055, fringeLimit - 0.055, cx);
-            if (alpha < 0.20) { discard_fragment(); }
+            // Photographic 1K CC0 Douglas Fir / Alpine Spruce boughs (real scanned pine needles, woody stems, normal & ARM!)
+            float2 folUV = float2(in.uv.x, 1.0 - in.uv.y);
+            float2 dFUVdx = float2(dUVdxN.x, -dUVdxN.y);
+            float2 dFUVdy = float2(dUVdyN.x, -dUVdyN.y);
+            gradient2d fGrad = gradient2d(dFUVdx, dFUVdy);
+            float4 folAlb = foliageAlbedoArray.sample(foliageAnisoSampler, folUV, F_MAT_CONIFER, fGrad);
+            // Distance coverage preservation keeps distant spruce silhouettes full & lush while staying needle-sharp up close
+            float mipBoost = 1.0 + clamp(in.viewDist * 0.0055, 0.0, 1.05);
+            float rawAlpha = folAlb.a * mipBoost;
+            if (rawAlpha < 0.20) { discard_fragment(); }
+            alpha = clamp((rawAlpha - 0.16) / 0.52, 0.0, 1.0);
 
-            float needleTex = fbm3(in.worldPos * 2.6);
-            float fineNeedle = vnoise3(in.worldPos * 8.5);
-
-            float3 baseNeedles = in.color.rgb;
-            baseNeedles += float3(in.hueShift * 0.03, in.hueShift * 0.04, -in.hueShift * 0.025);
-            // Brighter sunlit outer needle tips + slightly darker woody center stem
-            float stemMask = (1.0 - smoothstep(0.0, 0.10, cx)) * (1.0 - vy * 0.75);
-            baseNeedles = mix(baseNeedles, float3(0.20, 0.14, 0.09), stemMask * 0.55);
-            baseNeedles *= (0.76 + 0.44 * needleTex + 0.18 * (fineNeedle - 0.5));
-            baseNeedles *= (0.88 + 0.24 * shoots);
-
-            float wrapNdl = clamp((dot(n, sunD) + 0.40) / 1.40, 0.0, 1.0) * sunVis;
-            float backLit = pow(max(0.0, dot(-viewDir, sunD)), 2.8) * ao * 0.48 * foliageShadow;
-            float3 sssCol = float3(0.18, 0.44, 0.05) * backLit * sunLight;
-
-            col = srgbToLinear(baseNeedles) * (skyAmb * 1.04 + sunLight * wrapNdl * 0.98) * ao + sssCol;
-        } else if (matID == 8) {
-            // Broadleaf Oak / Maple / Birch: alpha-to-coverage 9-leaf twig sprays + dark interior shadow core!
-            float leafShade = 1.0;
-            float veinMask = 0.0;
-            float isTwig = 0.0;
-
-            if (flagW > 0.5) {
-                alpha = evalLeafSpray(in.uv, leafShade, veinMask, isTwig);
-                if (alpha < 0.20) { discard_fragment(); }
+            float3 folN = n;
+            float folAO = 1.0;
+            float folRough = 0.66;
+            float detailFade = 1.0 - smoothstep(110.0, 220.0, in.viewDist);
+            if (detailFade > 0.01) {
+                float3 nRaw = foliageNormalArray.sample(foliageTrilinearSampler, folUV, F_MAT_CONIFER, fGrad).xyz * 2.0 - 1.0;
+                float3 tsN = normalize(float3(nRaw.xy, max(0.15, nRaw.z)));
+                folN = perturbNormalCotangent(n, tsN, dPdxN, dPdyN, dFUVdx, dFUVdy, 0.72 * detailFade);
+                float3 arm = foliageArmArray.sample(foliageTrilinearSampler, folUV, F_MAT_CONIFER, fGrad).rgb;
+                folAO = mix(1.0, clamp(arm.r, 0.25, 1.0), 0.58 * detailFade);
+                folRough = clamp(arm.g, 0.25, 0.92);
             }
 
-            float leafClusterTex = fbm3(in.worldPos * 2.2);
-            float fineLeaf = vnoise3(in.worldPos * 7.5);
+            // Preserve per-branch inner-to-tip sunlit gradient & per-tree hue variety on top of real scanned spruce needles
+            float vy = clamp(in.uv.y, 0.0, 1.0);
+            float macroVar = 0.86 + 0.28 * fbm3(in.worldPos * 1.4);
+            float3 hueTint = float3(1.0 + in.hueShift * 0.12, 1.0 + in.hueShift * 0.08, 1.0 - in.hueShift * 0.10);
+            float branchGrad = mix(0.66, 1.24, vy) * macroVar;
+            float3 needleLin = folAlb.rgb * hueTint * branchGrad;
+
+            float wrapNdl = clamp((dot(folN, sunD) + 0.42) / 1.42, 0.0, 1.0) * sunVis;
+            float backLit = pow(max(0.0, dot(-viewDir, sunD)), 2.8) * ao * 0.48 * foliageShadow;
+            float3 sssCol = float3(0.18, 0.44, 0.05) * backLit * sunLight;
+            float3 halfVec = normalize(sunD + viewDir);
+            float needleSpec = pow(max(0.0, dot(folN, halfVec)), mix(28.0, 12.0, folRough)) * (0.04 + 0.05 * (1.0 - folRough)) * ao * sunVis;
+            float3 folIBL = evalDiffuseIBL(folN, isAlpine);
+
+            col = needleLin * (folIBL * 1.05 + sunLight * wrapNdl * 0.98) * (ao * folAO) + sssCol + sunLight * needleSpec;
+        } else if (matID == 8) {
+            // Broadleaf Oak / Maple / Silver Birch: photographic 1K veined leaf spray cards (layered interior & sunlit crown)!
+            float2 folUV = float2(in.uv.x, 1.0 - in.uv.y);
+            float2 dFUVdx = float2(dUVdxN.x, -dUVdxN.y);
+            float2 dFUVdy = float2(dUVdyN.x, -dUVdyN.y);
+            gradient2d fGrad = gradient2d(dFUVdx, dFUVdy);
+
+            float4 folAlb = foliageAlbedoArray.sample(foliageAnisoSampler, folUV, F_MAT_DECIDUOUS, fGrad);
+            float mipBoost = 1.0 + clamp(in.viewDist * 0.0055, 0.0, 1.05);
+            float rawAlpha = folAlb.a * mipBoost;
+            if (rawAlpha < 0.20) { discard_fragment(); }
+            alpha = clamp((rawAlpha - 0.16) / 0.50, 0.0, 1.0);
 
             float3 leafCol = in.color.rgb;
             float warmShift = max(0.0, in.hueShift);
@@ -2708,21 +2998,48 @@ public enum RideShaders {
             leafCol = mix(leafCol, leafCol * float3(1.26, 1.10, 0.72), warmShift * 0.62);
             leafCol = mix(leafCol, leafCol * float3(0.80, 0.96, 1.10), coolShift * 0.52);
 
-            // Individual leaf shading, subtle midrib vein, and woody twig
-            leafCol *= leafShade * (0.80 + 0.36 * leafClusterTex + 0.14 * (fineLeaf - 0.5));
-            leafCol += float3(0.05, 0.08, 0.02) * veinMask;
-            if (isTwig > 0.5) {
-                leafCol = float3(0.24, 0.17, 0.11);
+            float3 folN = n;
+            float folAO = 1.0;
+            float folRough = 0.52;
+            float detailFade = 1.0 - smoothstep(115.0, 230.0, in.viewDist);
+            if (detailFade > 0.01) {
+                float3 nRaw = foliageNormalArray.sample(foliageTrilinearSampler, folUV, F_MAT_DECIDUOUS, fGrad).xyz * 2.0 - 1.0;
+                float3 tsN = normalize(float3(nRaw.xy, max(0.15, nRaw.z)));
+                folN = perturbNormalCotangent(n, tsN, dPdxN, dPdyN, dFUVdx, dFUVdy, 0.88 * detailFade);
+                float3 arm = foliageArmArray.sample(foliageTrilinearSampler, folUV, F_MAT_DECIDUOUS, fGrad).rgb;
+                folAO = mix(1.0, clamp(arm.r, 0.25, 1.0), 0.78 * detailFade);
+                folRough = clamp(arm.g, 0.22, 0.92);
             }
 
-            float wrapNdl = clamp((dot(n, sunD) + 0.48) / 1.48, 0.0, 1.0) * sunVis;
-            float backLit = pow(max(0.0, dot(-viewDir, sunD)), 2.4) * (0.35 + 0.65 * hNorm) * 0.54 * foliageShadow;
-            float3 sss = float3(0.26, 0.48, 0.04) * backLit * ao * sunLight;
+            // Preserve bright birch vs rich oak/maple vertex hue while infusing real photographic veins, leaf variation & twigs
+            float3 leafLin = srgbToLinear(leafCol);
+            float fLuma = dot(folAlb.rgb, float3(0.2126, 0.7152, 0.0722));
+            float fDetail = clamp(fLuma / 0.115, 0.42, 1.85);
+            float3 fChroma = clamp(folAlb.rgb / max(0.025, fLuma), 0.52, 1.55);
+            float isWoodyTwig = smoothstep(0.015, -0.005, folAlb.g - folAlb.r);
+            float macroCluster = 0.84 + 0.30 * fbm3(in.worldPos * 1.6);
+            // Gently tame hyper-saturated neon lime vertex greens so birch/broadleaf canopies read naturally photographic
+            float vLuma = dot(leafLin, float3(0.2126, 0.7152, 0.0722));
+            float3 natLeafBase = mix(leafLin, float3(vLuma) * float3(0.90, 1.08, 0.78), 0.20) * 0.88;
+            float3 veinedLeaf = natLeafBase * fDetail * mix(float3(1.0), fChroma, 0.56) * macroCluster;
+            leafLin = mix(veinedLeaf, folAlb.rgb * 0.92, isWoodyTwig * 0.85);
+
+            float wrapNdl = clamp((dot(folN, sunD) + 0.48) / 1.48, 0.0, 1.0) * sunVis;
+            // Thin translucent leaves transmit warm-green sunlight & sky light through the underside when looking up into a crown
+            float underMask = smoothstep(0.25, -0.75, folN.y);
+            float leafTrans = clamp((dot(-folN, sunD) + 0.35) / 1.35, 0.0, 1.0) * (0.28 + 0.22 * underMask) * sunVis;
+            float backLit = pow(max(0.0, dot(-viewDir, sunD)), 2.4) * (0.35 + 0.65 * hNorm) * 0.48 * foliageShadow;
+            float3 sss = float3(0.24, 0.44, 0.04) * backLit * ao * sunLight;
 
             float3 halfVec = normalize(sunD + viewDir);
-            float spec = pow(max(0.0, dot(n, halfVec)), 26.0) * 0.09 * ao * sunVis;
+            float spec = pow(max(0.0, dot(folN, halfVec)), mix(38.0, 14.0, folRough)) * (0.04 + 0.09 * (1.0 - folRough)) * ao * sunVis;
+            float3 folIBL = mix(
+                evalDiffuseIBL(folN, isAlpine),
+                evalDiffuseIBL(float3(0.0, 1.0, 0.0), isAlpine) * float3(0.68, 0.88, 0.42),
+                0.38 * underMask
+            );
 
-            col = srgbToLinear(leafCol) * (skyAmb * 1.06 + sunLight * wrapNdl * 0.98) * max(ao, 0.36) + sss + sunLight * spec;
+            col = leafLin * (folIBL * 1.06 + sunLight * (wrapNdl * 0.98 + leafTrans * 0.65)) * max(ao * folAO, 0.32) + sss + sunLight * spec;
         } else if (matID == 10) {
             // Pinnate Woodland Ferns: crisp serrated botanical leaflets (pinnae) carved via UV!
             float cx = abs(in.uv.x - 0.5) * 2.0;
@@ -2829,16 +3146,31 @@ public enum RideShaders {
                 col = srgbToLinear(stalk) * (skyAmb * 0.94 + sunLight * wrapNdl) * rootAO + float3(0.18, 0.40, 0.04) * backLit * 0.55 * sunLight;
             }
         } else if (matID == 14) {
-            // Multi-Stemmed Woody Alpine & Woodland Shrubs (Dwarf Juniper, Bilberry & Alpenrose/Sage!)
-            float leafShade = 1.0;
-            float veinMask = 0.0;
-            float isTwig = 0.0;
-            float isAccent = 0.0;
-            alpha = evalShrubLeafSpray(in.uv, leafShade, veinMask, isTwig, isAccent);
-            if (alpha < 0.20) { discard_fragment(); }
+            // Multi-Stemmed Woody Alpine & Woodland Shrubs with photographic 1K fine-leaf PBR spray maps!
+            float2 folUV = float2(in.uv.x, 1.0 - in.uv.y);
+            float2 dFUVdx = float2(dUVdxN.x, -dUVdxN.y);
+            float2 dFUVdy = float2(dUVdyN.x, -dUVdyN.y);
+            gradient2d fGrad = gradient2d(dFUVdx, dFUVdy);
+            float4 folAlb = foliageAlbedoArray.sample(foliageAnisoSampler, folUV, F_MAT_SHRUB, fGrad);
+            float mipBoost = 1.0 + clamp(in.viewDist * 0.006, 0.0, 1.10);
+            float rawAlpha = folAlb.a * mipBoost;
+            if (rawAlpha < 0.20) { discard_fragment(); }
+            alpha = clamp((rawAlpha - 0.16) / 0.50, 0.0, 1.0);
+
+            float3 folN = n;
+            float folAO = 1.0;
+            float folRough = 0.56;
+            float detailFade = 1.0 - smoothstep(85.0, 180.0, in.viewDist);
+            if (detailFade > 0.01) {
+                float3 nRaw = foliageNormalArray.sample(foliageTrilinearSampler, folUV, F_MAT_SHRUB, fGrad).xyz * 2.0 - 1.0;
+                float3 tsN = normalize(float3(nRaw.xy, max(0.15, nRaw.z)));
+                folN = perturbNormalCotangent(n, tsN, dPdxN, dPdyN, dFUVdx, dFUVdy, 0.72 * detailFade);
+                float3 arm = foliageArmArray.sample(foliageTrilinearSampler, folUV, F_MAT_SHRUB, fGrad).rgb;
+                folAO = mix(1.0, clamp(arm.r, 0.28, 1.0), 0.58 * detailFade);
+                folRough = clamp(arm.g, 0.24, 0.92);
+            }
 
             float shrubTex = fbm3(in.worldPos * 3.2);
-            float fineLeaf = vnoise3(in.worldPos * 9.5);
             float3 leafCol = in.color.rgb;
             if (in.hueShift < -0.30) {
                 // Cool Evergreen Alpine Juniper / Mountain Boxwood
@@ -2854,27 +3186,20 @@ public enum RideShaders {
                 leafCol = mix(float3(0.18, 0.33, 0.19), float3(0.32, 0.45, 0.27), clamp(hNorm * 0.65 + shrubTex * 0.35, 0.0, 1.0));
             }
 
-            leafCol *= leafShade * (0.82 + 0.32 * shrubTex + 0.14 * (fineLeaf - 0.5));
-            leafCol += float3(0.04, 0.065, 0.018) * veinMask;
-            if (isAccent > 0.5) {
-                if (in.hueShift >= 0.38) {
-                    // Subtle muted rose-pink alpenrose buds on sunlit tips
-                    leafCol = mix(leafCol, float3(0.76, 0.32, 0.46), 0.72);
-                } else if (in.hueShift >= -0.30) {
-                    // Tiny dark wild bilberries / juniper berries
-                    leafCol = float3(0.11, 0.13, 0.24);
-                }
-            }
-            if (isTwig > 0.5) {
-                leafCol = float3(0.22, 0.16, 0.11);
-            }
+            float fLuma = dot(folAlb.rgb, float3(0.2126, 0.7152, 0.0722));
+            float fDetail = clamp(fLuma / 0.115, 0.46, 1.80);
+            float3 fChroma = clamp(folAlb.rgb / max(0.025, fLuma), 0.58, 1.50);
+            float isWoodyTwig = smoothstep(0.015, -0.005, folAlb.g - folAlb.r);
+            float3 leafLin = srgbToLinear(leafCol) * fDetail * mix(float3(1.0), fChroma, 0.48) * (0.86 + 0.28 * shrubTex);
+            leafLin = mix(leafLin, folAlb.rgb * 0.92, isWoodyTwig * 0.85);
 
-            float wrapNdl = clamp((dot(n, sunD) + 0.46) / 1.46, 0.0, 1.0) * sunVis;
+            float wrapNdl = clamp((dot(folN, sunD) + 0.46) / 1.46, 0.0, 1.0) * sunVis;
             float backLit = pow(max(0.0, dot(-viewDir, sunD)), 2.5) * (0.30 + 0.70 * hNorm) * 0.44 * foliageShadow;
             float3 sss = float3(0.20, 0.38, 0.04) * backLit * ao * sunLight;
             float3 halfVec = normalize(sunD + viewDir);
-            float spec = pow(max(0.0, dot(n, halfVec)), 28.0) * 0.07 * ao * sunVis;
-            col = srgbToLinear(leafCol) * (skyAmb * 1.02 + sunLight * wrapNdl * 0.98) * max(ao, 0.34) + sss + sunLight * spec;
+            float spec = pow(max(0.0, dot(folN, halfVec)), mix(34.0, 14.0, folRough)) * (0.03 + 0.07 * (1.0 - folRough)) * ao * sunVis;
+            float3 folIBL = evalDiffuseIBL(folN, isAlpine);
+            col = leafLin * (folIBL * 1.02 + sunLight * wrapNdl * 0.98) * max(ao * folAO, 0.34) + sss + sunLight * spec;
         } else if (matID == 15) {
             // Low Spreading Ground Cover (Alpine Heath, Creeping Juniper & Woodland Thyme Cushion!)
             float sprigShade = 1.0;
@@ -2935,16 +3260,31 @@ public enum RideShaders {
             float lichen = smoothstep(0.68, 0.92, hNorm) * smoothstep(0.55, 0.82, rockFine) * smoothstep(0.45, 0.80, n.y);
             stone = mix(stone, float3(0.44, 0.48, 0.34), lichen * 0.32);
 
-            float ndl = max(0.0, dot(n, sunD)) * sunVis;
+            // Triplanar 1K fractured granite PBR detail on boulders (zero UV stretching at any rock angle!)
+            TriplanarPBRSample pbrBoulder = sampleWorldPBRTriplanar(
+                worldAlbedoArray, worldNormalArray, worldArmArray, W_MAT_ROCK,
+                in.worldPos, dPdxN, dPdyN, n, 0.42
+            );
+            float bLuma = dot(pbrBoulder.albedo, float3(0.2126, 0.7152, 0.0722));
+            float bDetail = clamp(bLuma / 0.155, 0.52, 1.58);
+            float3 boulderGranite = mix(float3(bLuma) * (isAlpine ? float3(0.94, 0.97, 1.04) : float3(0.98, 0.95, 0.90)), pbrBoulder.albedo, 0.45);
+            float3 stoneLin = srgbToLinear(stone);
+            float dryRockMask = (1.0 - mossMask * 0.65) * (1.0 - splashRing * 0.75);
+            stoneLin = mix(stoneLin, mix(stoneLin * bDetail, boulderGranite * mix(1.0, 0.42, wetZone * 0.75), 0.48), dryRockMask * 0.80);
+
+            float3 boulderN = normalize(n + pbrBoulder.worldNormalDelta * (0.72 * (1.0 - mossMask * 0.50)));
+            float boulderAO = ao * mix(1.0, pbrBoulder.ao, 0.50);
+            float ndl = max(0.0, dot(boulderN, sunD)) * sunVis;
             float3 halfVec = normalize(sunD + viewDir);
-            float wetSpec = pow(max(0.0, dot(n, halfVec)), 48.0) * wetZone * 0.55 * sunVis;
+            float wetSpec = pow(max(0.0, dot(boulderN, halfVec)), 48.0) * wetZone * 0.55 * sunVis;
             float3 wetRefl = float3(0.0);
             if (wetZone > 0.02) {
-                float ndvW = clamp(dot(n, viewDir), 0.04, 1.0);
+                float ndvW = clamp(dot(boulderN, viewDir), 0.04, 1.0);
                 float fresW = 0.03 + 0.48 * pow(1.0 - ndvW, 4.2);
-                wetRefl = evalSpecularIBL(reflect(-viewDir, n), 0.18, sunD, isAlpine) * (fresW * wetZone * mix(0.48, 1.0, rawShadow));
+                wetRefl = evalSpecularIBL(reflect(-viewDir, boulderN), 0.18, sunD, isAlpine) * (fresW * wetZone * mix(0.48, 1.0, rawShadow));
             }
-            col = srgbToLinear(stone) * (skyAmb + sunLight * ndl * 0.96) * ao + sunLight * wetSpec + wetRefl;
+            float3 boulderIBL = evalDiffuseIBL(boulderN, isAlpine);
+            col = stoneLin * (boulderIBL + sunLight * ndl * 0.96) * boulderAO + sunLight * wetSpec + wetRefl;
         } else {
             // Fine 3D Swaying Meadow Grass Blades, Golden Seed-Head Plumes & Tiny Roadside Blossoms (matID == 11)
             // Subtle V-fold midrib normal twist across blade width gives fine blades crisp 3D highlights!
@@ -3082,28 +3422,31 @@ public enum RideShaders {
         return out;
     }
 
-    fragment void shadowNatureFragment(ShadowNatureOut in [[stage_in]]) {
+    fragment void shadowNatureFragment(
+        ShadowNatureOut in [[stage_in]],
+        texture2d_array<float> foliageAlbedoArray [[texture(0)]]
+    ) {
         int matID = int(round(in.extra.x));
+        float2 folUV = float2(in.uv.x, 1.0 - in.uv.y);
+        float2 dFUVdx = dfdx(folUV);
+        float2 dFUVdy = dfdy(folUV);
+        gradient2d fGrad = gradient2d(dFUVdx, dFUVdy);
+        // Mip-aware coverage preservation keeps Cascade 1 shadow density aligned with visible canopy density
+        float texelFootprint = max(length(dFUVdx), length(dFUVdy)) * 1024.0;
+        float mipApprox = max(0.0, log2(max(1.0, texelFootprint)));
+        float shadowBoost = 1.0 + clamp(mipApprox * 0.14, 0.0, 0.85);
         if (matID == 7) {
-            // Feathered conifer pine-needle bough shadow cutout
-            float cx = abs(in.uv.x - 0.5) * 2.0;
-            float vy = clamp(in.uv.y, 0.0, 1.0);
-            float shootPhase = (vy - cx * 0.24) * 26.0;
-            float shoots = 0.52 + 0.48 * pow(abs(sin(shootPhase)), 0.75);
-            float needleNoise = vnoise2(float2(in.uv.x * 24.0, vy * 44.0));
-            float tipTaper = 1.0 - pow(vy, 1.9) * 0.55;
-            float fringeLimit = (0.34 + 0.68 * shoots * (0.76 + 0.34 * needleNoise)) * tipTaper;
-            if (cx > fringeLimit) { discard_fragment(); }
+            // Photographic spruce/fir bough needle shadow cutout
+            float a = foliageAlbedoArray.sample(foliageTrilinearSampler, folUV, F_MAT_CONIFER, fGrad).a;
+            if (a * shadowBoost < 0.28) { discard_fragment(); }
         } else if (matID == 8 && in.extra.w > 0.5) {
-            // 9-leaf broadleaf/birch twig spray shadow cutout
-            float leafShade = 1.0, veinMask = 0.0, isTwig = 0.0;
-            float a = evalLeafSpray(in.uv, leafShade, veinMask, isTwig);
-            if (a < 0.32) { discard_fragment(); }
+            // Photographic broadleaf/birch leaf spray shadow cutout
+            float a = foliageAlbedoArray.sample(foliageTrilinearSampler, folUV, F_MAT_DECIDUOUS, fGrad).a;
+            if (a * shadowBoost < 0.28) { discard_fragment(); }
         } else if (matID == 14) {
-            // Fine-leaf woody shrub spray shadow cutout
-            float leafShade = 1.0, veinMask = 0.0, isTwig = 0.0, isAccent = 0.0;
-            float a = evalShrubLeafSpray(in.uv, leafShade, veinMask, isTwig, isAccent);
-            if (a < 0.34) { discard_fragment(); }
+            // Photographic woody shrub spray shadow cutout
+            float a = foliageAlbedoArray.sample(foliageTrilinearSampler, folUV, F_MAT_SHRUB, fGrad).a;
+            if (a * shadowBoost < 0.28) { discard_fragment(); }
         } else if (matID == 10) {
             // Pinnate fern frond shadow cutout
             float cx = abs(in.uv.x - 0.5) * 2.0;

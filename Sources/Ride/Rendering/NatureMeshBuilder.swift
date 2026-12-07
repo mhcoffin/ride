@@ -1045,27 +1045,13 @@ public enum NatureMeshBuilder {
 
         let canopyCenter = SIMD3<Float>(0.0, 6.45, 0.0)
 
-        // 3. Recessed dark inner shadowed foliage core (prevents hollow see-through center while staying hidden inside leaf clusters)
-        let innerCores: [(c: SIMD3<Float>, r: SIMD3<Float>, seed: Float)] = [
-            (SIMD3<Float>( 0.0, 6.3,  0.0), SIMD3<Float>(1.65, 1.35, 1.65), 1.0),
-            (SIMD3<Float>( 1.1, 5.8,  0.5), SIMD3<Float>(1.15, 0.95, 1.15), 2.0),
-            (SIMD3<Float>(-1.1, 6.0, -0.4), SIMD3<Float>(1.15, 0.95, 1.15), 3.0)
-        ]
-        for core in innerCores {
-            addSolidInnerCore(
-                center: core.c,
-                radii: core.r,
-                canopyCenter: canopyCenter,
-                seed: core.seed,
-                materialID: leafMat,
-                baseColor: SIMD4<Float>(0.10, 0.25, 0.08, 1.0),
-                into: &out
-            )
-        }
-
-        // 4. 68 overlapping 3D crossed multi-leaf spray cards around the branch tips!
-        // Each card is carved into a lush cluster of individual serrated oak/maple leaves in `natureFragment` (alpha-to-coverage)!
+        // 3. Layered crossed botanical multi-leaf spray cards filling BOTH the shadowed interior crown & sunlit outer boughs!
+        // Replacing solid inner spheres with recessed leaf spray cards eliminates opaque dark blobs when looking up into the canopy.
         let lobeAnchors: [(center: SIMD3<Float>, spread: Float, cardSize: Float, count: Int, tone: Float)] = [
+            // Recessed inner crown leaf clusters (warm deep shaded interior around the main limb forks)
+            (SIMD3<Float>( 0.00, 6.15,  0.00), 1.35, 1.90, 8, 0.78),
+            (SIMD3<Float>( 1.05, 5.75,  0.45), 1.15, 1.80, 5, 0.80),
+            (SIMD3<Float>(-1.05, 5.95, -0.40), 1.15, 1.80, 5, 0.80),
             // Lower outer boughs
             (SIMD3<Float>( 2.45, 5.10,  0.95), 1.35, 1.85, 7, 0.90),
             (SIMD3<Float>(-2.35, 5.20,  1.15), 1.35, 1.85, 7, 0.88),
@@ -1151,18 +1137,9 @@ public enum NatureMeshBuilder {
         addBranchSegment(from: SIMD3<Float>(0.10, 4.9, 0.10), to: SIMD3<Float>(0.55, 7.5, -1.25), rStart: 0.055, rEnd: 0.02, sides: 5, materialID: barkMat, color: SIMD4<Float>(0.85, 0.83, 0.79, 1.0), into: &out)
 
         let canopyCenter = SIMD3<Float>(0.0, 6.8, 0.0)
-        // Small airy inner core so birch remains delicate & dappled with sunlight filtering through!
-        addSolidInnerCore(
-            center: SIMD3<Float>(0.05, 7.1, 0.05),
-            radii: SIMD3<Float>(0.95, 1.15, 0.95),
-            canopyCenter: canopyCenter,
-            seed: 9.0,
-            materialID: leafMat,
-            baseColor: SIMD4<Float>(0.18, 0.34, 0.10, 1.0),
-            into: &out
-        )
-
+        // Airy multi-leaf birch crown (inner recessed leaf sprays + outer sunlit clusters — zero solid inner blob!)
         let birchLobes: [(center: SIMD3<Float>, spread: Float, cardSize: Float, count: Int, tone: Float)] = [
+            (SIMD3<Float>( 0.05, 6.85,  0.05), 1.05, 1.65, 7, 0.84),
             (SIMD3<Float>( 1.35, 5.85,  0.65), 1.10, 1.65, 6, 0.96),
             (SIMD3<Float>(-1.25, 5.65, -0.45), 1.10, 1.65, 6, 0.94),
             (SIMD3<Float>(-0.85, 6.85,  1.05), 1.15, 1.70, 6, 1.02),
@@ -2173,8 +2150,8 @@ public enum NatureMeshBuilder {
         let canopyNorm = simd_length_squared(fromCanopy) > 1e-5 ? simd_normalize(fromCanopy) : SIMD3<Float>(0, 1, 0)
         let hNorm = max(0, min(1, (center.y - canopyHeightMin) / max(0.5, canopyHeightMax - canopyHeightMin)))
         let radialDist = min(1.0, simd_length(fromCanopy) / max(0.25, canopyRadius))
-        // Crown AO: rich shaded interior & underside, bright sunlit outer/upper leaf clusters
-        let ao = max(0.32, min(1.08, 0.34 + 0.44 * hNorm + 0.32 * radialDist))
+        // Crown AO: rich shaded interior & underside (floored at 0.42 so looking up into canopy stays lush green, never black)
+        let ao = max(0.42, min(1.08, 0.40 + 0.40 * hNorm + 0.30 * radialDist))
         let half = size * 0.5
 
         let yawBase = hash21(seed, 3.1) * .pi * 2.0
@@ -2208,48 +2185,6 @@ public enum NatureMeshBuilder {
 
             out.append(v00); out.append(v10); out.append(v11)
             out.append(v00); out.append(v11); out.append(v01)
-        }
-    }
-
-    /// Small dark shadowed inner core inside broadleaf crowns (extra.w = 0.0 -> solid core, no alpha cutout).
-    private static func addSolidInnerCore(
-        center: SIMD3<Float>,
-        radii: SIMD3<Float>,
-        canopyCenter: SIMD3<Float>,
-        seed: Float,
-        materialID: Float,
-        baseColor: SIMD4<Float>,
-        into out: inout [RideVertex]
-    ) {
-        let px = SIMD3<Float>( 1,  0,  0), nx = SIMD3<Float>(-1,  0,  0)
-        let py = SIMD3<Float>( 0,  1,  0), ny = SIMD3<Float>( 0, -1,  0)
-        let pz = SIMD3<Float>( 0,  0,  1), nz = SIMD3<Float>( 0,  0, -1)
-        let baseTris: [(SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)] = [
-            (py, pz, px), (py, px, nz), (py, nz, nx), (py, nx, pz),
-            (ny, px, pz), (ny, nz, px), (ny, nx, nz), (ny, pz, nx)
-        ]
-
-        func makeV(_ u: SIMD3<Float>) -> RideVertex {
-            let bump = 1.0 + 0.14 * sin(u.x * 5.0 + seed) * cos(u.y * 4.5 - seed)
-            let pos = center + SIMD3<Float>(u.x * radii.x, u.y * radii.y, u.z * radii.z) * bump
-            let cNorm = simd_normalize(pos - canopyCenter + SIMD3<Float>(0, 0.001, 0))
-            // extra.w = 0.0 -> solid shadowed interior core
-            return RideVertex(
-                position: pos,
-                normal: cNorm,
-                color: baseColor,
-                uv: SIMD2<Float>(0.5, 0.5),
-                extra: SIMD4<Float>(materialID, 0.35, 0.34, 0.0)
-            )
-        }
-
-        for (a, b, c) in baseTris {
-            let ab = simd_normalize(a + b)
-            let bc = simd_normalize(b + c)
-            let ca = simd_normalize(c + a)
-            for (u, v, w) in [(a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca)] {
-                out.append(makeV(u)); out.append(makeV(v)); out.append(makeV(w))
-            }
         }
     }
 

@@ -154,6 +154,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private let worldDepthState: MTLDepthStencilState
     private let shadowMapTexture: MTLTexture
     private let shadowMapSize = 2048
+    private let worldPBRTextures: WorldPBRTextureLibrary
     private let pbrDefaultTextures: PBRAssetDefaultTextures
     private var pbrAssets: [AssetSlot: PBRAssetGPUModel] = [:]
     private var reloadAssetsObserver: NSObjectProtocol?
@@ -507,6 +508,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
 
             guard let defaultTex = PBRAssetDefaultTextures(device: device) else { return nil }
             self.pbrDefaultTextures = defaultTex
+            self.worldPBRTextures = WorldPBRTextureLibrary(device: device, commandQueue: commandQueue)
 
             let shadowTexDesc = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: depthFormat,
@@ -1287,10 +1289,13 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 )
             }
 
-            // Instanced trees: feathered alpha-cutout in Cascades 0 & 1; fast depth-only HSR in Cascade 2 (24 cm/tx)
+            // Instanced trees: feathered botanical alpha-cutout in Cascades 0 & 1; fast depth-only HSR in Cascade 2 (24 cm/tx)
             let treeShadowPipeline = spec.useAlphaCutoutTrees ? shadowNaturePipeline : shadowNatureOpaquePipeline
             shadowEnc.setRenderPipelineState(treeShadowPipeline)
             shadowEnc.setVertexBytes(&cascadeUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+            if spec.useAlphaCutoutTrees {
+                shadowEnc.setFragmentTexture(worldPBRTextures.foliageAlbedoArray, index: 0)
+            }
             drawNatureSlot(
                 encoder: shadowEnc, slot: .conifer,
                 fallbackMesh: coniferMeshBuffer, fallbackCount: coniferMeshCount,
@@ -1410,6 +1415,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         encoder.setDepthStencilState(worldDepthState)
         encoder.setCullMode(.none)
         encoder.setFragmentTexture(shadowMapTexture, index: 0)
+        bindWorldPBRTextures(to: encoder)
         var zeroObsRange = SIMD4<UInt32>(0, 0, 0, 0)
         encoder.setFragmentBuffer(emptyWaterObstacleBuffer, offset: 0, index: 1)
         encoder.setFragmentBytes(&zeroObsRange, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 2)
@@ -1457,6 +1463,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
         encoder.setFragmentTexture(shadowMapTexture, index: 0)
+        bindWorldPBRTextures(to: encoder)
 
         drawNatureSlot(
             encoder: encoder, slot: .conifer,
@@ -1564,6 +1571,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         // Restore worldPipeline for cyclist avatar
         encoder.setRenderPipelineState(worldPipeline)
         encoder.setFragmentTexture(shadowMapTexture, index: 0)
+        bindWorldPBRTextures(to: encoder)
 
         // 2d. Compact 3D Roadside Section Signs (when Road Sign marker style is selected)
         if snapshot.sectionMarkerStyle == .roadSign,
@@ -1580,6 +1588,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: signVertexCount)
             encoder.setRenderPipelineState(worldPipeline)
             encoder.setFragmentTexture(shadowMapTexture, index: 0)
+            bindWorldPBRTextures(to: encoder)
         }
 
         // 3. Articulated Human Cyclist & Bicycle Pass
@@ -1823,7 +1832,17 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         if !isShadowPass {
             encoder.setCullMode(.none)
             encoder.setFragmentBuffer(emptyWaterObstacleBuffer, offset: 0, index: 1)
+            bindWorldPBRTextures(to: encoder)
         }
+    }
+
+    private func bindWorldPBRTextures(to encoder: MTLRenderCommandEncoder) {
+        encoder.setFragmentTexture(worldPBRTextures.albedoArray, index: 1)
+        encoder.setFragmentTexture(worldPBRTextures.normalArray, index: 2)
+        encoder.setFragmentTexture(worldPBRTextures.armArray, index: 3)
+        encoder.setFragmentTexture(worldPBRTextures.foliageAlbedoArray, index: 4)
+        encoder.setFragmentTexture(worldPBRTextures.foliageNormalArray, index: 5)
+        encoder.setFragmentTexture(worldPBRTextures.foliageArmArray, index: 6)
     }
 
     /// Renders a single standalone `PBRModelData` through the static PBR Cook-Torrance GGX + HDR + ACES pipeline.

@@ -2165,4 +2165,177 @@ final class RideTests: XCTestCase {
         let rendered = renderer.renderSnapshot(course: course, snapshot: snap, width: 320, height: 180)
         XCTAssertNotNil(rendered, "Live HDR + 3-Cascade CSM render with active GLB + USD PBR overrides should succeed")
     }
+
+    func testWorldPBRTextureLibraryLoadsAllSevenMipmappedSlices() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue() else {
+            throw XCTSkip("No Metal GPU available in this environment")
+        }
+
+        let lib = WorldPBRTextureLibrary(device: device, commandQueue: queue)
+        XCTAssertEqual(lib.loadedSliceCount, WorldPBRMaterial.allCases.count, "All 7 bundled CC0 PBR surface texture sets must load")
+        XCTAssertEqual(lib.loadedFoliageSliceCount, FoliagePBRMaterial.allCases.count, "All 3 bundled CC0 botanical foliage PBR sets must load")
+        XCTAssertEqual(lib.textureResolution, 1024)
+        XCTAssertEqual(lib.albedoArray.textureType, .type2DArray)
+        XCTAssertEqual(lib.albedoArray.arrayLength, 7)
+        XCTAssertEqual(lib.albedoArray.pixelFormat, .rgba8Unorm_srgb)
+        XCTAssertEqual(lib.albedoArray.mipmapLevelCount, 11)
+        XCTAssertEqual(lib.normalArray.pixelFormat, .rgba8Unorm)
+        XCTAssertEqual(lib.normalArray.mipmapLevelCount, 11)
+        XCTAssertEqual(lib.armArray.pixelFormat, .rgba8Unorm)
+        XCTAssertEqual(lib.armArray.mipmapLevelCount, 11)
+        XCTAssertEqual(lib.foliageAlbedoArray.textureType, .type2DArray)
+        XCTAssertEqual(lib.foliageAlbedoArray.arrayLength, 3)
+        XCTAssertEqual(lib.foliageAlbedoArray.pixelFormat, .rgba8Unorm_srgb)
+        XCTAssertEqual(lib.foliageAlbedoArray.mipmapLevelCount, 11)
+        XCTAssertEqual(lib.foliageNormalArray.pixelFormat, .rgba8Unorm)
+        XCTAssertEqual(lib.foliageArmArray.pixelFormat, .rgba8Unorm)
+
+        // Read back the 1x1 top mip (level 10) of normalArray AND albedoArray for every slice to confirm hardware mip
+        // generation, verify linear normal-map bytes were not gamma-altered, and verify sRGB albedo luminance ordering.
+        let readNormalDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 1, height: 1, mipmapped: false)
+        readNormalDesc.textureType = .type2DArray
+        readNormalDesc.arrayLength = 7
+        readNormalDesc.storageMode = .shared
+        let readTex = try XCTUnwrap(device.makeTexture(descriptor: readNormalDesc))
+
+        let readAlbedoDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm_srgb, width: 1, height: 1, mipmapped: false)
+        readAlbedoDesc.textureType = .type2DArray
+        readAlbedoDesc.arrayLength = 7
+        readAlbedoDesc.storageMode = .shared
+        let readAlbedoTex = try XCTUnwrap(device.makeTexture(descriptor: readAlbedoDesc))
+
+        let cmd = try XCTUnwrap(queue.makeCommandBuffer())
+        let blit = try XCTUnwrap(cmd.makeBlitCommandEncoder())
+        for slice in 0..<7 {
+            blit.copy(
+                from: lib.normalArray, sourceSlice: slice, sourceLevel: 10, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                sourceSize: MTLSize(width: 1, height: 1, depth: 1),
+                to: readTex, destinationSlice: slice, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
+            )
+            blit.copy(
+                from: lib.albedoArray, sourceSlice: slice, sourceLevel: 10, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                sourceSize: MTLSize(width: 1, height: 1, depth: 1),
+                to: readAlbedoTex, destinationSlice: slice, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
+            )
+        }
+        blit.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+
+        var meanAlbedoLuma: [WorldPBRMaterial: Double] = [:]
+        for mat in WorldPBRMaterial.allCases {
+            var px = [UInt8](repeating: 0, count: 4)
+            readTex.getBytes(&px, bytesPerRow: 4, bytesPerImage: 4, from: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, slice: mat.rawValue)
+            let nx = Double(px[0]) / 255.0
+            let ny = Double(px[1]) / 255.0
+            let nz = Double(px[2]) / 255.0
+            XCTAssertGreaterThan(nx, 0.35, "\(mat.filePrefix) normal avg X should be near neutral 0.5 (no gamma corruption)")
+            XCTAssertLessThan(nx, 0.65, "\(mat.filePrefix) normal avg X should be near neutral 0.5")
+            XCTAssertGreaterThan(ny, 0.35, "\(mat.filePrefix) normal avg Y should be near neutral 0.5 (no gamma corruption)")
+            XCTAssertLessThan(ny, 0.65, "\(mat.filePrefix) normal avg Y should be near neutral 0.5")
+            XCTAssertGreaterThan(nz, 0.72, "\(mat.filePrefix) normal avg Z should point strongly outward")
+
+            var apx = [UInt8](repeating: 0, count: 4)
+            readAlbedoTex.getBytes(&apx, bytesPerRow: 4, bytesPerImage: 4, from: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, slice: mat.rawValue)
+            let luma = (0.2126 * Double(apx[0]) + 0.7152 * Double(apx[1]) + 0.0722 * Double(apx[2])) / 255.0
+            XCTAssertGreaterThan(luma, 0.15, "\(mat.filePrefix) sRGB albedo should decode to non-dark surface brightness")
+            meanAlbedoLuma[mat] = luma
+        }
+        XCTAssertGreaterThan(meanAlbedoLuma[.snow] ?? 0, 0.60, "Snow sRGB albedo should stay bright neutral white (no double-gamma darkening)")
+        XCTAssertGreaterThan(meanAlbedoLuma[.snow] ?? 0, (meanAlbedoLuma[.bark] ?? 1) + 0.25, "Snow should be significantly brighter than pine bark")
+
+        // Verify the exact 2x2 Jacobian cotangent frame math used by perturbNormalCotangent across front, mirrored, and tube orientations
+        func cotangentBasis(
+            baseN: SIMD3<Float>, dPdx: SIMD3<Float>, dPdy: SIMD3<Float>, dUVdx: SIMD2<Float>, dUVdy: SIMD2<Float>
+        ) -> (T: SIMD3<Float>, B: SIMD3<Float>) {
+            let det = dUVdx.x * dUVdy.y - dUVdx.y * dUVdy.x
+            let invDet = 1.0 / det
+            var tRaw = (dPdx * dUVdy.y - dPdy * dUVdx.y) * invDet
+            var bRaw = (dPdx * dUVdy.x - dPdy * dUVdx.x) * invDet
+            tRaw -= baseN * simd_dot(tRaw, baseN)
+            bRaw -= baseN * simd_dot(bRaw, baseN)
+            return (simd_normalize(tRaw), simd_normalize(bRaw))
+        }
+        // Front wall (+Z): +U -> +X, -V -> +Y
+        let frontBasis = cotangentBasis(baseN: SIMD3(0, 0, 1), dPdx: SIMD3(1, 0, 0), dPdy: SIMD3(0, -1, 0), dUVdx: SIMD2(1, 0), dUVdy: SIMD2(0, 1))
+        XCTAssertGreaterThan(simd_dot(frontBasis.T, SIMD3(1, 0, 0)), 0.999)
+        XCTAssertGreaterThan(simd_dot(frontBasis.B, SIMD3(0, 1, 0)), 0.999)
+        // Mirrored opposite bridge wall (+Z normal with +U running left toward -X): T must flip to -X while B stays +Y
+        let mirroredBasis = cotangentBasis(baseN: SIMD3(0, 0, 1), dPdx: SIMD3(1, 0, 0), dPdy: SIMD3(0, -1, 0), dUVdx: SIMD2(-1, 0), dUVdy: SIMD2(0, 1))
+        XCTAssertGreaterThan(simd_dot(mirroredBasis.T, SIMD3(-1, 0, 0)), 0.999)
+        XCTAssertGreaterThan(simd_dot(mirroredBasis.B, SIMD3(0, 1, 0)), 0.999)
+        // Cylindrical trunk at u=0 (normal +X, +U wraps toward +Z, -V climbs +Y): T must point +Z, B must point +Y
+        let trunkBasis = cotangentBasis(baseN: SIMD3(1, 0, 0), dPdx: SIMD3(0, 0, 1), dPdy: SIMD3(0, -1, 0), dUVdx: SIMD2(2, 0), dUVdy: SIMD2(0, 0.52))
+        XCTAssertGreaterThan(simd_dot(trunkBasis.T, SIMD3(0, 0, 1)), 0.999)
+        XCTAssertGreaterThan(simd_dot(trunkBasis.B, SIMD3(0, 1, 0)), 0.999)
+
+        // Verify foliage straight-alpha edge-bleed preservation (corner pixel alpha == 0 MUST still carry green RGB,
+        // never premultiplied to black!) AND top-mip foliage alpha coverage + normal map integrity across all 3 slices.
+        let readFolCornerDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm_srgb, width: 1, height: 1, mipmapped: false)
+        readFolCornerDesc.textureType = .type2DArray
+        readFolCornerDesc.arrayLength = 3
+        readFolCornerDesc.storageMode = .shared
+        let readFolCorner = try XCTUnwrap(device.makeTexture(descriptor: readFolCornerDesc))
+        let readFolMip = try XCTUnwrap(device.makeTexture(descriptor: readFolCornerDesc))
+        let readFolNormDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 1, height: 1, mipmapped: false)
+        readFolNormDesc.textureType = .type2DArray
+        readFolNormDesc.arrayLength = 3
+        readFolNormDesc.storageMode = .shared
+        let readFolNorm = try XCTUnwrap(device.makeTexture(descriptor: readFolNormDesc))
+
+        let folCmd = try XCTUnwrap(queue.makeCommandBuffer())
+        let folBlit = try XCTUnwrap(folCmd.makeBlitCommandEncoder())
+        for slice in 0..<3 {
+            folBlit.copy(from: lib.foliageAlbedoArray, sourceSlice: slice, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                         sourceSize: MTLSize(width: 1, height: 1, depth: 1),
+                         to: readFolCorner, destinationSlice: slice, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            folBlit.copy(from: lib.foliageAlbedoArray, sourceSlice: slice, sourceLevel: 10, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                         sourceSize: MTLSize(width: 1, height: 1, depth: 1),
+                         to: readFolMip, destinationSlice: slice, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            folBlit.copy(from: lib.foliageNormalArray, sourceSlice: slice, sourceLevel: 10, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+                         sourceSize: MTLSize(width: 1, height: 1, depth: 1),
+                         to: readFolNorm, destinationSlice: slice, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        }
+        folBlit.endEncoding()
+        folCmd.commit()
+        folCmd.waitUntilCompleted()
+
+        for fMat in FoliagePBRMaterial.allCases {
+            var cornerPx = [UInt8](repeating: 0, count: 4)
+            readFolCorner.getBytes(&cornerPx, bytesPerRow: 4, bytesPerImage: 4, from: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, slice: fMat.rawValue)
+            XCTAssertEqual(cornerPx[3], 0, "\(fMat.filePrefix) corner pixel should be transparent cutout")
+            XCTAssertGreaterThan(Int(cornerPx[1]), 60, "\(fMat.filePrefix) transparent corner must preserve straight green edge-bleed RGB (no dark mipmap halo!)")
+
+            var mipPx = [UInt8](repeating: 0, count: 4)
+            readFolMip.getBytes(&mipPx, bytesPerRow: 4, bytesPerImage: 4, from: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, slice: fMat.rawValue)
+            let meanAlpha = Double(mipPx[3]) / 255.0
+            XCTAssertGreaterThan(meanAlpha, 0.25, "\(fMat.filePrefix) foliage should have substantial opaque coverage")
+            XCTAssertLessThan(meanAlpha, 0.75, "\(fMat.filePrefix) foliage should have airy alpha cutout gaps")
+
+            var nPx = [UInt8](repeating: 0, count: 4)
+            readFolNorm.getBytes(&nPx, bytesPerRow: 4, bytesPerImage: 4, from: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, slice: fMat.rawValue)
+            XCTAssertGreaterThan(Double(nPx[2]) / 255.0, 0.72, "\(fMat.filePrefix) normal Z must point strongly outward")
+        }
+
+        // Regression check: deciduous & birch canopies must use alpha-tested leaf cards exclusively (no opaque inner-core spheres
+        // that appear as dark masses when looking up through airy foliage gaps!) and maintain a non-black lower-crown AO floor.
+        let natureArch = NatureMeshBuilder.buildArchetypes()
+        for (label, verts) in [("broadleaf", natureArch.broadleafVertices), ("birch", natureArch.birchVertices)] {
+            let leafVerts = verts.filter { abs($0.extra.x - NatureMaterialID.broadleafFoliage.rawValue) < 0.1 }
+            XCTAssertGreaterThan(leafVerts.count, 500, "\(label) should contain dense alpha-tested leaf spray cards")
+            for v in leafVerts {
+                XCTAssertGreaterThan(v.extra.w, 0.5, "\(label) canopy must not contain opaque solid inner-core geometry (extra.w <= 0.5)")
+                XCTAssertGreaterThanOrEqual(v.extra.z, 0.40, "\(label) lower-crown leaf AO should stay above near-black floor")
+            }
+        }
+
+        // Graceful fallback check when pointing at an empty directory (must never crash)
+        let emptyDir = FileManager.default.temporaryDirectory.appendingPathComponent("RideEmptyPBR_\(UUID().uuidString)")
+        let fallbackLib = WorldPBRTextureLibrary(device: device, commandQueue: queue, texturesDirectory: emptyDir)
+        XCTAssertEqual(fallbackLib.loadedSliceCount, 0)
+        XCTAssertEqual(fallbackLib.loadedFoliageSliceCount, 0)
+        XCTAssertEqual(fallbackLib.albedoArray.arrayLength, 7)
+        XCTAssertEqual(fallbackLib.foliageAlbedoArray.arrayLength, 3)
+    }
 }
