@@ -887,14 +887,14 @@ public enum WildlifeSystem {
             sides: 9, animMode: animFlyer, capStart: true, capEnd: true, into: &out
         )
 
-        // Fanned raptor tail (channel -2)
+        // Fanned raptor tail (channel -2, strictly monotonic left-to-right so quads never self-overlap)
         addWingSheet(
             spans: [
-                (x: -0.06, y: 0.00, zLead: 0.46, zTrail: 0.56, thick: 0.022, w: 0.15, col: plumDark),
-                (x: -0.28, y: 0.01, zLead: 0.62, zTrail: 0.96, thick: 0.014, w: 0.85, col: tailTip),
-                (x:  0.00, y: 0.02, zLead: 0.64, zTrail: 1.02, thick: 0.016, w: 1.00, col: tailTip),
-                (x:  0.28, y: 0.01, zLead: 0.62, zTrail: 0.96, thick: 0.014, w: 0.85, col: tailTip),
-                (x:  0.06, y: 0.00, zLead: 0.46, zTrail: 0.56, thick: 0.022, w: 0.15, col: plumDark)
+                (x: -0.26, y: 0.01, zLead: 0.60, zTrail: 0.95, thick: 0.014, w: 0.85, col: tailTip),
+                (x: -0.11, y: 0.01, zLead: 0.48, zTrail: 0.99, thick: 0.020, w: 0.55, col: plumDark),
+                (x:  0.00, y: 0.02, zLead: 0.45, zTrail: 1.03, thick: 0.022, w: 0.65, col: tailTip),
+                (x:  0.11, y: 0.01, zLead: 0.48, zTrail: 0.99, thick: 0.020, w: 0.55, col: plumDark),
+                (x:  0.26, y: 0.01, zLead: 0.60, zTrail: 0.95, thick: 0.014, w: 0.85, col: tailTip)
             ],
             channel: -2, finish: finFeather, animMode: animFlyer, into: &out
         )
@@ -1471,7 +1471,9 @@ public enum WildlifeSystem {
         }
     }
 
-    /// Cambered 3D airfoil wing sheet (top camber, bottom membrane, leading edge thickness) for eagles & pterodactyls.
+    /// Single-surface cambered 3D airfoil wing sheet for eagles & pterodactyls.
+    /// Rendered double-sided with view-oriented dorsal/ventral normal flipping in `wildlifeFragment`
+    /// so thin flapping membranes never Z-fight against an underside quad at distance.
     private static func addWingSheet(
         spans: [(x: Float, y: Float, zLead: Float, zTrail: Float, thick: Float, w: Float, col: SIMD4<Float>)],
         channel: Float,
@@ -1481,7 +1483,6 @@ public enum WildlifeSystem {
     ) {
         guard spans.count >= 2 else { return }
         let upN = SIMD3<Float>(0, 1, 0)
-        let dnN = SIMD3<Float>(0, -1, 0)
 
         for i in 0..<(spans.count - 1) {
             let a = spans[i]
@@ -1489,38 +1490,40 @@ public enum WildlifeSystem {
             let aMidZ = a.zLead + (a.zTrail - a.zLead) * 0.36
             let bMidZ = b.zLead + (b.zTrail - b.zLead) * 0.36
 
-            let aL = SIMD3<Float>(a.x, a.y, a.zLead)
+            let aL  = SIMD3<Float>(a.x, a.y, a.zLead)
             let aMT = SIMD3<Float>(a.x, a.y + a.thick, aMidZ)
-            let aMB = SIMD3<Float>(a.x, a.y - a.thick * 0.35, aMidZ)
-            let aT = SIMD3<Float>(a.x, a.y - a.thick * 0.15, a.zTrail)
+            let aT  = SIMD3<Float>(a.x, a.y - a.thick * 0.15, a.zTrail)
 
-            let bL = SIMD3<Float>(b.x, b.y, b.zLead)
+            let bL  = SIMD3<Float>(b.x, b.y, b.zLead)
             let bMT = SIMD3<Float>(b.x, b.y + b.thick, bMidZ)
-            let bMB = SIMD3<Float>(b.x, b.y - b.thick * 0.35, bMidZ)
-            let bT = SIMD3<Float>(b.x, b.y - b.thick * 0.15, b.zTrail)
+            let bT  = SIMD3<Float>(b.x, b.y - b.thick * 0.15, b.zTrail)
 
             let uvA = SIMD2<Float>(channel, a.w)
             let uvB = SIMD2<Float>(channel, b.w)
             let exA = SIMD4<Float>(matWildlife, finish, 0.96, animMode)
             let exB = SIMD4<Float>(matWildlife, finish, 1.00, animMode)
-            let exBotA = SIMD4<Float>(matWildlife, finish, 0.78, animMode)
-            let exBotB = SIMD4<Float>(matWildlife, finish, 0.82, animMode)
+
+            // Keep outward geometric winding consistently CCW when viewed from above (+Y)
+            // regardless of whether the span walks toward -X (left wing) or +X (right wing / tail).
+            let flipWinding = (b.x > a.x)
 
             func quad(_ p0: SIMD3<Float>, _ p1: SIMD3<Float>, _ p2: SIMD3<Float>, _ p3: SIMD3<Float>, _ n: SIMD3<Float>, _ cA: SIMD4<Float>, _ cB: SIMD4<Float>, _ eA: SIMD4<Float>, _ eB: SIMD4<Float>) {
                 let v0 = RideVertex(position: p0, normal: n, color: cA, uv: uvA, extra: eA)
                 let v1 = RideVertex(position: p1, normal: n, color: cB, uv: uvB, extra: eB)
                 let v2 = RideVertex(position: p2, normal: n, color: cB, uv: uvB, extra: eB)
                 let v3 = RideVertex(position: p3, normal: n, color: cA, uv: uvA, extra: eA)
-                out.append(v0); out.append(v1); out.append(v2)
-                out.append(v0); out.append(v2); out.append(v3)
+                if flipWinding {
+                    out.append(v0); out.append(v2); out.append(v1)
+                    out.append(v0); out.append(v3); out.append(v2)
+                } else {
+                    out.append(v0); out.append(v1); out.append(v2)
+                    out.append(v0); out.append(v2); out.append(v3)
+                }
             }
 
-            // Top cambered wing surface
+            // Single cambered wing surface (leading camber + trailing membrane)
             quad(aL, bL, bMT, aMT, simd_normalize(upN + SIMD3<Float>(0, 0, -0.25)), a.col, b.col, exA, exB)
             quad(aMT, bMT, bT, aT, simd_normalize(upN + SIMD3<Float>(0, 0, 0.18)), a.col, b.col, exA, exB)
-            // Bottom wing surface
-            quad(aMB, bMB, bL, aL, dnN, a.col * 0.88, b.col * 0.88, exBotA, exBotB)
-            quad(aT, bT, bMB, aMB, dnN, a.col * 0.88, b.col * 0.88, exBotA, exBotB)
         }
     }
 }

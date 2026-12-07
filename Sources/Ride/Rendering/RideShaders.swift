@@ -1414,14 +1414,15 @@ public enum RideShaders {
             float2(-1.0,  3.0)
         };
         SkyOut out;
-        out.clipPos = float4(positions[vid], 0.9999, 1.0);
+        // Reversed-Z far plane sits at z = 0.0 (depth write disabled via skyDepthState)
+        out.clipPos = float4(positions[vid], 0.0, 1.0);
         out.ndc = positions[vid];
         return out;
     }
 
     fragment float4 skyFragment(SkyOut in [[stage_in]], constant RideUniforms& u [[buffer(0)]]) {
-        // Reconstruct world-space ray direction from NDC
-        float4 farClip = float4(in.ndc.x, in.ndc.y, 1.0, 1.0);
+        // Reconstruct world-space ray direction from NDC at the Reversed-Z far plane (z = 0.0)
+        float4 farClip = float4(in.ndc.x, in.ndc.y, 0.0, 1.0);
         float4 worldFar = u.invViewProjection * farClip;
         float3 rayDir = normalize(worldFar.xyz / worldFar.w - u.cameraPos.xyz);
 
@@ -2689,7 +2690,9 @@ public enum RideShaders {
             col = alpineAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD);
         }
 
-        return float4(col, 1.0);
+        // Encode static-world (1.0) vs. rider/bike (0.0) mask in HDR alpha for exact rider TAA motion reprojection
+        float taaStaticMask = (u.markerParams.z > 0.5) ? 0.0 : 1.0;
+        return float4(col, taaStaticMask);
     }
 
     // MARK: - Instanced Detailed Nature Pass (Trees, Woodland Ferns, Swaying 3D Grass)
@@ -3477,6 +3480,7 @@ public enum RideShaders {
         float hueShift;
         float distFade;
         float animYaw;
+        float isWingSheet;
     };
 
     // Fast 3D cellular pebble/scale evaluator on a 2x2x2 jittered cell neighborhood.
@@ -3823,6 +3827,7 @@ public enum RideShaders {
             out.hueShift = 0;
             out.distFade = 0;
             out.animYaw = 0;
+            out.isWingSheet = 0;
             return out;
         }
 
@@ -3834,6 +3839,12 @@ public enum RideShaders {
         float aheadDist = inst.motionParams.w - u.rideParams.x;
         float distFade = 1.0 - smoothstep(460.0, 650.0, aheadDist);
 
+        // Identify single-surface cambered wing/tail membranes on soaring flyers (eagles & pterodactyls)
+        // so only open sheets flip normals via [[front_facing]], never closed torso/crest/leg tubes.
+        bool isFlyer = (abs(in.extra.w - 1.0) < 0.25);
+        bool isWing = isFlyer && (abs(abs(in.uv.x) - 1.0) < 0.15);
+        bool isEagleTail = isFlyer && (abs(in.uv.x + 2.0) < 0.15) && (in.extra.y > 0.55);
+
         out.worldPos = wPos;
         out.localPos = in.position;
         out.worldNormal = wNorm;
@@ -3844,11 +3855,13 @@ public enum RideShaders {
         out.hueShift = inst.behaviorParams.y;
         out.distFade = distFade;
         out.animYaw = animYaw;
+        out.isWingSheet = (isWing || isEagleTail) ? 1.0 : 0.0;
         return out;
     }
 
     fragment float4 wildlifeFragment(
         WildlifeOut in [[stage_in]],
+        bool isFrontFacing [[front_facing]],
         constant RideUniforms& u [[buffer(0)]],
         depth2d_array<float> shadowMap [[texture(0)]]
     ) {
@@ -3864,10 +3877,18 @@ public enum RideShaders {
         int animMode = int(round(in.extra.w));
         float ao = clamp(in.extra.z, 0.45, 1.08);
         float3 nGeom = normalize(in.worldNormal);
-        float3 n = nGeom;
         float3 sunD = normalize(u.sunDir.xyz);
         float3 viewDir = normalize(u.cameraPos.xyz - in.worldPos);
         float3 sunLight = isAlpine ? float3(3.35, 3.18, 2.82) : float3(3.25, 2.92, 2.24);
+
+        // Single-sheet soaring wings & eagle tail are wound CCW from above (with setFrontFacing(.counterClockwise)),
+        // so hardware [[front_facing]] cleanly identifies dorsal vs. ventral sides with zero mid-triangle seam!
+        bool isWingUnderside = (in.isWingSheet > 0.5) && !isFrontFacing;
+        if (isWingUnderside) {
+            nGeom = -nGeom;
+            ao *= 0.84;
+        }
+        float3 n = nGeom;
 
         // Object-local coordinates lock procedural hide/fur/feather detail to the animal's anatomy (zero swimming!)
         float3 lp = in.localPos;
@@ -3880,9 +3901,16 @@ public enum RideShaders {
         bool isGlossyEye = (finish > 0.85 && colLum < 0.075);
         if (!isGlossyEye) {
             baseCol *= float3(1.0 + in.hueShift * 0.08, 1.0 + in.hueShift * 0.03, 1.0 - in.hueShift * 0.06);
+            if (isWingUnderside) {
+                baseCol *= 0.88;
+            }
         }
 
-        float shadow = sampleShadow(in.worldPos, nGeom, sunD, in.viewDist, u, shadowMap, 0.065);
+        // Offset shadow lookup 90cm toward the sun for soaring flyers so thin flapping wings never self-shadow
+        // across coarse mid/far cascade texels, while large mountain/valley shadows still darken shaded flyers!
+        float shadow = (animMode == 1)
+            ? sampleShadow(in.worldPos + sunD * 0.90, nGeom, sunD, in.viewDist, u, shadowMap, 0.04)
+            : sampleShadow(in.worldPos, nGeom, sunD, in.viewDist, u, shadowMap, 0.065);
         float riderShadow = mix(0.40, 1.0, shadow);
 
         float3 col;
@@ -3990,7 +4018,7 @@ public enum RideShaders {
             // Subtle tactile leather crease + pebbled scale shading (organic pachyderm skin, never gravel!)
             float creaseTex = mix(0.89, 1.05, mix(0.62, hCrease, creaseFade));
             float pebbleTex = mix(0.89, 1.05, mix(0.70, grooveMask * 0.65 + scaleH * 0.35, pebbleFade));
-            float leatherGrain = mix(0.93, 1.07, fineGrain);
+            float leatherGrain = mix(1.0, 0.93 + 0.14 * fineGrain, creaseFade);
             hideCol *= creaseTex * pebbleTex * leatherGrain;
 
             // Ground-contact alpine dust/earth weathering up the lower legs & ankles
@@ -4121,28 +4149,34 @@ public enum RideShaders {
         float3 sunD = normalize(u.sunDir.xyz);
         float3 viewDir = normalize(u.cameraPos.xyz - in.worldPos);
         float3 halfVec = normalize(sunD + viewDir);
-        float3 baseCol = isFace ? signTextures.sample(signSampler, in.uv, sliceIdx).rgb : in.color.rgb;
+        // Sign texture array uses .rgba8Unorm_srgb (linear GPU mipmaps + hardware sRGB->linear decode)
+        float3 baseLin = isFace
+            ? signTextures.sample(signSampler, in.uv, sliceIdx).rgb
+            : srgbToLinear(in.color.rgb);
 
         bool isAlpine = (style == 1);
         float3 sunLight = isAlpine ? float3(3.35, 3.18, 2.82) : float3(3.25, 2.92, 2.24);
         float3 skyAmb = evalDiffuseIBL(n, isAlpine);
-        float shadow = sampleShadow(in.worldPos, n, sunD, in.viewDist, u, shadowMap, 0.045);
-        float3 baseLin = srgbToLinear(baseCol);
+        // Offset shadow lookup 32cm toward the sun so the thin 7.2cm sign plate & 5.2cm post never
+        // self-shadow across coarse shadow texels while still receiving real tree & mountain shadows!
+        float shadow = sampleShadow(in.worldPos + sunD * 0.32, n, sunD, in.viewDist, u, shadowMap, 0.025);
 
         float3 col;
         if (isFace) {
-            // Retro-reflective highway enamel stays crisp and easily readable even in canopy shade!
+            // Retro-reflective highway enamel stays crisp and easily readable without distant HDR bloom flicker
+            float closeFactor = smoothstep(240.0, 35.0, in.viewDist);
             float wrapNdl = clamp((dot(n, sunD) + 0.55) / 1.55, 0.0, 1.0) * mix(0.55, 1.0, shadow);
-            float retroGlow = pow(max(0.0, dot(n, viewDir)), 1.6) * 0.28;
-            float spec = pow(max(0.0, dot(n, halfVec)), 42.0) * 0.14 * shadow;
+            float retroGlow = pow(max(0.0, dot(n, viewDir)), 1.6) * (0.10 + 0.18 * closeFactor);
+            float spec = pow(max(0.0, dot(n, halfVec)), 42.0) * 0.14 * shadow * closeFactor;
             col = baseLin * (skyAmb * 1.15 + sunLight * wrapNdl * 0.76 + retroGlow) + sunLight * spec;
         } else {
-            // Brushed galvanized steel post & anodized aluminum backing with metallic Specular IBL!
+            // Brushed galvanized steel post & anodized aluminum backing (attenuate thin-post subpixel spec at range)
+            float postSpecFade = smoothstep(110.0, 20.0, in.viewDist);
             float ndl = max(0.0, dot(n, sunD)) * mix(0.38, 1.0, shadow);
             float ndv = clamp(dot(n, viewDir), 0.04, 1.0);
             float fres = 0.22 + 0.45 * pow(1.0 - ndv, 3.8);
             float3 envRefl = evalSpecularIBL(reflect(-viewDir, n), 0.28, sunD, isAlpine);
-            float spec = pow(max(0.0, dot(n, halfVec)), 36.0) * 0.55 * shadow;
+            float spec = pow(max(0.0, dot(n, halfVec)), 36.0) * 0.55 * shadow * postSpecFade;
             col = baseLin * (skyAmb * 0.85 + sunLight * ndl * 0.88) + envRefl * (baseLin * fres * mix(0.5, 1.0, shadow)) + sunLight * spec;
         }
 
@@ -4159,6 +4193,14 @@ public enum RideShaders {
     struct PostOut {
         float4 clipPos [[position]];
         float2 uv;
+    };
+
+    struct TAAParams {
+        float4x4 reprojMatrix;       // camera-relative static world reprojection
+        float4x4 riderReprojMatrix;  // camera-relative articulated rider/bike reprojection
+        float2 texelSize;
+        float blendFactor;           // 0.14 normal, 1.0 on history reset
+        float _pad;
     };
 
     struct BloomParams {
@@ -4194,6 +4236,163 @@ public enum RideShaders {
         out.clipPos = float4(pos[vid], 0.0, 1.0);
         out.uv = uvs[vid];
         return out;
+    }
+
+    // MARK: - Depth-Reprojected Temporal Anti-Aliasing (TAA) Helpers & Resolve Pass
+
+    inline float3 karisToTone(float3 c) {
+        float lum = dot(c, float3(0.2126, 0.7152, 0.0722));
+        return c / (1.0 + max(lum, 0.0));
+    }
+
+    inline float3 karisFromTone(float3 c) {
+        float lum = min(dot(c, float3(0.2126, 0.7152, 0.0722)), 0.96);
+        return c / max(1.0 - lum, 0.04);
+    }
+
+    inline float3 rgbToYCoCg(float3 c) {
+        return float3(
+             0.25 * c.r + 0.50 * c.g + 0.25 * c.b,
+             0.50 * c.r - 0.50 * c.b,
+            -0.25 * c.r + 0.50 * c.g - 0.25 * c.b
+        );
+    }
+
+    inline float3 yCoCgToRGB(float3 c) {
+        float tmp = c.x - c.z;
+        return float3(tmp + c.y, c.x + c.z, tmp - c.y);
+    }
+
+    inline float3 clipToAABB(float3 aabbMin, float3 aabbMax, float3 history) {
+        float3 pClip = 0.5 * (aabbMax + aabbMin);
+        float3 eClip = 0.5 * (aabbMax - aabbMin) + float3(1e-5);
+        float3 vClip = history - pClip;
+        float3 aUnit = abs(vClip / eClip);
+        float maUnit = max(aUnit.x, max(aUnit.y, aUnit.z));
+        if (maUnit > 1.0) {
+            return pClip + vClip / maUnit;
+        }
+        return history;
+    }
+
+    // 5-tap Jimenez/Karis Catmull-Rom bicubic history lookup (preserves crisp text & foliage without bilinear blur)
+    float3 sampleCatmullRom5(texture2d<float> tex, sampler linSamp, float2 uv, float2 texSize, float2 invTexSize) {
+        float2 samplePos = uv * texSize;
+        float2 texPos1 = floor(samplePos - 0.5) + 0.5;
+        float2 f = samplePos - texPos1;
+
+        float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+        float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+        float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+        float2 w3 = f * f * (-0.5 + 0.5 * f);
+
+        float2 w12 = w1 + w2;
+        float2 offset12 = w2 / max(w12, float2(1e-5));
+
+        float2 texPos0  = (texPos1 - 1.0) * invTexSize;
+        float2 texPos3  = (texPos1 + 2.0) * invTexSize;
+        float2 texPos12 = (texPos1 + offset12) * invTexSize;
+
+        float wTop    = w12.x * w0.y;
+        float wLeft   = w0.x  * w12.y;
+        float wCenter = w12.x * w12.y;
+        float wRight  = w3.x  * w12.y;
+        float wBot    = w12.x * w3.y;
+
+        float3 result = float3(0.0);
+        result += sanitizeHDR(tex.sample(linSamp, float2(texPos12.x, texPos0.y)).rgb,  32.0) * wTop;
+        result += sanitizeHDR(tex.sample(linSamp, float2(texPos0.x,  texPos12.y)).rgb, 32.0) * wLeft;
+        result += sanitizeHDR(tex.sample(linSamp, float2(texPos12.x, texPos12.y)).rgb, 32.0) * wCenter;
+        result += sanitizeHDR(tex.sample(linSamp, float2(texPos3.x,  texPos12.y)).rgb, 32.0) * wRight;
+        result += sanitizeHDR(tex.sample(linSamp, float2(texPos12.x, texPos3.y)).rgb,  32.0) * wBot;
+        float wSum = wTop + wLeft + wCenter + wRight + wBot;
+        return max(result / max(wSum, 1e-4), float3(0.0));
+    }
+
+    fragment float4 taaResolveFragment(
+        PostOut in [[stage_in]],
+        texture2d<float> currHDR [[texture(0)]],
+        texture2d<float> historyHDR [[texture(1)]],
+        depth2d<float> depthTex [[texture(2)]],
+        constant TAAParams& p [[buffer(0)]]
+    ) {
+        constexpr sampler pointSamp(coord::normalized, filter::nearest, address::clamp_to_edge);
+        constexpr sampler linSamp(coord::normalized, filter::linear, address::clamp_to_edge);
+
+        float3 currRaw = sanitizeHDR(currHDR.sample(pointSamp, in.uv).rgb, 32.0);
+        if (p.blendFactor >= 0.999) {
+            return float4(currRaw, 1.0);
+        }
+
+        // 1. Closest-depth dilation in Reversed-Z (max depth = closest surface in 5-tap 3x3 X-pattern: center + diagonals)
+        //    so thin foreground silhouettes (signposts, poles, branches, bike spokes) use foreground reprojection velocity.
+        float bestDepth = depthTex.sample(pointSamp, in.uv);
+        float2 bestOffset = float2(0.0);
+        const float2 depthOffsets[4] = {
+            float2(-1.0, -1.0), float2(1.0, -1.0),
+            float2(-1.0,  1.0), float2(1.0,  1.0)
+        };
+        for (int i = 0; i < 4; i++) {
+            float d = depthTex.sample(pointSamp, in.uv + depthOffsets[i] * p.texelSize);
+            if (d > bestDepth) {
+                bestDepth = d;
+                bestOffset = depthOffsets[i];
+            }
+        }
+
+        float2 dilUV = in.uv + bestOffset * p.texelSize;
+        float dilMask = currHDR.sample(pointSamp, dilUV).a;
+        bool isRiderPixel = (dilMask < 0.90);
+        float4x4 activeReproj = isRiderPixel ? p.riderReprojMatrix : p.reprojMatrix;
+
+        float2 dilNDC = float2(dilUV.x * 2.0 - 1.0, 1.0 - dilUV.y * 2.0);
+        float4 prevClip = activeReproj * float4(dilNDC, bestDepth, 1.0);
+        if (prevClip.w <= 1e-5) {
+            return float4(currRaw, 1.0);
+        }
+        float2 prevDilNDC = prevClip.xy / prevClip.w;
+        float2 prevDilUV = float2(prevDilNDC.x * 0.5 + 0.5, 0.5 - prevDilNDC.y * 0.5);
+        float2 velocity = prevDilUV - dilUV;
+        float2 prevUV = in.uv + velocity;
+        if (any(prevUV < float2(0.0)) || any(prevUV > float2(1.0))) {
+            return float4(currRaw, 1.0);
+        }
+
+        // 2. Sharp 5-tap Catmull-Rom history sample
+        float2 texSize = float2(float(historyHDR.get_width()), float(historyHDR.get_height()));
+        float3 histRaw = sampleCatmullRom5(historyHDR, linSamp, prevUV, texSize, p.texelSize);
+
+        // 3. 3x3 YCoCg variance AABB in Karis-tonemapped HDR space (rejects ghosting & suppresses HDR fireflies)
+        float3 currYCoCg = rgbToYCoCg(karisToTone(currRaw));
+        float3 m1 = float3(0.0);
+        float3 m2 = float3(0.0);
+        float3 minC = float3(1e6);
+        float3 maxC = float3(-1e6);
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                float2 off = float2(float(dx), float(dy)) * p.texelSize;
+                float3 s = sanitizeHDR(currHDR.sample(pointSamp, in.uv + off).rgb, 32.0);
+                float3 ycc = rgbToYCoCg(karisToTone(s));
+                m1 += ycc;
+                m2 += ycc * ycc;
+                minC = min(minC, ycc);
+                maxC = max(maxC, ycc);
+            }
+        }
+        float3 mean = m1 * (1.0 / 9.0);
+        float3 sigma = sqrt(max(m2 * (1.0 / 9.0) - mean * mean, float3(0.0)));
+        float3 aabbMin = min(currYCoCg, max(minC, mean - sigma * 1.35));
+        float3 aabbMax = max(currYCoCg, min(maxC, mean + sigma * 1.35));
+
+        float3 histYCoCg = clipToAABB(aabbMin, aabbMax, rgbToYCoCg(karisToTone(histRaw)));
+
+        // 4. Velocity-adaptive blend: strong 8-frame accumulation on steady mid/far scenery (poles, signs, foliage),
+        //    faster response on high-velocity foreground motion (near asphalt & rider) for zero smear.
+        float pixelVel = length(velocity / max(p.texelSize, float2(1e-6)));
+        float alpha = mix(p.blendFactor, min(0.38, p.blendFactor * 2.6), smoothstep(0.5, 18.0, pixelVel));
+        float3 blendedYCoCg = mix(histYCoCg, currYCoCg, alpha);
+        float3 blendedRGB = max(yCoCgToRGB(blendedYCoCg), float3(0.0));
+        return float4(sanitizeHDR(karisFromTone(blendedRGB), 32.0), 1.0);
     }
 
     // Soft-knee HDR highlight extractor with NaN/Inf scrubbing & firefly clamp (prevents bloom blobs!)

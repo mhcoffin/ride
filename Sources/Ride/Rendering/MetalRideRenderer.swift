@@ -110,6 +110,14 @@ enum ShadowCascadeBuilder {
     }
 }
 
+struct TAAParams {
+    var reprojMatrix: simd_float4x4
+    var riderReprojMatrix: simd_float4x4
+    var texelSize: SIMD2<Float>
+    var blendFactor: Float
+    var _pad: Float
+}
+
 struct BloomParams {
     var texelSize: SIMD2<Float>
     var threshold: Float
@@ -146,12 +154,14 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private let shadowPBRNatureMaskPipeline: MTLRenderPipelineState
     private let shadowPBRWildlifeOpaquePipeline: MTLRenderPipelineState
     private let shadowPBRWildlifeMaskPipeline: MTLRenderPipelineState
+    private let taaResolvePipeline: MTLRenderPipelineState
     private let bloomPrefilterPipeline: MTLRenderPipelineState
     private let bloomDownsamplePipeline: MTLRenderPipelineState
     private let bloomUpsamplePipeline: MTLRenderPipelineState
     private let tonemapPipeline: MTLRenderPipelineState
     private let skyDepthState: MTLDepthStencilState
     private let worldDepthState: MTLDepthStencilState
+    private let shadowDepthState: MTLDepthStencilState
     private let shadowMapTexture: MTLTexture
     private let shadowMapSize = 2048
     private let worldPBRTextures: WorldPBRTextureLibrary
@@ -165,9 +175,34 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         let hdrMSAATex: MTLTexture
         let hdrResolveTex: MTLTexture
         let hdrDepthTex: MTLTexture
+        let hdrDepthResolveTex: MTLTexture
+        let taaHistoryTextures: [MTLTexture]
         let bloomMips: [MTLTexture]
     }
     private var hdrTargets: HDRRenderTargets?
+
+    // Depth-reprojected Temporal Anti-Aliasing (TAA) state (Halton 2,3 jitter + ping-pong HDR history)
+    private static let taaHaltonJitter: [SIMD2<Float>] = [
+        SIMD2<Float>( 0.000000, -0.166667),
+        SIMD2<Float>(-0.250000,  0.166667),
+        SIMD2<Float>( 0.250000, -0.388889),
+        SIMD2<Float>(-0.375000, -0.055556),
+        SIMD2<Float>( 0.125000,  0.277778),
+        SIMD2<Float>(-0.125000, -0.277778),
+        SIMD2<Float>( 0.375000,  0.055556),
+        SIMD2<Float>(-0.437500,  0.388889)
+    ]
+    private var taaFrameIndex: Int = 0
+    private var taaHistoryIndex: Int = 0
+    private var taaHistoryValid: Bool = false
+    internal private(set) var taaResetCount: Int = 0
+    private var prevUnjitteredProj: simd_float4x4 = matrix_identity_float4x4
+    private var prevCameraPos: SIMD3<Float> = .zero
+    private var prevCameraLookTarget: SIMD3<Float> = SIMD3<Float>(0, 0, -1)
+    private var prevCameraForward: SIMD3<Float> = SIMD3<Float>(0, 0, -1)
+    private var prevRiderModelMatrix: simd_float4x4 = matrix_identity_float4x4
+    private var prevTAAStyle: VisualStyle?
+    private var prevTAACourseVersion: Int = -1
 
     private let emptyWaterObstacleBuffer: MTLBuffer
 
@@ -206,6 +241,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     // Compact 3D roadside section sign mesh & high-DPI mipmapped texture array (refreshes when course/FTP/bias changes)
     private var signVertexBuffer: MTLBuffer?
     private var signVertexCount: Int = 0
+    private var signGateSpans: [SectionSignBuilder.SignGateSpan] = []
     private var signTextureArray: MTLTexture?
     private var uploadedSignCourseVersion: Int = -1
     private var uploadedSignWattKey: Int = -1
@@ -285,6 +321,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                   let shadowWildlifeVert = library.makeFunction(name: "shadowWildlifeVertex"),
                   let shadowSignVert = library.makeFunction(name: "shadowSignVertex"),
                   let postVert = library.makeFunction(name: "postProcessVertex"),
+                  let taaResolveFrag = library.makeFunction(name: "taaResolveFragment"),
                   let bloomPrefilterFrag = library.makeFunction(name: "bloomPrefilterFragment"),
                   let bloomDownsampleFrag = library.makeFunction(name: "bloomDownsampleFragment"),
                   let bloomUpsampleFrag = library.makeFunction(name: "bloomUpsampleFragment"),
@@ -376,7 +413,14 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             signDesc.rasterSampleCount = sampleCount
             self.sectionSignPipeline = try device.makeRenderPipelineState(descriptor: signDesc)
 
-            // HDR Post-Process Pipelines (Dual-Kawase Bloom + Fitted ACES Filmic Tonemap)
+            // HDR Post-Process Pipelines (Depth-Reprojected TAA + Dual-Kawase Bloom + Fitted ACES Filmic Tonemap)
+            let taaDesc = MTLRenderPipelineDescriptor()
+            taaDesc.vertexFunction = postVert
+            taaDesc.fragmentFunction = taaResolveFrag
+            taaDesc.colorAttachments[0].pixelFormat = hdrPixelFormat
+            taaDesc.rasterSampleCount = 1
+            self.taaResolvePipeline = try device.makeRenderPipelineState(descriptor: taaDesc)
+
             let prefilterDesc = MTLRenderPipelineDescriptor()
             prefilterDesc.vertexFunction = postVert
             prefilterDesc.fragmentFunction = bloomPrefilterFrag
@@ -484,6 +528,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 d.depthAttachmentPixelFormat = depthFormat
                 d.rasterSampleCount = msaaCount
                 d.isAlphaToCoverageEnabled = alphaToCoverage
+                // Force stored HDR alpha = 1.0 on all PBR assets so masked foliage/fences never trigger the TAA rider mask (alpha = 0.0)
+                d.isAlphaToOneEnabled = true
                 return try device.makeRenderPipelineState(descriptor: d)
             }
             func makePBRShadowPipeline(vert: MTLFunction, frag: MTLFunction?) throws -> MTLRenderPipelineState {
@@ -529,11 +575,19 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             guard let skyDS = device.makeDepthStencilState(descriptor: skyDepthDesc) else { return nil }
             self.skyDepthState = skyDS
 
+            // Reversed-Z depth state for main camera passes (near = 1.0, far = 0.0 -> far superior float32 depth precision at long range)
             let worldDepthDesc = MTLDepthStencilDescriptor()
-            worldDepthDesc.depthCompareFunction = .lessEqual
+            worldDepthDesc.depthCompareFunction = .greaterEqual
             worldDepthDesc.isDepthWriteEnabled = true
             guard let worldDS = device.makeDepthStencilState(descriptor: worldDepthDesc) else { return nil }
             self.worldDepthState = worldDS
+
+            // Linear orthographic depth state for directional shadow map cascades (near = 0.0, far = 1.0)
+            let shadowDepthDesc = MTLDepthStencilDescriptor()
+            shadowDepthDesc.depthCompareFunction = .lessEqual
+            shadowDepthDesc.isDepthWriteEnabled = true
+            guard let shadowDS = device.makeDepthStencilState(descriptor: shadowDepthDesc) else { return nil }
+            self.shadowDepthState = shadowDS
 
             var zeroObs = SIMD4<Float>(0, 0, 0, 0)
             guard let emptyObsBuf = device.makeBuffer(
@@ -818,6 +872,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         if uploadedSignCourseVersion != version {
             let mesh = SectionSignBuilder.buildMesh(gates: course.gates)
             signVertexCount = mesh.vertices.count
+            signGateSpans = mesh.gateSpans
             if signVertexCount > 0 {
                 signVertexBuffer = device.makeBuffer(
                     bytes: mesh.vertices,
@@ -894,9 +949,18 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         depthDesc.usage = [.renderTarget]
         depthDesc.storageMode = msaaStorageMode
 
+        let depthResolveDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float, width: width, height: height, mipmapped: false
+        )
+        depthResolveDesc.usage = [.renderTarget, .shaderRead]
+        depthResolveDesc.storageMode = .private
+
         guard let hdrMSAATex = device.makeTexture(descriptor: msaaDesc),
               let hdrResolveTex = device.makeTexture(descriptor: resolveDesc),
-              let hdrDepthTex = device.makeTexture(descriptor: depthDesc) else {
+              let hdrDepthTex = device.makeTexture(descriptor: depthDesc),
+              let hdrDepthResolveTex = device.makeTexture(descriptor: depthResolveDesc),
+              let taaHist0 = device.makeTexture(descriptor: resolveDesc),
+              let taaHist1 = device.makeTexture(descriptor: resolveDesc) else {
             return nil
         }
 
@@ -921,9 +985,12 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             hdrMSAATex: hdrMSAATex,
             hdrResolveTex: hdrResolveTex,
             hdrDepthTex: hdrDepthTex,
+            hdrDepthResolveTex: hdrDepthResolveTex,
+            taaHistoryTextures: [taaHist0, taaHist1],
             bloomMips: bloomMips
         )
         hdrTargets = targets
+        taaHistoryValid = false
         return targets
     }
 
@@ -961,7 +1028,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             course: engine.course,
             snapshot: snapshot,
             aspect: Float(targetW) / Float(targetH),
-            frameDelta: Float(dt)
+            frameDelta: Float(dt),
+            enableTAA: true
         ) else {
             return
         }
@@ -971,7 +1039,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     }
 
     /// Renders an offscreen PNG-ready NSImage using the exact live HDR + Bloom + ACES Metal pipeline.
-    public func renderSnapshot(course: Course, snapshot: RideRenderSnapshot, width: Int = 1440, height: Int = 860) -> NSImage? {
+    /// Note: `enableTAA: true` exercises the renderer's shared ping-pong TAA history (intended for multi-frame tests).
+    public func renderSnapshot(course: Course, snapshot: RideRenderSnapshot, width: Int = 1440, height: Int = 860, enableTAA: Bool = false) -> NSImage? {
         guard width > 0, height > 0 else { return nil }
         if snapshot.style == .forestValley && forestValleyBuffers.uploadedCourseVersion != -999 {
             uploadNatureCourse(course, version: -999)
@@ -1007,7 +1076,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             course: course,
             snapshot: snapshot,
             aspect: Float(width) / Float(height),
-            frameDelta: nil
+            frameDelta: nil,
+            enableTAA: enableTAA
         ) else {
             return nil
         }
@@ -1107,6 +1177,29 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         return (camPos, lookTarget, forward, gazeHorizFwd, camYaw)
     }
 
+    /// Right-handed Reversed-Z perspective projection for Metal depth [0, 1] (`near -> 1.0`, `far -> 0.0`).
+    static func perspectiveRightHandedReversedZ(fovYRadians: Float, aspect: Float, nearZ: Float, farZ: Float) -> simd_float4x4 {
+        let ys = 1.0 / tan(fovYRadians * 0.5)
+        let xs = ys / max(0.01, aspect)
+        let denom = max(1e-4, farZ - nearZ)
+        return simd_float4x4(columns: (
+            SIMD4<Float>(xs, 0, 0, 0),
+            SIMD4<Float>(0, ys, 0, 0),
+            SIMD4<Float>(0, 0, nearZ / denom, -1),
+            SIMD4<Float>(0, 0, (nearZ * farZ) / denom, 0)
+        ))
+    }
+
+    /// Applies subpixel Halton jitter (in pixels) to a right-handed projection matrix (`w_clip = -z_eye`).
+    static func applyProjectionJitter(_ proj: simd_float4x4, jitterPixels: SIMD2<Float>, width: Int, height: Int) -> simd_float4x4 {
+        var jittered = proj
+        let jx = jitterPixels.x * 2.0 / Float(max(1, width))
+        let jy = jitterPixels.y * 2.0 / Float(max(1, height))
+        jittered.columns.2.x -= jx
+        jittered.columns.2.y -= jy
+        return jittered
+    }
+
     private func encodeFrame(
         commandBuffer: MTLCommandBuffer,
         finalPassDescriptor: MTLRenderPassDescriptor,
@@ -1115,7 +1208,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         course: Course,
         snapshot: RideRenderSnapshot,
         aspect: Float,
-        frameDelta: Float?
+        frameDelta: Float?,
+        enableTAA: Bool = false
     ) -> Bool {
         guard let targets = ensureHDRTargets(width: targetWidth, height: targetHeight),
               targets.bloomMips.count == 4 else { return false }
@@ -1173,11 +1267,20 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         let camYaw = cam.camYaw
 
         // Dynamic FOV widens slightly on fast descents for exhilarating speed sense;
-        // deep farZ (1150m) + sky-matched horizon dissolve eliminates distant mountain pop-in!
+        // Reversed-Z (near = 1.0, far = 0.0) gives far superior float32 depth precision all the way to 1150m!
         let speedBoost = Float(max(0, min(1, (snapshot.speedMS - 7.5) / 10.0)))
         let fovDeg: Float = 62.0 + speedBoost * 9.0
-        let proj = perspectiveRightHanded(fovYRadians: fovDeg * .pi / 180.0, aspect: aspect, nearZ: 0.4, farZ: 1150.0)
+        let unjitteredProj = Self.perspectiveRightHandedReversedZ(
+            fovYRadians: fovDeg * .pi / 180.0, aspect: aspect, nearZ: 0.4, farZ: 1150.0
+        )
         let view = lookAtRightHanded(eye: camPos, target: lookTarget, up: SIMD3<Float>(0, 1, 0))
+        let proj: simd_float4x4
+        if enableTAA {
+            let jitterPx = Self.taaHaltonJitter[taaFrameIndex % Self.taaHaltonJitter.count]
+            proj = Self.applyProjectionJitter(unjitteredProj, jitterPixels: jitterPx, width: targetWidth, height: targetHeight)
+        } else {
+            proj = unjitteredProj
+        }
         let vp = proj * view
         let invVP = simd_inverse(vp)
 
@@ -1272,6 +1375,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 SIMD4<Float>(-fwd, 0),
                 SIMD4<Float>(riderSample.position, 1)
             ))
+            // Tag rider/bike pixels in HDR alpha (0.0 vs. 1.0 static world) for exact TAA rider motion reprojection
+            riderUniforms.markerParams.z = 1.0
             riderBufForFrame = riderBuf
         }
 
@@ -1291,7 +1396,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             shadowPass.depthAttachment.clearDepth = 1.0
 
             guard let shadowEnc = commandBuffer.makeRenderCommandEncoder(descriptor: shadowPass) else { continue }
-            shadowEnc.setDepthStencilState(worldDepthState)
+            shadowEnc.setDepthStencilState(shadowDepthState)
             shadowEnc.setCullMode(.none)
             // Depth clamping (pancaking) prevents tall up-sun mountains/ridges from clipping the near plane and leaving holes!
             if ShadowCascadeBuilder.usesDepthClamp {
@@ -1413,9 +1518,13 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                snapshot.sectionMarkerStyle == .roadSign,
                let signBuf = signVertexBuffer, signVertexCount > 0 {
                 shadowEnc.setRenderPipelineState(shadowSignPipeline)
+                shadowEnc.setFrontFacing(.counterClockwise)
+                shadowEnc.setCullMode(.back)
                 shadowEnc.setVertexBuffer(signBuf, offset: 0, index: 0)
                 shadowEnc.setVertexBytes(&cascadeUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
-                shadowEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: signVertexCount)
+                drawSignWindow(encoder: shadowEnc, minDist: minTreeDist, maxDist: maxTreeDist)
+                shadowEnc.setFrontFacing(.clockwise)
+                shadowEnc.setCullMode(.none)
             }
 
             // Articulated human cyclist + bike casts ultra-sharp 2.15 cm/texel shadow in Cascade 0!
@@ -1431,7 +1540,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             shadowEnc.endEncoding()
         }
 
-        // 1. Offscreen 4x MSAA Linear HDR Scene Pass (RGBA16Float -> resolves to hdrResolveTex)
+        // 1. Offscreen 4x MSAA Linear HDR Scene Pass (RGBA16Float -> resolves to hdrResolveTex; Reversed-Z depth)
         let hdrPass = MTLRenderPassDescriptor()
         hdrPass.colorAttachments[0].texture = targets.hdrMSAATex
         hdrPass.colorAttachments[0].resolveTexture = targets.hdrResolveTex
@@ -1440,8 +1549,15 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         hdrPass.colorAttachments[0].clearColor = MTLClearColor(red: 0.02, green: 0.05, blue: 0.14, alpha: 1.0)
         hdrPass.depthAttachment.texture = targets.hdrDepthTex
         hdrPass.depthAttachment.loadAction = .clear
-        hdrPass.depthAttachment.storeAction = .dontCare
-        hdrPass.depthAttachment.clearDepth = 1.0
+        hdrPass.depthAttachment.clearDepth = 0.0
+        if enableTAA {
+            hdrPass.depthAttachment.resolveTexture = targets.hdrDepthResolveTex
+            hdrPass.depthAttachment.storeAction = .multisampleResolve
+            // In Reversed-Z, .max picks the closest MSAA sample inside each pixel so thin poles preserve foreground depth
+            hdrPass.depthAttachment.depthResolveFilter = (device.supportsFamily(.apple3) || device.supportsFamily(.mac2)) ? .max : .sample0
+        } else {
+            hdrPass.depthAttachment.storeAction = .dontCare
+        }
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: hdrPass) else { return false }
 
@@ -1625,13 +1741,20 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
            let signTex = signTextureArray {
             encoder.setRenderPipelineState(sectionSignPipeline)
             encoder.setDepthStencilState(worldDepthState)
-            encoder.setCullMode(.none)
+            encoder.setFrontFacing(.counterClockwise)
+            encoder.setCullMode(.back)
             encoder.setVertexBuffer(signBuf, offset: 0, index: 0)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
             encoder.setFragmentTexture(shadowMapTexture, index: 0)
             encoder.setFragmentTexture(signTex, index: 1)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: signVertexCount)
+            drawSignWindow(
+                encoder: encoder,
+                minDist: riderDist - 110 - glanceBackExtra,
+                maxDist: riderDist + 650
+            )
+            encoder.setFrontFacing(.clockwise)
+            encoder.setCullMode(.none)
             encoder.setRenderPipelineState(worldPipeline)
             encoder.setFragmentTexture(shadowMapTexture, index: 0)
             bindWorldPBRTextures(to: encoder)
@@ -1647,21 +1770,106 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
 
         encoder.endEncoding()
 
+        // 3b. Depth-Reprojected Temporal Anti-Aliasing (TAA) Resolve Pass (stabilizes subpixel poles, foliage, signs, rider & glints)
+        var resolvedHDRTex: MTLTexture = targets.hdrResolveTex
+        if enableTAA, targets.taaHistoryTextures.count == 2 {
+            let currentCourseVer = engine?.courseVersion ?? -999
+            let cameraCut = simd_length(camPos - prevCameraPos) > 8.0 || simd_dot(forward, prevCameraForward) < 0.85
+            let shouldResetTAA = !taaHistoryValid || prevTAAStyle != snapshot.style || prevTAACourseVersion != currentCourseVer || cameraCut
+
+            let readIdx = taaHistoryIndex
+            let writeIdx = 1 - taaHistoryIndex
+            let historyReadTex = targets.taaHistoryTextures[readIdx]
+            let historyWriteTex = targets.taaHistoryTextures[writeIdx]
+
+            // Build camera-relative reprojection matrices so float32 precision stays exact even 50km+ from world origin!
+            let reprojMatrix: simd_float4x4
+            let riderReprojMatrix: simd_float4x4
+            if shouldResetTAA {
+                reprojMatrix = matrix_identity_float4x4
+                riderReprojMatrix = matrix_identity_float4x4
+            } else {
+                let viewRel = lookAtRightHanded(eye: .zero, target: lookTarget - camPos, up: SIMD3<Float>(0, 1, 0))
+                let currVPRel = unjitteredProj * viewRel
+                let invCurrVPRel = simd_inverse(currVPRel)
+                let prevViewRel = lookAtRightHanded(
+                    eye: prevCameraPos - camPos,
+                    target: prevCameraLookTarget - camPos,
+                    up: SIMD3<Float>(0, 1, 0)
+                )
+                let prevVPRel = prevUnjitteredProj * prevViewRel
+                reprojMatrix = prevVPRel * invCurrVPRel
+
+                var currRiderRel = riderUniforms.modelMatrix
+                currRiderRel.columns.3 = SIMD4<Float>(
+                    riderUniforms.modelMatrix.columns.3.x - camPos.x,
+                    riderUniforms.modelMatrix.columns.3.y - camPos.y,
+                    riderUniforms.modelMatrix.columns.3.z - camPos.z,
+                    1.0
+                )
+                var prevRiderRel = prevRiderModelMatrix
+                prevRiderRel.columns.3 = SIMD4<Float>(
+                    prevRiderModelMatrix.columns.3.x - camPos.x,
+                    prevRiderModelMatrix.columns.3.y - camPos.y,
+                    prevRiderModelMatrix.columns.3.z - camPos.z,
+                    1.0
+                )
+                riderReprojMatrix = prevVPRel * prevRiderRel * simd_inverse(currRiderRel) * invCurrVPRel
+            }
+
+            let taaPass = MTLRenderPassDescriptor()
+            taaPass.colorAttachments[0].texture = historyWriteTex
+            taaPass.colorAttachments[0].loadAction = .dontCare
+            taaPass.colorAttachments[0].storeAction = .store
+
+            if let taaEnc = commandBuffer.makeRenderCommandEncoder(descriptor: taaPass) {
+                var tp = TAAParams(
+                    reprojMatrix: reprojMatrix,
+                    riderReprojMatrix: riderReprojMatrix,
+                    texelSize: SIMD2<Float>(1.0 / Float(targetWidth), 1.0 / Float(targetHeight)),
+                    blendFactor: shouldResetTAA ? 1.0 : 0.14,
+                    _pad: 0.0
+                )
+                taaEnc.setRenderPipelineState(taaResolvePipeline)
+                taaEnc.setFragmentTexture(targets.hdrResolveTex, index: 0)
+                taaEnc.setFragmentTexture(historyReadTex, index: 1)
+                taaEnc.setFragmentTexture(targets.hdrDepthResolveTex, index: 2)
+                taaEnc.setFragmentBytes(&tp, length: MemoryLayout<TAAParams>.stride, index: 0)
+                taaEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                taaEnc.endEncoding()
+
+                if shouldResetTAA {
+                    taaResetCount += 1
+                }
+                taaHistoryIndex = writeIdx
+                taaHistoryValid = true
+                taaFrameIndex &+= 1
+                prevUnjitteredProj = unjitteredProj
+                prevCameraPos = camPos
+                prevCameraLookTarget = lookTarget
+                prevCameraForward = forward
+                prevRiderModelMatrix = riderUniforms.modelMatrix
+                prevTAAStyle = snapshot.style
+                prevTAACourseVersion = currentCourseVer
+                resolvedHDRTex = historyWriteTex
+            }
+        }
+
         // 4. 4-Level Dual-Kawase Soft Physical Bloom Pass (Prefilter -> Downsample -> Additive Tent Upsample)
         let bloomMips = targets.bloomMips
-        // 4a. Karis-weighted soft-knee HDR highlight prefilter (hdrResolveTex -> bloomMips[0])
+        // 4a. Karis-weighted soft-knee HDR highlight prefilter (resolvedHDRTex -> bloomMips[0])
         let prePass = MTLRenderPassDescriptor()
         prePass.colorAttachments[0].texture = bloomMips[0]
         prePass.colorAttachments[0].loadAction = .dontCare
         prePass.colorAttachments[0].storeAction = .store
         if let bEnc = commandBuffer.makeRenderCommandEncoder(descriptor: prePass) {
             var bp = BloomParams(
-                texelSize: SIMD2<Float>(1.0 / Float(targets.hdrResolveTex.width), 1.0 / Float(targets.hdrResolveTex.height)),
+                texelSize: SIMD2<Float>(1.0 / Float(resolvedHDRTex.width), 1.0 / Float(resolvedHDRTex.height)),
                 threshold: 1.35,
                 knee: 0.55
             )
             bEnc.setRenderPipelineState(bloomPrefilterPipeline)
-            bEnc.setFragmentTexture(targets.hdrResolveTex, index: 0)
+            bEnc.setFragmentTexture(resolvedHDRTex, index: 0)
             bEnc.setFragmentBytes(&bp, length: MemoryLayout<BloomParams>.stride, index: 0)
             bEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             bEnc.endEncoding()
@@ -1720,7 +1928,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             pad1: 0.0
         )
         toneEnc.setRenderPipelineState(tonemapPipeline)
-        toneEnc.setFragmentTexture(targets.hdrResolveTex, index: 0)
+        toneEnc.setFragmentTexture(resolvedHDRTex, index: 0)
         toneEnc.setFragmentTexture(bloomMips[0], index: 1)
         toneEnc.setFragmentBytes(&tp, length: MemoryLayout<TonemapParams>.stride, index: 0)
         toneEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -1914,7 +2122,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
               let cmdBuf = commandQueue.makeCommandBuffer() else { return nil }
 
         let aspect = Float(width) / Float(height)
-        let proj = perspectiveRightHanded(fovYRadians: 50.0 * .pi / 180.0, aspect: aspect, nearZ: 0.1, farZ: 200.0)
+        let proj = Self.perspectiveRightHandedReversedZ(fovYRadians: 50.0 * .pi / 180.0, aspect: aspect, nearZ: 0.1, farZ: 200.0)
         let view = lookAtRightHanded(eye: cameraPos, target: lookTarget, up: SIMD3<Float>(0, 1, 0))
         let vp = proj * view
         let nSun = simd_normalize(sunDir)
@@ -1949,7 +2157,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             sp.depthAttachment.clearDepth = 1.0
             if let sEnc = cmdBuf.makeRenderCommandEncoder(descriptor: sp) {
                 if slice == 0 {
-                    sEnc.setDepthStencilState(worldDepthState)
+                    sEnc.setDepthStencilState(shadowDepthState)
                     sEnc.setFrontFacing(.counterClockwise)
                     sEnc.setCullMode(.none)
                     sEnc.setDepthClipMode(.clamp)
@@ -1979,7 +2187,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         hdrPass.depthAttachment.texture = targets.hdrDepthTex
         hdrPass.depthAttachment.loadAction = .clear
         hdrPass.depthAttachment.storeAction = .dontCare
-        hdrPass.depthAttachment.clearDepth = 1.0
+        hdrPass.depthAttachment.clearDepth = 0.0
         guard let enc = cmdBuf.makeRenderCommandEncoder(descriptor: hdrPass) else { return nil }
         enc.setRenderPipelineState(pbrStaticPipeline)
         enc.setDepthStencilState(worldDepthState)
@@ -2133,26 +2341,43 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             }
 
             guard let mesh = wildlifeMeshes[species], mesh.count > 0 else { continue }
+            if !isShadowPass {
+                // Single-sheet soaring wings are wound CCW from above so [[front_facing]] identifies dorsal vs. ventral sides
+                encoder.setFrontFacing(.counterClockwise)
+            }
             encoder.setVertexBuffer(mesh.buffer, offset: 0, index: 0)
             encoder.setVertexBuffer(bucket.buffer, offset: range.start * strideBytes, index: 2)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.count, instanceCount: range.count)
+        }
+        if !isShadowPass {
+            encoder.setFrontFacing(.clockwise)
+        }
+    }
+
+    private func drawSignWindow(encoder: MTLRenderCommandEncoder, minDist: Float, maxDist: Float) {
+        var batchStart = -1
+        var batchCount = 0
+        for span in signGateSpans {
+            if span.distance >= minDist && span.distance <= maxDist {
+                if batchStart < 0 {
+                    batchStart = span.vertexStart
+                    batchCount = span.vertexCount
+                } else if span.vertexStart == batchStart + batchCount {
+                    batchCount += span.vertexCount
+                } else {
+                    encoder.drawPrimitives(type: .triangle, vertexStart: batchStart, vertexCount: batchCount)
+                    batchStart = span.vertexStart
+                    batchCount = span.vertexCount
+                }
+            }
+        }
+        if batchStart >= 0 && batchCount > 0 {
+            encoder.drawPrimitives(type: .triangle, vertexStart: batchStart, vertexCount: batchCount)
         }
     }
 }
 
 // MARK: - Right-Handed Metal Matrix Helpers (Depth [0, 1])
-
-private func perspectiveRightHanded(fovYRadians: Float, aspect: Float, nearZ: Float, farZ: Float) -> simd_float4x4 {
-    let ys = 1.0 / tan(fovYRadians * 0.5)
-    let xs = ys / max(0.01, aspect)
-    let zs = farZ / (nearZ - farZ)
-    return simd_float4x4(columns: (
-        SIMD4<Float>(xs, 0, 0, 0),
-        SIMD4<Float>(0, ys, 0, 0),
-        SIMD4<Float>(0, 0, zs, -1),
-        SIMD4<Float>(0, 0, nearZ * zs, 0)
-    ))
-}
 
 private func lookAtRightHanded(eye: SIMD3<Float>, target: SIMD3<Float>, up: SIMD3<Float>) -> simd_float4x4 {
     let z = simd_normalize(eye - target)

@@ -2458,4 +2458,207 @@ final class RideTests: XCTestCase {
         XCTAssertNotEqual(imgCenter.tiffRepresentation, imgRight.tiffRepresentation, "Looking right must visibly pan the camera")
         XCTAssertNotEqual(imgLeft.tiffRepresentation, imgRight.tiffRepresentation, "Looking left and right must produce distinct views")
     }
+
+    @MainActor
+    func testRoadSignAndSoaringWingFlickerPrevention() throws {
+        // 1. Road signs: every triangle must have outward CCW winding for backface culling,
+        //    gateSpans must partition all vertices cleanly, and texture array must use linear-mipmapped sRGB.
+        let course = CourseGenerator.generate(from: Workout.arcadeShowcase)
+        XCTAssertFalse(course.gates.isEmpty)
+        let signMesh = SectionSignBuilder.buildMesh(gates: course.gates)
+        XCTAssertEqual(signMesh.gateCount, course.gates.count)
+        XCTAssertEqual(signMesh.gateSpans.count, course.gates.count)
+        XCTAssertEqual(signMesh.vertices.count % 3, 0)
+
+        var expectedStart = 0
+        for (idx, span) in signMesh.gateSpans.enumerated() {
+            XCTAssertEqual(span.vertexStart, expectedStart, "Gate span \(idx) should start contiguously")
+            XCTAssertGreaterThan(span.vertexCount, 0)
+            XCTAssertEqual(span.vertexCount % 3, 0)
+            XCTAssertEqual(span.distance, Float(course.gates[idx].distance), accuracy: 1e-3)
+            expectedStart += span.vertexCount
+        }
+        XCTAssertEqual(expectedStart, signMesh.vertices.count)
+
+        for t in stride(from: 0, to: signMesh.vertices.count, by: 3) {
+            let v0 = signMesh.vertices[t]
+            let v1 = signMesh.vertices[t + 1]
+            let v2 = signMesh.vertices[t + 2]
+            let geoN = simd_cross(v1.position - v0.position, v2.position - v0.position)
+            let avgN = v0.normal + v1.normal + v2.normal
+            XCTAssertGreaterThan(
+                simd_dot(geoN, avgN), 0.0,
+                "Sign triangle \(t / 3) must be wound outward CCW so backface culling never hides visible faces"
+            )
+        }
+
+        // 2. Pterodactyl & Eagle wings + Eagle tail: single-sheet cambered membrane with consistent
+        //    upward CCW winding and zero duplicate downward underside quads that Z-fight at distance.
+        let archetypes = WildlifeSystem.buildArchetypes().meshes
+        for species in [WildlifeSpecies.pterodactyl, WildlifeSpecies.eagle] {
+            let verts = try XCTUnwrap(archetypes[species])
+            XCTAssertEqual(verts.count % 3, 0)
+            var wingTriCount = 0
+            for t in stride(from: 0, to: verts.count, by: 3) {
+                let v0 = verts[t]
+                let v1 = verts[t + 1]
+                let v2 = verts[t + 2]
+                let chan = v0.uv.x
+                let isWing = abs(abs(chan) - 1.0) < 0.01
+                let isEagleTail = (species == .eagle) && abs(chan + 2.0) < 0.01
+                if isWing || isEagleTail {
+                    wingTriCount += 1
+                    XCTAssertGreaterThan(v0.normal.y, 0.0, "\(species) wing/tail sheet must use single dorsal normal (ventral side flipped in fragment shader)")
+                    let geoN = simd_cross(v1.position - v0.position, v2.position - v0.position)
+                    XCTAssertGreaterThan(geoN.y, 0.0, "\(species) wing/tail triangle must have consistent upward CCW winding without self-overlap")
+                }
+            }
+            XCTAssertGreaterThanOrEqual(wingTriCount, 24, "\(species) must still have full cambered wing geometry")
+        }
+
+        // 3. GPU check: sign textures use .rgba8Unorm_srgb with full mip chain and live render succeeds.
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue() else {
+            throw XCTSkip("No Metal GPU available in this environment")
+        }
+        let signTex = try XCTUnwrap(SectionSignBuilder.buildTextureArray(
+            device: device, commandQueue: queue, gates: course.gates, ftp: 250.0, intensityBias: 1.0
+        ))
+        XCTAssertEqual(signTex.pixelFormat, .rgba8Unorm_srgb, "Road sign texture array must use sRGB for linear GPU mipmap filtering")
+        XCTAssertGreaterThan(signTex.mipmapLevelCount, 1)
+
+        let renderer = try XCTUnwrap(MetalRideRenderer(loadCustomAssets: false))
+        let gateDist = max(0.0, (course.gates.first?.distance ?? 100.0) - 18.0)
+        var densities = WildlifeDensitySettings.default
+        densities[.pterodactyl] = 1.0
+        densities[.eagle] = 1.0
+        func renderSignFrame(ftp: Double) -> NSImage? {
+            let snap = RideRenderSnapshot(
+                elapsed: 60.0, distance: gateDist, physicalElevation: 10.0, grade: 0.03, speedMS: 10.0,
+                targetWatts: 200.0, actualWatts: 200.0, ftp: ftp, cadenceRPM: 88.0, zone: .tempo,
+                style: .alpineHigh, isPaused: false, visualTime: 60.0,
+                wildlifeDensities: densities, sectionMarkerStyle: .roadSign
+            )
+            return renderer.renderSnapshot(course: course, snapshot: snap, width: 320, height: 180)
+        }
+        let imgFTP200 = try XCTUnwrap(renderSignFrame(ftp: 200.0))
+        let imgFTP400 = try XCTUnwrap(renderSignFrame(ftp: 400.0))
+        XCTAssertNotEqual(
+            imgFTP200.tiffRepresentation, imgFTP400.tiffRepresentation,
+            "Changing FTP must visibly change the rendered road sign face pixels (proving front face passes CCW backface culling)"
+        )
+    }
+
+    @MainActor
+    func testReversedZDepthPrecisionAndTemporalAntiAliasing() throws {
+        // 1. Reversed-Z projection maps near -> 1.0, far -> 0.0, monotonically decreasing with depth
+        let nearZ: Float = 0.4
+        let farZ: Float = 1150.0
+        let proj = MetalRideRenderer.perspectiveRightHandedReversedZ(
+            fovYRadians: 62.0 * .pi / 180.0, aspect: 16.0 / 9.0, nearZ: nearZ, farZ: farZ
+        )
+        func ndcZ(atEyeDist d: Float) -> Float {
+            let clip = proj * SIMD4<Float>(0, 0, -d, 1)
+            return clip.z / clip.w
+        }
+        XCTAssertEqual(ndcZ(atEyeDist: nearZ), 1.0, accuracy: 1e-6, "Reversed-Z near plane must map to 1.0")
+        XCTAssertEqual(ndcZ(atEyeDist: farZ), 0.0, accuracy: 1e-6, "Reversed-Z far plane must map to 0.0")
+
+        let z10 = ndcZ(atEyeDist: 10.0)
+        let z100 = ndcZ(atEyeDist: 100.0)
+        let z300 = ndcZ(atEyeDist: 300.0)
+        let z300_05 = ndcZ(atEyeDist: 300.05)
+        let z600 = ndcZ(atEyeDist: 600.0)
+        XCTAssertGreaterThan(z10, z100)
+        XCTAssertGreaterThan(z100, z300)
+        XCTAssertGreaterThan(z300, z300_05)
+        XCTAssertGreaterThan(z300_05, z600)
+        // Verify far float32 ULP precision: at 300m, 5cm separation must be cleanly distinguishable (> 100 ULPs in float32!)
+        let ulpAt300 = z300.ulp
+        let ulpGap = (z300 - z300_05) / ulpAt300
+        XCTAssertGreaterThan(ulpGap, 100.0, "Reversed-Z must preserve high float32 depth resolution even at 300m")
+
+        // 2. Subpixel projection jitter shifts NDC XY by exact pixel fraction without perturbing Z or W
+        let jitterPx = SIMD2<Float>(0.25, -0.375)
+        let width = 1000
+        let height = 500
+        let jProj = MetalRideRenderer.applyProjectionJitter(proj, jitterPixels: jitterPx, width: width, height: height)
+        let pEye = SIMD4<Float>(2.5, -1.2, -50.0, 1.0)
+        let cBase = proj * pEye
+        let cJit  = jProj * pEye
+        XCTAssertEqual(cJit.w, cBase.w, accuracy: 1e-6)
+        XCTAssertEqual(cJit.z / cJit.w, cBase.z / cBase.w, accuracy: 1e-6, "Projection jitter must not alter depth")
+        XCTAssertEqual(cJit.x / cJit.w - cBase.x / cBase.w, jitterPx.x * 2.0 / Float(width), accuracy: 1e-6)
+        XCTAssertEqual(cJit.y / cJit.w - cBase.y / cBase.w, jitterPx.y * 2.0 / Float(height), accuracy: 1e-6)
+
+        // 3. Multi-frame GPU TAA convergence & camera-cut reset verification
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            throw XCTSkip("No Metal GPU available in this environment")
+        }
+        let renderer = try XCTUnwrap(MetalRideRenderer(loadCustomAssets: false))
+        let course = CourseGenerator.generate(from: Workout.arcadeShowcase)
+        let baseDist = max(0.0, (course.gates.first?.distance ?? 150.0) - 90.0)
+
+        func rgbaBytes(from image: NSImage) -> [UInt8] {
+            guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return [] }
+            let w = cg.width, h = cg.height
+            var buf = [UInt8](repeating: 0, count: w * h * 4)
+            let cs = CGColorSpaceCreateDeviceRGB()
+            buf.withUnsafeMutableBytes { raw in
+                if let ptr = raw.baseAddress,
+                   let ctx = CGContext(
+                    data: ptr, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                    space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                   ) {
+                    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+                }
+            }
+            return buf
+        }
+        func rmsDiff(_ a: [UInt8], _ b: [UInt8]) -> Double {
+            guard a.count == b.count, !a.isEmpty else { return 0 }
+            var sumSq: Double = 0
+            for i in 0..<a.count {
+                let d = Double(a[i]) - Double(b[i])
+                sumSq += d * d
+            }
+            return sqrt(sumSq / Double(a.count))
+        }
+
+        // Static scene over 8 frames: only frame 0 resets history, and frame-to-frame jitter delta shrinks as TAA converges!
+        let staticSnap = RideRenderSnapshot(
+            elapsed: 30.0, distance: baseDist, physicalElevation: 10.0, grade: 0.03, speedMS: 12.0,
+            targetWatts: 200.0, actualWatts: 200.0, ftp: 250.0, cadenceRPM: 88.0, zone: .tempo,
+            style: .alpineHigh, isPaused: true, visualTime: 30.0, sectionMarkerStyle: .roadSign
+        )
+        var staticFrames: [[UInt8]] = []
+        for _ in 0..<8 {
+            let img = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: staticSnap, width: 320, height: 180, enableTAA: true))
+            staticFrames.append(rgbaBytes(from: img))
+        }
+        XCTAssertEqual(renderer.taaResetCount, 1, "Continuous frames on the same camera must reset TAA history only on the initial frame")
+        let initialStepDiff = rmsDiff(staticFrames[0], staticFrames[1])
+        let lateStepDiff = rmsDiff(staticFrames[6], staticFrames[7])
+        XCTAssertLessThan(lateStepDiff, initialStepDiff, "TAA accumulation should damp frame-to-frame Halton jitter delta as history converges")
+
+        // Smooth forward motion (rider + static world reprojection): must not trigger a reset
+        let movingSnap = RideRenderSnapshot(
+            elapsed: 30.017, distance: baseDist + 0.20, physicalElevation: 10.01, grade: 0.03, speedMS: 12.0,
+            targetWatts: 200.0, actualWatts: 200.0, ftp: 250.0, cadenceRPM: 88.0, zone: .tempo,
+            style: .alpineHigh, isPaused: false, visualTime: 30.017, sectionMarkerStyle: .roadSign
+        )
+        let movingImg = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: movingSnap, width: 320, height: 180, enableTAA: true))
+        XCTAssertEqual(renderer.taaResetCount, 1, "Smooth forward riding must preserve TAA history without resetting")
+        XCTAssertNotEqual(staticFrames[7], rgbaBytes(from: movingImg))
+
+        // Camera teleport + style switch must trigger a clean TAA history reset
+        let cutSnap = RideRenderSnapshot(
+            elapsed: 240.0, distance: baseDist + 400.0, physicalElevation: 45.0, grade: 0.07, speedMS: 8.5,
+            targetWatts: 250.0, actualWatts: 250.0, ftp: 250.0, cadenceRPM: 82.0, zone: .threshold,
+            style: .forestValley, isPaused: false, visualTime: 240.0, sectionMarkerStyle: .roadSign
+        )
+        let cutImg = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: cutSnap, width: 320, height: 180, enableTAA: true))
+        XCTAssertEqual(renderer.taaResetCount, 2, "Camera teleport / style switch must reset TAA history")
+        XCTAssertNotEqual(rgbaBytes(from: movingImg), rgbaBytes(from: cutImg))
+    }
 }

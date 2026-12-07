@@ -10,22 +10,32 @@ public enum SectionSignBuilder {
     public static let textureWidth = 512
     public static let textureHeight = 340
 
+    public struct SignGateSpan: Sendable {
+        public let distance: Float
+        public let vertexStart: Int
+        public let vertexCount: Int
+    }
+
     public struct SignMeshData {
         public let vertices: [RideVertex]
         public let gateCount: Int
+        public let gateSpans: [SignGateSpan]
     }
 
     // MARK: - 3D Roadside Sign Geometry
 
     /// Builds world-space 3D roadside signposts & signboards for every `CourseGate` along the course.
+    /// Every triangle is wound outward counter-clockwise (CCW) so backface culling eliminates front/back Z-fighting.
     /// - `extra.x`: texture slice index (`0..<gates.count`)
     /// - `extra.y`: part flag (`0.0` = metallic post/backing/frame, `1.0` = textured front sign face)
     /// - `extra.z`: next-section power fraction
     /// - `extra.w`: course distance (meters)
     public static func buildMesh(gates: [CourseGate]) -> SignMeshData {
-        guard !gates.isEmpty else { return SignMeshData(vertices: [], gateCount: 0) }
+        guard !gates.isEmpty else { return SignMeshData(vertices: [], gateCount: 0, gateSpans: []) }
         var out: [RideVertex] = []
-        out.reserveCapacity(gates.count * 220)
+        out.reserveCapacity(gates.count * 260)
+        var spans: [SignGateSpan] = []
+        spans.reserveCapacity(gates.count)
 
         let up = SIMD3<Float>(0, 1, 0)
         let postCol   = SIMD4<Float>(0.50, 0.53, 0.56, 1.0) // galvanized steel signpost
@@ -34,6 +44,7 @@ public enum SectionSignBuilder {
         let faceWhite = SIMD4<Float>(1.0, 1.0, 1.0, 1.0)
 
         for (idx, gate) in gates.enumerated() {
+            let gateVertexStart = out.count
             let sliceIdx = Float(idx)
             let pFrac = Float(gate.nextStartPowerFraction)
             let dist = Float(gate.distance)
@@ -69,20 +80,20 @@ public enum SectionSignBuilder {
                 color: clampCol, extra: exMetal, into: &out
             )
 
-            // 2. Twin mounting brackets clamping signboard to post
+            // 2. Twin mounting brackets clamping signboard to post (clean 2.4cm standoff avoids coplanar post/back-plate Z-fighting)
             let boardW: Float = 2.16
             let boardH: Float = 1.44
             let boardThick: Float = 0.072
             let boardCenterY: Float = 2.34
-            let boardCenter = base + up * boardCenterY + signFrontNorm * 0.088
+            let boardCenter = base + up * boardCenterY + signFrontNorm * 0.112
 
             for yOff: Float in [-0.38, 0.38] {
-                let bStart = base + up * (boardCenterY + yOff)
-                let bEnd   = boardCenter + up * yOff - signFrontNorm * (boardThick * 0.45)
+                let bStart = base + up * (boardCenterY + yOff) + signFrontNorm * 0.020
+                let bEnd   = boardCenter + up * yOff - signFrontNorm * (boardThick * 0.46)
                 addBox(
                     center: 0.5 * (bStart + bEnd),
                     right: signRight, up: up, forward: signFrontNorm,
-                    halfSize: SIMD3<Float>(0.10, 0.045, 0.055),
+                    halfSize: SIMD3<Float>(0.10, 0.045, 0.030),
                     color: clampCol, extra: exMetal, into: &out
                 )
             }
@@ -125,14 +136,20 @@ public enum SectionSignBuilder {
             addQuad(f1, b1, b2, f2, normal: signRight, color: backCol,
                     uv0: .zero, uv1: SIMD2<Float>(1, 0), uv2: SIMD2<Float>(1, 1), uv3: SIMD2<Float>(0, 1),
                     extra: exMetal, into: &out)
+
+            spans.append(SignGateSpan(
+                distance: dist,
+                vertexStart: gateVertexStart,
+                vertexCount: out.count - gateVertexStart
+            ))
         }
 
-        return SignMeshData(vertices: out, gateCount: gates.count)
+        return SignMeshData(vertices: out, gateCount: gates.count, gateSpans: spans)
     }
 
     // MARK: - High-DPI CoreGraphics Sign Face Texture Array
 
-    /// Renders every gate's crisp roadside sign face into a mipmapped `MTLTexture` 2D array (one slice per gate).
+    /// Renders every gate's crisp roadside sign face into a mipmapped sRGB `MTLTexture` 2D array (one slice per gate).
     public static func buildTextureArray(
         device: MTLDevice,
         commandQueue: MTLCommandQueue,
@@ -145,7 +162,7 @@ public enum SectionSignBuilder {
 
         let desc = MTLTextureDescriptor()
         desc.textureType = .type2DArray
-        desc.pixelFormat = .rgba8Unorm
+        desc.pixelFormat = .rgba8Unorm_srgb
         desc.width = textureWidth
         desc.height = textureHeight
         desc.arrayLength = gates.count
@@ -157,7 +174,7 @@ public enum SectionSignBuilder {
 
         let bytesPerRow = textureWidth * 4
         var pixels = [UInt8](repeating: 0, count: bytesPerRow * textureHeight)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
         for (idx, gate) in gates.enumerated() {
             pixels.withUnsafeMutableBytes { rawBuf in
@@ -215,7 +232,7 @@ public enum SectionSignBuilder {
         ctx.scaleBy(x: 1, y: -1)
 
         // 1. Dark metallic outer rim background
-        ctx.setFillColor(CGColor(red: 0.12, green: 0.14, blue: 0.17, alpha: 1.0))
+        ctx.setFillColor(CGColor(srgbRed: 0.12, green: 0.14, blue: 0.17, alpha: 1.0))
         ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
 
         // 2. Crisp reflective off-white enamel sign plate with rounded corners
@@ -225,7 +242,7 @@ public enum SectionSignBuilder {
         ctx.addPath(platePath)
         ctx.clip()
 
-        ctx.setFillColor(CGColor(red: 0.96, green: 0.97, blue: 0.95, alpha: 1.0))
+        ctx.setFillColor(CGColor(srgbRed: 0.96, green: 0.97, blue: 0.95, alpha: 1.0))
         ctx.fill(plateRect)
 
         // 3. Top Zone Header Banner
@@ -238,7 +255,7 @@ public enum SectionSignBuilder {
         let headerB = CGFloat(zRGB.z) * 0.82
 
         if gate.isFinish {
-            ctx.setFillColor(CGColor(red: 0.11, green: 0.13, blue: 0.16, alpha: 1.0))
+            ctx.setFillColor(CGColor(srgbRed: 0.11, green: 0.13, blue: 0.16, alpha: 1.0))
             ctx.fill(headerRect)
             // Classic cycling checkered strip along the bottom of the Finish header
             let sq: CGFloat = 18
@@ -246,16 +263,16 @@ public enum SectionSignBuilder {
             for c in 0..<cols {
                 for r in 0..<2 {
                     if (c + r) % 2 == 0 {
-                        ctx.setFillColor(CGColor(red: 0.96, green: 0.97, blue: 0.95, alpha: 1.0))
+                        ctx.setFillColor(CGColor(srgbRed: 0.96, green: 0.97, blue: 0.95, alpha: 1.0))
                         ctx.fill(CGRect(x: headerRect.minX + CGFloat(c) * sq, y: headerRect.maxY - CGFloat(2 - r) * sq, width: sq, height: sq))
                     }
                 }
             }
         } else {
-            ctx.setFillColor(CGColor(red: headerR, green: headerG, blue: headerB, alpha: 1.0))
+            ctx.setFillColor(CGColor(srgbRed: headerR, green: headerG, blue: headerB, alpha: 1.0))
             ctx.fill(headerRect)
             // Subtle bottom accent rule under header
-            ctx.setFillColor(CGColor(red: 0.10, green: 0.12, blue: 0.16, alpha: 0.25))
+            ctx.setFillColor(CGColor(srgbRed: 0.10, green: 0.12, blue: 0.16, alpha: 0.25))
             ctx.fill(CGRect(x: plateRect.minX, y: headerRect.maxY - 3, width: plateRect.width, height: 3))
         }
 
@@ -273,21 +290,21 @@ public enum SectionSignBuilder {
                 "COURSE FINISH",
                 in: CGRect(x: plateRect.minX + 16, y: plateRect.minY + 10, width: plateRect.width - 32, height: 42),
                 font: .systemFont(ofSize: 30, weight: .black),
-                color: NSColor(calibratedRed: 0.98, green: 0.84, blue: 0.24, alpha: 1.0),
+                color: NSColor(srgbRed: 0.98, green: 0.84, blue: 0.24, alpha: 1.0),
                 paragraph: centerPara
             )
             drawCenteredText(
                 "FINISH",
                 in: CGRect(x: plateRect.minX + 16, y: 126, width: plateRect.width - 32, height: 112),
                 font: .systemFont(ofSize: 88, weight: .black),
-                color: NSColor(calibratedRed: 0.10, green: 0.13, blue: 0.17, alpha: 1.0),
+                color: NSColor(srgbRed: 0.10, green: 0.13, blue: 0.17, alpha: 1.0),
                 paragraph: centerPara
             )
             drawCenteredText(
                 "GREAT RIDE!",
                 in: CGRect(x: plateRect.minX + 16, y: 242, width: plateRect.width - 32, height: 54),
                 font: .systemFont(ofSize: 34, weight: .bold),
-                color: NSColor(calibratedRed: 0.28, green: 0.34, blue: 0.42, alpha: 1.0),
+                color: NSColor(srgbRed: 0.28, green: 0.34, blue: 0.42, alpha: 1.0),
                 paragraph: centerPara
             )
         } else {
@@ -305,7 +322,7 @@ public enum SectionSignBuilder {
             // Pick dark ink on very light zone banners (like bright yellow Z3/Z4) for max contrast
             let bannerLum = 0.299 * headerR + 0.587 * headerG + 0.114 * headerB
             let headerInk: NSColor = bannerLum > 0.62
-                ? NSColor(calibratedRed: 0.08, green: 0.10, blue: 0.14, alpha: 1.0)
+                ? NSColor(srgbRed: 0.08, green: 0.10, blue: 0.14, alpha: 1.0)
                 : NSColor.white
 
             drawCenteredText(
@@ -324,12 +341,12 @@ public enum SectionSignBuilder {
                 powerText,
                 in: CGRect(x: plateRect.minX + 14, y: powerY, width: plateRect.width - 28, height: 118),
                 font: .monospacedDigitSystemFont(ofSize: powerFontSize, weight: .black),
-                color: NSColor(calibratedRed: 0.09, green: 0.11, blue: 0.15, alpha: 1.0),
+                color: NSColor(srgbRed: 0.09, green: 0.11, blue: 0.15, alpha: 1.0),
                 paragraph: centerPara
             )
 
             // Crisp subtle divider rule between Wattage and Duration
-            ctx.setFillColor(CGColor(red: 0.12, green: 0.15, blue: 0.20, alpha: 0.16))
+            ctx.setFillColor(CGColor(srgbRed: 0.12, green: 0.15, blue: 0.20, alpha: 0.16))
             ctx.fill(CGRect(x: plateRect.minX + 42, y: 226, width: plateRect.width - 84, height: 3))
 
             // Bottom Goal Row: Duration (Strict ERG) or Physical Segment Distance (Soft-ERG) + optional ramp wedge!
@@ -338,7 +355,7 @@ public enum SectionSignBuilder {
             let timeFont = NSFont.monospacedDigitSystemFont(ofSize: isLocationMode ? 54 : 60, weight: .heavy)
             let timeAttrs: [NSAttributedString.Key: Any] = [
                 .font: timeFont,
-                .foregroundColor: NSColor(calibratedRed: 0.16, green: 0.21, blue: 0.28, alpha: 1.0)
+                .foregroundColor: NSColor(srgbRed: 0.16, green: 0.21, blue: 0.28, alpha: 1.0)
             ]
             let timeSize = (goalStr as NSString).size(withAttributes: timeAttrs)
             let iconSize: CGFloat = 40
@@ -350,8 +367,8 @@ public enum SectionSignBuilder {
             let rowCenterY: CGFloat = 276
 
             let iconCenter = CGPoint(x: rowStartX + iconSize * 0.5, y: rowCenterY)
-            ctx.setStrokeColor(CGColor(red: 0.18, green: 0.23, blue: 0.30, alpha: 1.0))
-            ctx.setFillColor(CGColor(red: 0.18, green: 0.23, blue: 0.30, alpha: 1.0))
+            ctx.setStrokeColor(CGColor(srgbRed: 0.18, green: 0.23, blue: 0.30, alpha: 1.0))
+            ctx.setFillColor(CGColor(srgbRed: 0.18, green: 0.23, blue: 0.30, alpha: 1.0))
             if isLocationMode {
                 // Crisp minimal route-flag / location marker icon for Soft-ERG distance goal
                 ctx.setLineWidth(5.5)
@@ -389,7 +406,7 @@ public enum SectionSignBuilder {
                 let ry = rowCenterY - 17
                 let rw: CGFloat = rampIconW
                 let rh: CGFloat = 34
-                ctx.setFillColor(CGColor(red: headerR, green: headerG, blue: headerB, alpha: 0.92))
+                ctx.setFillColor(CGColor(srgbRed: headerR, green: headerG, blue: headerB, alpha: 0.92))
                 ctx.beginPath()
                 if endW > startW {
                     ctx.move(to: CGPoint(x: rx, y: ry + rh))
