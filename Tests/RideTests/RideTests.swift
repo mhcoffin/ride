@@ -554,10 +554,97 @@ final class RideTests: XCTestCase {
             throw XCTSkip("No Metal GPU available in this environment")
         }
         let library = try device.makeLibrary(source: RideShaders.source, options: nil)
+        XCTAssertNotNil(library.makeFunction(name: "skyVertex"))
+        XCTAssertNotNil(library.makeFunction(name: "skyFragment"))
+        XCTAssertNotNil(library.makeFunction(name: "worldVertex"))
+        XCTAssertNotNil(library.makeFunction(name: "worldFragment"))
+        XCTAssertNotNil(library.makeFunction(name: "natureVertex"))
+        XCTAssertNotNil(library.makeFunction(name: "natureFragment"))
         XCTAssertNotNil(library.makeFunction(name: "wildlifeVertex"))
         XCTAssertNotNil(library.makeFunction(name: "wildlifeFragment"))
         XCTAssertNotNil(library.makeFunction(name: "shadowWildlifeVertex"))
-        XCTAssertNotNil(library.makeFunction(name: "worldFragment"))
+        XCTAssertNotNil(library.makeFunction(name: "sectionSignVertex"))
+        XCTAssertNotNil(library.makeFunction(name: "sectionSignFragment"))
+        XCTAssertNotNil(library.makeFunction(name: "postProcessVertex"))
+        XCTAssertNotNil(library.makeFunction(name: "bloomPrefilterFragment"))
+        XCTAssertNotNil(library.makeFunction(name: "bloomDownsampleFragment"))
+        XCTAssertNotNil(library.makeFunction(name: "bloomUpsampleFragment"))
+        XCTAssertNotNil(library.makeFunction(name: "tonemapFragment"))
+    }
+
+    @MainActor
+    func testHDRBloomTonemapRendererProducesValidSnapshot() throws {
+        // Verify exact 16-byte Swift <-> MSL uniform struct layout contract
+        XCTAssertEqual(MemoryLayout<BloomParams>.stride, 16)
+        XCTAssertEqual(MemoryLayout<TonemapParams>.stride, 16)
+
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            throw XCTSkip("No Metal GPU available in this environment")
+        }
+        guard let renderer = MetalRideRenderer() else {
+            XCTFail("MetalRideRenderer failed to initialize HDR + Bloom + ACES pipelines")
+            return
+        }
+        let course = CourseGenerator.generate(from: Workout.arcadeShowcase)
+        for style in [VisualStyle.alpineHigh, VisualStyle.forestValley] {
+            let snap = RideRenderSnapshot(
+                elapsed: 120.0,
+                distance: 450.0,
+                physicalElevation: 12.0,
+                grade: 0.04,
+                speedMS: 9.5,
+                targetWatts: 200.0,
+                actualWatts: 200.0,
+                ftp: 250.0,
+                cadenceRPM: 86.0,
+                zone: .tempo,
+                style: style,
+                isPaused: false,
+                visualTime: 120.0,
+                wildlifeDensities: .default,
+                sectionMarkerStyle: .roadSign,
+                ergControlMode: .strictERG,
+                intensityBias: 1.0
+            )
+            let image = renderer.renderSnapshot(course: course, snapshot: snap, width: 320, height: 180)
+            XCTAssertNotNil(image, "HDR snapshot should render cleanly for \(style.title)")
+            guard let tiff = image?.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) else {
+                XCTFail("Failed to decode rendered snapshot bitmap for \(style.title)")
+                continue
+            }
+            // Verify non-blank scene with real tonal range (sky + ground + midtones)
+            var sumLuma = 0.0
+            var minLuma = 1.0
+            var maxLuma = 0.0
+            let sampleStep = 8
+            var samples = 0
+            for y in stride(from: 0, to: rep.pixelsHigh, by: sampleStep) {
+                for x in stride(from: 0, to: rep.pixelsWide, by: sampleStep) {
+                    if let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) {
+                        let l = 0.2126 * Double(c.redComponent) + 0.7152 * Double(c.greenComponent) + 0.0722 * Double(c.blueComponent)
+                        sumLuma += l
+                        minLuma = min(minLuma, l)
+                        maxLuma = max(maxLuma, l)
+                        samples += 1
+                    }
+                }
+            }
+            let avgLuma = sumLuma / Double(max(1, samples))
+            XCTAssertGreaterThan(avgLuma, 0.12, "\(style.title) HDR render should not be underexposed/black")
+            XCTAssertLessThan(avgLuma, 0.90, "\(style.title) HDR render should not be blown out white")
+            XCTAssertGreaterThan(maxLuma - minLuma, 0.35, "\(style.title) HDR render should exhibit healthy contrast")
+        }
+
+        // Exercise HDR target cache rebuild & bloom mip size clamping across tiny and odd resize dimensions
+        let resizeSnap = RideRenderSnapshot(
+            elapsed: 120.0, distance: 450.0, physicalElevation: 12.0, grade: 0.04, speedMS: 9.5,
+            targetWatts: 200.0, actualWatts: 200.0, ftp: 250.0, cadenceRPM: 86.0, zone: .tempo,
+            style: .alpineHigh, isPaused: false, visualTime: 120.0
+        )
+        for (w, h) in [(1, 1), (2, 2), (321, 181)] {
+            let resized = renderer.renderSnapshot(course: course, snapshot: resizeSnap, width: w, height: h)
+            XCTAssertNotNil(resized, "HDR pipeline should handle \(w)x\(h) resize cleanly without crashing")
+        }
     }
 
     @MainActor

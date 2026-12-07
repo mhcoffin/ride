@@ -722,30 +722,101 @@ public enum RideShaders {
         return max(float3(0.02), meadow);
     }
 
+    // MARK: - Linear HDR Color Space & Analytical Sky/Mountain IBL
+
+    // Exact IEC 61966-2-1 sRGB -> Linear inverse matching linearToSrgb (preserves shadow toe detail!)
+    float3 srgbToLinear(float3 c) {
+        float3 x = max(c, float3(0.0));
+        return mix(x / 12.92, pow((x + 0.055) / 1.055, float3(2.4)), step(float3(0.04045), x));
+    }
+
+    float3 linearToSrgb(float3 c) {
+        float3 x = max(c, float3(0.0));
+        return mix(12.92 * x, 1.055 * pow(x, float3(1.0 / 2.4)) - 0.055, step(float3(0.0031308), x));
+    }
+
+    // Physical linear HDR Forest Valley sky dome (matches skyFragment & linear fog dissolve!)
     float3 evalForestSkyBase(float3 rayDir, float3 sunD) {
         float h = clamp(rayDir.y, -0.3, 1.0);
-        float3 zenith  = float3(0.14, 0.40, 0.76);
-        float3 midSky  = float3(0.42, 0.68, 0.92);
-        float3 horizon = float3(0.84, 0.90, 0.93);
-        float3 col = mix(horizon, midSky, smoothstep(-0.02, 0.26, h));
-        col = mix(col, zenith, smoothstep(0.20, 0.76, h));
+        float3 zenith  = float3(0.024, 0.145, 0.540);
+        float3 midSky  = float3(0.155, 0.415, 0.840);
+        float3 horizon = float3(0.680, 0.785, 0.865);
+        float3 col = mix(horizon, midSky, smoothstep(-0.02, 0.25, h));
+        col = mix(col, zenith, smoothstep(0.18, 0.74, h));
         float sunDot = max(0.0, dot(rayDir, sunD));
-        col += float3(1.0, 0.88, 0.66) * pow(sunDot, 6.0) * 0.28;
-        col += float3(1.0, 0.94, 0.80) * pow(sunDot, 36.0) * 0.42;
+        col += float3(1.00, 0.72, 0.36) * pow(sunDot, 5.5) * 0.42;
+        col += float3(1.00, 0.86, 0.60) * pow(sunDot, 34.0) * 1.45;
         return col;
     }
 
+    // Physical linear HDR Alpine High cerulean sky dome (matches skyFragment & linear fog dissolve!)
     float3 evalAlpineSkyBase(float3 rayDir, float3 sunD) {
         float h = clamp(rayDir.y, -0.3, 1.0);
-        float3 zenith  = float3(0.06, 0.25, 0.64);
-        float3 midSky  = float3(0.28, 0.58, 0.90);
-        float3 horizon = float3(0.82, 0.91, 0.98);
-        float3 col = mix(horizon, midSky, smoothstep(-0.02, 0.24, h));
-        col = mix(col, zenith, smoothstep(0.18, 0.72, h));
+        float3 zenith  = float3(0.012, 0.072, 0.390);
+        float3 midSky  = float3(0.082, 0.310, 0.800);
+        float3 horizon = float3(0.640, 0.800, 0.960);
+        float3 col = mix(horizon, midSky, smoothstep(-0.02, 0.23, h));
+        col = mix(col, zenith, smoothstep(0.16, 0.70, h));
         float sunDot = max(0.0, dot(rayDir, sunD));
-        col += float3(1.0, 0.92, 0.76) * pow(sunDot, 7.0) * 0.26;
-        col += float3(1.0, 0.96, 0.86) * pow(sunDot, 42.0) * 0.45;
+        col += float3(1.00, 0.80, 0.50) * pow(sunDot, 6.5) * 0.38;
+        col += float3(1.00, 0.90, 0.72) * pow(sunDot, 40.0) * 1.55;
         return col;
+    }
+
+    // 3-band linear hemispherical diffuse sky & ground-bounce IBL irradiance (calibrated to sunlit outdoor daylight)
+    float3 evalDiffuseIBL(float3 n, bool isAlpine) {
+        float up = clamp(n.y, 0.0, 1.0);
+        float down = clamp(-n.y, 0.0, 1.0);
+        float horiz = 1.0 - abs(n.y);
+        if (isAlpine) {
+            float3 zenithIrr  = float3(0.28, 0.52, 0.96);
+            float3 horizIrr   = float3(0.50, 0.64, 0.84);
+            float3 groundIrr  = float3(0.18, 0.24, 0.14);
+            return zenithIrr * (up * 0.88) + horizIrr * (horiz * 0.78) + groundIrr * (down * 0.72) + float3(0.10, 0.14, 0.20);
+        } else {
+            float3 zenithIrr  = float3(0.32, 0.52, 0.84);
+            float3 horizIrr   = float3(0.52, 0.60, 0.70);
+            float3 groundIrr  = float3(0.17, 0.24, 0.11);
+            return zenithIrr * (up * 0.84) + horizIrr * (horiz * 0.76) + groundIrr * (down * 0.74) + float3(0.10, 0.13, 0.14);
+        }
+    }
+
+    // Analytical linear HDR specular environment reflection IBL:
+    // Evaluates the HDR sky dome + Mie solar aureole + reflected distant alpine ridge silhouettes + ground bounce,
+    // smoothly pre-filtered by surface roughness (0 = mirror tarn/helmet/eyes, 1 = matte/broad sheen).
+    float3 evalSpecularIBL(float3 reflDir, float roughness, float3 sunD, bool isAlpine) {
+        float r = clamp(roughness, 0.02, 1.0);
+        float3 dir = normalize(reflDir);
+        float3 skyDir = normalize(float3(dir.x, max(0.015, dir.y), dir.z));
+        float3 sharpSky = isAlpine ? evalAlpineSkyBase(skyDir, sunD) : evalForestSkyBase(skyDir, sunD);
+
+        // Soft cloud shimmer in upper sky reflections (smoothly faded with roughness — zero hard boundary lines!)
+        float cloudRoughW = 1.0 - smoothstep(0.45, 0.72, r);
+        if (dir.y > 0.02 && cloudRoughW > 0.001) {
+            float2 cUV = skyDir.xz / (skyDir.y + 0.24) * 0.65;
+            float cAmt = smoothstep(0.50, 0.80, fbm2(cUV * 1.1)) * smoothstep(0.02, 0.18, dir.y) * cloudRoughW;
+            sharpSky = mix(sharpSky, float3(1.28, 1.30, 1.32), cAmt * 0.42);
+        }
+
+        // Procedural distant mountain-ring & snow-peak reflection near horizon (smoothly faded with roughness!)
+        float mtnRoughW = 1.0 - smoothstep(0.40, 0.65, r);
+        if (dir.y > -0.02 && dir.y < 0.36 && mtnRoughW > 0.001) {
+            float az = atan2(dir.x, -dir.z);
+            float ridgeH = 0.07 + 0.09 * abs(sin(az * 3.2 + 0.6)) + 0.05 * sin(az * 7.8 - 1.1) + 0.025 * sin(az * 15.0 + 2.3);
+            float mtnMask = (1.0 - smoothstep(ridgeH - 0.015, ridgeH + 0.025 + r * 0.08, dir.y)) * smoothstep(-0.02, 0.01, dir.y);
+            float snowBand = smoothstep(ridgeH * 0.56, ridgeH * 0.82, dir.y);
+            float3 mtnRock = isAlpine ? float3(0.07, 0.10, 0.15) : float3(0.04, 0.09, 0.06);
+            float3 mtnSnow = isAlpine ? float3(0.74, 0.84, 0.96) : float3(0.60, 0.68, 0.76);
+            float3 mtnCol = mix(mtnRock, mtnSnow, snowBand * (isAlpine ? 0.82 : 0.42));
+            sharpSky = mix(sharpSky, mtnCol, mtnMask * mtnRoughW);
+        }
+
+        // Broad rough-surface environment approximation + grounded meadow/valley bounce below horizon
+        float3 broadEnv = evalDiffuseIBL(dir, isAlpine) * 1.15;
+        float3 groundCol = isAlpine ? float3(0.06, 0.11, 0.05) : float3(0.05, 0.10, 0.04);
+        float3 envUpper = mix(sharpSky, broadEnv, smoothstep(0.08, 0.88, r));
+        float belowMask = 1.0 - smoothstep(-0.14 - r * 0.15, 0.04 + r * 0.15, dir.y);
+        return mix(envUpper, groundCol, belowMask);
     }
 
     // Multi-colored water-worn granite/slate river cobble & gravel bed (fwidth-filtered, exact periodic tiling).
@@ -975,29 +1046,32 @@ public enum RideShaders {
         float waterDepth = clamp(edgeDistM * mix(0.42, 0.64, smoothstep(1.5, 8.0, halfW)) * poolDepthBoost, 0.03, 2.8);
 
         float2 refrWP = wp + waterN.xz * clamp(waterDepth * 0.24, 0.02, 0.32);
-        float3 bedCobbles = evalRiverCobbleBed(refrWP, fwW, isAlpine) * 0.62;
+        float3 bedCobblesLin = srgbToLinear(evalRiverCobbleBed(refrWP, fwW, isAlpine) * 0.72);
 
         // Animated dual-layer Voronoi sun caustics dancing on sunlit shallow river stones!
+        float causticBoost = 0.0;
         float causticFade = (1.0 - smoothstep(0.05, 0.22, fwW)) * (1.0 - smoothstep(0.35, 1.35, waterDepth)) * (1.0 - fallMask * 0.85) * sunVis;
         if (causticFade > 0.01) {
             float2 rTile = refrWP - floor(refrWP / 32.0) * 32.0;
             float4 ca1 = voronoi2D(rTile * 2.25 + float2(t * 0.30, -t * 0.45), 72.0);
             float4 ca2 = voronoi2D(rTile * 2.25 + float2(-t * 0.24, t * 0.38) + 11.7, 72.0);
             float cNet = pow(clamp(1.0 - min(ca1.y, ca2.y) * 2.6, 0.0, 1.0), 3.2);
-            bedCobbles += sunLight * cNet * 0.42 * causticFade;
+            causticBoost = cNet * 1.45 * causticFade;
         }
-        float3 litBed = bedCobbles * (float3(0.30, 0.38, 0.42) + sunLight * max(0.25, dot(baseN, sunD)) * sunVis * 0.85);
+        float3 bedIBL = evalDiffuseIBL(baseN, isAlpine);
+        float3 litBed = bedCobblesLin * (bedIBL * 0.78 + sunLight * (max(0.25, dot(baseN, sunD)) * sunVis * 0.88 + causticBoost));
 
         // Beer-Lambert depth absorption: deep glassy emerald/sapphire plunge pools vs luminous aerated jade falls & boils!
         float3 absorb = isAlpine ? float3(1.50, 0.50, 0.33) : float3(1.62, 0.60, 0.46);
-        float3 deepCol = isAlpine ? float3(0.035, 0.21, 0.34) : float3(0.045, 0.19, 0.23);
-        float3 aeratedCol = isAlpine ? float3(0.24, 0.62, 0.70) : float3(0.21, 0.52, 0.56);
+        float3 deepCol = isAlpine ? float3(0.008, 0.068, 0.145) : float3(0.010, 0.058, 0.080);
+        float3 aeratedCol = isAlpine ? float3(0.085, 0.420, 0.520) : float3(0.068, 0.310, 0.340);
         float aeration = clamp(
             fallMask * 0.88 + boilMask * 0.76 + (rockBowWave * 0.65 + rockWakeFoam * 0.55)
             + smoothstep(0.35, 0.92, energy) * 0.32 * poolMask,
             0.0, 0.96
         );
-        float3 scatterCol = mix(deepCol, aeratedCol, aeration);
+        float waterLightScale = 0.55 + 0.65 * max(0.2, dot(baseN, sunD)) * sunVis;
+        float3 scatterCol = mix(deepCol, aeratedCol, aeration) * waterLightScale;
         float3 trans = exp(-waterDepth * absorb);
         float3 waterBody = mix(scatterCol, litBed, trans * (1.0 - aeration * 0.68));
 
@@ -1035,38 +1109,39 @@ public enum RideShaders {
             0.0, 0.95
         );
 
-        // 6. Physically-Plausible Environment Reflection (Glossy calm pools reflect sky & mountains; frothy falls scatter!)
+        // 6. Physically-Plausible Linear IBL Reflection (calm pools mirror HDR sky & peaks; frothy rapids scatter!)
         float ndv = clamp(dot(waterN, viewDir), 0.02, 1.0);
         float fresnel = clamp(0.02 + 0.96 * pow(max(0.0, 1.0 - ndv), 4.6), 0.02, 0.95);
         float3 reflDir = reflect(-viewDir, waterN);
-        float3 reflRay = normalize(float3(reflDir.x, max(0.02, reflDir.y), reflDir.z));
-        float3 skyRefl = isAlpine ? evalAlpineSkyBase(reflRay, sunD) : evalForestSkyBase(reflRay, sunD);
-        float bankReflMask = smoothstep(0.26, 0.02, reflDir.y) * (0.32 + 0.48 * smoothstep(0.35, 0.95, bankU));
-        float3 bankTint = isAlpine ? float3(0.14, 0.28, 0.22) : float3(0.12, 0.26, 0.16);
-        skyRefl = mix(skyRefl, bankTint, bankReflMask);
+        float waterRough = clamp(0.06 + energy * 0.22 + aeration * 0.18, 0.05, 0.48);
+        float3 envRefl = evalSpecularIBL(reflDir, waterRough, sunD, isAlpine);
+        float bankReflMask = smoothstep(0.26, 0.02, reflDir.y) * (0.30 + 0.46 * smoothstep(0.35, 0.95, bankU));
+        float3 bankTint = isAlpine ? float3(0.032, 0.088, 0.062) : float3(0.024, 0.074, 0.036);
+        envRefl = mix(envRefl, bankTint, bankReflMask);
 
-        float reflWeight = fresnel * (1.0 - foam * 0.88) * mix(0.88, 0.42, aeration);
-        float3 col = mix(waterBody, skyRefl, reflWeight);
-        col *= mix(0.62, 1.0, shadow);
+        float reflWeight = fresnel * (1.0 - foam * 0.88) * mix(0.90, 0.44, aeration);
+        float3 col = mix(waterBody, envRefl, reflWeight);
+        col *= mix(0.58, 1.0, shadow);
 
-        // Dual-lobe sun specular glints (pinpoint diamond sparkles on pools + sunlit mist sheen on vertical waterfall crests!)
+        // True HDR dual-lobe sun specular glints (pinpoint diamond sparkles trigger soft bloom!)
         float3 halfVec = normalize(sunD + viewDir);
         float ndh = max(0.0, dot(waterN, halfVec));
         float glintFade = 1.0 - smoothstep(0.05, 0.22, fwW);
-        float diamondSparkle = pow(ndh, 130.0) * 1.45 * glintFade * (1.0 - foam * 0.78) * sunVis;
-        float crestSheen = pow(ndh, 22.0) * 0.24 * (0.30 + 0.70 * max(energy, fallMask)) * sunVis;
+        float diamondSparkle = pow(ndh, 150.0) * 2.40 * glintFade * (1.0 - foam * 0.78) * sunVis;
+        float crestSheen = pow(ndh, 24.0) * 0.26 * (0.30 + 0.70 * max(energy, fallMask)) * sunVis;
         col += sunLight * (diamondSparkle + crestSheen);
 
-        // Composite luminous aerated waterfall & wake foam (bright sunlit white on vertical drops, cool glacier-blue in shadow!)
-        float foamLit = clamp(0.40 + 0.60 * max(0.0, dot(waterN, sunD)) * sunVis, 0.0, 1.0);
-        float3 foamShade = mix(float3(0.62, 0.74, 0.86), float3(0.97, 0.99, 1.00), foamLit * 0.78 + 0.22);
+        // Composite luminous aerated waterfall & wake foam (linear HDR sunlit white vs glacier-blue shadow!)
+        float foamNdl = clamp((dot(waterN, sunD) + 0.22) / 1.22, 0.0, 1.0) * sunVis;
+        float3 foamIrr = evalDiffuseIBL(waterN, isAlpine) * float3(0.86, 0.96, 1.12) + sunLight * foamNdl * 0.82;
+        float3 foamShade = float3(0.86, 0.90, 0.93) * foamIrr;
         col = mix(col, foamShade, foam);
         return col;
     }
 
-    // Crystal-Clear Glacial Alpine Tarn Shader:
+    // Crystal-Clear Glacial Alpine Tarn Shader (Linear HDR + Sky/Mountain-Ring Specular IBL):
     // - Shallow refracted granite cobble beaches & dancing sun caustics -> Beer-Lambert turquoise -> deep sapphire
-    // - Crossed gentle wind ripples + mirror-like mountain/snow-peak/forest Fresnel reflections
+    // - Crossed gentle wind ripples + mirror-like HDR sky, cloud & snow-peak Fresnel reflections
     float3 evalGlacialTarnWater(
         float3 worldPos,
         float radialU,
@@ -1100,53 +1175,54 @@ public enum RideShaders {
 
         // Crystal-clear shallow granite cobble floor + subtle shimmering sun caustics!
         float2 refrWP = wp + lakeN.xz * clamp(depth * 0.20, 0.02, 0.26);
-        float3 bedCobbles = evalRiverCobbleBed(refrWP, fwW, true) * 0.70;
+        float3 bedCobblesLin = srgbToLinear(evalRiverCobbleBed(refrWP, fwW, true) * 0.78);
+        float causticBoost = 0.0;
         float causticFade = (1.0 - smoothstep(0.05, 0.22, fwW)) * (1.0 - smoothstep(0.5, 1.8, depth)) * sunVis;
         if (causticFade > 0.01) {
             float2 rTile = refrWP - floor(refrWP / 32.0) * 32.0;
             float4 ca1 = voronoi2D(rTile * 2.25 + float2(t * 0.18, -t * 0.14), 72.0);
             float cNet = pow(clamp(1.0 - ca1.y * 2.8, 0.0, 1.0), 3.4);
-            bedCobbles += sunLight * cNet * 0.34 * causticFade;
+            causticBoost = cNet * 1.25 * causticFade;
         }
-        float3 litBed = bedCobbles * (float3(0.34, 0.44, 0.50) + sunLight * sunVis * 0.78);
+        float3 litBed = bedCobblesLin * (evalDiffuseIBL(float3(0.0, 1.0, 0.0), true) * 0.80 + sunLight * (sunVis * 0.76 + causticBoost));
 
         // Iconic glacier-flour Beer-Lambert absorption: clear pebble rim -> vivid glacial turquoise -> deep alpine sapphire
         float3 trans = exp(-depth * float3(1.38, 0.44, 0.28));
-        float3 midTurquoise = float3(0.08, 0.46, 0.56);
-        float3 deepSapphire = float3(0.04, 0.22, 0.40);
-        float3 lakeScatter = mix(midTurquoise, deepSapphire, smoothstep(0.9, 3.2, depth));
+        float3 midTurquoise = float3(0.018, 0.250, 0.360);
+        float3 deepSapphire = float3(0.006, 0.072, 0.215);
+        float3 lakeScatter = mix(midTurquoise, deepSapphire, smoothstep(0.9, 3.2, depth)) * (0.58 + 0.56 * sunVis);
         float3 waterBody = mix(lakeScatter, litBed, trans);
 
-        // Mirror-calm alpine sky, reflected evergreen shore & faint snow-peak glint
+        // Mirror-calm HDR Sky, Cloud & Snow-Capped Mountain-Ring IBL Reflection + evergreen shore bounce
         float ndv = clamp(dot(lakeN, viewDir), 0.02, 1.0);
         float fresnel = clamp(0.03 + 0.95 * pow(max(0.0, 1.0 - ndv), 4.6), 0.03, 0.96);
         float3 reflDir = reflect(-viewDir, lakeN);
-        float3 reflRay = normalize(float3(reflDir.x, max(0.02, reflDir.y), reflDir.z));
-        float3 skyRefl = evalAlpineSkyBase(reflRay, sunD);
-        float peakRefl = smoothstep(0.04, 0.17, reflDir.y) * (1.0 - smoothstep(0.17, 0.35, reflDir.y));
-        skyRefl = mix(skyRefl, float3(0.90, 0.94, 0.99), peakRefl * 0.32);
+        float3 envRefl = evalSpecularIBL(reflDir, 0.04, sunD, true);
         float shoreTreeRefl = smoothstep(0.22, 0.02, reflDir.y) * smoothstep(0.55, 0.98, rU);
-        skyRefl = mix(skyRefl, float3(0.12, 0.26, 0.18), shoreTreeRefl * 0.46);
+        envRefl = mix(envRefl, float3(0.024, 0.075, 0.042), shoreTreeRefl * 0.52);
 
-        float3 col = mix(waterBody, skyRefl, fresnel * 0.84);
-        col *= mix(0.68, 1.0, shadow);
+        float3 col = mix(waterBody, envRefl, fresnel * 0.88);
+        col *= mix(0.64, 1.0, shadow);
 
+        // True HDR diamond sun glint across calm tarn wavelets
         float3 halfVec = normalize(sunD + viewDir);
-        float sparkle = pow(max(0.0, dot(lakeN, halfVec)), 140.0) * 1.45 * rippleFade * sunVis;
+        float sparkle = pow(max(0.0, dot(lakeN, halfVec)), 170.0) * 2.65 * rippleFade * sunVis;
         col += sunLight * sparkle;
 
         // Delicate organic lapping shore foam only right at the rocky waterline
         float lapLine = (1.0 - smoothstep(0.0, 0.42, shoreDistM)) * smoothstep(0.44, 0.76, w1 * 0.65 + w2 * 0.35);
-        col = mix(col, float3(0.93, 0.97, 1.00) * mix(0.72, 1.0, shadow), lapLine * 0.42);
+        float3 lapFoam = float3(0.84, 0.90, 0.95) * (evalDiffuseIBL(float3(0.0, 1.0, 0.0), true) * 0.90 + sunLight * 0.65 * sunVis);
+        col = mix(col, lapFoam, lapLine * 0.42);
         return col;
     }
 
+    // Linear HDR atmospheric perspective & exact sky-dome horizon dissolve (Forest Valley)
     float3 naturalAtmosphericFog(float3 col, float viewDist, float3 worldPos, float3 cameraPos, float3 sunDir) {
         float3 rayDir = normalize(worldPos - cameraPos);
         float sunAmt = max(0.0, dot(rayDir, sunDir));
-        float3 coolMist = float3(0.68, 0.80, 0.90);
-        float3 warmMist = float3(0.95, 0.88, 0.74);
-        float3 fogColor = mix(coolMist, warmMist, pow(sunAmt, 3.0) * 0.65);
+        float3 coolMist = float3(0.420, 0.600, 0.790);
+        float3 warmMist = float3(0.920, 0.760, 0.510);
+        float3 fogColor = mix(coolMist, warmMist, pow(sunAmt, 3.0) * 0.62);
 
         // Gentle valley height fog + crisp aerial perspective
         float heightFade = exp(-max(0.0, worldPos.y - cameraPos.y + 8.0) * 0.012);
@@ -1154,18 +1230,19 @@ public enum RideShaders {
         float fog = 1.0 - exp(-pow(viewDist * fogDensity, 1.38));
         float3 fogged = mix(col, fogColor, clamp(fog, 0.0, 0.88));
 
-        // Smoothly dissolve into exact background sky color well before farZ (1150m) -> ZERO horizon mountain pop-in!
+        // Smoothly dissolve into exact linear HDR sky color well before farZ (1150m) -> ZERO horizon pop-in!
         float3 exactSky = evalForestSkyBase(rayDir, sunDir);
         float horizonDissolve = smoothstep(660.0, 1080.0, viewDist);
         return mix(fogged, exactSky, horizonDissolve);
     }
 
+    // Linear HDR atmospheric perspective & exact sky-dome horizon dissolve (Alpine High)
     float3 alpineAtmosphericFog(float3 col, float viewDist, float3 worldPos, float3 cameraPos, float3 sunDir) {
         float3 rayDir = normalize(worldPos - cameraPos);
         float sunAmt = max(0.0, dot(rayDir, sunDir));
-        float3 crispBlue = float3(0.74, 0.86, 0.96);
-        float3 warmSun = float3(0.98, 0.93, 0.84);
-        float3 fogColor = mix(crispBlue, warmSun, pow(sunAmt, 4.0) * 0.55);
+        float3 crispBlue = float3(0.460, 0.680, 0.920);
+        float3 warmSun   = float3(0.960, 0.850, 0.660);
+        float3 fogColor  = mix(crispBlue, warmSun, pow(sunAmt, 4.0) * 0.52);
 
         // High-altitude crisp air: clear foreground/midground depth with smooth atmospheric veil
         float heightFade = exp(-max(0.0, worldPos.y - cameraPos.y + 12.0) * 0.014);
@@ -1173,7 +1250,7 @@ public enum RideShaders {
         float fog = 1.0 - exp(-pow(viewDist * fogDensity, 1.45));
         float3 fogged = mix(col, fogColor, clamp(fog, 0.0, 0.82));
 
-        // Smoothly dissolve into exact alpine sky gradient before farZ (1150m) -> ZERO distant mountain pop-in!
+        // Smoothly dissolve into exact linear HDR alpine sky before farZ (1150m) -> ZERO distant mountain pop-in!
         float3 exactSky = evalAlpineSkyBase(rayDir, sunDir);
         float horizonDissolve = smoothstep(680.0, 1090.0, viewDist);
         return mix(fogged, exactSky, horizonDissolve);
@@ -1290,34 +1367,27 @@ public enum RideShaders {
         float3 sunD = normalize(u.sunDir.xyz);
 
         // -----------------------------------------------------------
-        // STYLE 0: FOREST VALLEY (Natural Sunlit Sky & Cumulus Clouds)
+        // STYLE 0: FOREST VALLEY (Physical Linear HDR Sunlit Sky & Cumulus Clouds)
         // -----------------------------------------------------------
         if (style == 0) {
-            float3 zenith  = float3(0.14, 0.40, 0.76);
-            float3 midSky  = float3(0.42, 0.68, 0.92);
-            float3 horizon = float3(0.84, 0.90, 0.93);
+            float3 col = evalForestSkyBase(rayDir, sunD);
 
-            float3 col = mix(horizon, midSky, smoothstep(-0.02, 0.26, h));
-            col = mix(col, zenith, smoothstep(0.20, 0.76, h));
-
-            // Warm sunlit Mie scattering glow around sunD
+            // True HDR solar disc (triggers soft atmospheric bloom halo!)
             float sunDot = max(0.0, dot(rayDir, sunD));
-            col += float3(1.0, 0.88, 0.66) * pow(sunDot, 6.0) * 0.28;
-            col += float3(1.0, 0.94, 0.80) * pow(sunDot, 36.0) * 0.42;
-            col += float3(1.0, 0.99, 0.92) * smoothstep(0.9978, 0.9993, sunDot) * 1.1;
+            col += float3(1.00, 0.94, 0.80) * smoothstep(0.9980, 0.9994, sunDot) * 11.5;
 
-            // Soft layered cumulus clouds projected onto sky dome
+            // Soft layered cumulus clouds in physical linear HDR radiance
             if (h > 0.015) {
                 float2 domeUV = rayDir.xz / (h + 0.19) * 0.72 + float2(t * 0.0045, -t * 0.0022);
                 float cBase = fbm2(domeUV * 1.15);
                 float cDetail = fbm2(domeUV * 2.8 + float2(4.2, -1.7));
                 float cloudDensity = smoothstep(0.47, 0.76, cBase * 0.72 + cDetail * 0.36);
 
-                // Sunlit bright tops + soft cool-blue shadowed cloud bases
+                // Sunlit luminous tops + cool-blue sky-lit cloud undersides
                 float litOffset = fbm2((domeUV + sunD.xz * 0.08) * 1.15);
                 float sunShade = clamp(0.55 + (cBase - litOffset) * 2.6 + sunDot * 0.35, 0.0, 1.0);
-                float3 cloudDark = float3(0.68, 0.76, 0.86);
-                float3 cloudLight = mix(float3(0.98, 0.98, 0.96), float3(1.0, 0.95, 0.84), pow(sunDot, 3.0) * 0.6);
+                float3 cloudDark  = float3(0.32, 0.42, 0.58);
+                float3 cloudLight = mix(float3(1.48, 1.48, 1.44), float3(2.10, 1.82, 1.38), pow(sunDot, 3.0) * 0.65);
                 float3 cloudCol = mix(cloudDark, cloudLight, sunShade);
 
                 float horizonFade = smoothstep(0.015, 0.14, h) * (1.0 - smoothstep(0.65, 0.96, h) * 0.35);
@@ -1328,23 +1398,16 @@ public enum RideShaders {
         }
 
         // -----------------------------------------------------------
-        // STYLE 1: ALPINE HIGH (Crisp High-Altitude Cerulean Sky & Cirrus)
+        // STYLE 1: ALPINE HIGH (Physical Linear HDR Cerulean Sky & High-Altitude Cirrus)
         // -----------------------------------------------------------
         {
-            float3 zenith  = float3(0.06, 0.25, 0.64);
-            float3 midSky  = float3(0.28, 0.58, 0.90);
-            float3 horizon = float3(0.82, 0.91, 0.98);
+            float3 col = evalAlpineSkyBase(rayDir, sunD);
 
-            float3 col = mix(horizon, midSky, smoothstep(-0.02, 0.24, h));
-            col = mix(col, zenith, smoothstep(0.18, 0.72, h));
-
-            // Bright crisp high-altitude alpine sun & clean atmospheric halo
+            // Crisp high-altitude HDR solar disc (triggers soft atmospheric bloom halo!)
             float sunDot = max(0.0, dot(rayDir, sunD));
-            col += float3(1.0, 0.92, 0.76) * pow(sunDot, 7.0) * 0.26;
-            col += float3(1.0, 0.96, 0.86) * pow(sunDot, 42.0) * 0.45;
-            col += float3(1.0, 0.99, 0.94) * smoothstep(0.9980, 0.9994, sunDot) * 1.25;
+            col += float3(1.00, 0.96, 0.88) * smoothstep(0.9982, 0.9995, sunDot) * 12.5;
 
-            // High-altitude wispy alpine clouds & sculpted fair-weather cumulus
+            // High-altitude wispy alpine clouds & sculpted fair-weather cumulus in linear HDR
             if (h > 0.02) {
                 float2 domeUV = rayDir.xz / (h + 0.22) * 0.65 + float2(t * 0.005, -t * 0.0018);
                 float cBase = fbm2(domeUV * 1.05);
@@ -1353,8 +1416,8 @@ public enum RideShaders {
 
                 float litOffset = fbm2((domeUV + sunD.xz * 0.07) * 1.05);
                 float sunShade = clamp(0.62 + (cBase - litOffset) * 2.4 + sunDot * 0.30, 0.0, 1.0);
-                float3 cloudDark = float3(0.72, 0.80, 0.90);
-                float3 cloudLight = mix(float3(0.99, 0.99, 1.00), float3(1.0, 0.97, 0.90), pow(sunDot, 3.0) * 0.45);
+                float3 cloudDark  = float3(0.36, 0.48, 0.68);
+                float3 cloudLight = mix(float3(1.56, 1.60, 1.66), float3(2.15, 1.96, 1.64), pow(sunDot, 3.0) * 0.50);
                 float3 cloudCol = mix(cloudDark, cloudLight, sunShade);
 
                 float horizonFade = smoothstep(0.02, 0.14, h) * (1.0 - smoothstep(0.60, 0.95, h) * 0.45);
@@ -1413,12 +1476,12 @@ public enum RideShaders {
         float3 col = float3(0.5);
 
         // ===========================================================
-        // STYLE 0: FOREST VALLEY (Detailed Natural Woodland & Meadows)
+        // STYLE 0: FOREST VALLEY (Physical Linear HDR Woodland & Meadows)
         // ===========================================================
         if (style == 0) {
             float3 viewDir = normalize(u.cameraPos.xyz - in.worldPos);
-            float3 sunLight = float3(1.00, 0.94, 0.80);
-            float3 skyAmb = mix(float3(0.24, 0.30, 0.24), float3(0.42, 0.56, 0.74), n.y * 0.5 + 0.5);
+            float3 sunLight = float3(3.25, 2.92, 2.24);
+            float3 skyAmb = evalDiffuseIBL(n, false);
             float shadow = sampleShadow(in.worldPos, n, sunD, u.lightViewProjection, shadowMap, (matID == 0) ? 0.022 : ((matID == 5) ? 0.038 : 0.060));
 
             // Drifting soft cloud & canopy dappled sunlight across valley
@@ -1487,13 +1550,14 @@ public enum RideShaders {
                 float3 gravelN = normalize(n + float3((gC - gX) * bumpStrength, 0.0, (gC - gZ) * bumpStrength));
 
                 // Gentle dappled sunlight + soft roadside shadows + real directional tree/rider shadows
-                float treeEdgeShade = smoothstep(0.55, 1.02, abs(roadU)) * (0.12 * fbm2(wp * 0.18));
+                float treeEdgeShade = smoothstep(0.55, 1.02, abs(roadU)) * (0.14 * fbm2(wp * 0.18));
                 float ndl = max(0.0, dot(gravelN, sunD)) * sunVis * (1.0 - treeEdgeShade);
-                // Matte mineral finish with just a faint dusty sun sheen on the rolled wheel tracks
                 float3 halfVec = normalize(sunD + viewDir);
-                float spec = pow(max(0.0, dot(gravelN, halfVec)), 14.0) * (0.025 + 0.035 * trackMask) * (1.0 - bankT) * shadow;
+                float spec = pow(max(0.0, dot(gravelN, halfVec)), 18.0) * (0.018 + 0.026 * trackMask) * (1.0 - bankT) * shadow;
                 float contactAO = bikeContactAO(roadU, 4.6, distAlongRoad, u.rideParams.x, u.wildlifeParams.z, u.wildlifeParams.w);
-                col = (roadAlbedo * (skyAmb * 0.54 + sunLight * ndl * 0.90) + sunLight * spec) * contactAO;
+                float3 roadLin = srgbToLinear(roadAlbedo);
+                float3 roadIBL = evalDiffuseIBL(gravelN, false);
+                col = (roadLin * (roadIBL + sunLight * ndl) + sunLight * spec) * contactAO;
             } else if (matID == 1) {
                 // Hydrology-first geomorphological terrain: river cobble bars, floodplain meadows,
                 // mossy tributary gullies, stratified eroded granite cliffs, & alpine snow couloirs!
@@ -1576,18 +1640,25 @@ public enum RideShaders {
                 float ndl = mix(rawNdl, snowNdl, snowMask) * sunVis;
                 // Deep ambient occlusion inside carved drainage ravines, rock fissures, snow-lip undercuts & tussock hollows
                 float valleyAO = (1.0 - gully * 0.18) * rockAO * snowLipShadow * mix(1.0, turfAO, grassSurface);
-                float3 detailSkyAmb = mix(float3(0.22, 0.28, 0.23), float3(0.44, 0.58, 0.76), shadeN.y * 0.5 + 0.5);
-                float3 snowSkyAmb   = mix(float3(0.32, 0.50, 0.78), float3(0.56, 0.75, 0.96), shadeN.y * 0.5 + 0.5);
-                float3 skyFill = mix(detailSkyAmb * 0.54, snowSkyAmb * 0.68, snowMask);
-                float3 bounce = float3(0.14, 0.18, 0.08) * (1.0 - clamp(shadeN.y, 0.0, 1.0)) * (1.0 - snowMask * 0.85);
-                // Wet river cobbles catch a faint damp sun sheen; snow catches crisp band-limited sun glint; grass catches velvet sheen
+                float3 albedoLin = srgbToLinear(albedo);
+                float3 terrainIBL = evalDiffuseIBL(shadeN, false);
+                float3 snowIBL = terrainIBL * float3(0.84, 1.06, 1.44);
+                float3 skyFill = mix(terrainIBL, snowIBL, snowMask);
+                // Wet river cobbles reflect HDR sky via Fresnel IBL; snow catches crisp HDR sun glint; grass catches velvet sheen
                 float3 halfVec = normalize(sunD + viewDir);
-                float wetSpec = pow(max(0.0, dot(shadeN, halfVec)), 28.0) * smoothstep(0.50, 0.92, wetness) * 0.26 * shadow;
+                float wetMask = smoothstep(0.50, 0.92, wetness) * cobbleMask;
+                float wetSpec = pow(max(0.0, dot(shadeN, halfVec)), 36.0) * wetMask * 0.24 * shadow;
+                float3 wetRefl = float3(0.0);
+                if (wetMask > 0.02) {
+                    float ndvW = clamp(dot(shadeN, viewDir), 0.04, 1.0);
+                    float fresW = 0.03 + 0.42 * pow(1.0 - ndvW, 4.0);
+                    wetRefl = evalSpecularIBL(reflect(-viewDir, shadeN), 0.24, sunD, false) * (fresW * wetMask * mix(0.45, 1.0, shadow));
+                }
                 float glintFade = 1.0 - smoothstep(0.015, 0.06, fw3);
-                float snowGlint = pow(max(0.0, dot(shadeN, halfVec)), 44.0) * snowMask * (0.12 + 0.16 * vnoise2(wp * 14.0) * glintFade) * shadow;
+                float snowGlint = pow(max(0.0, dot(shadeN, halfVec)), 52.0) * snowMask * (0.14 + 0.32 * vnoise2(wp * 14.0) * glintFade) * shadow;
                 float ndvGrass = clamp(dot(shadeN, viewDir), 0.0, 1.0);
-                float3 grassVelvet = float3(0.24, 0.30, 0.10) * pow(max(0.0, 1.0 - ndvGrass), 3.4) * grassSurface * ndl * 0.34;
-                col = albedo * (skyFill + bounce + sunLight * ndl * 0.94) * valleyAO + sunLight * (wetSpec + snowGlint) + grassVelvet;
+                float3 grassVelvet = float3(0.11, 0.17, 0.025) * pow(max(0.0, 1.0 - ndvGrass), 3.4) * grassSurface * ndl;
+                col = albedoLin * (skyFill + sunLight * ndl) * valleyAO + sunLight * (wetSpec + snowGlint) + wetRefl + grassVelvet;
             } else if (matID == 6) {
                 // Turbulent strictly-downhill alpine river & cascading step-pool mountain creek water!
                 float fwW = max(0.002, max(fwidth(in.worldPos.x), fwidth(in.worldPos.z)));
@@ -1603,47 +1674,52 @@ public enum RideShaders {
                 // Natural timber gantry pillars + crisp zone-colored race banner crossbar
                 float ndl = max(0.0, dot(n, sunD)) * shadow;
                 if (emissive > 0.5) {
-                    col = mix(localZoneCol, float3(0.98), 0.12) * (0.55 + 0.60 * ndl);
+                    float3 bannerLin = srgbToLinear(mix(localZoneCol, float3(0.98), 0.12));
+                    col = bannerLin * (skyAmb * 0.95 + sunLight * (0.35 + 0.65 * ndl));
                 } else {
                     float woodGrain = vnoise2(float2(in.worldPos.x * 4.0 + in.worldPos.z * 4.0, in.worldPos.y * 2.5));
-                    float3 timber = mix(float3(0.24, 0.16, 0.10), float3(0.36, 0.24, 0.15), woodGrain);
-                    col = timber * (skyAmb * 0.55 + sunLight * ndl * 0.82);
+                    float3 timber = srgbToLinear(mix(float3(0.24, 0.16, 0.10), float3(0.36, 0.24, 0.15), woodGrain));
+                    col = timber * (skyAmb + sunLight * ndl * 0.92);
                 }
             } else if (matID == 4) {
                 // Weathered cedar roadside trail posts with subtle white reflector top band
                 float ndl = max(0.0, dot(n, sunD)) * shadow;
                 float3 cedar = float3(0.35, 0.24, 0.15);
                 float capBand = smoothstep(0.72, 0.82, relH) * (1.0 - smoothstep(0.90, 0.96, relH));
-                float3 postCol = mix(cedar, float3(0.94, 0.93, 0.88), capBand);
-                col = postCol * (skyAmb * 0.58 + sunLight * ndl * 0.82);
+                float3 postCol = srgbToLinear(mix(cedar, float3(0.94, 0.93, 0.88), capBand));
+                col = postCol * (skyAmb + sunLight * ndl * 0.92);
             } else {
-                // Natural sunlit human cyclist & gravel bike (Forest Valley)
-                float riderShadow = mix(0.26, 1.0, shadow);
+                // Natural sunlit human cyclist & gravel bike (Forest Valley — Linear HDR + Specular IBL)
+                float riderShadow = mix(0.28, 1.0, shadow);
                 float ndl = max(0.0, dot(n, sunD)) * dapple * riderShadow;
                 float wrapNdl = clamp((dot(n, sunD) + 0.34) / 1.34, 0.0, 1.0) * dapple * riderShadow;
                 float3 halfVec = normalize(sunD + viewDir);
+                float ndv = clamp(dot(n, viewDir), 0.02, 1.0);
+                float3 baseLin = srgbToLinear(in.color.rgb);
                 float part = emissive;
 
                 if (part > 0.88) {
-                    // Bright red LED taillight
-                    col = in.color.rgb * 1.30;
+                    // Bright HDR red LED taillight (emits crisp physical red glow through soft bloom!)
+                    col = baseLin * 7.5;
                 } else if (part > 0.62) {
                     // Technical cycling jersey colored by active training zone with natural fabric weave sheen
-                    float3 kitCol = mix(in.color.rgb * 0.85, activeZoneCol, 0.78);
-                    float rim = pow(1.0 - max(0.0, dot(n, viewDir)), 3.0) * 0.12;
-                    col = kitCol * (skyAmb * 0.56 + sunLight * wrapNdl * 0.88) + skyAmb * rim;
+                    float3 kitLin = srgbToLinear(mix(in.color.rgb * 0.85, activeZoneCol, 0.78));
+                    float rim = pow(1.0 - ndv, 3.0) * 0.18;
+                    col = kitLin * (skyAmb + sunLight * wrapNdl * 0.96) + skyAmb * rim * 0.28;
                 } else if (part > 0.38) {
-                    // Gloss helmet shell, painted bike frame, metallic rims & shoes
-                    float spec = pow(max(0.0, dot(n, halfVec)), 36.0) * 0.34 * dapple * shadow;
-                    col = in.color.rgb * (skyAmb * 0.52 + sunLight * ndl * 0.86) + sunLight * spec;
+                    // Gloss helmet shell, painted bike frame, metallic rims & shoes with crisp HDR Sky/Mountain IBL!
+                    float fres = 0.045 + 0.42 * pow(1.0 - ndv, 4.4);
+                    float3 envRefl = evalSpecularIBL(reflect(-viewDir, n), 0.16, sunD, false);
+                    float spec = pow(max(0.0, dot(n, halfVec)), 54.0) * 0.55 * dapple * shadow;
+                    col = baseLin * (skyAmb * 0.92 + sunLight * ndl * 0.96) + envRefl * (fres * mix(0.55, 1.0, shadow)) + sunLight * spec;
                 } else if (part > 0.12) {
-                    // Natural warm human skin (soft wrap shading + faint warm subsurface scatter)
-                    float3 warmSub = float3(0.14, 0.05, 0.03) * (1.0 - wrapNdl) * 0.45;
-                    col = in.color.rgb * (skyAmb * 0.50 + warmSub + sunLight * wrapNdl * 0.88);
+                    // Natural warm human skin (soft wrap shading + warm linear subsurface scatter)
+                    float3 warmSub = float3(0.24, 0.06, 0.025) * (1.0 - wrapNdl) * 0.55;
+                    col = baseLin * (skyAmb * 0.92 + warmSub + sunLight * wrapNdl * 0.96);
                 } else {
                     // Matte bib shorts, rubber tires, saddle, gloves, bar tape
-                    float spec = pow(max(0.0, dot(n, halfVec)), 14.0) * 0.05 * dapple * shadow;
-                    col = in.color.rgb * (skyAmb * 0.54 + sunLight * ndl * 0.84) + sunLight * spec;
+                    float spec = pow(max(0.0, dot(n, halfVec)), 16.0) * 0.035 * dapple * shadow;
+                    col = baseLin * (skyAmb + sunLight * ndl * 0.92) + sunLight * spec;
                 }
             }
 
@@ -1651,12 +1727,12 @@ public enum RideShaders {
         }
 
         // ===========================================================
-        // STYLE 1: ALPINE HIGH (Realistic High-Alpine Pass, Tarns & Stone Bridges)
+        // STYLE 1: ALPINE HIGH (Physical Linear HDR High-Alpine Pass, Tarns & Stone Bridges)
         // ===========================================================
         else {
             float3 viewDir = normalize(u.cameraPos.xyz - in.worldPos);
-            float3 sunLight = float3(1.00, 0.97, 0.90);
-            float3 skyAmb = mix(float3(0.24, 0.31, 0.38), float3(0.42, 0.60, 0.84), n.y * 0.5 + 0.5);
+            float3 sunLight = float3(3.35, 3.18, 2.82);
+            float3 skyAmb = evalDiffuseIBL(n, true);
             float shadow = sampleShadow(in.worldPos, n, sunD, u.lightViewProjection, shadowMap, (matID == 0) ? 0.022 : ((matID == 5) ? 0.038 : 0.060));
             float cloudShadow = 0.88 + 0.16 * smoothstep(0.30, 0.72, fbm2(in.worldPos.xz * 0.011 + float2(t * 0.025, -t * 0.015)));
             float sunVis = cloudShadow * shadow;
@@ -1909,7 +1985,7 @@ public enum RideShaders {
                 float3 lipTilt = roadOutDir * (brokenLip * 0.28);
                 float3 roadN = normalize(n + float3((gC - gX) * bumpStr, crackBump * 0.06, (gC - gZ) * bumpStr) + aggPerturb + lipTilt);
 
-                // 7. Dry Worn Asphalt Microfacet Lighting: GGX Sun Sheen + Subtle Muted Grazing Sky Fresnel
+                // 7. Dry Worn Asphalt Microfacet Lighting (Linear HDR GGX + Analytical Sky/Mountain Specular IBL!)
                 float ndl = max(0.0, dot(roadN, sunD)) * sunVis;
                 float ndv = clamp(dot(roadN, viewDir), 0.03, 1.0);
                 float3 halfVec = normalize(sunD + viewDir);
@@ -1922,23 +1998,26 @@ public enum RideShaders {
                 float D_ggx = a2 / max(0.001, 3.14159265 * denom * denom);
                 float F0 = mix(0.035, 0.058, tarGlossMask);
                 float F_sun = F0 + (1.0 - F0) * pow(max(0.0, 1.0 - vdh), 5.0);
-                float sunSpec = D_ggx * F_sun * 0.16 * ndl * (1.0 - shoulderT * 0.90);
+                float sunSpec = D_ggx * F_sun * 0.12 * ndl * (1.0 - shoulderT * 0.90);
 
                 // Subtle rare quartz mineral pinpoint glint right near the bike
-                float quartzGlint = pow(ndh, 110.0) * chipQuartz * 0.09 * sunVis * (1.0 - tarGlossMask) * (1.0 - shoulderT);
+                float quartzGlint = pow(ndh, 130.0) * chipQuartz * 0.24 * sunVis * (1.0 - tarGlossMask) * (1.0 - shoulderT);
 
-                // Restrained dry-tarmac grazing Fresnel (subtle sheen on polished wheel tracks & glossy tar snakes)
-                float F_grazing = F0 + (1.0 - F0) * pow(max(0.0, 1.0 - ndv), 4.5);
-                float3 reflDir = reflect(-viewDir, roadN);
-                float3 rawSky = evalAlpineSkyBase(float3(reflDir.x, max(0.04, reflDir.y), reflDir.z), sunD);
-                float3 drySkyRefl = mix(rawSky, float3(0.76, 0.78, 0.80), 0.42);
-                float maxRefl = mix(0.20, 0.36, tarGlossMask);
-                float reflStrength = clamp(F_grazing * (1.0 - roughness * 0.82) * 0.72, 0.0, maxRefl)
-                                   * (1.0 - shoulderT * 0.90) * mix(0.35, 1.0, shadow);
+                // Physically grounded dry-tarmac grazing Fresnel using pre-filtered HDR Specular IBL (gated when negligible)
+                float F_grazing = F0 + (1.0 - F0) * pow(max(0.0, 1.0 - ndv), 4.6);
+                float maxRefl = mix(0.18, 0.34, tarGlossMask);
+                float reflStrength = clamp(F_grazing * (1.0 - roughness * 0.78) * 0.68, 0.0, maxRefl)
+                                   * (1.0 - shoulderT * 0.90) * mix(0.40, 1.0, shadow);
+                float3 envSpec = float3(0.0);
+                if (reflStrength > 0.004) {
+                    envSpec = evalSpecularIBL(reflect(-viewDir, roadN), roughness, sunD, true);
+                }
 
                 float contactAO = bikeContactAO(roadU, halfRoadM, distAlongRoad, u.rideParams.x, u.wildlifeParams.z, u.wildlifeParams.w);
-                float3 diffuse = roadAlbedo * (skyAmb * 0.60 + sunLight * ndl * 0.92);
-                col = (mix(diffuse, drySkyRefl, reflStrength) + sunLight * (sunSpec + quartzGlint)) * contactAO;
+                float3 roadLin = srgbToLinear(roadAlbedo);
+                float3 roadIBL = evalDiffuseIBL(roadN, true);
+                float3 diffuse = roadLin * (roadIBL + sunLight * ndl);
+                col = (diffuse * (1.0 - reflStrength * 0.45) + envSpec * reflStrength + sunLight * (sunSpec + quartzGlint)) * contactAO;
             } else if (matID == 1) {
                 // Smooth High-Alpine Terrain: sunlit alpine meadows -> sub-alpine turf -> weathered granite cliffs -> luminous snow peaks!
                 float2 wp = in.worldPos.xz;
@@ -2027,18 +2106,26 @@ public enum RideShaders {
                 float snowNdl = clamp((dot(shadeN, sunD) + 0.10) / 1.10, 0.0, 1.0);
                 float ndl = mix(rawNdl, snowNdl, snowMask) * sunVis;
                 float valleyAO = (1.0 - gully * 0.16) * rockAO * snowLipShadow * mix(1.0, turfAO, grassSurface);
+                float3 albedoLin = srgbToLinear(albedo);
                 float3 halfVec = normalize(sunD + viewDir);
-                float wetSpec = pow(max(0.0, dot(shadeN, halfVec)), 32.0) * smoothstep(0.48, 0.90, wetness) * 0.28 * shadow;
+                float wetMask = smoothstep(0.48, 0.90, wetness) * cobbleMask;
+                float wetSpec = pow(max(0.0, dot(shadeN, halfVec)), 36.0) * wetMask * 0.28 * shadow;
+                float3 wetRefl = float3(0.0);
+                if (wetMask > 0.02) {
+                    float ndvW = clamp(dot(shadeN, viewDir), 0.04, 1.0);
+                    float fresW = 0.03 + 0.44 * pow(1.0 - ndvW, 4.0);
+                    wetRefl = evalSpecularIBL(reflect(-viewDir, shadeN), 0.22, sunD, true) * (fresW * wetMask * mix(0.45, 1.0, shadow));
+                }
                 float glintFade = 1.0 - smoothstep(0.015, 0.06, fw3);
-                float snowGlint = pow(max(0.0, dot(shadeN, halfVec)), 48.0) * snowMask * (0.14 + 0.18 * vnoise2(wp * 16.0) * glintFade) * shadow;
+                float snowGlint = pow(max(0.0, dot(shadeN, halfVec)), 54.0) * snowMask * (0.16 + 0.36 * vnoise2(wp * 16.0) * glintFade) * shadow;
                 // Subtle sunlit velvety grass-tip rim sheen on grassy alpine slopes
                 float ndvGrass = clamp(dot(shadeN, viewDir), 0.0, 1.0);
-                float3 grassVelvet = float3(0.26, 0.33, 0.11) * pow(max(0.0, 1.0 - ndvGrass), 3.4) * grassSurface * ndl * 0.36;
-                // Cool glacial sky-blue fill on snow shadows vs grounded mountain ambient on dark fractured granite
-                float3 detailSkyAmb = mix(float3(0.21, 0.27, 0.35), float3(0.42, 0.60, 0.84), shadeN.y * 0.5 + 0.5);
-                float3 snowSkyAmb = mix(float3(0.32, 0.51, 0.82), float3(0.58, 0.77, 0.98), shadeN.y * 0.5 + 0.5);
-                float3 shadowAmb = mix(detailSkyAmb * 0.58, snowSkyAmb * 0.70, snowMask);
-                col = albedo * (shadowAmb + sunLight * ndl * 0.94) * valleyAO + sunLight * (wetSpec + snowGlint) + grassVelvet;
+                float3 grassVelvet = float3(0.12, 0.18, 0.028) * pow(max(0.0, 1.0 - ndvGrass), 3.4) * grassSurface * ndl;
+                // Cool glacial azure sky-fill on snow shadows vs grounded mountain ambient on dark fractured granite
+                float3 terrainIBL = evalDiffuseIBL(shadeN, true);
+                float3 snowIBL = terrainIBL * float3(0.76, 1.02, 1.48);
+                float3 shadowAmb = mix(terrainIBL, snowIBL, snowMask);
+                col = albedoLin * (shadowAmb + sunLight * ndl) * valleyAO + sunLight * (wetSpec + snowGlint) + wetRefl + grassVelvet;
             } else if (matID == 6) {
                 // Alpine Glacial Water: crystal turquoise tarns (emissive > 0.5) OR turbulent step-pool meltwater cascades!
                 float isLake = step(0.5, emissive);
@@ -2107,44 +2194,51 @@ public enum RideShaders {
                 float3 finalStone = mix(stoneCol, mortarCol, mortarMask * 0.72);
 
                 // Darken underside arch barrel vault for realistic ambient occlusion over the stream
-                float vaultAO = (n.y < -0.3) ? 0.60 : 1.0;
+                float vaultAO = (n.y < -0.3) ? 0.58 : 1.0;
                 float wrapStoneNdl = clamp((dot(n, sunD) + 0.22) / 1.22, 0.0, 1.0) * sunVis;
                 float3 halfVec = normalize(sunD + viewDir);
-                float spec = pow(max(0.0, dot(n, halfVec)), 18.0) * 0.09 * (1.0 - mortarMask) * shadow;
-                col = finalStone * (skyAmb * 0.58 + sunLight * wrapStoneNdl * 0.92) * vaultAO + sunLight * spec;
+                float spec = pow(max(0.0, dot(n, halfVec)), 22.0) * 0.07 * (1.0 - mortarMask) * shadow;
+                col = srgbToLinear(finalStone) * (skyAmb + sunLight * wrapStoneNdl * 0.96) * vaultAO + sunLight * spec;
             } else if (matID == 2) {
                 // Clean weathered alpine timber gantry pillars + crisp zone banner crossbar
                 float ndl = max(0.0, dot(n, sunD)) * shadow;
                 if (emissive > 0.5) {
-                    col = mix(localZoneCol, float3(0.98), 0.15) * (0.58 + 0.56 * ndl);
+                    float3 bannerLin = srgbToLinear(mix(localZoneCol, float3(0.98), 0.15));
+                    col = bannerLin * (skyAmb * 0.95 + sunLight * (0.36 + 0.64 * ndl));
                 } else {
                     float woodGrain = vnoise2(float2(in.worldPos.x * 4.0 + in.worldPos.z * 4.0, in.worldPos.y * 2.5));
-                    float3 timber = mix(float3(0.32, 0.24, 0.17), float3(0.46, 0.36, 0.26), woodGrain);
-                    col = timber * (skyAmb * 0.56 + sunLight * ndl * 0.84);
+                    float3 timber = srgbToLinear(mix(float3(0.32, 0.24, 0.17), float3(0.46, 0.36, 0.26), woodGrain));
+                    col = timber * (skyAmb + sunLight * ndl * 0.92);
                 }
             } else {
-                // Crisp high-altitude sunlit human cyclist & road bike (Alpine High)
+                // Crisp high-altitude sunlit human cyclist & road bike (Alpine High — Linear HDR + Specular IBL)
                 float riderShadow = mix(0.28, 1.0, shadow);
                 float ndl = max(0.0, dot(n, sunD)) * cloudShadow * riderShadow;
                 float wrapNdl = clamp((dot(n, sunD) + 0.32) / 1.32, 0.0, 1.0) * cloudShadow * riderShadow;
                 float3 halfVec = normalize(sunD + viewDir);
+                float ndv = clamp(dot(n, viewDir), 0.02, 1.0);
+                float3 baseLin = srgbToLinear(in.color.rgb);
                 float part = emissive;
 
                 if (part > 0.88) {
-                    col = in.color.rgb * 1.30;
+                    // Bright HDR red LED taillight (emits physical glow through soft bloom!)
+                    col = baseLin * 7.5;
                 } else if (part > 0.62) {
-                    float3 kitCol = mix(in.color.rgb * 0.85, activeZoneCol, 0.80);
-                    float rim = pow(1.0 - max(0.0, dot(n, viewDir)), 3.0) * 0.14;
-                    col = kitCol * (skyAmb * 0.56 + sunLight * wrapNdl * 0.90) + skyAmb * rim;
+                    float3 kitLin = srgbToLinear(mix(in.color.rgb * 0.85, activeZoneCol, 0.80));
+                    float rim = pow(1.0 - ndv, 3.0) * 0.20;
+                    col = kitLin * (skyAmb + sunLight * wrapNdl * 0.96) + skyAmb * rim * 0.28;
                 } else if (part > 0.38) {
-                    float spec = pow(max(0.0, dot(n, halfVec)), 40.0) * 0.38 * cloudShadow * shadow;
-                    col = in.color.rgb * (skyAmb * 0.52 + sunLight * ndl * 0.88) + sunLight * spec;
+                    // Gloss helmet shell, painted bike frame, metallic alloy rims & shoes with HDR Sky/Mountain IBL!
+                    float fres = 0.048 + 0.44 * pow(1.0 - ndv, 4.4);
+                    float3 envRefl = evalSpecularIBL(reflect(-viewDir, n), 0.15, sunD, true);
+                    float spec = pow(max(0.0, dot(n, halfVec)), 58.0) * 0.62 * cloudShadow * shadow;
+                    col = baseLin * (skyAmb * 0.92 + sunLight * ndl * 0.96) + envRefl * (fres * mix(0.55, 1.0, shadow)) + sunLight * spec;
                 } else if (part > 0.12) {
-                    float3 warmSub = float3(0.14, 0.05, 0.03) * (1.0 - wrapNdl) * 0.42;
-                    col = in.color.rgb * (skyAmb * 0.52 + warmSub + sunLight * wrapNdl * 0.90);
+                    float3 warmSub = float3(0.24, 0.06, 0.025) * (1.0 - wrapNdl) * 0.52;
+                    col = baseLin * (skyAmb * 0.92 + warmSub + sunLight * wrapNdl * 0.96);
                 } else {
-                    float spec = pow(max(0.0, dot(n, halfVec)), 16.0) * 0.06 * cloudShadow * shadow;
-                    col = in.color.rgb * (skyAmb * 0.54 + sunLight * ndl * 0.86) + sunLight * spec;
+                    float spec = pow(max(0.0, dot(n, halfVec)), 18.0) * 0.04 * cloudShadow * shadow;
+                    col = baseLin * (skyAmb + sunLight * ndl * 0.94) + sunLight * spec;
                 }
             }
 
@@ -2460,10 +2554,8 @@ public enum RideShaders {
         float3 n = normalize(in.worldNormal);
         float3 sunD = normalize(u.sunDir.xyz);
         float3 viewDir = normalize(u.cameraPos.xyz - in.worldPos);
-        float3 sunLight = isAlpine ? float3(1.00, 0.97, 0.90) : float3(1.00, 0.94, 0.80);
-        float3 skyAmb = isAlpine
-            ? mix(float3(0.22, 0.28, 0.34), float3(0.42, 0.62, 0.86), n.y * 0.5 + 0.5)
-            : mix(float3(0.18, 0.24, 0.20), float3(0.42, 0.58, 0.76), n.y * 0.5 + 0.5);
+        float3 sunLight = isAlpine ? float3(3.35, 3.18, 2.82) : float3(3.25, 2.92, 2.24);
+        float3 skyAmb = evalDiffuseIBL(n, isAlpine);
         float dapple = isAlpine
             ? (0.90 + 0.14 * smoothstep(0.30, 0.72, fbm2(in.worldPos.xz * 0.011 + float2(t * 0.025, -t * 0.015))))
             : (0.84 + 0.22 * smoothstep(0.32, 0.72, fbm2(in.worldPos.xz * 0.015 + float2(t * 0.035, -t * 0.02))));
@@ -2474,7 +2566,7 @@ public enum RideShaders {
         float foliageShadow = (matID == 11 || matID == 15 || matID == 16 || matID == 6 || matID == 9) ? rawShadow : mix(0.32, 1.0, rawShadow);
         float sunVis = dapple * foliageShadow;
 
-        float3 col = in.color.rgb;
+        float3 col = float3(0.0);
         float alpha = 1.0;
 
         if (matID == 6) {
@@ -2492,7 +2584,7 @@ public enum RideShaders {
             float baseAO = (flagW > 1.5)
                 ? (smoothstep(-0.08, 0.45, in.localPos.y) * 0.38 + 0.62)
                 : (smoothstep(-0.3, 1.4, in.localPos.y) * 0.45 + 0.55);
-            col = bark * (skyAmb * 0.52 + sunLight * ndl * 0.84) * baseAO;
+            col = srgbToLinear(bark) * (skyAmb * 0.94 + sunLight * ndl * 0.92) * baseAO;
         } else if (matID == 9) {
             // Silver birch pale bark with iconic dark horizontal lenticel stripes & rough dark base
             float band = vnoise2(float2(in.uv.x * 5.0, in.localPos.y * 7.5));
@@ -2503,7 +2595,7 @@ public enum RideShaders {
             float3 bark = mix(birchWhite, birchDark, max(darkStripe * 0.78, baseRough * 0.72));
 
             float ndl = max(0.0, dot(n, sunD)) * sunVis;
-            col = bark * (skyAmb * 0.55 + sunLight * ndl * 0.84);
+            col = srgbToLinear(bark) * (skyAmb * 0.94 + sunLight * ndl * 0.92);
         } else if (matID == 7) {
             // Feathered Douglas Fir / Alpine Spruce boughs with procedural alpha-cutout pine needle shoots!
             float cx = abs(in.uv.x - 0.5) * 2.0; // 0 = branch stem, 1 = outer fringe
@@ -2529,9 +2621,9 @@ public enum RideShaders {
 
             float wrapNdl = clamp((dot(n, sunD) + 0.40) / 1.40, 0.0, 1.0) * sunVis;
             float backLit = pow(max(0.0, dot(-viewDir, sunD)), 2.8) * ao * 0.48 * foliageShadow;
-            float3 sssCol = float3(0.32, 0.56, 0.16) * backLit;
+            float3 sssCol = float3(0.18, 0.44, 0.05) * backLit * sunLight;
 
-            col = baseNeedles * (skyAmb * 0.58 + sunLight * wrapNdl * 0.94) * ao + sssCol;
+            col = srgbToLinear(baseNeedles) * (skyAmb * 1.04 + sunLight * wrapNdl * 0.98) * ao + sssCol;
         } else if (matID == 8) {
             // Broadleaf Oak / Maple / Birch: alpha-to-coverage 9-leaf twig sprays + dark interior shadow core!
             float leafShade = 1.0;
@@ -2561,12 +2653,12 @@ public enum RideShaders {
 
             float wrapNdl = clamp((dot(n, sunD) + 0.48) / 1.48, 0.0, 1.0) * sunVis;
             float backLit = pow(max(0.0, dot(-viewDir, sunD)), 2.4) * (0.35 + 0.65 * hNorm) * 0.54 * foliageShadow;
-            float3 sss = float3(0.46, 0.66, 0.16) * backLit * ao;
+            float3 sss = float3(0.26, 0.48, 0.04) * backLit * ao * sunLight;
 
             float3 halfVec = normalize(sunD + viewDir);
-            float spec = pow(max(0.0, dot(n, halfVec)), 20.0) * 0.10 * ao * sunVis;
+            float spec = pow(max(0.0, dot(n, halfVec)), 26.0) * 0.09 * ao * sunVis;
 
-            col = leafCol * (skyAmb * 0.64 + sunLight * wrapNdl * 0.96) * max(ao, 0.36) + sss + sunLight * spec;
+            col = srgbToLinear(leafCol) * (skyAmb * 1.06 + sunLight * wrapNdl * 0.98) * max(ao, 0.36) + sss + sunLight * spec;
         } else if (matID == 10) {
             // Pinnate Woodland Ferns: crisp serrated botanical leaflets (pinnae) carved via UV!
             float cx = abs(in.uv.x - 0.5) * 2.0;
@@ -2585,7 +2677,7 @@ public enum RideShaders {
 
             float wrapNdl = clamp((dot(n, sunD) + 0.45) / 1.45, 0.0, 1.0) * sunVis;
             float backLit = pow(max(0.0, dot(-viewDir, sunD)), 2.3) * hNorm * 0.50 * foliageShadow;
-            col = fernCol * (skyAmb * 0.58 + sunLight * wrapNdl * 0.96) * ao + float3(0.40, 0.62, 0.16) * backLit;
+            col = srgbToLinear(fernCol) * (skyAmb * 1.02 + sunLight * wrapNdl) * ao + float3(0.22, 0.45, 0.04) * backLit * sunLight;
         } else if (matID == 12) {
             // Tall Alpine Lupine Clusters: palmate green rosettes + spiraling violet/indigo/lavender raceme spires!
             float wrapNdl = clamp((dot(n, sunD) + 0.48) / 1.48, 0.0, 1.0) * sunVis;
@@ -2622,13 +2714,14 @@ public enum RideShaders {
                 petal = mix(petal, keelCol, smoothstep(0.62, 0.82, lumHint) * (1.0 - grad * 0.65));
                 petal = mix(petal, deepCol * 0.86, smoothstep(0.70, 1.0, grad) * 0.55);
                 float petalVar = 0.90 + 0.18 * vnoise3(in.worldPos * 14.0);
-                float3 sss = midCol * backLit * 0.72;
-                col = petal * petalVar * (skyAmb * 0.64 + sunLight * wrapNdl * 0.94) + sss;
+                float3 petalLin = srgbToLinear(petal * petalVar);
+                float3 sss = srgbToLinear(midCol) * backLit * 0.85 * sunLight;
+                col = petalLin * (skyAmb * 1.05 + sunLight * wrapNdl * 0.96) + sss;
             } else {
                 // Lupine palmate compound foliage & stems (slightly cool silvery-emerald alpine green)
                 float3 leaf = in.color.rgb * (0.86 + 0.26 * vnoise3(in.worldPos * 8.0));
                 float rootAO = 0.56 + 0.48 * smoothstep(0.0, 0.45, hNorm);
-                col = leaf * (skyAmb * 0.54 + sunLight * wrapNdl * 0.96) * rootAO + float3(0.30, 0.52, 0.16) * backLit * 0.55;
+                col = srgbToLinear(leaf) * (skyAmb * 0.96 + sunLight * wrapNdl) * rootAO + float3(0.15, 0.34, 0.04) * backLit * 0.65 * sunLight;
             }
         } else if (matID == 13) {
             // Sweeping Mixed Alpine Wildflower Patches (Indian Paintbrush, Golden Arnica, Daisies, Gentians & Fireweed!)
@@ -2637,7 +2730,7 @@ public enum RideShaders {
             if (flagW > 1.5) {
                 // Warm golden/amber pollen center disk
                 float3 center = in.color.rgb * (0.92 + 0.16 * vnoise3(in.worldPos * 16.0));
-                col = center * (skyAmb * 0.58 + sunLight * wrapNdl * 0.94);
+                col = srgbToLinear(center) * (skyAmb + sunLight * wrapNdl * 0.96);
             } else if (flagW > 0.5) {
                 float role = in.extra.z; // 0 = primary patch bloom, 0.5 = companion bloom, 1.0 = white/cream accent
                 float3 primary;
@@ -2663,12 +2756,13 @@ public enum RideShaders {
                 }
                 float3 petal = (role > 0.75) ? accent : ((role > 0.25) ? companion : primary);
                 float tex = 0.90 + 0.18 * vnoise3(in.worldPos * 14.0);
-                col = petal * tex * (skyAmb * 0.64 + sunLight * wrapNdl * 0.94) + petal * backLit * 0.55;
+                float3 petalLin = srgbToLinear(petal * tex);
+                col = petalLin * (skyAmb * 1.06 + sunLight * wrapNdl * 0.96) + petalLin * backLit * 0.65 * sunLight;
             } else {
                 // Flower stalks & basal meadow leaves
                 float3 stalk = in.color.rgb;
                 float rootAO = 0.54 + 0.50 * smoothstep(0.0, 0.55, hNorm);
-                col = stalk * (skyAmb * 0.52 + sunLight * wrapNdl * 0.96) * rootAO + float3(0.36, 0.58, 0.16) * backLit * 0.5;
+                col = srgbToLinear(stalk) * (skyAmb * 0.94 + sunLight * wrapNdl) * rootAO + float3(0.18, 0.40, 0.04) * backLit * 0.55 * sunLight;
             }
         } else if (matID == 14) {
             // Multi-Stemmed Woody Alpine & Woodland Shrubs (Dwarf Juniper, Bilberry & Alpenrose/Sage!)
@@ -2713,10 +2807,10 @@ public enum RideShaders {
 
             float wrapNdl = clamp((dot(n, sunD) + 0.46) / 1.46, 0.0, 1.0) * sunVis;
             float backLit = pow(max(0.0, dot(-viewDir, sunD)), 2.5) * (0.30 + 0.70 * hNorm) * 0.44 * foliageShadow;
-            float3 sss = float3(0.36, 0.54, 0.14) * backLit * ao;
+            float3 sss = float3(0.20, 0.38, 0.04) * backLit * ao * sunLight;
             float3 halfVec = normalize(sunD + viewDir);
-            float spec = pow(max(0.0, dot(n, halfVec)), 24.0) * 0.08 * ao * sunVis;
-            col = leafCol * (skyAmb * 0.60 + sunLight * wrapNdl * 0.95) * max(ao, 0.34) + sss + sunLight * spec;
+            float spec = pow(max(0.0, dot(n, halfVec)), 28.0) * 0.07 * ao * sunVis;
+            col = srgbToLinear(leafCol) * (skyAmb * 1.02 + sunLight * wrapNdl * 0.98) * max(ao, 0.34) + sss + sunLight * spec;
         } else if (matID == 15) {
             // Low Spreading Ground Cover (Alpine Heath, Creeping Juniper & Woodland Thyme Cushion!)
             float sprigShade = 1.0;
@@ -2750,9 +2844,9 @@ public enum RideShaders {
             float rootAO = 0.64 + 0.38 * smoothstep(0.0, 0.65, hNorm);
             float coverAO = clamp(rootAO * (0.78 + 0.24 * ao), 0.56, 1.05);
             float backLit = pow(max(0.0, dot(-viewDir, sunD)), 2.4) * hNorm * 0.36 * rawShadow;
-            col = baseCol * (skyAmb * 0.60 + sunLight * wrapNdl * 0.96) * coverAO + float3(0.34, 0.48, 0.15) * backLit;
+            col = srgbToLinear(baseCol) * (skyAmb * 1.02 + sunLight * wrapNdl) * coverAO + float3(0.18, 0.32, 0.04) * backLit * sunLight;
         } else if (matID == 16) {
-            // Weathered Water-Worn Alpine Granite River & Tarn Boulders (wet dark splash base + mossy flanks + dry lichen top!)
+            // Weathered Water-Worn Alpine Granite River & Tarn Boulders (wet splash base with Specular IBL + mossy flanks!)
             float rockMacro = fbm3(in.worldPos * 1.45);
             float rockFine  = vnoise3(in.worldPos * 7.5);
             float3 darkGneiss  = float3(0.24, 0.26, 0.29);
@@ -2779,8 +2873,14 @@ public enum RideShaders {
 
             float ndl = max(0.0, dot(n, sunD)) * sunVis;
             float3 halfVec = normalize(sunD + viewDir);
-            float wetSpec = pow(max(0.0, dot(n, halfVec)), 42.0) * wetZone * 0.42 * sunVis;
-            col = stone * (skyAmb * 0.58 + sunLight * ndl * 0.92) * ao + sunLight * wetSpec;
+            float wetSpec = pow(max(0.0, dot(n, halfVec)), 48.0) * wetZone * 0.55 * sunVis;
+            float3 wetRefl = float3(0.0);
+            if (wetZone > 0.02) {
+                float ndvW = clamp(dot(n, viewDir), 0.04, 1.0);
+                float fresW = 0.03 + 0.48 * pow(1.0 - ndvW, 4.2);
+                wetRefl = evalSpecularIBL(reflect(-viewDir, n), 0.18, sunD, isAlpine) * (fresW * wetZone * mix(0.48, 1.0, rawShadow));
+            }
+            col = srgbToLinear(stone) * (skyAmb + sunLight * ndl * 0.96) * ao + sunLight * wetSpec + wetRefl;
         } else {
             // Fine 3D Swaying Meadow Grass Blades, Golden Seed-Head Plumes & Tiny Roadside Blossoms (matID == 11)
             // Subtle V-fold midrib normal twist across blade width gives fine blades crisp 3D highlights!
@@ -2789,11 +2889,11 @@ public enum RideShaders {
             float wrapNdl = clamp((dot(bladeN, sunD) + 0.52) / 1.52, 0.0, 1.0) * sunVis;
 
             if (flagW > 1.5) {
-                // Feathered golden-wheat / oat grass seed-head plume with warm backlit glow!
+                // Feathered golden-wheat / oat grass seed-head plume with luminous HDR backlit glow!
                 float plumeTex = 0.86 + 0.28 * vnoise3(in.worldPos * 18.0);
                 float3 plume = mix(float3(0.62, 0.53, 0.26), float3(0.86, 0.76, 0.44), smoothstep(0.15, 0.95, in.uv.y)) * plumeTex;
-                float backLit = pow(max(0.0, dot(-viewDir, sunD)), 2.0) * 0.72 * rawShadow;
-                col = plume * (skyAmb * 0.56 + sunLight * wrapNdl * 0.96) + float3(0.76, 0.66, 0.30) * backLit;
+                float backLit = pow(max(0.0, dot(-viewDir, sunD)), 2.2) * 0.76 * rawShadow;
+                col = srgbToLinear(plume) * (skyAmb + sunLight * wrapNdl) + float3(0.56, 0.42, 0.08) * backLit * sunLight;
             } else if (flagW > 0.5) {
                 float3 petal = in.color.rgb;
                 if (isAlpine) {
@@ -2807,7 +2907,7 @@ public enum RideShaders {
                 } else if (in.hueShift > 0.45) {
                     petal = mix(petal, float3(0.84, 0.78, 0.98), 0.75);
                 }
-                col = petal * (skyAmb * 0.56 + sunLight * wrapNdl * 0.92);
+                col = srgbToLinear(petal) * (skyAmb + sunLight * wrapNdl * 0.96);
             } else {
                 // Harmonize 3D blade hue with underlying world-space meadow macro patches for seamless terrain fusion
                 float meadowMacro = fbm2(in.worldPos.xz * (isAlpine ? 0.025 : 0.028));
@@ -2819,8 +2919,8 @@ public enum RideShaders {
                 blade *= (0.92 + 0.14 * midRib);
                 float rootAO = 0.38 + 0.66 * smoothstep(0.0, 0.66, hNorm);
                 float backLit = pow(max(0.0, dot(-viewDir, sunD)), 2.2) * hNorm * 0.56 * rawShadow;
-                float3 tipSun = float3(0.46, 0.62, 0.16) * backLit;
-                col = blade * (skyAmb * 0.48 + sunLight * wrapNdl * 1.00) * rootAO + tipSun;
+                float3 tipSun = float3(0.24, 0.42, 0.04) * backLit * sunLight;
+                col = srgbToLinear(blade) * (skyAmb * 0.90 + sunLight * wrapNdl * 1.02) * rootAO + tipSun;
             }
         }
 
@@ -3360,7 +3460,7 @@ public enum RideShaders {
         float3 n = nGeom;
         float3 sunD = normalize(u.sunDir.xyz);
         float3 viewDir = normalize(u.cameraPos.xyz - in.worldPos);
-        float3 sunLight = isAlpine ? float3(1.00, 0.97, 0.90) : float3(1.00, 0.94, 0.80);
+        float3 sunLight = isAlpine ? float3(3.35, 3.18, 2.82) : float3(3.25, 2.92, 2.24);
 
         // Object-local coordinates lock procedural hide/fur/feather detail to the animal's anatomy (zero swimming!)
         float3 lp = in.localPos;
@@ -3381,13 +3481,14 @@ public enum RideShaders {
         float3 col;
         if (finish > 0.85) {
             if (isGlossyEye) {
-                // Wet obsidian eye sphere with crisp corneal sun highlight & sky reflection
+                // Wet obsidian eye sphere with crisp HDR corneal sun glint & analytical Sky/Mountain IBL reflection!
                 float3 halfVec = normalize(sunD + viewDir);
-                float rim = pow(1.0 - max(0.0, dot(n, viewDir)), 3.2);
-                float3 skyAmb = isAlpine ? float3(0.45, 0.62, 0.86) : float3(0.40, 0.56, 0.74);
+                float ndv = clamp(dot(n, viewDir), 0.02, 1.0);
+                float fres = 0.05 + 0.72 * pow(1.0 - ndv, 4.4);
+                float3 envRefl = evalSpecularIBL(reflect(-viewDir, n), 0.04, sunD, isAlpine);
                 float ndl = max(0.0, dot(n, sunD)) * riderShadow;
-                float glint = pow(max(0.0, dot(n, halfVec)), 96.0) * 0.92 * shadow;
-                col = baseCol * (0.28 + 0.72 * ndl) + sunLight * glint + skyAmb * rim * 0.34;
+                float glint = pow(max(0.0, dot(n, halfVec)), 140.0) * 1.90 * shadow;
+                col = srgbToLinear(baseCol) * (evalDiffuseIBL(n, isAlpine) * 0.6 + sunLight * ndl * 0.8) + envRefl * fres + sunLight * glint;
             } else {
                 // Antlers, Ibex horns, beaks, claws, hooves, toenails: annular keratin growth rings + weathered tips
                 float ringFade = 1.0 - smoothstep(0.015, 0.06, fwL);
@@ -3400,14 +3501,12 @@ public enum RideShaders {
                     n = normalize(n - (gW - n * dot(gW, n)));
                 }
                 float3 halfVec = normalize(sunD + viewDir);
-                float3 skyAmb = isAlpine
-                    ? mix(float3(0.24, 0.30, 0.36), float3(0.42, 0.60, 0.84), n.y * 0.5 + 0.5)
-                    : mix(float3(0.20, 0.26, 0.22), float3(0.42, 0.58, 0.76), n.y * 0.5 + 0.5);
+                float3 skyAmb = evalDiffuseIBL(n, isAlpine);
                 float grain = fbm3(lp * 4.5);
                 float ringShade = mix(0.84, 1.08, mix(0.5, ring, ringFade));
                 float ndl = max(0.0, dot(n, sunD)) * riderShadow;
-                float spec = pow(max(0.0, dot(n, halfVec)), 26.0) * 0.24 * shadow;
-                col = baseCol * ringShade * (0.88 + 0.22 * grain) * (skyAmb * 0.62 + sunLight * ndl * 0.88) * ao + sunLight * spec;
+                float spec = pow(max(0.0, dot(n, halfVec)), 32.0) * 0.24 * shadow;
+                col = srgbToLinear(baseCol * ringShade * (0.88 + 0.22 * grain)) * (skyAmb + sunLight * ndl * 0.94) * ao + sunLight * spec;
             }
         } else if (finish > 0.55) {
             // Avian plumage (Eagles, Ravens, Grouse): scalloped overlapping feather layers + barb bump relief
@@ -3423,14 +3522,12 @@ public enum RideShaders {
             }
             float3 halfVec = normalize(sunD + viewDir);
             float rim = pow(1.0 - max(0.0, dot(n, viewDir)), 3.0);
-            float3 skyAmb = isAlpine
-                ? mix(float3(0.24, 0.30, 0.36), float3(0.42, 0.60, 0.84), n.y * 0.5 + 0.5)
-                : mix(float3(0.20, 0.26, 0.22), float3(0.42, 0.58, 0.76), n.y * 0.5 + 0.5);
+            float3 skyAmb = evalDiffuseIBL(n, isAlpine);
             float wrapNdl = clamp((dot(n, sunD) + 0.34) / 1.34, 0.0, 1.0) * riderShadow;
-            float spec = pow(max(0.0, dot(n, halfVec)), 22.0) * 0.16 * shadow;
+            float spec = pow(max(0.0, dot(n, halfVec)), 28.0) * 0.16 * shadow;
             float plumDetail = mix(1.0, 0.84 + 0.22 * scallop + 0.14 * (fineBarb - 0.5), barbFade);
             float3 featherCol = baseCol * plumDetail;
-            col = featherCol * (skyAmb * 0.64 + sunLight * wrapNdl * 0.88) * ao + sunLight * spec + skyAmb * rim * 0.16;
+            col = srgbToLinear(featherCol) * (skyAmb + sunLight * wrapNdl * 0.94) * ao + sunLight * spec + skyAmb * rim * 0.12;
         } else if (finish > 0.20) {
             // DINOSAUR HIDE & PTERODACTYL MEMBRANE (Brachiosaurus, Triceratops, Pterodactyl):
             // Weathered elephantine leather creases + fine cellular pebbled scales + organic mottled hide + matte BRDF!
@@ -3497,19 +3594,17 @@ public enum RideShaders {
                 hideCol = mix(hideCol, dustCol, dustMask * 0.44);
             }
 
-            // 4. Dry matte weathered-leather shading (eliminates plastic sheen!)
+            // 4. Dry matte weathered-leather shading in linear HDR (eliminates plastic sheen!)
             float3 halfVec = normalize(sunD + viewDir);
             float rim = pow(1.0 - max(0.0, dot(n, viewDir)), 3.5);
-            float3 skyAmb = isAlpine
-                ? mix(float3(0.26, 0.31, 0.36), float3(0.42, 0.58, 0.82), n.y * 0.5 + 0.5)
-                : mix(float3(0.21, 0.27, 0.23), float3(0.42, 0.57, 0.74), n.y * 0.5 + 0.5);
+            float3 skyAmb = evalDiffuseIBL(n, isAlpine);
             float rawNdl = dot(n, sunD);
             float wrapNdl = clamp((rawNdl + 0.26) / 1.26, 0.0, 1.0) * riderShadow;
-            float leatherSpec = pow(max(0.0, dot(n, halfVec)), 8.5) * 0.038 * (0.45 + 0.55 * scaleH) * shadow;
+            float leatherSpec = pow(max(0.0, dot(n, halfVec)), 10.0) * 0.032 * (0.45 + 0.55 * scaleH) * shadow;
             float backLit = pow(max(0.0, dot(-viewDir, sunD)), 2.5) * 0.36 * shadow;
-            float3 sssWing = (animMode == 1) ? (float3(0.50, 0.26, 0.12) * backLit) : float3(0.0);
-            float3 dustRim = mix(skyAmb, sunLight * 0.85, 0.35) * rim * 0.085;
-            col = hideCol * (skyAmb * 0.66 + sunLight * wrapNdl * 0.94) * ao + sunLight * leatherSpec + sssWing + dustRim;
+            float3 sssWing = (animMode == 1) ? (float3(0.28, 0.09, 0.025) * backLit * sunLight) : float3(0.0);
+            float3 dustRim = mix(skyAmb, sunLight * 0.30, 0.35) * rim * 0.08;
+            col = srgbToLinear(hideCol) * (skyAmb * 1.04 + sunLight * wrapNdl * 0.98) * ao + sunLight * leatherSpec + sssWing + dustRim;
         } else {
             // MAMMALIAN FUR / COAT (Brown Bear, Red Deer Stag, Alpine Ibex):
             // Directional clumped guard-hair strands with bump relief + natural coat mottling + warm velvet rim fuzz!
@@ -3539,12 +3634,10 @@ public enum RideShaders {
             furCol = mix(furCol, float3(0.30, 0.26, 0.21), pawDust * 0.32);
 
             float rim = pow(1.0 - max(0.0, dot(n, viewDir)), 2.8);
-            float3 skyAmb = isAlpine
-                ? mix(float3(0.24, 0.30, 0.36), float3(0.42, 0.60, 0.84), n.y * 0.5 + 0.5)
-                : mix(float3(0.20, 0.26, 0.22), float3(0.42, 0.58, 0.76), n.y * 0.5 + 0.5);
+            float3 skyAmb = evalDiffuseIBL(n, isAlpine);
             float wrapNdl = clamp((dot(n, sunD) + 0.38) / 1.38, 0.0, 1.0) * riderShadow;
-            float3 furRim = mix(skyAmb, sunLight, 0.55) * rim * 0.24 * (0.45 + 0.55 * shadow);
-            col = furCol * (skyAmb * 0.64 + sunLight * wrapNdl * 0.90) * ao + furRim;
+            float3 furRim = mix(skyAmb, sunLight * 0.32, 0.55) * rim * 0.28 * (0.45 + 0.55 * shadow);
+            col = srgbToLinear(furCol) * (skyAmb * 1.24 + sunLight * wrapNdl * 0.98) * ao + furRim;
         }
 
         if (isAlpine) {
@@ -3624,24 +3717,26 @@ public enum RideShaders {
         float3 baseCol = isFace ? signTextures.sample(signSampler, in.uv, sliceIdx).rgb : in.color.rgb;
 
         bool isAlpine = (style == 1);
-        float3 sunLight = isAlpine ? float3(1.00, 0.97, 0.90) : float3(1.00, 0.94, 0.80);
-        float3 skyAmb = isAlpine
-            ? mix(float3(0.30, 0.37, 0.44), float3(0.48, 0.66, 0.88), n.y * 0.5 + 0.5)
-            : mix(float3(0.26, 0.32, 0.28), float3(0.46, 0.62, 0.78), n.y * 0.5 + 0.5);
+        float3 sunLight = isAlpine ? float3(3.35, 3.18, 2.82) : float3(3.25, 2.92, 2.24);
+        float3 skyAmb = evalDiffuseIBL(n, isAlpine);
         float shadow = sampleShadow(in.worldPos, n, sunD, u.lightViewProjection, shadowMap, 0.045);
+        float3 baseLin = srgbToLinear(baseCol);
 
         float3 col;
         if (isFace) {
             // Retro-reflective highway enamel stays crisp and easily readable even in canopy shade!
             float wrapNdl = clamp((dot(n, sunD) + 0.55) / 1.55, 0.0, 1.0) * mix(0.55, 1.0, shadow);
-            float retroGlow = pow(max(0.0, dot(n, viewDir)), 1.6) * 0.14;
-            float spec = pow(max(0.0, dot(n, halfVec)), 36.0) * 0.12 * shadow;
-            col = baseCol * (skyAmb * 0.68 + sunLight * wrapNdl * 0.68 + retroGlow) + sunLight * spec;
+            float retroGlow = pow(max(0.0, dot(n, viewDir)), 1.6) * 0.28;
+            float spec = pow(max(0.0, dot(n, halfVec)), 42.0) * 0.14 * shadow;
+            col = baseLin * (skyAmb * 1.15 + sunLight * wrapNdl * 0.76 + retroGlow) + sunLight * spec;
         } else {
-            // Brushed galvanized steel post & anodized aluminum backing
+            // Brushed galvanized steel post & anodized aluminum backing with metallic Specular IBL!
             float ndl = max(0.0, dot(n, sunD)) * mix(0.38, 1.0, shadow);
-            float spec = pow(max(0.0, dot(n, halfVec)), 28.0) * 0.34 * shadow;
-            col = baseCol * (skyAmb * 0.56 + sunLight * ndl * 0.82) + sunLight * spec;
+            float ndv = clamp(dot(n, viewDir), 0.04, 1.0);
+            float fres = 0.22 + 0.45 * pow(1.0 - ndv, 3.8);
+            float3 envRefl = evalSpecularIBL(reflect(-viewDir, n), 0.28, sunD, isAlpine);
+            float spec = pow(max(0.0, dot(n, halfVec)), 36.0) * 0.55 * shadow;
+            col = baseLin * (skyAmb * 0.85 + sunLight * ndl * 0.88) + envRefl * (baseLin * fres * mix(0.5, 1.0, shadow)) + sunLight * spec;
         }
 
         if (isAlpine) {
@@ -3650,6 +3745,151 @@ public enum RideShaders {
             col = naturalAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD);
         }
         return float4(col, 1.0);
+    }
+
+    // MARK: - HDR Post-Process Pass (Soft Dual-Kawase Bloom + Fitted ACES Filmic Tonemapping + Dithered sRGB)
+
+    struct PostOut {
+        float4 clipPos [[position]];
+        float2 uv;
+    };
+
+    struct BloomParams {
+        float2 texelSize;
+        float threshold;
+        float knee;
+    };
+
+    struct TonemapParams {
+        float exposure;
+        float bloomStrength;
+        float pad0;
+        float pad1;
+    };
+
+    inline float3 sanitizeHDR(float3 c, float maxVal) {
+        bool3 ok = isfinite(c) && (c >= float3(0.0)) && (c < float3(65504.0));
+        return clamp(select(float3(0.0), c, ok), float3(0.0), float3(maxVal));
+    }
+
+    vertex PostOut postProcessVertex(uint vid [[vertex_id]]) {
+        float2 pos[3] = {
+            float2(-1.0, -1.0),
+            float2( 3.0, -1.0),
+            float2(-1.0,  3.0)
+        };
+        float2 uvs[3] = {
+            float2(0.0, 1.0),
+            float2(2.0, 1.0),
+            float2(0.0, -1.0)
+        };
+        PostOut out;
+        out.clipPos = float4(pos[vid], 0.0, 1.0);
+        out.uv = uvs[vid];
+        return out;
+    }
+
+    // Soft-knee HDR highlight extractor with NaN/Inf scrubbing & firefly clamp (prevents bloom blobs!)
+    fragment float4 bloomPrefilterFragment(
+        PostOut in [[stage_in]],
+        texture2d<float> hdrTex [[texture(0)]],
+        constant BloomParams& p [[buffer(0)]]
+    ) {
+        constexpr sampler linSamp(coord::normalized, filter::linear, address::clamp_to_edge);
+        float2 d = p.texelSize * 0.5;
+        // 4-tap box prefilter suppresses single-pixel specular aliasing & scrubs non-finite texels before thresholding
+        float3 c0 = sanitizeHDR(hdrTex.sample(linSamp, in.uv + float2(-d.x, -d.y)).rgb, 16.0);
+        float3 c1 = sanitizeHDR(hdrTex.sample(linSamp, in.uv + float2( d.x, -d.y)).rgb, 16.0);
+        float3 c2 = sanitizeHDR(hdrTex.sample(linSamp, in.uv + float2(-d.x,  d.y)).rgb, 16.0);
+        float3 c3 = sanitizeHDR(hdrTex.sample(linSamp, in.uv + float2( d.x,  d.y)).rgb, 16.0);
+        // Karis-weighted average prevents single bright sub-pixel glints from pulsing bloom
+        float w0 = 1.0 / (1.0 + max(c0.r, max(c0.g, c0.b)));
+        float w1 = 1.0 / (1.0 + max(c1.r, max(c1.g, c1.b)));
+        float w2 = 1.0 / (1.0 + max(c2.r, max(c2.g, c2.b)));
+        float w3 = 1.0 / (1.0 + max(c3.r, max(c3.g, c3.b)));
+        float3 col = (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3) / max(w0 + w1 + w2 + w3, 1e-4);
+
+        float br = max(col.r, max(col.g, col.b));
+        float soft = clamp(br - p.threshold + p.knee, 0.0, 2.0 * p.knee);
+        soft = (soft * soft) / max(4.0 * p.knee, 1e-4);
+        float contrib = max(soft, br - p.threshold) / max(br, 1e-4);
+        return float4(col * max(0.0, contrib), 1.0);
+    }
+
+    // 5-tap Dual-Kawase bilinear downsample
+    fragment float4 bloomDownsampleFragment(
+        PostOut in [[stage_in]],
+        texture2d<float> srcTex [[texture(0)]],
+        constant BloomParams& p [[buffer(0)]]
+    ) {
+        constexpr sampler linSamp(coord::normalized, filter::linear, address::clamp_to_edge);
+        float2 d = p.texelSize;
+        float3 sum = srcTex.sample(linSamp, in.uv).rgb * 4.0;
+        sum += srcTex.sample(linSamp, in.uv + float2(-d.x, -d.y)).rgb;
+        sum += srcTex.sample(linSamp, in.uv + float2( d.x, -d.y)).rgb;
+        sum += srcTex.sample(linSamp, in.uv + float2(-d.x,  d.y)).rgb;
+        sum += srcTex.sample(linSamp, in.uv + float2( d.x,  d.y)).rgb;
+        return float4(sum * 0.125, 1.0);
+    }
+
+    // 9-tap tent upsample (blended additively onto next finer bloom mip for silky atmospheric glow)
+    fragment float4 bloomUpsampleFragment(
+        PostOut in [[stage_in]],
+        texture2d<float> srcTex [[texture(0)]],
+        constant BloomParams& p [[buffer(0)]]
+    ) {
+        constexpr sampler linSamp(coord::normalized, filter::linear, address::clamp_to_edge);
+        float2 d = p.texelSize * 1.15;
+        float3 sum = srcTex.sample(linSamp, in.uv).rgb * 4.0;
+        sum += srcTex.sample(linSamp, in.uv + float2(-d.x,  0.0)).rgb * 2.0;
+        sum += srcTex.sample(linSamp, in.uv + float2( d.x,  0.0)).rgb * 2.0;
+        sum += srcTex.sample(linSamp, in.uv + float2( 0.0, -d.y)).rgb * 2.0;
+        sum += srcTex.sample(linSamp, in.uv + float2( 0.0,  d.y)).rgb * 2.0;
+        sum += srcTex.sample(linSamp, in.uv + float2(-d.x, -d.y)).rgb;
+        sum += srcTex.sample(linSamp, in.uv + float2( d.x, -d.y)).rgb;
+        sum += srcTex.sample(linSamp, in.uv + float2(-d.x,  d.y)).rgb;
+        sum += srcTex.sample(linSamp, in.uv + float2( d.x,  d.y)).rgb;
+        return float4(sum * (1.0 / 16.0), 1.0);
+    }
+
+    // Stephen Hill fitted ACES Filmic RRT + ODT curve (preserves deep alpine sky blues & sunlit highlight rolloff!)
+    float3 acesFilmicFitted(float3 color) {
+        // sRGB/Rec.709 linear -> AP1 (column-major matrices)
+        const float3x3 ACESInputMat = float3x3(
+            float3(0.59719, 0.07600, 0.02840),
+            float3(0.35458, 0.90834, 0.13383),
+            float3(0.04823, 0.01566, 0.83777)
+        );
+        const float3x3 ACESOutputMat = float3x3(
+            float3( 1.60475, -0.10208, -0.00327),
+            float3(-0.53108,  1.10813, -0.07276),
+            float3(-0.07367, -0.00605,  1.07602)
+        );
+        float3 v = ACESInputMat * max(color, float3(0.0));
+        float3 a = v * (v + 0.0245786) - 0.000090537;
+        float3 b = v * (0.983729 * v + 0.4329510) + 0.238081;
+        return clamp(ACESOutputMat * (a / b), 0.0, 1.0);
+    }
+
+    fragment float4 tonemapFragment(
+        PostOut in [[stage_in]],
+        texture2d<float> hdrTex [[texture(0)]],
+        texture2d<float> bloomTex [[texture(1)]],
+        constant TonemapParams& tp [[buffer(0)]]
+    ) {
+        constexpr sampler linSamp(coord::normalized, filter::linear, address::clamp_to_edge);
+        float3 hdr = sanitizeHDR(hdrTex.sample(linSamp, in.uv).rgb, 65000.0);
+        float3 bloom = sanitizeHDR(bloomTex.sample(linSamp, in.uv).rgb, 65000.0);
+
+        // Combine HDR scene + delicate physical bloom glow, apply exposure, and filmic ACES tonemap
+        float3 col = (hdr + bloom * tp.bloomStrength) * tp.exposure;
+        col = acesFilmicFitted(col);
+
+        // Encode linear -> display sRGB + subtle interleaved-gradient-noise dither to eliminate 8-bit sky banding!
+        float3 srgb = linearToSrgb(col);
+        float ign = fract(52.9829189 * fract(dot(in.clipPos.xy, float2(0.06711056, 0.00583715))));
+        srgb = clamp(srgb + (ign - 0.5) * (1.0 / 255.0), 0.0, 1.0);
+        return float4(srgb, 1.0);
     }
     """
 }

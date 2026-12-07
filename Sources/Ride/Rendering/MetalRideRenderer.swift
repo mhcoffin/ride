@@ -18,6 +18,19 @@ struct RideUniforms {
     var markerParams: SIMD4<Float>
 }
 
+struct BloomParams {
+    var texelSize: SIMD2<Float>
+    var threshold: Float
+    var knee: Float
+}
+
+struct TonemapParams {
+    var exposure: Float
+    var bloomStrength: Float
+    var pad0: Float
+    var pad1: Float
+}
+
 @MainActor
 public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private let device: MTLDevice
@@ -31,10 +44,24 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private let shadowNaturePipeline: MTLRenderPipelineState
     private let shadowWildlifePipeline: MTLRenderPipelineState
     private let shadowSignPipeline: MTLRenderPipelineState
+    private let bloomPrefilterPipeline: MTLRenderPipelineState
+    private let bloomDownsamplePipeline: MTLRenderPipelineState
+    private let bloomUpsamplePipeline: MTLRenderPipelineState
+    private let tonemapPipeline: MTLRenderPipelineState
     private let skyDepthState: MTLDepthStencilState
     private let worldDepthState: MTLDepthStencilState
     private let shadowMapTexture: MTLTexture
     private let shadowMapSize = 2048
+
+    private struct HDRRenderTargets {
+        let width: Int
+        let height: Int
+        let hdrMSAATex: MTLTexture
+        let hdrResolveTex: MTLTexture
+        let hdrDepthTex: MTLTexture
+        let bloomMips: [MTLTexture]
+    }
+    private var hdrTargets: HDRRenderTargets?
 
     private let emptyWaterObstacleBuffer: MTLBuffer
 
@@ -149,18 +176,24 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                   let shadowNatureVert = library.makeFunction(name: "shadowNatureVertex"),
                   let shadowNatureFrag = library.makeFunction(name: "shadowNatureFragment"),
                   let shadowWildlifeVert = library.makeFunction(name: "shadowWildlifeVertex"),
-                  let shadowSignVert = library.makeFunction(name: "shadowSignVertex") else {
+                  let shadowSignVert = library.makeFunction(name: "shadowSignVertex"),
+                  let postVert = library.makeFunction(name: "postProcessVertex"),
+                  let bloomPrefilterFrag = library.makeFunction(name: "bloomPrefilterFragment"),
+                  let bloomDownsampleFrag = library.makeFunction(name: "bloomDownsampleFragment"),
+                  let bloomUpsampleFrag = library.makeFunction(name: "bloomUpsampleFragment"),
+                  let tonemapFrag = library.makeFunction(name: "tonemapFragment") else {
                 return nil
             }
 
-            let pixelFormat: MTLPixelFormat = .bgra8Unorm
+            let hdrPixelFormat: MTLPixelFormat = .rgba16Float
+            let displayPixelFormat: MTLPixelFormat = .bgra8Unorm
             let depthFormat: MTLPixelFormat = .depth32Float
 
-            // Sky pipeline
+            // Sky pipeline (HDR RGBA16Float 4x MSAA)
             let skyDesc = MTLRenderPipelineDescriptor()
             skyDesc.vertexFunction = skyVert
             skyDesc.fragmentFunction = skyFrag
-            skyDesc.colorAttachments[0].pixelFormat = pixelFormat
+            skyDesc.colorAttachments[0].pixelFormat = hdrPixelFormat
             skyDesc.depthAttachmentPixelFormat = depthFormat
             skyDesc.rasterSampleCount = sampleCount
             self.skyPipeline = try device.makeRenderPipelineState(descriptor: skyDesc)
@@ -194,7 +227,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             worldDesc.vertexFunction = worldVert
             worldDesc.fragmentFunction = worldFrag
             worldDesc.vertexDescriptor = vDesc
-            worldDesc.colorAttachments[0].pixelFormat = pixelFormat
+            worldDesc.colorAttachments[0].pixelFormat = hdrPixelFormat
             worldDesc.depthAttachmentPixelFormat = depthFormat
             worldDesc.rasterSampleCount = sampleCount
             self.worldPipeline = try device.makeRenderPipelineState(descriptor: worldDesc)
@@ -203,7 +236,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             natureDesc.vertexFunction = natureVert
             natureDesc.fragmentFunction = natureFrag
             natureDesc.vertexDescriptor = vDesc
-            natureDesc.colorAttachments[0].pixelFormat = pixelFormat
+            natureDesc.colorAttachments[0].pixelFormat = hdrPixelFormat
             natureDesc.depthAttachmentPixelFormat = depthFormat
             natureDesc.rasterSampleCount = sampleCount
             natureDesc.isAlphaToCoverageEnabled = true
@@ -214,7 +247,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             wildlifeDesc.vertexFunction = wildlifeVert
             wildlifeDesc.fragmentFunction = wildlifeFrag
             wildlifeDesc.vertexDescriptor = vDesc
-            wildlifeDesc.colorAttachments[0].pixelFormat = pixelFormat
+            wildlifeDesc.colorAttachments[0].pixelFormat = hdrPixelFormat
             wildlifeDesc.depthAttachmentPixelFormat = depthFormat
             wildlifeDesc.rasterSampleCount = sampleCount
             self.wildlifePipeline = try device.makeRenderPipelineState(descriptor: wildlifeDesc)
@@ -223,10 +256,46 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             signDesc.vertexFunction = signVert
             signDesc.fragmentFunction = signFrag
             signDesc.vertexDescriptor = vDesc
-            signDesc.colorAttachments[0].pixelFormat = pixelFormat
+            signDesc.colorAttachments[0].pixelFormat = hdrPixelFormat
             signDesc.depthAttachmentPixelFormat = depthFormat
             signDesc.rasterSampleCount = sampleCount
             self.sectionSignPipeline = try device.makeRenderPipelineState(descriptor: signDesc)
+
+            // HDR Post-Process Pipelines (Dual-Kawase Bloom + Fitted ACES Filmic Tonemap)
+            let prefilterDesc = MTLRenderPipelineDescriptor()
+            prefilterDesc.vertexFunction = postVert
+            prefilterDesc.fragmentFunction = bloomPrefilterFrag
+            prefilterDesc.colorAttachments[0].pixelFormat = hdrPixelFormat
+            prefilterDesc.rasterSampleCount = 1
+            self.bloomPrefilterPipeline = try device.makeRenderPipelineState(descriptor: prefilterDesc)
+
+            let downsampleDesc = MTLRenderPipelineDescriptor()
+            downsampleDesc.vertexFunction = postVert
+            downsampleDesc.fragmentFunction = bloomDownsampleFrag
+            downsampleDesc.colorAttachments[0].pixelFormat = hdrPixelFormat
+            downsampleDesc.rasterSampleCount = 1
+            self.bloomDownsamplePipeline = try device.makeRenderPipelineState(descriptor: downsampleDesc)
+
+            let upsampleDesc = MTLRenderPipelineDescriptor()
+            upsampleDesc.vertexFunction = postVert
+            upsampleDesc.fragmentFunction = bloomUpsampleFrag
+            upsampleDesc.colorAttachments[0].pixelFormat = hdrPixelFormat
+            upsampleDesc.colorAttachments[0].isBlendingEnabled = true
+            upsampleDesc.colorAttachments[0].sourceRGBBlendFactor = .one
+            upsampleDesc.colorAttachments[0].destinationRGBBlendFactor = .one
+            upsampleDesc.colorAttachments[0].rgbBlendOperation = .add
+            upsampleDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+            upsampleDesc.colorAttachments[0].destinationAlphaBlendFactor = .zero
+            upsampleDesc.colorAttachments[0].alphaBlendOperation = .add
+            upsampleDesc.rasterSampleCount = 1
+            self.bloomUpsamplePipeline = try device.makeRenderPipelineState(descriptor: upsampleDesc)
+
+            let tonemapDesc = MTLRenderPipelineDescriptor()
+            tonemapDesc.vertexFunction = postVert
+            tonemapDesc.fragmentFunction = tonemapFrag
+            tonemapDesc.colorAttachments[0].pixelFormat = displayPixelFormat
+            tonemapDesc.rasterSampleCount = 1
+            self.tonemapPipeline = try device.makeRenderPipelineState(descriptor: tonemapDesc)
 
             // Depth-only directional sun shadow map pipelines (2048x2048, single-sample)
             let shadowWorldDesc = MTLRenderPipelineDescriptor()
@@ -484,14 +553,79 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     public func configure(view: MTKView) {
         view.device = device
         view.colorPixelFormat = .bgra8Unorm
-        view.depthStencilPixelFormat = .depth32Float
-        view.sampleCount = sampleCount
+        view.depthStencilPixelFormat = .invalid
+        view.sampleCount = 1
         view.preferredFramesPerSecond = 60
         view.clearColor = MTLClearColor(red: 0.03, green: 0.02, blue: 0.08, alpha: 1.0)
         view.delegate = self
     }
 
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+    private func ensureHDRTargets(width: Int, height: Int) -> HDRRenderTargets? {
+        guard width > 0, height > 0 else { return nil }
+        if let cached = hdrTargets, cached.width == width, cached.height == height {
+            return cached
+        }
+
+        // Use tile-resident .memoryless MSAA targets on Apple Silicon (saves ~700MB at 5K & avoids MSAA DRAM writes);
+        // fall back to .private on Intel/AMD discrete GPUs.
+        let msaaStorageMode: MTLStorageMode = device.supportsFamily(.apple4) ? .memoryless : .private
+
+        let msaaDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false
+        )
+        msaaDesc.textureType = .type2DMultisample
+        msaaDesc.sampleCount = sampleCount
+        msaaDesc.usage = [.renderTarget]
+        msaaDesc.storageMode = msaaStorageMode
+
+        let resolveDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false
+        )
+        resolveDesc.usage = [.renderTarget, .shaderRead]
+        resolveDesc.storageMode = .private
+
+        let depthDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float, width: width, height: height, mipmapped: false
+        )
+        depthDesc.textureType = .type2DMultisample
+        depthDesc.sampleCount = sampleCount
+        depthDesc.usage = [.renderTarget]
+        depthDesc.storageMode = msaaStorageMode
+
+        guard let hdrMSAATex = device.makeTexture(descriptor: msaaDesc),
+              let hdrResolveTex = device.makeTexture(descriptor: resolveDesc),
+              let hdrDepthTex = device.makeTexture(descriptor: depthDesc) else {
+            return nil
+        }
+
+        var bloomMips: [MTLTexture] = []
+        var mipW = max(1, width >> 1)
+        var mipH = max(1, height >> 1)
+        for _ in 0..<4 {
+            let bDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba16Float, width: mipW, height: mipH, mipmapped: false
+            )
+            bDesc.usage = [.renderTarget, .shaderRead]
+            bDesc.storageMode = .private
+            guard let bTex = device.makeTexture(descriptor: bDesc) else { return nil }
+            bloomMips.append(bTex)
+            mipW = max(1, mipW >> 1)
+            mipH = max(1, mipH >> 1)
+        }
+
+        let targets = HDRRenderTargets(
+            width: width,
+            height: height,
+            hdrMSAATex: hdrMSAATex,
+            hdrResolveTex: hdrResolveTex,
+            hdrDepthTex: hdrDepthTex,
+            bloomMips: bloomMips
+        )
+        hdrTargets = targets
+        return targets
+    }
 
     public func draw(in view: MTKView) {
         guard let engine else { return }
@@ -513,25 +647,32 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
               let drawable = view.currentDrawable,
               let cmdBuf = commandQueue.makeCommandBuffer() else { return }
 
-        let size = view.drawableSize
-        guard size.width > 1, size.height > 1 else { return }
+        let targetW = drawable.texture.width
+        let targetH = drawable.texture.height
+        guard targetW > 1, targetH > 1 else { return }
+        passDesc.colorAttachments[0].loadAction = .dontCare
 
         let snapshot = engine.makeRenderSnapshot(frameDelta: dt)
-        encodeFrame(
+        guard encodeFrame(
             commandBuffer: cmdBuf,
-            renderPassDescriptor: passDesc,
+            finalPassDescriptor: passDesc,
+            targetWidth: targetW,
+            targetHeight: targetH,
             course: engine.course,
             snapshot: snapshot,
-            aspect: Float(size.width / size.height),
+            aspect: Float(targetW) / Float(targetH),
             frameDelta: Float(dt)
-        )
+        ) else {
+            return
+        }
 
         cmdBuf.present(drawable)
         cmdBuf.commit()
     }
 
-    /// Renders an offscreen PNG-ready NSImage using the exact live Metal pipeline.
+    /// Renders an offscreen PNG-ready NSImage using the exact live HDR + Bloom + ACES Metal pipeline.
     public func renderSnapshot(course: Course, snapshot: RideRenderSnapshot, width: Int = 1440, height: Int = 860) -> NSImage? {
+        guard width > 0, height > 0 else { return nil }
         if snapshot.style == .forestValley && forestValleyBuffers.uploadedCourseVersion != -999 {
             uploadNatureCourse(course, version: -999)
         }
@@ -542,61 +683,40 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             ensureSectionSigns(course: course, version: -999, ftp: snapshot.ftp, intensityBias: snapshot.intensityBias, ergMode: snapshot.ergControlMode)
         }
 
-        let msaaDesc = MTLTextureDescriptor.texture2DDescriptor(
+        let outputDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
         )
-        msaaDesc.textureType = .type2DMultisample
-        msaaDesc.sampleCount = sampleCount
-        msaaDesc.usage = [.renderTarget]
-        msaaDesc.storageMode = .private
+        outputDesc.usage = [.renderTarget]
+        outputDesc.storageMode = .shared
 
-        let resolveDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
-        )
-        resolveDesc.usage = [.renderTarget, .shaderRead]
-        resolveDesc.storageMode = .shared
-
-        let depthDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .depth32Float, width: width, height: height, mipmapped: false
-        )
-        depthDesc.textureType = .type2DMultisample
-        depthDesc.sampleCount = sampleCount
-        depthDesc.usage = [.renderTarget]
-        depthDesc.storageMode = .private
-
-        guard let msaaTex = device.makeTexture(descriptor: msaaDesc),
-              let resolveTex = device.makeTexture(descriptor: resolveDesc),
-              let depthTex = device.makeTexture(descriptor: depthDesc),
+        guard let outputTex = device.makeTexture(descriptor: outputDesc),
               let cmdBuf = commandQueue.makeCommandBuffer() else {
             return nil
         }
 
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = msaaTex
-        pass.colorAttachments[0].resolveTexture = resolveTex
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].storeAction = .multisampleResolve
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.02, green: 0.02, blue: 0.06, alpha: 1.0)
+        let finalPass = MTLRenderPassDescriptor()
+        finalPass.colorAttachments[0].texture = outputTex
+        finalPass.colorAttachments[0].loadAction = .dontCare
+        finalPass.colorAttachments[0].storeAction = .store
 
-        pass.depthAttachment.texture = depthTex
-        pass.depthAttachment.loadAction = .clear
-        pass.depthAttachment.storeAction = .dontCare
-        pass.depthAttachment.clearDepth = 1.0
-
-        encodeFrame(
+        guard encodeFrame(
             commandBuffer: cmdBuf,
-            renderPassDescriptor: pass,
+            finalPassDescriptor: finalPass,
+            targetWidth: width,
+            targetHeight: height,
             course: course,
             snapshot: snapshot,
             aspect: Float(width) / Float(height),
             frameDelta: nil
-        )
+        ) else {
+            return nil
+        }
         cmdBuf.commit()
         cmdBuf.waitUntilCompleted()
 
         let bytesPerRow = width * 4
         var pixels = [UInt8](repeating: 0, count: bytesPerRow * height)
-        resolveTex.getBytes(&pixels, bytesPerRow: bytesPerRow, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+        outputTex.getBytes(&pixels, bytesPerRow: bytesPerRow, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
 
         // Convert BGRA -> RGBA for CGImage
         for i in stride(from: 0, to: pixels.count, by: 4) {
@@ -605,6 +725,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             pixels[i + 2] = b
         }
 
+        let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         guard let provider = CGDataProvider(data: Data(pixels) as CFData),
               let cgImage = CGImage(
                 width: width,
@@ -612,7 +733,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 bitsPerComponent: 8,
                 bitsPerPixel: 32,
                 bytesPerRow: bytesPerRow,
-                space: CGColorSpaceCreateDeviceRGB(),
+                space: srgbColorSpace,
                 bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
                 provider: provider,
                 decode: nil,
@@ -647,12 +768,16 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
 
     private func encodeFrame(
         commandBuffer: MTLCommandBuffer,
-        renderPassDescriptor: MTLRenderPassDescriptor,
+        finalPassDescriptor: MTLRenderPassDescriptor,
+        targetWidth: Int,
+        targetHeight: Int,
         course: Course,
         snapshot: RideRenderSnapshot,
         aspect: Float,
         frameDelta: Float?
-    ) {
+    ) -> Bool {
+        guard let targets = ensureHDRTargets(width: targetWidth, height: targetHeight),
+              targets.bloomMips.count == 4 else { return false }
         let riderSample = snapshot.ergControlMode == .softERG
             ? course.sampleForRide(atDistance: snapshot.distance)
             : course.sampleForRide(atElapsed: snapshot.elapsed)
@@ -929,7 +1054,19 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             shadowEnc.endEncoding()
         }
 
-        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else { return }
+        // 1. Offscreen 4x MSAA Linear HDR Scene Pass (RGBA16Float -> resolves to hdrResolveTex)
+        let hdrPass = MTLRenderPassDescriptor()
+        hdrPass.colorAttachments[0].texture = targets.hdrMSAATex
+        hdrPass.colorAttachments[0].resolveTexture = targets.hdrResolveTex
+        hdrPass.colorAttachments[0].loadAction = .clear
+        hdrPass.colorAttachments[0].storeAction = .multisampleResolve
+        hdrPass.colorAttachments[0].clearColor = MTLClearColor(red: 0.02, green: 0.05, blue: 0.14, alpha: 1.0)
+        hdrPass.depthAttachment.texture = targets.hdrDepthTex
+        hdrPass.depthAttachment.loadAction = .clear
+        hdrPass.depthAttachment.storeAction = .dontCare
+        hdrPass.depthAttachment.clearDepth = 1.0
+
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: hdrPass) else { return false }
 
         // 1. Sky Pass
         encoder.setRenderPipelineState(skyPipeline)
@@ -1130,6 +1267,86 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         }
 
         encoder.endEncoding()
+
+        // 4. 4-Level Dual-Kawase Soft Physical Bloom Pass (Prefilter -> Downsample -> Additive Tent Upsample)
+        let bloomMips = targets.bloomMips
+        // 4a. Karis-weighted soft-knee HDR highlight prefilter (hdrResolveTex -> bloomMips[0])
+        let prePass = MTLRenderPassDescriptor()
+        prePass.colorAttachments[0].texture = bloomMips[0]
+        prePass.colorAttachments[0].loadAction = .dontCare
+        prePass.colorAttachments[0].storeAction = .store
+        if let bEnc = commandBuffer.makeRenderCommandEncoder(descriptor: prePass) {
+            var bp = BloomParams(
+                texelSize: SIMD2<Float>(1.0 / Float(targets.hdrResolveTex.width), 1.0 / Float(targets.hdrResolveTex.height)),
+                threshold: 1.35,
+                knee: 0.55
+            )
+            bEnc.setRenderPipelineState(bloomPrefilterPipeline)
+            bEnc.setFragmentTexture(targets.hdrResolveTex, index: 0)
+            bEnc.setFragmentBytes(&bp, length: MemoryLayout<BloomParams>.stride, index: 0)
+            bEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            bEnc.endEncoding()
+        }
+
+        // 4b. Downsample chain (0 -> 1 -> 2 -> 3)
+        for i in 0..<3 {
+            let src = bloomMips[i]
+            let dst = bloomMips[i + 1]
+            let downPass = MTLRenderPassDescriptor()
+            downPass.colorAttachments[0].texture = dst
+            downPass.colorAttachments[0].loadAction = .dontCare
+            downPass.colorAttachments[0].storeAction = .store
+            if let bEnc = commandBuffer.makeRenderCommandEncoder(descriptor: downPass) {
+                var bp = BloomParams(
+                    texelSize: SIMD2<Float>(1.0 / Float(src.width), 1.0 / Float(src.height)),
+                    threshold: 0,
+                    knee: 0
+                )
+                bEnc.setRenderPipelineState(bloomDownsamplePipeline)
+                bEnc.setFragmentTexture(src, index: 0)
+                bEnc.setFragmentBytes(&bp, length: MemoryLayout<BloomParams>.stride, index: 0)
+                bEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                bEnc.endEncoding()
+            }
+        }
+
+        // 4c. Additive tent upsample chain (3 -> 2 -> 1 -> 0)
+        for i in stride(from: 3, through: 1, by: -1) {
+            let src = bloomMips[i]
+            let dst = bloomMips[i - 1]
+            let upPass = MTLRenderPassDescriptor()
+            upPass.colorAttachments[0].texture = dst
+            upPass.colorAttachments[0].loadAction = .load
+            upPass.colorAttachments[0].storeAction = .store
+            if let bEnc = commandBuffer.makeRenderCommandEncoder(descriptor: upPass) {
+                var bp = BloomParams(
+                    texelSize: SIMD2<Float>(1.0 / Float(src.width), 1.0 / Float(src.height)),
+                    threshold: 0,
+                    knee: 0
+                )
+                bEnc.setRenderPipelineState(bloomUpsamplePipeline)
+                bEnc.setFragmentTexture(src, index: 0)
+                bEnc.setFragmentBytes(&bp, length: MemoryLayout<BloomParams>.stride, index: 0)
+                bEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                bEnc.endEncoding()
+            }
+        }
+
+        // 5. Final Fitted ACES Filmic Tonemapping + Dithered IEC sRGB Pass -> Display Drawable / Snapshot
+        guard let toneEnc = commandBuffer.makeRenderCommandEncoder(descriptor: finalPassDescriptor) else { return false }
+        var tp = TonemapParams(
+            exposure: 1.0,
+            bloomStrength: 0.055,
+            pad0: 0.0,
+            pad1: 0.0
+        )
+        toneEnc.setRenderPipelineState(tonemapPipeline)
+        toneEnc.setFragmentTexture(targets.hdrResolveTex, index: 0)
+        toneEnc.setFragmentTexture(bloomMips[0], index: 1)
+        toneEnc.setFragmentBytes(&tp, length: MemoryLayout<TonemapParams>.stride, index: 0)
+        toneEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        toneEnc.endEncoding()
+        return true
     }
 
     private func drawIndexedMeshWindow(
