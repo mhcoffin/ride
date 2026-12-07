@@ -8,7 +8,11 @@ struct RideUniforms {
     var viewProjection: simd_float4x4
     var invViewProjection: simd_float4x4
     var modelMatrix: simd_float4x4
-    var lightViewProjection: simd_float4x4
+    var lightViewProjection: simd_float4x4      // active cascade light VP during shadow passes
+    var shadowLightVP0: simd_float4x4           // Cascade 0: near hero (0..32m, ~2.15cm/texel)
+    var shadowLightVP1: simd_float4x4           // Cascade 1: mid valley (32..132m, ~7.8cm/texel)
+    var shadowLightVP2: simd_float4x4           // Cascade 2: far peaks & forests (132..445m, ~24.4cm/texel)
+    var shadowCascadeParams: SIMD4<Float>       // x = split0, y = split1, z = split2, w = reserved
     var cameraPos: SIMD4<Float>
     var forwardDir: SIMD4<Float>
     var zoneColor: SIMD4<Float>
@@ -16,6 +20,94 @@ struct RideUniforms {
     var sunDir: SIMD4<Float>
     var wildlifeParams: SIMD4<Float>
     var markerParams: SIMD4<Float>
+}
+
+struct ShadowCascadeSpec {
+    let forwardOffset: Float
+    let halfExtent: Float
+    let lightBackDist: Float
+    let nearZ: Float
+    let farZ: Float
+    let splitDist: Float
+    let depthBias: Float
+    let slopeScale: Float
+    let biasClamp: Float
+    // Separate caster windows sized by max shadow throw (terrain wall ~100m -> ~205m throw; trees ~30m -> ~62m throw)
+    let terrainBehind: Float
+    let terrainAhead: Float
+    let treeBehind: Float
+    let treeAhead: Float
+    let includeFineCasters: Bool   // ferns, cyclist
+    let includeMediumCasters: Bool // road, shrubs, section signs
+    let useAlphaCutoutTrees: Bool  // true for Cascades 0 & 1 (crisp foliage cutouts); false for Cascade 2 (zero-fragment HSR!)
+}
+
+enum ShadowCascadeBuilder {
+    static let cascadeCount = 3
+    static let usesDepthClamp = true
+    static let specs: [ShadowCascadeSpec] = [
+        // Cascade 0 (Near Hero): 44m x 44m (~2.15 cm/texel) — crisp bike spokes, limbs, signs, roadside detail
+        ShadowCascadeSpec(
+            forwardOffset: 14.0, halfExtent: 22.0,
+            lightBackDist: 115.0, nearZ: 10.0, farZ: 240.0,
+            splitDist: 32.0,
+            depthBias: 0.55, slopeScale: 1.35, biasClamp: 0.006,
+            terrainBehind: 220.0, terrainAhead: 250.0,
+            treeBehind: 72.0, treeAhead: 104.0,
+            includeFineCasters: true, includeMediumCasters: true, useAlphaCutoutTrees: true
+        ),
+        // Cascade 1 (Mid Valley): 160m x 160m (~7.8 cm/texel) — roadside forests, stone bridges, wildlife & dinosaurs
+        ShadowCascadeSpec(
+            forwardOffset: 66.0, halfExtent: 80.0,
+            lightBackDist: 180.0, nearZ: 10.0, farZ: 370.0,
+            splitDist: 132.0,
+            depthBias: 0.75, slopeScale: 1.60, biasClamp: 0.008,
+            terrainBehind: 225.0, terrainAhead: 360.0,
+            treeBehind: 80.0, treeAhead: 215.0,
+            includeFineCasters: false, includeMediumCasters: true, useAlphaCutoutTrees: true
+        ),
+        // Cascade 2 (Far Mountains & Valley): 500m x 500m (~24.4 cm/texel) — sweeping alpine ridges & distant forests to ~445m!
+        ShadowCascadeSpec(
+            forwardOffset: 220.0, halfExtent: 250.0,
+            lightBackDist: 350.0, nearZ: 10.0, farZ: 720.0,
+            splitDist: 445.0,
+            depthBias: 1.15, slopeScale: 2.15, biasClamp: 0.012,
+            terrainBehind: 240.0, terrainAhead: 680.0,
+            treeBehind: 95.0, treeAhead: 535.0,
+            includeFineCasters: false, includeMediumCasters: false, useAlphaCutoutTrees: false
+        )
+    ]
+
+    static func buildLightVP(
+        spec: ShadowCascadeSpec,
+        riderPosition: SIMD3<Float>,
+        horizForward: SIMD3<Float>,
+        sunDir: SIMD3<Float>,
+        shadowMapSize: Int
+    ) -> simd_float4x4 {
+        let focus = riderPosition + horizForward * spec.forwardOffset
+        let lightView = lookAtRightHanded(
+            eye: focus + sunDir * spec.lightBackDist,
+            target: focus,
+            up: SIMD3<Float>(0, 1, 0)
+        )
+        var lightProj = orthographicRightHanded(
+            left: -spec.halfExtent,
+            right: spec.halfExtent,
+            bottom: -spec.halfExtent,
+            top: spec.halfExtent,
+            nearZ: spec.nearZ,
+            farZ: spec.farZ
+        )
+        // Snap world origin in NDC to the exact shadow-map texel lattice so shadows never swim while riding!
+        let originLightNDC = lightProj * lightView * SIMD4<Float>(0, 0, 0, 1)
+        let texelStep = 2.0 / Float(max(1, shadowMapSize))
+        let snapX = (originLightNDC.x / texelStep).rounded() * texelStep - originLightNDC.x
+        let snapY = (originLightNDC.y / texelStep).rounded() * texelStep - originLightNDC.y
+        lightProj.columns.3.x += snapX
+        lightProj.columns.3.y += snapY
+        return lightProj * lightView
+    }
 }
 
 struct BloomParams {
@@ -42,6 +134,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private let sectionSignPipeline: MTLRenderPipelineState
     private let shadowWorldPipeline: MTLRenderPipelineState
     private let shadowNaturePipeline: MTLRenderPipelineState
+    private let shadowNatureOpaquePipeline: MTLRenderPipelineState
     private let shadowWildlifePipeline: MTLRenderPipelineState
     private let shadowSignPipeline: MTLRenderPipelineState
     private let bloomPrefilterPipeline: MTLRenderPipelineState
@@ -150,6 +243,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private weak var engine: RideEngine?
     private var lastFrameDate: Date = Date()
     private let sampleCount = 4
+    internal var lastSnapshotGPUTimeMS: Double = 0
 
     public init?(engine: RideEngine? = nil) {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -314,6 +408,15 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             shadowNatureDesc.rasterSampleCount = 1
             self.shadowNaturePipeline = try device.makeRenderPipelineState(descriptor: shadowNatureDesc)
 
+            // Fast depth-only instanced nature shadow pipeline (fragmentFunction = nil -> full Apple GPU HSR for far cascade & boulders!)
+            let shadowNatureOpaqueDesc = MTLRenderPipelineDescriptor()
+            shadowNatureOpaqueDesc.vertexFunction = shadowNatureVert
+            shadowNatureOpaqueDesc.fragmentFunction = nil
+            shadowNatureOpaqueDesc.vertexDescriptor = vDesc
+            shadowNatureOpaqueDesc.depthAttachmentPixelFormat = depthFormat
+            shadowNatureOpaqueDesc.rasterSampleCount = 1
+            self.shadowNatureOpaquePipeline = try device.makeRenderPipelineState(descriptor: shadowNatureOpaqueDesc)
+
             let shadowWildlifeDesc = MTLRenderPipelineDescriptor()
             shadowWildlifeDesc.vertexFunction = shadowWildlifeVert
             shadowWildlifeDesc.fragmentFunction = nil
@@ -336,6 +439,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 height: shadowMapSize,
                 mipmapped: false
             )
+            shadowTexDesc.textureType = .type2DArray
+            shadowTexDesc.arrayLength = ShadowCascadeBuilder.cascadeCount
             shadowTexDesc.usage = [.renderTarget, .shaderRead]
             shadowTexDesc.storageMode = .private
             guard let shadowTex = device.makeTexture(descriptor: shadowTexDesc) else { return nil }
@@ -713,6 +818,9 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         }
         cmdBuf.commit()
         cmdBuf.waitUntilCompleted()
+        if cmdBuf.gpuEndTime > cmdBuf.gpuStartTime {
+            lastSnapshotGPUTimeMS = (cmdBuf.gpuEndTime - cmdBuf.gpuStartTime) * 1000.0
+        }
 
         let bytesPerRow = width * 4
         var pixels = [UInt8](repeating: 0, count: bytesPerRow * height)
@@ -812,25 +920,34 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             sunDir = simd_normalize(SIMD3<Float>(0.54, 0.56, -0.63))
         }
 
-        // Compute texel-snapped orthographic light view-projection centered ahead of the cyclist
-        // Tight nearZ..farZ (25..245 = 220m) maximizes shadow-map depth precision and prevents contact shadow Peter-Panning!
-        let horizFwd = simd_normalize(SIMD3<Float>(riderSample.tangent.x, 0, riderSample.tangent.z))
-        let shadowFocus = riderSample.position + horizFwd * 30.0
-        let lightView = lookAtRightHanded(eye: shadowFocus + sunDir * 135.0, target: shadowFocus, up: SIMD3<Float>(0, 1, 0))
-        var lightProj = orthographicRightHanded(left: -62.0, right: 62.0, bottom: -78.0, top: 78.0, nearZ: 22.0, farZ: 248.0)
-        let originLightNDC = lightProj * lightView * SIMD4<Float>(0, 0, 0, 1)
-        let texelStep = 2.0 / Float(shadowMapSize)
-        let snapX = (originLightNDC.x / texelStep).rounded() * texelStep - originLightNDC.x
-        let snapY = (originLightNDC.y / texelStep).rounded() * texelStep - originLightNDC.y
-        lightProj.columns.3.x += snapX
-        lightProj.columns.3.y += snapY
-        let lightVP = lightProj * lightView
+        // Build 3 texel-snapped orthographic directional shadow cascades (Near 2.15cm/tx, Mid 7.8cm/tx, Far 24.4cm/tx)
+        let rawHorizFwd = SIMD3<Float>(riderSample.tangent.x, 0, riderSample.tangent.z)
+        let horizFwd = simd_length_squared(rawHorizFwd) > 1e-6 ? simd_normalize(rawHorizFwd) : SIMD3<Float>(0, 0, -1)
+        let cascadeSpecs = ShadowCascadeBuilder.specs
+        let cascadeVPs = cascadeSpecs.map { spec in
+            ShadowCascadeBuilder.buildLightVP(
+                spec: spec,
+                riderPosition: riderSample.position,
+                horizForward: horizFwd,
+                sunDir: sunDir,
+                shadowMapSize: shadowMapSize
+            )
+        }
 
         var uniforms = RideUniforms(
             viewProjection: vp,
             invViewProjection: invVP,
             modelMatrix: matrix_identity_float4x4,
-            lightViewProjection: lightVP,
+            lightViewProjection: cascadeVPs[0],
+            shadowLightVP0: cascadeVPs[0],
+            shadowLightVP1: cascadeVPs[1],
+            shadowLightVP2: cascadeVPs[2],
+            shadowCascadeParams: SIMD4<Float>(
+                cascadeSpecs[0].splitDist,
+                cascadeSpecs[1].splitDist,
+                cascadeSpecs[2].splitDist,
+                0.0
+            ),
             cameraPos: SIMD4<Float>(camPos, Float(snapshot.visualTime)),
             forwardDir: SIMD4<Float>(forward, Float(snapshot.style.rawValue)),
             zoneColor: SIMD4<Float>(snapshot.zone.rgb, Float(snapshot.powerFraction)),
@@ -923,21 +1040,35 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         let riderDist = Float(riderSample.distance)
         let buffers = snapshot.style == .alpineHigh ? alpineHighBuffers : forestValleyBuffers
 
-        // 0. Directional Sun Shadow Map Pass (depth-only 2048x2048)
-        let shadowPass = MTLRenderPassDescriptor()
-        shadowPass.depthAttachment.texture = shadowMapTexture
-        shadowPass.depthAttachment.loadAction = .clear
-        shadowPass.depthAttachment.storeAction = .store
-        shadowPass.depthAttachment.clearDepth = 1.0
+        // 0. 3-Cascade Directional Sun Shadow Map Passes (depth-only 2048x2048 x 3 array slices)
+        for (cascadeIdx, spec) in cascadeSpecs.enumerated() {
+            var cascadeUniforms = uniforms
+            cascadeUniforms.lightViewProjection = cascadeVPs[cascadeIdx]
 
-        if let shadowEnc = commandBuffer.makeRenderCommandEncoder(descriptor: shadowPass) {
+            let shadowPass = MTLRenderPassDescriptor()
+            shadowPass.depthAttachment.texture = shadowMapTexture
+            shadowPass.depthAttachment.slice = cascadeIdx
+            shadowPass.depthAttachment.loadAction = .clear
+            shadowPass.depthAttachment.storeAction = .store
+            shadowPass.depthAttachment.clearDepth = 1.0
+
+            guard let shadowEnc = commandBuffer.makeRenderCommandEncoder(descriptor: shadowPass) else { continue }
             shadowEnc.setDepthStencilState(worldDepthState)
             shadowEnc.setCullMode(.none)
-            shadowEnc.setDepthBias(0.65, slopeScale: 1.45, clamp: 0.008)
+            // Depth clamping (pancaking) prevents tall up-sun mountains/ridges from clipping the near plane and leaving holes!
+            if ShadowCascadeBuilder.usesDepthClamp {
+                shadowEnc.setDepthClipMode(.clamp)
+            }
+            shadowEnc.setDepthBias(spec.depthBias, slopeScale: spec.slopeScale, clamp: spec.biasClamp)
 
-            // World geometry (terrain, stone bridges, gantry arches)
+            let minTerrainDist = riderDist - spec.terrainBehind
+            let maxTerrainDist = riderDist + spec.terrainAhead
+            let minTreeDist = riderDist - spec.treeBehind
+            let maxTreeDist = riderDist + spec.treeAhead
+
+            // World geometry (terrain mountains/ridges, stone bridges, gantry arches, road deck)
             shadowEnc.setRenderPipelineState(shadowWorldPipeline)
-            shadowEnc.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+            shadowEnc.setVertexBytes(&cascadeUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
             if let natBuf = buffers.worldVertexBuffer, buffers.worldVertexCount > 0 {
                 shadowEnc.setVertexBuffer(natBuf, offset: 0, index: 0)
                 shadowEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.worldVertexCount)
@@ -948,30 +1079,32 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 indexBuffer: buffers.terrainIndexBuffer,
                 ringDistances: buffers.terrainRingDistances,
                 indicesPerRingStrip: buffers.terrainIndicesPerRingStrip,
-                minDist: riderDist - 120,
-                maxDist: riderDist + 240
+                minDist: minTerrainDist,
+                maxDist: maxTerrainDist
             )
-            drawIndexedMeshWindow(
-                encoder: shadowEnc,
-                vertexBuffer: buffers.roadVertexBuffer,
-                indexBuffer: buffers.roadIndexBuffer,
-                ringDistances: buffers.roadRingDistances,
-                indicesPerRingStrip: buffers.roadIndicesPerRingStrip,
-                minDist: riderDist - 120,
-                maxDist: riderDist + 240
-            )
+            if spec.includeMediumCasters {
+                drawIndexedMeshWindow(
+                    encoder: shadowEnc,
+                    vertexBuffer: buffers.roadVertexBuffer,
+                    indexBuffer: buffers.roadIndexBuffer,
+                    ringDistances: buffers.roadRingDistances,
+                    indicesPerRingStrip: buffers.roadIndicesPerRingStrip,
+                    minDist: minTreeDist,
+                    maxDist: maxTreeDist
+                )
+            }
 
-            // Feathered instanced trees & ferns cast crisp alpha-cutout shadows!
-            shadowEnc.setRenderPipelineState(shadowNaturePipeline)
-            shadowEnc.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+            // Instanced trees: feathered alpha-cutout in Cascades 0 & 1; fast depth-only HSR in Cascade 2 (24 cm/tx)
+            shadowEnc.setRenderPipelineState(spec.useAlphaCutoutTrees ? shadowNaturePipeline : shadowNatureOpaquePipeline)
+            shadowEnc.setVertexBytes(&cascadeUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
             drawInstancedWindow(
                 encoder: shadowEnc,
                 meshBuffer: coniferMeshBuffer,
                 meshVertexCount: coniferMeshCount,
                 instanceBuffer: buffers.coniferInstBuffer,
                 distances: buffers.coniferDistances,
-                minDist: riderDist - 65,
-                maxDist: riderDist + 170
+                minDist: minTreeDist,
+                maxDist: maxTreeDist
             )
             drawInstancedWindow(
                 encoder: shadowEnc,
@@ -979,8 +1112,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 meshVertexCount: broadleafMeshCount,
                 instanceBuffer: buffers.broadleafInstBuffer,
                 distances: buffers.broadleafDistances,
-                minDist: riderDist - 65,
-                maxDist: riderDist + 170
+                minDist: minTreeDist,
+                maxDist: maxTreeDist
             )
             drawInstancedWindow(
                 encoder: shadowEnc,
@@ -988,66 +1121,73 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 meshVertexCount: birchMeshCount,
                 instanceBuffer: buffers.birchInstBuffer,
                 distances: buffers.birchDistances,
-                minDist: riderDist - 65,
-                maxDist: riderDist + 165
+                minDist: minTreeDist,
+                maxDist: maxTreeDist
             )
-            drawInstancedWindow(
-                encoder: shadowEnc,
-                meshBuffer: fernMeshBuffer,
-                meshVertexCount: fernMeshCount,
-                instanceBuffer: buffers.fernInstBuffer,
-                distances: buffers.fernDistances,
-                minDist: riderDist - 25,
-                maxDist: riderDist + 100
-            )
-            drawInstancedWindow(
-                encoder: shadowEnc,
-                meshBuffer: shrubMeshBuffer,
-                meshVertexCount: shrubMeshCount,
-                instanceBuffer: buffers.shrubInstBuffer,
-                distances: buffers.shrubDistances,
-                minDist: riderDist - 35,
-                maxDist: riderDist + 125
-            )
+            if spec.includeFineCasters {
+                drawInstancedWindow(
+                    encoder: shadowEnc,
+                    meshBuffer: fernMeshBuffer,
+                    meshVertexCount: fernMeshCount,
+                    instanceBuffer: buffers.fernInstBuffer,
+                    distances: buffers.fernDistances,
+                    minDist: riderDist - 25,
+                    maxDist: riderDist + 65
+                )
+            }
+            if spec.includeMediumCasters {
+                drawInstancedWindow(
+                    encoder: shadowEnc,
+                    meshBuffer: shrubMeshBuffer,
+                    meshVertexCount: shrubMeshCount,
+                    instanceBuffer: buffers.shrubInstBuffer,
+                    distances: buffers.shrubDistances,
+                    minDist: minTreeDist,
+                    maxDist: min(maxTreeDist, riderDist + 165)
+                )
+            }
+            // River & shoreline boulders are opaque solid rock -> always use zero-fragment HSR pipeline across all 3 cascades!
+            shadowEnc.setRenderPipelineState(shadowNatureOpaquePipeline)
             drawInstancedWindow(
                 encoder: shadowEnc,
                 meshBuffer: boulderMeshBuffer,
                 meshVertexCount: boulderMeshCount,
                 instanceBuffer: buffers.boulderInstBuffer,
                 distances: buffers.boulderDistances,
-                minDist: riderDist - 40,
-                maxDist: riderDist + 160
+                minDist: minTreeDist,
+                maxDist: min(maxTreeDist, riderDist + 480)
             )
 
-            // Animated wildlife, dinosaurs & soaring flyers cast real directional sun shadows (per-species density)!
+            // Animated wildlife, dinosaurs & soaring flyers cast real directional sun shadows across all cascades!
             if snapshot.wildlifeDensities.anyEnabled {
                 shadowEnc.setRenderPipelineState(shadowWildlifePipeline)
                 drawWildlifeWindow(
                     encoder: shadowEnc,
                     buffers: buffers,
-                    uniforms: uniforms,
+                    uniforms: cascadeUniforms,
                     densities: snapshot.wildlifeDensities,
-                    minDist: riderDist - 95,
-                    maxDist: riderDist + 190
+                    minDist: minTreeDist,
+                    maxDist: maxTreeDist
                 )
             }
 
-            shadowEnc.setRenderPipelineState(shadowWorldPipeline)
-
-            // Compact 3D roadside section signs cast real directional shadows when Road Sign mode is active
-            if snapshot.sectionMarkerStyle == .roadSign,
+            // Compact 3D roadside section signs cast crisp shadows in near & mid cascades
+            if spec.includeMediumCasters,
+               snapshot.sectionMarkerStyle == .roadSign,
                let signBuf = signVertexBuffer, signVertexCount > 0 {
                 shadowEnc.setRenderPipelineState(shadowSignPipeline)
                 shadowEnc.setVertexBuffer(signBuf, offset: 0, index: 0)
-                shadowEnc.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                shadowEnc.setVertexBytes(&cascadeUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
                 shadowEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: signVertexCount)
-                shadowEnc.setRenderPipelineState(shadowWorldPipeline)
             }
 
-            // Articulated human cyclist + bike shadow on the road!
-            if let riderBuf = riderBufForFrame {
+            // Articulated human cyclist + bike casts ultra-sharp 2.15 cm/texel shadow in Cascade 0!
+            if spec.includeFineCasters, let riderBuf = riderBufForFrame {
+                var cascadeRiderUniforms = riderUniforms
+                cascadeRiderUniforms.lightViewProjection = cascadeVPs[cascadeIdx]
+                shadowEnc.setRenderPipelineState(shadowWorldPipeline)
                 shadowEnc.setVertexBuffer(riderBuf, offset: 0, index: 0)
-                shadowEnc.setVertexBytes(&riderUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                shadowEnc.setVertexBytes(&cascadeRiderUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
                 shadowEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: riderScratchVerts.count)
             }
 

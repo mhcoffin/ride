@@ -635,15 +635,126 @@ final class RideTests: XCTestCase {
             XCTAssertGreaterThan(maxLuma - minLuma, 0.35, "\(style.title) HDR render should exhibit healthy contrast")
         }
 
-        // Exercise HDR target cache rebuild & bloom mip size clamping across tiny and odd resize dimensions
+        // Measure full-res 1440x860 GPU frame time (warmed cache) and exercise tiny/odd resize dimensions
         let resizeSnap = RideRenderSnapshot(
             elapsed: 120.0, distance: 450.0, physicalElevation: 12.0, grade: 0.04, speedMS: 9.5,
             targetWatts: 200.0, actualWatts: 200.0, ftp: 250.0, cadenceRPM: 86.0, zone: .tempo,
             style: .alpineHigh, isPaused: false, visualTime: 120.0
         )
+        _ = renderer.renderSnapshot(course: course, snapshot: resizeSnap, width: 1440, height: 860)
+        _ = renderer.renderSnapshot(course: course, snapshot: resizeSnap, width: 1440, height: 860)
+        let alpineMS = renderer.lastSnapshotGPUTimeMS
+        let forestSnap = RideRenderSnapshot(
+            elapsed: 120.0, distance: 450.0, physicalElevation: 12.0, grade: 0.04, speedMS: 9.5,
+            targetWatts: 200.0, actualWatts: 200.0, ftp: 250.0, cadenceRPM: 86.0, zone: .tempo,
+            style: .forestValley, isPaused: false, visualTime: 120.0
+        )
+        _ = renderer.renderSnapshot(course: course, snapshot: forestSnap, width: 1440, height: 860)
+        _ = renderer.renderSnapshot(course: course, snapshot: forestSnap, width: 1440, height: 860)
+        let forestMS = renderer.lastSnapshotGPUTimeMS
+        print(String(format: "[GPU Benchmark 1440x860 3-Cascade CSM + HDR + Bloom] Alpine High: %.2f ms, Forest Valley: %.2f ms", alpineMS, forestMS))
+
         for (w, h) in [(1, 1), (2, 2), (321, 181)] {
             let resized = renderer.renderSnapshot(course: course, snapshot: resizeSnap, width: w, height: h)
             XCTAssertNotNil(resized, "HDR pipeline should handle \(w)x\(h) resize cleanly without crashing")
+        }
+    }
+
+    func testCascadedShadowMapSpecsAndTexelSnapping() {
+        // 1. Verify exact Swift <-> MSL uniform layout parity (7 float4x4 = 448B, shadowCascadeParams @ 448, cameraPos @ 464, total 576B)
+        XCTAssertEqual(MemoryLayout<RideUniforms>.stride, 576)
+        XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.shadowCascadeParams), 448)
+        XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.cameraPos), 464)
+        XCTAssertTrue(ShadowCascadeBuilder.usesDepthClamp, "Shadow passes must enable hardware depth clamping for tall up-sun peaks")
+
+        // 2. Verify 3 cascades with strictly increasing extents, split distances, and caster reach covering full shadow throw!
+        let specs = ShadowCascadeBuilder.specs
+        XCTAssertEqual(specs.count, ShadowCascadeBuilder.cascadeCount)
+        XCTAssertEqual(specs.count, 3)
+        XCTAssertLessThan(specs[0].halfExtent, specs[1].halfExtent)
+        XCTAssertLessThan(specs[1].halfExtent, specs[2].halfExtent)
+        XCTAssertLessThan(specs[0].splitDist, specs[1].splitDist)
+        XCTAssertLessThan(specs[1].splitDist, specs[2].splitDist)
+        XCTAssertGreaterThanOrEqual(specs[2].splitDist, 400.0, "Far cascade should cover mountain & valley shadows beyond 400m")
+        XCTAssertTrue(specs[0].includeFineCasters && specs[0].includeMediumCasters && specs[0].useAlphaCutoutTrees)
+        XCTAssertFalse(specs[1].includeFineCasters)
+        XCTAssertTrue(specs[1].includeMediumCasters && specs[1].useAlphaCutoutTrees)
+        XCTAssertFalse(specs[2].includeFineCasters || specs[2].includeMediumCasters || specs[2].useAlphaCutoutTrees)
+
+        // Worst-case horizontal shadow throw at lowest sun elevation (Forest Valley sunDir.y = 0.44 => cot ~ 2.04)
+        let forestSun = simd_normalize(SIMD3<Float>(0.62, 0.44, -0.65))
+        let alpineSun = simd_normalize(SIMD3<Float>(0.54, 0.56, -0.63))
+        let maxCotElev = max(
+            sqrt(1.0 - forestSun.y * forestSun.y) / forestSun.y,
+            sqrt(1.0 - alpineSun.y * alpineSun.y) / alpineSun.y
+        )
+        let wallThrow100m = 100.0 * maxCotElev // ~204m
+        let treeThrow30m  = 30.0  * maxCotElev // ~61m
+        for (idx, spec) in specs.enumerated() {
+            let receiverBehind = max(0.0, spec.halfExtent - spec.forwardOffset)
+            let receiverAhead  = spec.forwardOffset + spec.halfExtent
+            XCTAssertGreaterThanOrEqual(spec.terrainBehind, receiverBehind + wallThrow100m,
+                "Cascade \(idx) terrainBehind must cover receiver range + 100m mountain shadow throw")
+            XCTAssertGreaterThanOrEqual(spec.terrainAhead, receiverAhead + wallThrow100m,
+                "Cascade \(idx) terrainAhead must cover receiver range + 100m mountain shadow throw")
+            XCTAssertGreaterThanOrEqual(spec.treeBehind, receiverBehind + treeThrow30m,
+                "Cascade \(idx) treeBehind must cover receiver range + 30m tree shadow throw")
+            XCTAssertGreaterThanOrEqual(spec.treeAhead, receiverAhead + treeThrow30m,
+                "Cascade \(idx) treeAhead must cover receiver range + 30m tree shadow throw")
+        }
+
+        // 3. Verify texel-snapping locks every fixed world point to an integer texel lattice near origin AND 10km out!
+        let shadowMapSize = 2048
+        let horizFwd = simd_normalize(SIMD3<Float>(0.2, 0.0, -0.98))
+        for (label, riderBase, maxFracTol) in [
+            ("near origin", SIMD3<Float>(0.0, 2.0, -10.0), Float(1e-3)),
+            ("10km down course", SIMD3<Float>(1800.0, 120.0, -9800.0), Float(0.05))
+        ] {
+            let fixedWorldPt = SIMD4<Float>(riderBase + SIMD3<Float>(12.5, 2.2, -28.0), 1.0)
+            for (idx, spec) in specs.enumerated() {
+                let vpA = ShadowCascadeBuilder.buildLightVP(
+                    spec: spec,
+                    riderPosition: riderBase,
+                    horizForward: horizFwd,
+                    sunDir: alpineSun,
+                    shadowMapSize: shadowMapSize
+                )
+                let focus = riderBase + horizFwd * spec.forwardOffset
+                let focusClip = vpA * SIMD4<Float>(focus, 1.0)
+                let focusNDC = SIMD3<Float>(focusClip.x, focusClip.y, focusClip.z) / focusClip.w
+                XCTAssertLessThan(abs(focusNDC.x), 0.01, "Cascade \(idx) (\(label)) focus X should sit near center")
+                XCTAssertLessThan(abs(focusNDC.y), 0.01, "Cascade \(idx) (\(label)) focus Y should sit near center")
+                XCTAssertGreaterThan(focusNDC.z, 0.15)
+                XCTAssertLessThan(focusNDC.z, 0.85)
+
+                if idx == 0 {
+                    let riderClip = vpA * SIMD4<Float>(riderBase, 1.0)
+                    let riderNDC = SIMD3<Float>(riderClip.x, riderClip.y, riderClip.z) / riderClip.w
+                    XCTAssertLessThan(abs(riderNDC.x), 0.90)
+                    XCTAssertLessThan(abs(riderNDC.y), 0.90)
+                    XCTAssertGreaterThan(riderNDC.z, 0.05)
+                    XCTAssertLessThan(riderNDC.z, 0.95)
+                }
+
+                let clipA = vpA * fixedWorldPt
+                let texCoordA = SIMD2<Float>(clipA.x * 0.5 + 0.5, 0.5 - clipA.y * 0.5) * Float(shadowMapSize)
+                for delta: Float in [0.37, 1.83, 7.19] {
+                    let vpB = ShadowCascadeBuilder.buildLightVP(
+                        spec: spec,
+                        riderPosition: riderBase + horizFwd * delta + SIMD3<Float>(delta * 0.4, delta * 0.1, 0),
+                        horizForward: horizFwd,
+                        sunDir: alpineSun,
+                        shadowMapSize: shadowMapSize
+                    )
+                    let clipB = vpB * fixedWorldPt
+                    let texCoordB = SIMD2<Float>(clipB.x * 0.5 + 0.5, 0.5 - clipB.y * 0.5) * Float(shadowMapSize)
+                    let shift = texCoordB - texCoordA
+                    let fracX = abs(shift.x - shift.x.rounded())
+                    let fracY = abs(shift.y - shift.y.rounded())
+                    XCTAssertLessThan(fracX, maxFracTol, "Cascade \(idx) (\(label)) X shift should stay texel-locked")
+                    XCTAssertLessThan(fracY, maxFracTol, "Cascade \(idx) (\(label)) Y shift should stay texel-locked")
+                }
+            }
         }
     }
 

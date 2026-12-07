@@ -10,6 +10,10 @@ public enum RideShaders {
         float4x4 invViewProjection;
         float4x4 modelMatrix;
         float4x4 lightViewProjection;
+        float4x4 shadowLightVP0;
+        float4x4 shadowLightVP1;
+        float4x4 shadowLightVP2;
+        float4 shadowCascadeParams; // x = split0, y = split1, z = split2, w = reserved
         float4 cameraPos;       // xyz = camera world pos, w = time
         float4 forwardDir;      // xyz = camera forward dir, w = visualStyle (0 = Forest Valley, 1 = Alpine High)
         float4 zoneColor;       // rgb = active PowerZone color, w = powerFraction
@@ -1256,14 +1260,19 @@ public enum RideShaders {
         return mix(fogged, exactSky, horizonDissolve);
     }
 
-    // Smooth 9-tap Poisson-disk PCF hardware directional shadow sampling with frustum-edge fade
-    float sampleShadow(
+    // Single-cascade 9-tap Poisson-disk PCF lookup on depth2d_array<float>.
+    // Outputs shadow [0..1] and border coverage [0..1] for seamless cross-cascade handoff & horizon fade.
+    float sampleShadowCascade(
         float3 worldPos,
         float3 worldNormal,
         float3 sunD,
         float4x4 lightVP,
-        depth2d<float> shadowMap,
-        float normalOffset
+        depth2d_array<float> shadowMap,
+        uint sliceIdx,
+        float normalOffset,
+        float depthBiasBase,
+        float pcfRadius,
+        thread float& outCoverage
     ) {
         constexpr sampler shadowSampler(
             coord::normalized,
@@ -1278,16 +1287,16 @@ public enum RideShaders {
         float3 ndc = lightClip.xyz / max(lightClip.w, 1e-5);
 
         float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-        if (uv.x <= 0.002 || uv.x >= 0.998 || uv.y <= 0.002 || uv.y >= 0.998 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+        float edgeDist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+        if (edgeDist <= 0.004 || ndc.z <= 0.0002 || ndc.z >= 0.9998) {
+            outCoverage = 0.0;
             return 1.0;
         }
 
-        // Smoothly fade shadows out near the outer 18% border of the orthographic shadow box
-        float2 edgeDist = min(uv, 1.0 - uv);
-        float edgeFade = smoothstep(0.0, 0.18, min(edgeDist.x, edgeDist.y));
+        outCoverage = smoothstep(0.004, 0.14, edgeDist);
 
         float2 texel = float2(1.0 / float(shadowMap.get_width()), 1.0 / float(shadowMap.get_height()));
-        float depthRef = ndc.z - (0.00018 + 0.00055 * (1.0 - ndl));
+        float depthRef = ndc.z - (depthBiasBase + depthBiasBase * 2.8 * (1.0 - ndl));
 
         const float2 poisson[9] = {
             float2( 0.000,  0.000),
@@ -1301,13 +1310,68 @@ public enum RideShaders {
             float2(-0.120,  0.920)
         };
 
-        float radius = 1.65;
         float sum = 0.0;
         for (int i = 0; i < 9; i++) {
-            sum += shadowMap.sample_compare(shadowSampler, uv + poisson[i] * texel * radius, depthRef);
+            sum += shadowMap.sample_compare(shadowSampler, uv + poisson[i] * texel * pcfRadius, sliceIdx, depthRef);
         }
-        float shadow = sum / 9.0;
-        return mix(1.0, shadow, edgeFade);
+        return sum * (1.0 / 9.0);
+    }
+
+    // 3-Cascade Directional Sun Shadow Map lookup with projection-aware cascade handoff & smooth split blending:
+    // - Cascade 0 (Near Hero, ~2.15 cm/texel): razor-sharp bike spokes, limbs, road signs & roadside detail (0..32m)
+    // - Cascade 1 (Mid Valley, ~7.8 cm/texel): crisp forest canopies, stone bridges, wildlife & dinosaurs (32..132m)
+    // - Cascade 2 (Far Mountains, ~24.4 cm/texel): dramatic alpine peaks & valley ridges out to ~445m!
+    float sampleShadow(
+        float3 worldPos,
+        float3 worldNormal,
+        float3 sunD,
+        float viewDist,
+        constant RideUniforms& u,
+        depth2d_array<float> shadowMap,
+        float baseNormalOffset
+    ) {
+        float split0 = u.shadowCascadeParams.x;
+        float split1 = u.shadowCascadeParams.y;
+        float split2 = u.shadowCascadeParams.z;
+        if (viewDist >= split2) {
+            return 1.0;
+        }
+
+        if (viewDist < split0) {
+            float cov0 = 0.0;
+            float s0 = sampleShadowCascade(worldPos, worldNormal, sunD, u.shadowLightVP0, shadowMap, 0u, baseNormalOffset * 0.38, 0.00014, 1.55, cov0);
+            float w0 = cov0 * (1.0 - smoothstep(split0 * 0.78, split0, viewDist));
+            if (w0 >= 0.998) {
+                return s0;
+            }
+            float cov1 = 0.0;
+            float s1 = sampleShadowCascade(worldPos, worldNormal, sunD, u.shadowLightVP1, shadowMap, 1u, baseNormalOffset * 1.15, 0.00020, 1.65, cov1);
+            float sFallback = s1;
+            if (cov1 < 0.998) {
+                float cov2 = 0.0;
+                float s2 = sampleShadowCascade(worldPos, worldNormal, sunD, u.shadowLightVP2, shadowMap, 2u, baseNormalOffset * 3.20, 0.00028, 1.80, cov2);
+                sFallback = mix(mix(1.0, s2, cov2), s1, cov1);
+            }
+            return mix(sFallback, s0, w0);
+        }
+
+        if (viewDist < split1) {
+            float cov1 = 0.0;
+            float s1 = sampleShadowCascade(worldPos, worldNormal, sunD, u.shadowLightVP1, shadowMap, 1u, baseNormalOffset * 1.15, 0.00020, 1.65, cov1);
+            float w1 = cov1 * (1.0 - smoothstep(split1 * 0.80, split1, viewDist));
+            if (w1 >= 0.998) {
+                return s1;
+            }
+            float cov2 = 0.0;
+            float s2 = sampleShadowCascade(worldPos, worldNormal, sunD, u.shadowLightVP2, shadowMap, 2u, baseNormalOffset * 3.20, 0.00028, 1.80, cov2);
+            float s2Faded = mix(1.0, s2, cov2);
+            return mix(s2Faded, s1, w1);
+        }
+
+        float cov2 = 0.0;
+        float s2 = sampleShadowCascade(worldPos, worldNormal, sunD, u.shadowLightVP2, shadowMap, 2u, baseNormalOffset * 3.20, 0.00028, 1.80, cov2);
+        float distFade2 = 1.0 - smoothstep(split2 * 0.84, split2, viewDist);
+        return mix(1.0, s2, cov2 * distFade2);
     }
 
     // Soft ambient contact occlusion on the road directly beneath both bicycle tires & the unclipped planted right shoe!
@@ -1459,7 +1523,7 @@ public enum RideShaders {
         constant RideUniforms& u [[buffer(0)]],
         const device float4* waterObstacles [[buffer(1)]],
         constant uint4& waterObsRange [[buffer(2)]],
-        depth2d<float> shadowMap [[texture(0)]]
+        depth2d_array<float> shadowMap [[texture(0)]]
     ) {
         int style = int(round(u.forwardDir.w));
         int matID = int(round(in.extra.x));
@@ -1482,7 +1546,7 @@ public enum RideShaders {
             float3 viewDir = normalize(u.cameraPos.xyz - in.worldPos);
             float3 sunLight = float3(3.25, 2.92, 2.24);
             float3 skyAmb = evalDiffuseIBL(n, false);
-            float shadow = sampleShadow(in.worldPos, n, sunD, u.lightViewProjection, shadowMap, (matID == 0) ? 0.022 : ((matID == 5) ? 0.038 : 0.060));
+            float shadow = sampleShadow(in.worldPos, n, sunD, in.viewDist, u, shadowMap, (matID == 0) ? 0.022 : ((matID == 5) ? 0.038 : 0.060));
 
             // Drifting soft cloud & canopy dappled sunlight across valley
             float dapple = 0.80 + 0.26 * smoothstep(0.32, 0.74, fbm2(in.worldPos.xz * 0.015 + float2(t * 0.035, -t * 0.02)));
@@ -1733,7 +1797,7 @@ public enum RideShaders {
             float3 viewDir = normalize(u.cameraPos.xyz - in.worldPos);
             float3 sunLight = float3(3.35, 3.18, 2.82);
             float3 skyAmb = evalDiffuseIBL(n, true);
-            float shadow = sampleShadow(in.worldPos, n, sunD, u.lightViewProjection, shadowMap, (matID == 0) ? 0.022 : ((matID == 5) ? 0.038 : 0.060));
+            float shadow = sampleShadow(in.worldPos, n, sunD, in.viewDist, u, shadowMap, (matID == 0) ? 0.022 : ((matID == 5) ? 0.038 : 0.060));
             float cloudShadow = 0.88 + 0.16 * smoothstep(0.30, 0.72, fbm2(in.worldPos.xz * 0.011 + float2(t * 0.025, -t * 0.015)));
             float sunVis = cloudShadow * shadow;
 
@@ -2541,7 +2605,7 @@ public enum RideShaders {
     fragment float4 natureFragment(
         NatureOut in [[stage_in]],
         constant RideUniforms& u [[buffer(0)]],
-        depth2d<float> shadowMap [[texture(0)]]
+        depth2d_array<float> shadowMap [[texture(0)]]
     ) {
         int style = int(round(u.forwardDir.w));
         bool isAlpine = (style == 1);
@@ -2561,7 +2625,7 @@ public enum RideShaders {
             : (0.84 + 0.22 * smoothstep(0.32, 0.72, fbm2(in.worldPos.xz * 0.015 + float2(t * 0.035, -t * 0.02))));
         // Foliage gets softer normal-offset shadow lookup so translucent leaves/needles never self-shadow harshly
         float shadowNormOff = (matID == 11 || matID == 12 || matID == 13 || matID == 15) ? 0.06 : 0.16;
-        float rawShadow = sampleShadow(in.worldPos, (matID == 11 || matID == 12 || matID == 13 || matID == 15) ? float3(0, 1, 0) : n, sunD, u.lightViewProjection, shadowMap, shadowNormOff);
+        float rawShadow = sampleShadow(in.worldPos, (matID == 11 || matID == 12 || matID == 13 || matID == 15) ? float3(0, 1, 0) : n, sunD, in.viewDist, u, shadowMap, shadowNormOff);
         // Translucent tree foliage transmits soft scattered sunlight; ground cover & grass receive crisp tree shadows!
         float foliageShadow = (matID == 11 || matID == 15 || matID == 16 || matID == 6 || matID == 9) ? rawShadow : mix(0.32, 1.0, rawShadow);
         float sunVis = dapple * foliageShadow;
@@ -3443,7 +3507,7 @@ public enum RideShaders {
     fragment float4 wildlifeFragment(
         WildlifeOut in [[stage_in]],
         constant RideUniforms& u [[buffer(0)]],
-        depth2d<float> shadowMap [[texture(0)]]
+        depth2d_array<float> shadowMap [[texture(0)]]
     ) {
         if (in.distFade <= 0.004) { discard_fragment(); }
         if (in.distFade < 0.995) {
@@ -3475,7 +3539,7 @@ public enum RideShaders {
             baseCol *= float3(1.0 + in.hueShift * 0.08, 1.0 + in.hueShift * 0.03, 1.0 - in.hueShift * 0.06);
         }
 
-        float shadow = sampleShadow(in.worldPos, nGeom, sunD, u.lightViewProjection, shadowMap, 0.065);
+        float shadow = sampleShadow(in.worldPos, nGeom, sunD, in.viewDist, u, shadowMap, 0.065);
         float riderShadow = mix(0.40, 1.0, shadow);
 
         float3 col;
@@ -3695,7 +3759,7 @@ public enum RideShaders {
     fragment float4 sectionSignFragment(
         WorldOut in [[stage_in]],
         constant RideUniforms& u [[buffer(0)]],
-        depth2d<float> shadowMap [[texture(0)]],
+        depth2d_array<float> shadowMap [[texture(0)]],
         texture2d_array<float> signTextures [[texture(1)]]
     ) {
         constexpr sampler signSampler(
@@ -3719,7 +3783,7 @@ public enum RideShaders {
         bool isAlpine = (style == 1);
         float3 sunLight = isAlpine ? float3(3.35, 3.18, 2.82) : float3(3.25, 2.92, 2.24);
         float3 skyAmb = evalDiffuseIBL(n, isAlpine);
-        float shadow = sampleShadow(in.worldPos, n, sunD, u.lightViewProjection, shadowMap, 0.045);
+        float shadow = sampleShadow(in.worldPos, n, sunD, in.viewDist, u, shadowMap, 0.045);
         float3 baseLin = srgbToLinear(baseCol);
 
         float3 col;
