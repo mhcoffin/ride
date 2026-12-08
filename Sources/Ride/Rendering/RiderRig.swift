@@ -810,6 +810,7 @@ public enum RiderMeshBuilder {
                 sides: 16,
                 capStart: false,
                 capEnd: false,
+                jerseySleeveSide: side,
                 into: &out
             )
             // Crisp dark aero sleeve gripper band (clean material split — no muddy blend!)
@@ -1003,6 +1004,7 @@ public enum RiderMeshBuilder {
         sides: Int,
         capStart: Bool,
         capEnd: Bool,
+        jerseySleeveSide: Float? = nil,
         into out: inout [RideVertex]
     ) {
         let ringCount = stations.count
@@ -1081,8 +1083,12 @@ public enum RiderMeshBuilder {
         for r in 0..<(ringCount - 1) {
             let st0 = stations[r]
             let st1 = stations[r + 1]
-            let ex0 = SIMD4<Float>(RideMaterialID.rider.rawValue, 0.5, 1.0, st0.mat)
-            let ex1 = SIMD4<Float>(RideMaterialID.rider.rawValue, 0.5, 1.0, st1.mat)
+            let z0: Float = (jerseySleeveSide != nil && st0.mat == matJersey) ? 2.0 : 1.0
+            let z1: Float = (jerseySleeveSide != nil && st1.mat == matJersey) ? 2.0 : 1.0
+            let ex0 = SIMD4<Float>(RideMaterialID.rider.rawValue, 0.5, z0, st0.mat)
+            let ex1 = SIMD4<Float>(RideMaterialID.rider.rawValue, 0.5, z1, st1.mat)
+            let vNorm0 = Float(r) / Float(max(1, ringCount - 1))
+            let vNorm1 = Float(r + 1) / Float(max(1, ringCount - 1))
             for s in 0..<sides {
                 let s1 = (s + 1) % sides
                 let i00 = r * sides + s
@@ -1090,10 +1096,28 @@ public enum RiderMeshBuilder {
                 let i10 = (r + 1) * sides + s
                 let i11 = (r + 1) * sides + s1
 
-                let v00 = RideVertex(position: gridPos[i00], normal: gridNorm[i00], color: st0.color, uv: .zero, extra: ex0)
-                let v01 = RideVertex(position: gridPos[i01], normal: gridNorm[i01], color: st0.color, uv: .zero, extra: ex0)
-                let v10 = RideVertex(position: gridPos[i10], normal: gridNorm[i10], color: st1.color, uv: .zero, extra: ex1)
-                let v11 = RideVertex(position: gridPos[i11], normal: gridNorm[i11], color: st1.color, uv: .zero, extra: ex1)
+                let uv00: SIMD2<Float>
+                let uv01: SIMD2<Float>
+                let uv10: SIMD2<Float>
+                let uv11: SIMD2<Float>
+                if let sleeveSide = jerseySleeveSide {
+                    // Fold circumferential UV smoothly 0 -> 1 -> 0 so sleeves have zero seam wraparound jump
+                    let f0 = Float(s) / Float(sides)
+                    let f1 = Float(s1) / Float(sides)
+                    let u0 = f0 <= 0.5 ? (f0 * 2.0) : (2.0 - f0 * 2.0)
+                    let u1 = f1 <= 0.5 ? (f1 * 2.0) : (2.0 - f1 * 2.0)
+                    uv00 = CustomJerseyAtlas.sleeveUV(side: sleeveSide, uNorm: u0, vNorm: vNorm0)
+                    uv01 = CustomJerseyAtlas.sleeveUV(side: sleeveSide, uNorm: u1, vNorm: vNorm0)
+                    uv10 = CustomJerseyAtlas.sleeveUV(side: sleeveSide, uNorm: u0, vNorm: vNorm1)
+                    uv11 = CustomJerseyAtlas.sleeveUV(side: sleeveSide, uNorm: u1, vNorm: vNorm1)
+                } else {
+                    uv00 = .zero; uv01 = .zero; uv10 = .zero; uv11 = .zero
+                }
+
+                let v00 = RideVertex(position: gridPos[i00], normal: gridNorm[i00], color: st0.color, uv: uv00, extra: ex0)
+                let v01 = RideVertex(position: gridPos[i01], normal: gridNorm[i01], color: st0.color, uv: uv01, extra: ex0)
+                let v10 = RideVertex(position: gridPos[i10], normal: gridNorm[i10], color: st1.color, uv: uv10, extra: ex1)
+                let v11 = RideVertex(position: gridPos[i11], normal: gridNorm[i11], color: st1.color, uv: uv11, extra: ex1)
                 out.append(v00); out.append(v01); out.append(v11)
                 out.append(v00); out.append(v11); out.append(v10)
             }
@@ -1289,14 +1313,32 @@ public enum RiderMeshBuilder {
                 let i10 = (r + 1) * segs + s
                 let i11 = (r + 1) * segs + s1
 
-                let u0 = Float(s) / Float(segs)
-                let u1 = Float(s + 1) / Float(segs)
-                let ex = SIMD4<Float>(RideMaterialID.rider.rawValue, specs[r].t, 1.0, bandMat)
+                // Seamless jersey torso UVs:
+                // - Horizontal: phi = pi (rider left) -> 0.0, phi = pi/2 (center back) -> 0.5, phi = 0 (rider right) -> 1.0;
+                //   front mirrors continuously across side seams with zero UV wraparound jump!
+                // - Vertical: t = 1.01 (collar) -> 0.0 (image top), t = 0.17 (hem) -> 1.0 (image bottom).
+                func torsoUNorm(_ idx: Int) -> Float {
+                    let phi = Float(idx % segs) / Float(segs) * (.pi * 2.0)
+                    return (phi <= .pi) ? (1.0 - phi / .pi) : ((phi - .pi) / .pi)
+                }
+                let vNorm0 = 1.0 - max(0.0, min(1.0, (specs[r].t - 0.17) / (1.01 - 0.17)))
+                let vNorm1 = 1.0 - max(0.0, min(1.0, (specs[r + 1].t - 0.17) / (1.01 - 0.17)))
+                let uNorm0 = torsoUNorm(s)
+                let uNorm1 = torsoUNorm(s1)
 
-                let v00 = RideVertex(position: gridPos[i00], normal: gridNorm[i00], color: bandColor, uv: SIMD2<Float>(u0, specs[r].t), extra: ex)
-                let v01 = RideVertex(position: gridPos[i01], normal: gridNorm[i01], color: bandColor, uv: SIMD2<Float>(u1, specs[r].t), extra: ex)
-                let v10 = RideVertex(position: gridPos[i10], normal: gridNorm[i10], color: bandColor, uv: SIMD2<Float>(u0, specs[r + 1].t), extra: ex)
-                let v11 = RideVertex(position: gridPos[i11], normal: gridNorm[i11], color: bandColor, uv: SIMD2<Float>(u1, specs[r + 1].t), extra: ex)
+                let uv00 = CustomJerseyAtlas.torsoUV(uNorm: uNorm0, vNorm: vNorm0)
+                let uv01 = CustomJerseyAtlas.torsoUV(uNorm: uNorm1, vNorm: vNorm0)
+                let uv10 = CustomJerseyAtlas.torsoUV(uNorm: uNorm0, vNorm: vNorm1)
+                let uv11 = CustomJerseyAtlas.torsoUV(uNorm: uNorm1, vNorm: vNorm1)
+
+                // extra.z == 2.0 marks UV-mapped jersey cloth (torso/sleeves) so helmet aero rib (1.0) stays zone-colored!
+                let jerseyTexChannel: Float = (bandMat == matJersey) ? 2.0 : 1.0
+                let ex = SIMD4<Float>(RideMaterialID.rider.rawValue, specs[r].t, jerseyTexChannel, bandMat)
+
+                let v00 = RideVertex(position: gridPos[i00], normal: gridNorm[i00], color: bandColor, uv: uv00, extra: ex)
+                let v01 = RideVertex(position: gridPos[i01], normal: gridNorm[i01], color: bandColor, uv: uv01, extra: ex)
+                let v10 = RideVertex(position: gridPos[i10], normal: gridNorm[i10], color: bandColor, uv: uv10, extra: ex)
+                let v11 = RideVertex(position: gridPos[i11], normal: gridNorm[i11], color: bandColor, uv: uv11, extra: ex)
 
                 out.append(v00); out.append(v01); out.append(v11)
                 out.append(v00); out.append(v11); out.append(v10)

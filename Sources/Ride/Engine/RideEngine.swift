@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SwiftUI
 import Combine
@@ -26,6 +27,7 @@ public final class RideEngine: ObservableObject {
     private static let ergControlModeDefaultsKey = "ride.ergControlMode"
     private static let softErgPreferredCadenceDefaultsKey = "ride.softErgPreferredCadence"
     private static let softErgDrivetrainScaleDefaultsKey = "ride.softErgDrivetrainScale"
+    private static let customJerseyDefaultsKey = "ride.customJerseySettings"
 
     @Published public var ftp: Double = 260 {
         didSet {
@@ -54,6 +56,27 @@ public final class RideEngine: ObservableObject {
             UserDefaults.standard.set(sectionMarkerStyle.rawValue, forKey: Self.sectionMarkerStyleDefaultsKey)
         }
     }
+    /// User-imported custom cycling jersey photo framing & appearance settings.
+    @Published public var customJersey: CustomJerseySettings = .default {
+        didSet {
+            let clamped = customJersey.clamped()
+            if clamped != customJersey {
+                customJersey = clamped
+            }
+            if let data = try? JSONEncoder().encode(clamped) {
+                UserDefaults.standard.set(data, forKey: Self.customJerseyDefaultsKey)
+            }
+        }
+    }
+    /// Unique identifier bumped whenever a new custom jersey photo is loaded or cleared.
+    @Published public private(set) var customJerseyPhotoID: UUID? = nil
+    /// Oriented source photo used by the SwiftUI fit editor.
+    @Published public private(set) var customJerseySourceImage: NSImage? = nil
+    /// Oriented `CGImage` backing the GPU texture baker.
+    public private(set) var customJerseySourceCGImage: CGImage? = nil
+    /// Non-nil if the last custom jersey import failed.
+    @Published public var customJerseyError: String? = nil
+    public var hasCustomJerseyPhoto: Bool { customJerseySourceCGImage != nil }
     /// Permits continued riding past the workout finish line while holding the final ERG target.
     @Published public var continueAfterWorkout: Bool = true {
         didSet {
@@ -234,7 +257,7 @@ public final class RideEngine: ObservableObject {
     private var softErgFinishElapsed: TimeInterval? = nil
     public static let autoPauseDelaySeconds: TimeInterval = 2.2
 
-    public init(workout: Workout = .arcadeShowcase) {
+    public init(workout: Workout = .arcadeShowcase, loadPersistedCustomJersey: Bool = true) {
         self.currentWorkout = workout
         self.course = CourseGenerator.generate(from: workout)
         let savedFTP = UserDefaults.standard.double(forKey: Self.ftpDefaultsKey)
@@ -274,19 +297,120 @@ public final class RideEngine: ObservableObject {
             self.lastPersistedDrivetrainScale = savedScale
         }
         self.softErgController.preferredCadenceRPM = self.softErgPreferredCadence
+        if loadPersistedCustomJersey {
+            loadSavedCustomJersey()
+        }
         loadSavedWorkouts()
         setupTrainers()
         selectWorkout(workout, startPlaying: true)
         startClock()
     }
 
-    private static var savedWorkoutsURL: URL? {
+    private static var appSupportDirectoryURL: URL? {
         guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             return nil
         }
         let dir = appSupport.appendingPathComponent("Ride", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("saved_workouts.json")
+        return dir
+    }
+
+    private static var savedWorkoutsURL: URL? {
+        appSupportDirectoryURL?.appendingPathComponent("saved_workouts.json")
+    }
+
+    private static var savedCustomJerseyImageURL: URL? {
+        appSupportDirectoryURL?.appendingPathComponent("custom_jersey_source.png")
+    }
+
+    private static var legacyCustomJerseyJPEGURL: URL? {
+        appSupportDirectoryURL?.appendingPathComponent("custom_jersey_source.jpg")
+    }
+
+    private func loadSavedCustomJersey() {
+        var loadedSettings: CustomJerseySettings = .default
+        if let data = UserDefaults.standard.data(forKey: Self.customJerseyDefaultsKey),
+           let decoded = try? JSONDecoder().decode(CustomJerseySettings.self, from: data) {
+            loadedSettings = decoded.clamped()
+        }
+        let candidateURLs = [Self.savedCustomJerseyImageURL, Self.legacyCustomJerseyJPEGURL].compactMap { $0 }
+        if let imgURL = candidateURLs.first(where: { FileManager.default.fileExists(atPath: $0.path) }),
+           let cgImg = try? CustomJerseyTextureBuilder.loadOrientedImage(from: imgURL, maxDimension: 1536) {
+            customJerseySourceCGImage = cgImg
+            customJerseySourceImage = NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
+            customJerseyPhotoID = UUID()
+        } else if loadedSettings.isEnabled {
+            loadedSettings.isEnabled = false
+        }
+        customJersey = loadedSettings
+    }
+
+    /// Imports a user cycling jersey photo (JPEG/PNG/HEIC/etc.), persists a lossless PNG copy (preserving transparency),
+    /// and enables custom jersey rendering.
+    @discardableResult
+    public func importCustomJerseyPhoto(from url: URL, persist: Bool = true) -> Bool {
+        customJerseyError = nil
+        do {
+            let cgImg = try CustomJerseyTextureBuilder.loadOrientedImage(from: url, maxDimension: 1536)
+            if persist, let destURL = Self.savedCustomJerseyImageURL {
+                try CustomJerseyTextureBuilder.savePNG(cgImg, to: destURL)
+                if let legacy = Self.legacyCustomJerseyJPEGURL {
+                    try? FileManager.default.removeItem(at: legacy)
+                }
+            }
+            let sampleCol = CustomJerseyTextureBuilder.sampleRepresentativeColor(from: cgImg)
+            customJerseySourceCGImage = cgImg
+            customJerseySourceImage = NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
+            customJerseyPhotoID = UUID()
+            customJersey = CustomJerseySettings(
+                isEnabled: true,
+                zoom: 1.0,
+                offsetX: 0.0,
+                offsetY: 0.0,
+                rotationDegrees: 0.0,
+                flipHorizontal: false,
+                sleeveMode: .fromShoulders,
+                sleeveRed: sampleCol.r,
+                sleeveGreen: sampleCol.g,
+                sleeveBlue: sampleCol.b,
+                brightness: 0.0,
+                saturation: 1.0
+            )
+            return true
+        } catch {
+            customJerseyError = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Resets framing and lighting adjustments while keeping the loaded photo and sleeve mode.
+    public func resetCustomJerseyFit() {
+        var next = customJersey
+        next.zoom = 1.0
+        next.offsetX = 0.0
+        next.offsetY = 0.0
+        next.rotationDegrees = 0.0
+        next.flipHorizontal = false
+        next.brightness = 0.0
+        next.saturation = 1.0
+        customJersey = next
+    }
+
+    /// Removes the imported jersey photo and returns to dynamic zone-colored cycling kit.
+    public func clearCustomJerseyPhoto(removePersistedFile: Bool = true) {
+        customJerseyError = nil
+        customJerseySourceCGImage = nil
+        customJerseySourceImage = nil
+        customJerseyPhotoID = nil
+        if removePersistedFile {
+            if let imgURL = Self.savedCustomJerseyImageURL {
+                try? FileManager.default.removeItem(at: imgURL)
+            }
+            if let legacy = Self.legacyCustomJerseyJPEGURL {
+                try? FileManager.default.removeItem(at: legacy)
+            }
+        }
+        customJersey = .default
     }
 
     private func loadSavedWorkouts() {
@@ -624,7 +748,8 @@ public final class RideEngine: ObservableObject {
             sectionMarkerStyle: sectionMarkerStyle,
             ergControlMode: ergControlMode,
             intensityBias: intensityBias,
-            lookYaw: lookYawTarget
+            lookYaw: lookYawTarget,
+            customJerseyEnabled: customJersey.isEnabled && customJerseySourceCGImage != nil
         )
     }
 

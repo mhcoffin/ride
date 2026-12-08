@@ -4,10 +4,15 @@ import SwiftUI
 public struct ContentView: View {
     @ObservedObject var engine: RideEngine
     @State private var showSetupSheet = false
+    @State private var showJerseyEditor = false
     @StateObject private var lookKeyMonitor = HoldToLookKeyMonitor()
 
     public init(engine: RideEngine) {
         self.engine = engine
+    }
+
+    private var isAnySheetPresented: Bool {
+        showSetupSheet || showJerseyEditor
     }
 
     public var body: some View {
@@ -18,7 +23,11 @@ public struct ContentView: View {
 
             // Crisp arcade HUD overlay
             VStack(spacing: 12) {
-                TopControlBar(engine: engine, showSetupSheet: $showSetupSheet)
+                TopControlBar(
+                    engine: engine,
+                    showSetupSheet: $showSetupSheet,
+                    showJerseyEditor: $showJerseyEditor
+                )
 
                 if !engine.showMinimalHUD {
                     IntervalBannerHUD(engine: engine)
@@ -65,23 +74,30 @@ public struct ContentView: View {
         .sheet(isPresented: $showSetupSheet) {
             SetupSheetView(engine: engine)
         }
-        .onChange(of: showSetupSheet) { _, isPresented in
-            lookKeyMonitor.isDisabled = isPresented || engine.isFrozen
+        .sheet(isPresented: $showJerseyEditor) {
+            CustomJerseyEditorView(engine: engine)
+        }
+        .onChange(of: showSetupSheet) { _, _ in
+            lookKeyMonitor.isDisabled = isAnySheetPresented || engine.isFrozen
+        }
+        .onChange(of: showJerseyEditor) { _, _ in
+            lookKeyMonitor.isDisabled = isAnySheetPresented || engine.isFrozen
         }
         .onChange(of: engine.isFrozen) { _, isFrozen in
             if isFrozen {
                 showSetupSheet = false
+                showJerseyEditor = false
             }
-            lookKeyMonitor.isDisabled = showSetupSheet || isFrozen
+            lookKeyMonitor.isDisabled = isAnySheetPresented || isFrozen
         }
         .onAppear {
             lookKeyMonitor.attach(to: engine)
-            lookKeyMonitor.isDisabled = showSetupSheet || engine.isFrozen
+            lookKeyMonitor.isDisabled = isAnySheetPresented || engine.isFrozen
         }
         .onDisappear {
             lookKeyMonitor.detach()
         }
-        .background(KeyboardShortcutCatcher(engine: engine, isSheetPresented: showSetupSheet))
+        .background(KeyboardShortcutCatcher(engine: engine, isSheetPresented: isAnySheetPresented))
     }
 }
 

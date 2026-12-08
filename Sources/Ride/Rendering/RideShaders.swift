@@ -19,8 +19,10 @@ public enum RideShaders {
         float4 zoneColor;       // rgb = active PowerZone color, w = powerFraction
         float4 rideParams;      // x = riderDistance, y = speedMS, z = cadenceRPM, w = ergCompliance
         float4 sunDir;          // xyz = normalized sun direction, w = grade
-        float4 wildlifeParams;  // x = density (0..1), y = includePrehistoric (0/1), z = riderUnclip, w = riderBikeLean
-        float4 markerParams;    // x = sectionMarkerStyle (0 = roadSign, 1 = overheadGate), yzw = reserved
+        float4 wildlifeParams;  // x = density (0..1), y = includePrehistoric (0/1), z = riderUnclip (or wildlife mode), w = riderBikeLean (or swingAmp)
+        float4 markerParams;    // x = sectionMarkerStyle (0 = roadSign, 1 = overheadGate), y = gateCount, z = riderTAAMask, w = customJerseyEnabled
+        float4 wildlifeLegIK;   // x = frontHipY, y = frontHipZ, z = signedRearHipY (+knee / -hock), w = rearHipZ
+        float4 wildlifeGaitParams; // x = walkDuty, y = runDuty, z = runStrideBoost, w = swingAmp
     };
 
     struct VertexIn {
@@ -1740,7 +1742,8 @@ public enum RideShaders {
         depth2d_array<float> shadowMap [[texture(0)]],
         texture2d_array<float> worldAlbedoArray [[texture(1)]],
         texture2d_array<float> worldNormalArray [[texture(2)]],
-        texture2d_array<float> worldArmArray [[texture(3)]]
+        texture2d_array<float> worldArmArray [[texture(3)]],
+        texture2d<float> customJerseyTex [[texture(7)]]
     ) {
         int style = int(round(u.forwardDir.w));
         int matID = int(round(in.extra.x));
@@ -2046,8 +2049,14 @@ public enum RideShaders {
                     // Bright HDR red LED taillight (emits crisp physical red glow through soft bloom!)
                     col = baseLin * 7.5;
                 } else if (part > 0.62) {
-                    // Technical cycling jersey colored by active training zone with natural fabric weave sheen
-                    float3 kitLin = srgbToLinear(mix(in.color.rgb * 0.85, activeZoneCol, 0.78));
+                    // Technical cycling jersey (custom photo texture when enabled, or active training zone color)
+                    float3 kitLin;
+                    if (u.markerParams.w > 0.5 && in.extra.z > 1.5) {
+                        constexpr sampler jSamp(address::clamp_to_edge, filter::linear, mip_filter::linear, max_anisotropy(8));
+                        kitLin = customJerseyTex.sample(jSamp, in.uv).rgb;
+                    } else {
+                        kitLin = srgbToLinear(mix(in.color.rgb * 0.85, activeZoneCol, 0.78));
+                    }
                     float rim = pow(1.0 - ndv, 3.0) * 0.18;
                     col = kitLin * (skyAmb + sunLight * wrapNdl * 0.96) + skyAmb * rim * 0.28;
                 } else if (part > 0.38) {
@@ -2669,7 +2678,13 @@ public enum RideShaders {
                     // Bright HDR red LED taillight (emits physical glow through soft bloom!)
                     col = baseLin * 7.5;
                 } else if (part > 0.62) {
-                    float3 kitLin = srgbToLinear(mix(in.color.rgb * 0.85, activeZoneCol, 0.80));
+                    float3 kitLin;
+                    if (u.markerParams.w > 0.5 && in.extra.z > 1.5) {
+                        constexpr sampler jSamp(address::clamp_to_edge, filter::linear, mip_filter::linear, max_anisotropy(8));
+                        kitLin = customJerseyTex.sample(jSamp, in.uv).rgb;
+                    } else {
+                        kitLin = srgbToLinear(mix(in.color.rgb * 0.85, activeZoneCol, 0.80));
+                    }
                     float rim = pow(1.0 - ndv, 3.0) * 0.20;
                     col = kitLin * (skyAmb + sunLight * wrapNdl * 0.96) + skyAmb * rim * 0.28;
                 } else if (part > 0.38) {
@@ -3465,8 +3480,9 @@ public enum RideShaders {
 
     struct WildlifeInstance {
         float4 positionAndScale; // xyz = anchor world pos, w = uniform scale
-        float4 motionParams;     // x = baseYaw, y = orbitRadiusOrWalkAmp, z = phase, w = courseDistance
-        float4 behaviorParams;   // x = densityThreshold (0..1), y = hueShift (-1..1), z = animSpeed, w = isPrehistoric (0/1)
+        float4 motionParams;     // x = baseYaw, y = orbitRadiusOrWalkAmp (or pitch), z = phase (or stridePhase), w = courseDistance
+        float4 behaviorParams;   // x = densityThreshold (0..1), y = hueShift (-1..1), z = animSpeed (or turnBias/bankRoll), w = isPrehistoric or gaitBlend/flightBlend
+        float4 poseParams;       // x = lookYaw (rad), y = alertLevel (0..1), z = runBlend (0..1), w = headPitch (rad)
     };
 
     struct WildlifeOut {
@@ -3552,6 +3568,153 @@ public enum RideShaders {
         return pad1 * 0.65 + pad2 * 0.35;
     }
 
+    // Duty-factored zero-slip elephantine step cycle evaluator:
+    // Returns float3(zNorm, yLift, swingProgress):
+    // - Stance on u in [0, duty) glides foot linearly backward (-1 -> +1) while yLift == 0 (zero foot slip!).
+    // - Swing on u in [duty, 1) lifts early (~r=0.42) while the heavy foot lags slightly behind the advancing knee
+    //   before swinging cleanly forward and planting softly flat on the ground!
+    inline float3 evalElephantStepCycle(float phaseRad, float duty) {
+        const float INV_TWO_PI = 0.15915494;
+        float u = fract(phaseRad * INV_TWO_PI);
+        if (u < duty) {
+            float s = u / max(0.05, duty);
+            return float3(-1.0 + 2.0 * s, 0.0, 0.0);
+        } else {
+            float r = clamp((u - duty) / max(0.05, 1.0 - duty), 0.0, 1.0);
+            float rLag = pow(r, 1.18);
+            float rSmooth = rLag * rLag * (3.0 - 2.0 * rLag);
+            float liftArch = sin(pow(r, 0.82) * 3.14159265);
+            return float3(1.0 - 2.0 * rSmooth, liftArch, r);
+        }
+    }
+
+    // Exact sagittal-plane 2-bone analytical Inverse Kinematics (Hip/Shoulder -> Knee/Hock -> Footpad)
+    // with bone-length preservation, smooth multi-zone skinning, normal rotation & flat-planted foot leveling!
+    inline void applyTwoBoneLegIK(
+        thread float3& p,
+        thread float3& n,
+        float w,
+        float2 hipRestZY,
+        float2 kneeRestZY,
+        float2 footRestZY,
+        float2 hipOffsetZY,
+        float2 footOffsetZY,
+        float bendDir,        // +1.0 = forward elephant knee (-Z), -1.0 = backward deer hock (+Z)
+        float stanceFlatness, // 1.0 = footpad flat on ground, 0.0 = natural trailing ankle droop in mid-air
+        float boneSlack       // subtle scapular/pelvic excursion so extended stride never hyperextends
+    ) {
+        float2 u0 = kneeRestZY - hipRestZY;
+        float2 v0 = footRestZY - kneeRestZY;
+        float L1rest = max(0.05, length(u0));
+        float L2rest = max(0.05, length(v0));
+        float2 u0Hat = u0 / L1rest;
+        float2 v0Hat = v0 / L2rest;
+
+        float L1 = L1rest + boneSlack * 0.52;
+        float L2 = L2rest + boneSlack * 0.48;
+
+        float2 H = hipRestZY + hipOffsetZY;
+        float2 F = footRestZY + footOffsetZY;
+        float2 dVec = F - H;
+        float minD = abs(L1 - L2) + 0.03 * (L1 + L2);
+        float maxD = (L1 + L2) - 0.008 * (L1 + L2);
+        float rawD = max(1e-4, length(dVec));
+        // If stride reach slightly exceeds maxD, extend bone lengths continuously (extScale == 1.0 at boundary)
+        // so there is zero knee pop, the hip stays seamless with the torso, and the planted foot stays anchored!
+        if (rawD > maxD) {
+            float extScale = rawD / max(1e-4, maxD);
+            L1 *= extScale;
+            L2 *= extScale;
+            maxD = rawD;
+        }
+        float D = clamp(rawD, minD, maxD);
+        float2 eHat = dVec / rawD;
+
+        // Perpendicular in (z, y): when eHat points down (0, -1), float2(eHat.y, -eHat.x) = (-1, 0) = FORWARD (-Z)
+        float2 bendPerp = bendDir * float2(eHat.y, -eHat.x);
+        float a = (L1 * L1 - L2 * L2 + D * D) / (2.0 * D);
+        float h = sqrt(max(0.0, L1 * L1 - a * a));
+        float2 K = H + eHat * a + bendPerp * h;
+
+        float2 uHat = normalize(K - H);
+        float2 vHat = normalize(F - K);
+
+        // Exact 2D rotation angles from rest bones to solved IK bones
+        float c1 = clamp(dot(u0Hat, uHat), -1.0, 1.0);
+        float s1 = u0Hat.x * uHat.y - u0Hat.y * uHat.x;
+        float c2 = clamp(dot(v0Hat, vHat), -1.0, 1.0);
+        float s2 = v0Hat.x * vHat.y - v0Hat.y * vHat.x;
+
+        // Footpad leveling: 0 rad when planted on ground, naturally trailing lower-leg angle during swing
+        float ang2 = atan2(s2, c2);
+        float footAng = ang2 * (1.0 - stanceFlatness) * 0.62;
+        float cf = cos(footAng), sf = sin(footAng);
+
+        float2 p0ZY = float2(p.z, p.y);
+        float2 n0ZY = float2(n.z, n.y);
+
+        // 0. Hip/shoulder socket follow (seamless blend into torso at w -> 0)
+        float2 pHipZY = p0ZY + hipOffsetZY;
+        float2 nHipZY = n0ZY;
+
+        // 1. Upper bone rigid skinning around H0 -> H
+        float2 r1 = p0ZY - hipRestZY;
+        float2 pUpZY = H + float2(r1.x * c1 - r1.y * s1, r1.x * s1 + r1.y * c1);
+        float2 nUpZY = float2(n0ZY.x * c1 - n0ZY.y * s1, n0ZY.x * s1 + n0ZY.y * c1);
+
+        // 2. Lower bone rigid skinning anchored at F0 -> F (guarantees exact foot contact & zero ankle stretch!)
+        float2 r2 = p0ZY - footRestZY;
+        float2 pLoZY = F + float2(r2.x * c2 - r2.y * s2, r2.x * s2 + r2.y * c2);
+        float2 nLoZY = float2(n0ZY.x * c2 - n0ZY.y * s2, n0ZY.x * s2 + n0ZY.y * c2);
+
+        // 3. Footpad & toenail leveling around F0 -> F
+        float2 pFtZY = F + float2(r2.x * cf - r2.y * sf, r2.x * sf + r2.y * cf);
+        float2 nFtZY = float2(n0ZY.x * cf - n0ZY.y * sf, n0ZY.x * sf + n0ZY.y * cf);
+
+        float hipMix   = smoothstep(0.00, 0.14, w);
+        float kneeMix  = smoothstep(0.36, 0.64, w);
+        float ankleMix = smoothstep(0.84, 0.96, w);
+
+        float2 pLegZY = mix(pHipZY, pUpZY, hipMix);
+        float2 nLegZY = mix(nHipZY, nUpZY, hipMix);
+
+        pLegZY = mix(pLegZY, pLoZY, kneeMix);
+        nLegZY = mix(nLegZY, nLoZY, kneeMix);
+
+        pLegZY = mix(pLegZY, pFtZY, ankleMix);
+        nLegZY = mix(nLegZY, nFtZY, ankleMix);
+
+        p.z = pLegZY.x;
+        p.y = pLegZY.y;
+        float3 nOut = float3(n.x, nLegZY.y, nLegZY.x);
+        float nLen = length(nOut);
+        n = (nLen > 1e-4) ? (nOut / nLen) : n;
+    }
+
+    // Smoothly turns & tilts an animal's neck & head around its anatomical neck base pivot (for cyclist curiosity!)
+    inline void applyNeckHeadLook(
+        thread float3& p,
+        thread float3& n,
+        float3 pivot,
+        float yawAng,
+        float pitchAng
+    ) {
+        if (abs(yawAng) < 1e-4 && abs(pitchAng) < 1e-4) { return; }
+        float3 d = p - pivot;
+        if (abs(pitchAng) > 1e-4) {
+            float cp = cos(pitchAng), sp = sin(pitchAng);
+            d = float3(d.x, d.y * cp - d.z * sp, d.y * sp + d.z * cp);
+            n = float3(n.x, n.y * cp - n.z * sp, n.y * sp + n.z * cp);
+        }
+        if (abs(yawAng) > 1e-4) {
+            float cy = cos(yawAng), sy = sin(yawAng);
+            d = float3(d.x * cy - d.z * sy, d.y, d.x * sy + d.z * cy);
+            n = float3(n.x * cy - n.z * sy, n.y, n.x * sy + n.z * cy);
+        }
+        p = pivot + d;
+        n = normalize(n);
+    }
+
     // Shared real-time skeletal/kinematic deformation helper used identically by main & shadow passes!
     void animateWildlifeVertex(
         float3 localP,
@@ -3560,6 +3723,9 @@ public enum RideShaders {
         float animMode,
         WildlifeInstance inst,
         float t,
+        bool isDynamicGround,
+        float4 legIKParams,
+        float4 gaitParams,
         thread float3& outWorldPos,
         thread float3& outWorldNorm,
         thread float& outYaw,
@@ -3629,8 +3795,47 @@ public enum RideShaders {
                 p.y += sin(fmod(t * 2.2 + phase, TWO_PI)) * 0.015 * w;
             }
         } else if (mode == 3) {
-            // WALKING BIRD (Alpine Grouse / Wild Turkey): smooth contour oval stroll + rhythmic head-bob!
-            if (orbitOrWalk > 0.15) {
+            // WALKING BIRD (Alpine Grouse): terrain-conforming strut, curious head-cock & frantic scurrying dash!
+            if (isDynamicGround) {
+                float stridePhase = phase;
+                float turnBias = clamp(speed, -1.0, 1.0);
+                float gaitBlend = clamp(inst.behaviorParams.w, 0.0, 1.0);
+                float lookYaw   = inst.poseParams.x;
+                float alertLvl  = clamp(inst.poseParams.y, 0.0, 1.0);
+                float runBlend  = clamp(inst.poseParams.z, 0.0, 1.0);
+                float headPitch = inst.poseParams.w;
+                float animSeed  = inst.behaviorParams.y * 9.37 + inst.behaviorParams.x * 17.13;
+
+                // Lean forward briskly during a frightened scurrying dash
+                pitch = orbitOrWalk - 0.16 * runBlend;
+                float walkDuty = (gaitParams.x > 0.1) ? gaitParams.x : 0.56;
+                float runDuty  = (gaitParams.y > 0.1) ? gaitParams.y : 0.42;
+                float runBoost = (gaitParams.z > 0.01) ? gaitParams.z : 0.45;
+                float baseSwing = (gaitParams.w > 0.02) ? gaitParams.w : 0.11;
+                float liveDuty = mix(walkDuty, runDuty, runBlend);
+                float swingAmp = max(0.04, baseSwing) * (1.0 + runBoost * runBlend);
+                float zScale = mix(0.18, 1.0, gaitBlend);
+
+                bool isLegVert = (abs(chan) > 0.5 && abs(chan) < 1.5);
+                float bodyAtten = isLegVert ? (1.0 - w) : 1.0;
+                p.y += sin(stridePhase * 2.0) * (0.012 + 0.016 * runBlend) * gaitBlend * bodyAtten;
+
+                if (isLegVert) {
+                    float legOff = (chan > 0.0) ? 0.0 : (0.50 * TWO_PI);
+                    float3 step = evalElephantStepCycle(stridePhase + legOff, liveDuty);
+                    p.z += step.x * swingAmp * w * zScale;
+                    p.y += step.y * (0.055 + 0.040 * runBlend) * w * gaitBlend;
+                } else if (chan > 1.5 && chan < 2.5) {
+                    float peck = pow(max(0.0, sin(fmod(t * 0.85 + animSeed * 1.7, TWO_PI))), 8.0) * (1.0 - gaitBlend) * (1.0 - alertLvl);
+                    p.x += (turnBias * 0.08 + sin(fmod(t * 1.4 + animSeed, TWO_PI)) * 0.045 * (1.0 - gaitBlend) * (1.0 - alertLvl)) * w;
+                    p.z -= (sin(stridePhase * 2.0) * 0.062 * gaitBlend + peck * 0.09 + 0.06 * runBlend) * w;
+                    p.y += (cos(stridePhase * 2.0) * 0.024 * gaitBlend - peck * 0.14 + 0.03 * alertLvl * (1.0 - runBlend)) * w;
+                    applyNeckHeadLook(p, n, float3(0.0, 0.44, -0.14), lookYaw * w, headPitch * w);
+                } else if (chan < -1.5 && chan > -2.5) {
+                    p.x += turnBias * 0.06 * w;
+                    p.y += (sin(fmod(t * 2.1 + animSeed, TWO_PI)) * 0.018 - 0.05 * runBlend) * w;
+                }
+            } else if (orbitOrWalk > 0.15) {
                 float L = orbitOrWalk;
                 float W = orbitOrWalk * 0.28;
                 float walkSpeed = 0.68 * speed;
@@ -3660,61 +3865,98 @@ public enum RideShaders {
                 p.y += sin(fmod(t * 2.1 + phase, TWO_PI)) * 0.022 * w;
             }
         } else if (mode == 4) {
-            // GIANT SAUROPOD (Brachiosaurus): ponderous 4-beat contour walking stroll OR peaceful browsing!
-            float sweep = sin(fmod(t * 0.52 * speed + phase, TWO_PI));
-            float nod   = sin(fmod(t * 0.80 * speed + phase * 1.4, TWO_PI));
-            if (orbitOrWalk > 0.15) {
-                float L = orbitOrWalk;
-                float W = orbitOrWalk * 0.28;
-                float walkSpeed = 1.65 * speed; // slow, weighty ~1.1–1.4 m/s sauropod amble
-                float loopOmega = walkSpeed / max(2.5, L);
-                float ang = fmod(t * loopOmega + phase, TWO_PI);
-                float2 fwdBase = float2(sin(baseYaw), -cos(baseYaw));
-                float2 rightBase = float2(cos(baseYaw), sin(baseYaw));
-                worldCenter.xz += fwdBase * (cos(ang) * L) + rightBase * (sin(ang) * W);
-                float dfwd = -sin(ang) * L;
-                float dright = cos(ang) * W;
-                float2 velXZ = fwdBase * dfwd + rightBase * dright;
-                yaw = atan2(velXZ.x, -velXZ.y);
-                float turnScale = clamp(length(float2(dfwd, dright)) / max(0.1, L), 0.42, 1.0);
+            // GIANT SAUROPOD (Brachiosaurus): elephant-style 2-bone knee IK, curious neck-tracking & brisk elephant amble!
+            if (isDynamicGround) {
+                pitch = orbitOrWalk;
+                float stridePhase = phase;
+                float turnBias  = clamp(speed, -1.0, 1.0);
+                float gaitBlend = clamp(inst.behaviorParams.w, 0.0, 1.0);
+                float lookYaw   = inst.poseParams.x;
+                float alertLvl  = clamp(inst.poseParams.y, 0.0, 1.0);
+                float runBlend  = clamp(inst.poseParams.z, 0.0, 1.0);
+                float headPitch = inst.poseParams.w;
+                float animSeed  = inst.behaviorParams.y * 9.37 + inst.behaviorParams.x * 17.13;
 
-                float strideAng = fmod(t * (walkSpeed * 1.35) + phase * 1.3, TWO_PI);
-                float stride = sin(strideAng);
+                // Elephants & sauropods keep a 4-beat lateral cadence even at a brisk fast-walk
+                float walkDuty = (gaitParams.x > 0.1) ? gaitParams.x : 0.68;
+                float runDuty  = (gaitParams.y > 0.1) ? gaitParams.y : 0.56;
+                float runBoost = (gaitParams.z > 0.01) ? gaitParams.z : 0.22;
+                float baseSwing = (gaitParams.w > 0.05) ? gaitParams.w : 0.86;
+                float liveDuty = mix(walkDuty, runDuty, runBlend);
+                float swingAmp = max(0.25, baseSwing) * (1.0 + runBoost * runBlend);
+                float zScale = mix(0.16, 1.0, gaitBlend);
 
-                // Keep planted feet stationary while torso/hips absorb the gentle step heave & lateral weight shift
-                bool isLegVert = (abs(chan) > 0.5 && abs(chan) < 1.5) || (abs(chan) > 2.5);
-                float bodyAtten = isLegVert ? (1.0 - w) : 1.0;
-                p.y += sin(strideAng * 2.0) * 0.09 * turnScale * bodyAtten;
-                p.x += stride * 0.07 * turnScale * bodyAtten;
+                float fHipY = (legIKParams.x > 0.5) ? legIKParams.x : 4.55;
+                float fHipZ = (legIKParams.x > 0.5) ? legIKParams.y : -1.74;
+                float rHipY = (abs(legIKParams.z) > 0.5) ? abs(legIKParams.z) : 3.72;
+                float rHipZ = (abs(legIKParams.z) > 0.5) ? legIKParams.w : 1.84;
 
-                if (abs(chan) > 0.5 && abs(chan) < 1.5) {
-                    // Front pillar legs: smooth swing forward during lift, planted during backward push
-                    float legPhase = strideAng + (chan > 0.0 ? 0.0 : 3.14159265);
-                    float swing = sin(legPhase);
-                    float lift = max(0.0, -cos(legPhase));
-                    float wCurve = w * (0.45 + 0.55 * w);
-                    p.z += swing * 0.92 * wCurve * turnScale;
-                    p.y += lift * 0.32 * w * turnScale;
-                } else if (abs(chan) > 2.5) {
-                    // Rear pillar legs: authentic 4-beat lateral-sequence sauropod amble
-                    float legPhase = strideAng + (chan > 0.0 ? 2.60 : -0.54);
-                    float swing = sin(legPhase);
-                    float lift = max(0.0, -cos(legPhase));
-                    float wCurve = w * (0.45 + 0.55 * w);
-                    p.z += swing * 0.86 * wCurve * turnScale;
-                    p.y += lift * 0.30 * w * turnScale;
-                } else if (chan > 1.5 && chan < 2.5) {
-                    // Majestic walking neck counterbalance + browsing sweep
-                    p.x += sweep * 1.25 * w * w;
-                    p.y += (nod * 0.58 + sin(strideAng * 2.0 - 0.7) * 0.24 * turnScale) * w * w;
-                    p.z -= (nod * 0.28 + cos(strideAng * 2.0 - 0.7) * 0.18 * turnScale) * w;
-                } else if (chan < -1.5 && chan > -2.5) {
-                    // Counterbalancing sweeping tail
-                    p.x -= (sweep * 1.35 + stride * 0.44 * turnScale) * w * w;
-                    p.y += sin(fmod(t * 0.72 * speed + phase + 1.0, TWO_PI)) * 0.30 * w;
+                float sweep = sin(fmod(t * 0.44 + animSeed, TWO_PI)) * (1.0 - alertLvl * 0.72);
+                float nod   = sin(fmod(t * 0.72 + animSeed * 1.4, TWO_PI)) * (1.0 - alertLvl * 0.65);
+
+                // Authentic elephant inverted-pendulum heave: cushions down on foot-plant, vaults over planted pillar!
+                float torsoHeave = cos(stridePhase * 2.0) * (0.075 + 0.045 * runBlend) * gaitBlend
+                                 - (0.055 + 0.040 * runBlend) * gaitBlend
+                                 + sin(fmod(t * 0.90 + animSeed, TWO_PI)) * 0.040 * (1.0 - gaitBlend);
+                float torsoSwayX = sin(stridePhase - 0.6) * (0.105 + 0.045 * runBlend) * gaitBlend;
+
+                bool isFrontLeg = (abs(chan) > 0.5 && abs(chan) < 1.5);
+                bool isRearLeg  = (abs(chan) > 2.5);
+
+                if (isFrontLeg) {
+                    float legOff = (chan > 0.0) ? (0.75 * TWO_PI) : (0.25 * TWO_PI);
+                    float3 step = evalElephantStepCycle(stridePhase + legOff, liveDuty);
+                    float footDZ = step.x * swingAmp * zScale;
+                    float footDY = step.y * (0.72 + 0.16 * runBlend) * gaitBlend;
+                    float stanceFlat = 1.0 - smoothstep(0.02, 0.24, step.y * gaitBlend);
+                    p.x += torsoSwayX * (1.0 - w);
+                    applyTwoBoneLegIK(
+                        p, n, w,
+                        float2(fHipZ, fHipY),
+                        float2(fHipZ - 0.22, fHipY * 0.488),
+                        float2(fHipZ - 0.06, 0.00),
+                        float2(0.0, torsoHeave),
+                        float2(footDZ, footDY),
+                        1.0,
+                        stanceFlat,
+                        0.10 + 0.04 * runBlend
+                    );
+                } else if (isRearLeg) {
+                    float legOff = (chan > 0.0) ? 0.0 : (0.50 * TWO_PI);
+                    float3 step = evalElephantStepCycle(stridePhase + legOff, liveDuty);
+                    float footDZ = step.x * swingAmp * zScale;
+                    float footDY = step.y * (0.66 + 0.16 * runBlend) * gaitBlend;
+                    float stanceFlat = 1.0 - smoothstep(0.02, 0.24, step.y * gaitBlend);
+                    p.x += torsoSwayX * (1.0 - w);
+                    applyTwoBoneLegIK(
+                        p, n, w,
+                        float2(rHipZ, rHipY),
+                        float2(rHipZ - 0.23, rHipY * 0.495),
+                        float2(rHipZ, 0.00),
+                        float2(0.0, torsoHeave),
+                        float2(footDZ, footDY),
+                        1.0,
+                        stanceFlat,
+                        0.12 + 0.04 * runBlend
+                    );
+                } else {
+                    p.y += torsoHeave;
+                    p.x += torsoSwayX;
+                    if (chan > 1.5 && chan < 2.5) {
+                        // Majestic neck leads into turns, counterbalances stride, & turns smoothly to peer down at cyclist!
+                        p.x += (turnBias * 1.45 + sweep * mix(1.50, 0.78, gaitBlend)) * w * w;
+                        p.y += (nod * mix(0.76, 0.40, gaitBlend) + cos(stridePhase * 2.0 - 0.8) * (0.20 + 0.10 * runBlend) * gaitBlend) * w * w;
+                        p.z -= (nod * mix(0.34, 0.18, gaitBlend) + sin(stridePhase * 2.0 - 0.8) * 0.14 * gaitBlend) * w;
+                        applyNeckHeadLook(p, n, float3(0.0, 5.55, -2.65), lookYaw * w, headPitch * w);
+                    } else if (chan < -1.5 && chan > -2.5) {
+                        p.x += (turnBias * 2.15 - sweep * mix(1.55, 0.75, gaitBlend) - sin(stridePhase - 0.6) * (0.42 + 0.18 * runBlend) * gaitBlend) * w * w;
+                        p.y += (sin(fmod(t * 0.68 + animSeed + 1.0, TWO_PI)) * 0.28 + 0.22 * runBlend) * w;
+                    }
                 }
             } else {
-                // Standing tarn-side / meadow browser: keep all 4 pillar legs firmly planted (only neck +2 and tail -2 move!)
+                // Static fallback browser: keep all 4 pillar legs firmly planted (only neck +2 and tail -2 move!)
+                float sweep = sin(fmod(t * 0.52 * speed + phase, TWO_PI));
+                float nod   = sin(fmod(t * 0.80 * speed + phase * 1.4, TWO_PI));
                 bool isLegVert = (abs(chan) > 0.5 && abs(chan) < 1.5) || (abs(chan) > 2.5);
                 float bodyAtten = isLegVert ? (1.0 - w) : 1.0;
                 p.y += sin(fmod(t * 0.95 + phase, TWO_PI)) * 0.04 * bodyAtten;
@@ -3728,46 +3970,108 @@ public enum RideShaders {
                 }
             }
         } else if (mode == 0) {
-            // QUADRUPED (Red Deer Stag, Alpine Ibex, Brown Bear, Triceratops): smooth contour oval walk or alert grazing!
-            if (orbitOrWalk > 0.15) {
-                float L = orbitOrWalk;
-                float W = orbitOrWalk * 0.28;
-                float walkSpeed = 1.05 * speed;
-                float loopOmega = walkSpeed / max(1.2, L);
-                float ang = fmod(t * loopOmega + phase, TWO_PI);
-                float2 fwdBase = float2(sin(baseYaw), -cos(baseYaw));
-                float2 rightBase = float2(cos(baseYaw), sin(baseYaw));
-                worldCenter.xz += fwdBase * (cos(ang) * L) + rightBase * (sin(ang) * W);
-                float dfwd = -sin(ang) * L;
-                float dright = cos(ang) * W;
-                float2 velXZ = fwdBase * dfwd + rightBase * dright;
-                yaw = atan2(velXZ.x, -velXZ.y);
-                float turnScale = clamp(length(float2(dfwd, dright)) / max(0.1, L), 0.42, 1.0);
+            // QUADRUPED (Triceratops, Brown Bear, Red Deer Stag, Alpine Ibex):
+            // 2-bone knee/hock IK, curious head-tracking & smooth 4-beat walk -> bounding transverse gallop!
+            if (isDynamicGround) {
+                float stridePhase = phase;
+                float turnBias  = clamp(speed, -1.0, 1.0);
+                float gaitBlend = clamp(inst.behaviorParams.w, 0.0, 1.0);
+                float lookYaw   = inst.poseParams.x;
+                float alertLvl  = clamp(inst.poseParams.y, 0.0, 1.0);
+                float runBlend  = clamp(inst.poseParams.z, 0.0, 1.0);
+                float headPitch = inst.poseParams.w;
+                float animSeed  = inst.behaviorParams.y * 9.37 + inst.behaviorParams.x * 17.13;
 
-                float strideAng = fmod(t * 2.8 * speed + phase, TWO_PI);
-                bool isLegVert = (abs(chan) > 0.5 && abs(chan) < 1.5) || (abs(chan) > 2.5);
-                float bodyAtten = isLegVert ? (1.0 - w) : 1.0;
-                p.y += sin(strideAng * 2.0) * 0.022 * turnScale * bodyAtten;
-                if (abs(chan) > 0.5 && abs(chan) < 1.5) {
-                    float legPhase = strideAng + (chan > 0.0 ? 0.0 : 3.14159265);
-                    float swing = sin(legPhase);
-                    float lift = max(0.0, -cos(legPhase));
-                    p.z += swing * 0.26 * w * turnScale;
-                    p.y += lift * 0.08 * w * turnScale;
-                } else if (abs(chan) > 2.5) {
-                    float legPhase = strideAng + (chan > 0.0 ? 2.75 : -0.39);
-                    float swing = sin(legPhase);
-                    float lift = max(0.0, -cos(legPhase));
-                    p.z += swing * 0.26 * w * turnScale;
-                    p.y += lift * 0.08 * w * turnScale;
-                } else if (chan > 1.5 && chan < 2.5) {
-                    p.y += cos(strideAng * 2.0) * 0.04 * w * turnScale;
-                    p.x += sin(fmod(t * 0.7 + phase, TWO_PI)) * 0.08 * w;
-                } else if (chan < -1.5 && chan > -2.5) {
-                    p.x += sin(strideAng) * 0.14 * w * turnScale;
+                float frontHipY = (legIKParams.x > 0.1) ? legIKParams.x : 1.15;
+                float frontHipZ = (legIKParams.x > 0.1) ? legIKParams.y : -0.44;
+                float rearHipY  = (abs(legIKParams.z) > 0.1) ? abs(legIKParams.z) : 1.16;
+                float rearBend  = (legIKParams.z < 0.0) ? -1.0 : 1.0;
+                float rearHipZ  = (abs(legIKParams.z) > 0.1) ? legIKParams.w : 0.50;
+
+                // Exact per-species gait parameters from CPU WildlifeGroundWalkSpec (zero foot slip at both walk & gallop!)
+                float isAgile = (rearBend < 0.0) ? 1.0 : 0.0;
+                float walkDuty = (gaitParams.x > 0.1) ? gaitParams.x : 0.62;
+                float runDuty  = (gaitParams.y > 0.1) ? gaitParams.y : mix(0.45, 0.38, isAgile);
+                float runBoost = (gaitParams.z > 0.01) ? gaitParams.z : mix(0.40, 0.54, isAgile);
+                float baseSwing = (gaitParams.w > 0.04) ? gaitParams.w : 0.28;
+                float liveDuty = mix(walkDuty, runDuty, runBlend);
+                float swingAmp = max(0.08, baseSwing) * (1.0 + runBoost * runBlend);
+                float zScale = mix(0.16, 1.0, gaitBlend);
+
+                // Gallop spinal pitch rocking (nose-up on hind push-off, level/down on foreleg catch)
+                float gallopPitch = sin(stridePhase) * (0.075 + 0.055 * isAgile) * runBlend;
+                pitch = orbitOrWalk + gallopPitch;
+
+                // Inverted-pendulum walk heave smoothly morphing into aerial bounding bounce during gallop!
+                float walkHeave = cos(stridePhase * 2.0) * (frontHipY * 0.022) - (frontHipY * 0.015);
+                float gallopBounce = (sin(stridePhase - 0.55) * 0.5 + 0.35) * (frontHipY * (0.11 + 0.09 * isAgile));
+                float torsoHeave = mix(walkHeave, gallopBounce, runBlend) * gaitBlend
+                                 + sin(fmod(t * 1.35 + animSeed, TWO_PI)) * 0.014 * (1.0 - gaitBlend);
+                float torsoSwayX = sin(stridePhase - 0.6) * (frontHipY * 0.020) * gaitBlend * (1.0 - 0.5 * runBlend);
+
+                bool isFrontLeg = (abs(chan) > 0.5 && abs(chan) < 1.5);
+                bool isRearLeg  = (abs(chan) > 2.5);
+
+                if (isFrontLeg) {
+                    // Smooth phase morph: 4-beat lateral walk (LF 0.75, RF 0.25) -> paired gallop forelegs (LF 0.69, RF 0.83)
+                    float legOffFrac = (chan > 0.0) ? (0.75 - 0.06 * runBlend) : (0.25 - 0.42 * runBlend);
+                    float3 step = evalElephantStepCycle(stridePhase + legOffFrac * TWO_PI, liveDuty);
+                    float footDZ = step.x * swingAmp * zScale;
+                    float footDY = step.y * (frontHipY * (0.18 + (0.13 + 0.08 * isAgile) * runBlend)) * gaitBlend;
+                    float stanceFlat = 1.0 - smoothstep(0.02, 0.24, step.y * gaitBlend);
+                    p.x += torsoSwayX * (1.0 - w);
+                    applyTwoBoneLegIK(
+                        p, n, w,
+                        float2(frontHipZ, frontHipY),
+                        float2(frontHipZ - 0.055 * frontHipY, frontHipY * 0.50),
+                        float2(frontHipZ, 0.0),
+                        float2(0.0, torsoHeave),
+                        float2(footDZ, footDY),
+                        1.0,
+                        stanceFlat,
+                        frontHipY * (0.036 + 0.045 * runBlend)
+                    );
+                } else if (isRearLeg) {
+                    // Smooth phase morph: 4-beat lateral walk (LR 0.00, RR 0.50) -> paired gallop hind push-off (LR 0.18, RR 0.32)
+                    float legOffFrac = (chan > 0.0) ? (0.00 + 0.18 * runBlend) : (0.50 - 0.18 * runBlend);
+                    float3 step = evalElephantStepCycle(stridePhase + legOffFrac * TWO_PI, liveDuty);
+                    float footDZ = step.x * swingAmp * zScale;
+                    float footDY = step.y * (rearHipY * (0.17 + (0.13 + 0.08 * isAgile) * runBlend)) * gaitBlend;
+                    float stanceFlat = 1.0 - smoothstep(0.02, 0.24, step.y * gaitBlend);
+                    p.x += torsoSwayX * (1.0 - w);
+                    applyTwoBoneLegIK(
+                        p, n, w,
+                        float2(rearHipZ, rearHipY),
+                        float2(rearHipZ - rearBend * 0.065 * rearHipY, rearHipY * 0.50),
+                        float2(rearHipZ, 0.0),
+                        float2(0.0, torsoHeave),
+                        float2(footDZ, footDY),
+                        rearBend,
+                        stanceFlat,
+                        rearHipY * (0.038 + 0.048 * runBlend)
+                    );
+                } else {
+                    p.y += torsoHeave;
+                    p.x += torsoSwayX;
+                    if (chan > 1.5 && chan < 2.5) {
+                        // Alertness suppresses grass-grazing dip & lifts head to watch cyclist curiously!
+                        float calmIdle = (1.0 - gaitBlend) * (1.0 - alertLvl);
+                        float grazeWave = max(0.0, sin(fmod(t * 0.52 + animSeed, TWO_PI)));
+                        float scanX = sin(fmod(t * 0.82 + animSeed * 1.7, TWO_PI)) * mix(0.18, 0.07, gaitBlend) * (1.0 - alertLvl * 0.78);
+                        p.x += (turnBias * (swingAmp * 1.15) + scanX) * w * w;
+                        p.y += (cos(stridePhase * 2.0) * 0.042 * gaitBlend - grazeWave * 0.28 * calmIdle + frontHipY * 0.07 * alertLvl * (1.0 - runBlend)) * w * w;
+                        p.z -= (grazeWave * 0.14 * calmIdle + frontHipY * 0.08 * runBlend) * w;
+                        float3 neckPivot = float3(0.0, frontHipY * 1.12, frontHipZ - frontHipY * 0.16);
+                        applyNeckHeadLook(p, n, neckPivot, lookYaw * w, headPitch * w);
+                    } else if (chan < -1.5 && chan > -2.5) {
+                        p.x += (turnBias * (swingAmp * 1.65) + sin(stridePhase) * 0.12 * gaitBlend
+                              + sin(fmod(t * 1.8 + animSeed, TWO_PI)) * 0.08 * (1.0 - gaitBlend)) * w;
+                        // Alert deer/ibex/running tail flag lift!
+                        p.y += (0.08 * alertLvl + 0.12 * runBlend) * frontHipY * w;
+                    }
                 }
             } else {
-                // Grazing / alert standing: keep all 4 legs firmly planted (only neck +2 and tail -2 move!)
+                // Static fallback grazing / alert standing: keep all 4 legs firmly planted!
                 bool isLegVert = (abs(chan) > 0.5 && abs(chan) < 1.5) || (abs(chan) > 2.5);
                 float bodyAtten = isLegVert ? (1.0 - w) : 1.0;
                 p.y += sin(fmod(t * 1.4 + phase, TWO_PI)) * 0.015 * bodyAtten;
@@ -3961,7 +4265,8 @@ public enum RideShaders {
         int animModeInt = int(round(in.extra.w));
         float density = u.wildlifeParams.x;
         bool allowPrehistoric = (u.wildlifeParams.y > 0.5);
-        bool isPrehistoricGated = (animModeInt != 5) && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
+        bool isDynamicGround = (u.wildlifeParams.z > 2.5);
+        bool isPrehistoricGated = (animModeInt != 5) && !isDynamicGround && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
         if (inst.behaviorParams.x > density || isPrehistoricGated) {
             out.clipPos = float4(2.0, 2.0, 2.0, 1.0);
             out.worldPos = float3(0);
@@ -3981,7 +4286,7 @@ public enum RideShaders {
         float3 wNorm;
         float animYaw;
         float wingOpen;
-        animateWildlifeVertex(in.position, in.normal, in.uv, in.extra.w, inst, u.cameraPos.w, wPos, wNorm, animYaw, wingOpen);
+        animateWildlifeVertex(in.position, in.normal, in.uv, in.extra.w, inst, u.cameraPos.w, isDynamicGround, u.wildlifeLegIK, u.wildlifeGaitParams, wPos, wNorm, animYaw, wingOpen);
 
         float aheadDist = inst.motionParams.w - u.rideParams.x;
         float distFade = 1.0 - smoothstep(460.0, 650.0, aheadDist);
@@ -4246,7 +4551,8 @@ public enum RideShaders {
         int animModeInt = int(round(in.extra.w));
         float density = u.wildlifeParams.x;
         bool allowPrehistoric = (u.wildlifeParams.y > 0.5);
-        bool isPrehistoricGated = (animModeInt != 5) && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
+        bool isDynamicGround = (u.wildlifeParams.z > 2.5);
+        bool isPrehistoricGated = (animModeInt != 5) && !isDynamicGround && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
         if (inst.behaviorParams.x > density || isPrehistoricGated) {
             out.clipPos = float4(2.0, 2.0, 2.0, 1.0);
             return out;
@@ -4256,7 +4562,7 @@ public enum RideShaders {
         float3 wNorm;
         float animYaw;
         float wingOpen;
-        animateWildlifeVertex(in.position, in.normal, in.uv, in.extra.w, inst, u.cameraPos.w, wPos, wNorm, animYaw, wingOpen);
+        animateWildlifeVertex(in.position, in.normal, in.uv, in.extra.w, inst, u.cameraPos.w, isDynamicGround, u.wildlifeLegIK, u.wildlifeGaitParams, wPos, wNorm, animYaw, wingOpen);
         out.clipPos = u.lightViewProjection * float4(wPos, 1.0);
         return out;
     }
@@ -4713,6 +5019,16 @@ public enum RideShaders {
             // Dynamic CPU-simulated flocking corvid (crow / jay): live position, pitch & bankRoll already computed on CPU!
             outPitch = orbitOrWalk;
             outRoll = speed;
+        } else if (pbrAnimKind == 3) {
+            // Dynamic CPU-simulated terrain-walking/running ground animal (Brachiosaurus, Triceratops, Stag, Bear, Ibex, Grouse):
+            // live grounded 3D position, heading & terrain slope pitch already computed on CPU!
+            outPitch = orbitOrWalk;
+            float gaitBlend = clamp(inst.behaviorParams.w, 0.0, 1.0);
+            float runBlend  = clamp(inst.poseParams.z, 0.0, 1.0);
+            if (gaitBlend > 0.01) {
+                outCenter.y += abs(sin(phase)) * (0.035 + 0.085 * runBlend) * gaitBlend;
+                outPitch += sin(phase) * 0.07 * runBlend;
+            }
         } else if (pbrAnimKind == 2) {
             // Small songbird (bluebird / wren): perched hops + periodic undulating flit-arcs (never walks ovals in mid-air!)
             float flitAmp = max(0.0, orbitOrWalk);
@@ -4873,7 +5189,7 @@ public enum RideShaders {
         float density = u.wildlifeParams.x;
         bool allowPrehistoric = (u.wildlifeParams.y > 0.5);
         int pbrAnimKind = int(round(u.wildlifeParams.z));
-        bool isPrehistoricGated = (pbrAnimKind != 1) && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
+        bool isPrehistoricGated = (pbrAnimKind != 1) && (pbrAnimKind != 3) && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
         if (inst.behaviorParams.x > density || isPrehistoricGated) {
             out.clipPos = float4(2.0, 2.0, 2.0, 1.0);
             out.worldPos = float3(0);
@@ -4940,7 +5256,7 @@ public enum RideShaders {
         float density = u.wildlifeParams.x;
         bool allowPrehistoric = (u.wildlifeParams.y > 0.5);
         int pbrAnimKind = int(round(u.wildlifeParams.z));
-        bool isPrehistoricGated = (pbrAnimKind != 1) && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
+        bool isPrehistoricGated = (pbrAnimKind != 1) && (pbrAnimKind != 3) && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
         if (inst.behaviorParams.x > density || isPrehistoricGated) {
             out.clipPos = float4(2.0, 2.0, 2.0, 1.0);
             out.uv = float2(0);

@@ -20,6 +20,8 @@ struct RideUniforms {
     var sunDir: SIMD4<Float>
     var wildlifeParams: SIMD4<Float>
     var markerParams: SIMD4<Float>
+    var wildlifeLegIK: SIMD4<Float>             // x = frontHipY, y = frontHipZ, z = signedRearHipY (+knee / -hock), w = rearHipZ
+    var wildlifeGaitParams: SIMD4<Float>        // x = walkDuty, y = runDuty, z = runStrideBoost, w = swingAmp
 }
 
 struct ShadowCascadeSpec {
@@ -238,9 +240,11 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     // Wildlife & prehistoric reusable archetype meshes (uploaded once at startup)
     private var wildlifeMeshes: [WildlifeSpecies: (buffer: MTLBuffer, count: Int)] = [:]
 
-    // Dynamic corvid flock simulation (triple-buffered shared GPU instance rings for zero-stall per-frame flight updates)
+    // Dynamic corvid flock & interactive land-animal simulators (triple-buffered shared GPU instance rings)
     private let forestFlockSimulator = WildlifeFlockSimulator()
     private let alpineFlockSimulator = WildlifeFlockSimulator()
+    private let forestGroundSimulator = WildlifeGroundAnimalSimulator()
+    private let alpineGroundSimulator = WildlifeGroundAnimalSimulator()
     private var dynamicFlockRings: [WildlifeSpecies: (buffers: [MTLBuffer], capacity: Int, ringIndex: Int)] = [:]
     private var dynamicFlockScratch: [WildlifeInstance] = []
 
@@ -251,6 +255,14 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private var signTextureArray: MTLTexture?
     private var uploadedSignCourseVersion: Int = -1
     private var uploadedSignWattKey: Int = -1
+
+    // Custom cycling jersey photo atlas (1024x1024 sRGB mipmapped texture bound at fragment slot 7)
+    private let fallbackJerseyTexture: MTLTexture
+    private var customJerseyTexture: MTLTexture?
+    private let customJerseyBakeQueue = DispatchQueue(label: "ride.customJerseyBake", qos: .userInitiated)
+    private var customJerseyBakeGeneration: Int = 0
+    private var requestedCustomJerseyPhotoID: UUID?
+    private var requestedCustomJerseySettings: CustomJerseySettings?
 
     private struct NatureWorldBuffers {
         var worldVertexBuffer: MTLBuffer?
@@ -289,6 +301,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         var boulderDistances: [Float] = []
         var wildlifeInstances: [WildlifeSpecies: (buffer: MTLBuffer, distances: [Float])] = [:]
         var flockPlans: [WildlifeSpecies: [FlockBirdFlightPlan]] = [:]
+        var walkerPlans: [WildlifeSpecies: [GroundWalkPlan]] = [:]
+        var wildlifeTerrainQuery: WildlifeTerrainQuery? = nil
         var uploadedCourseVersion: Int = -1
     }
 
@@ -559,8 +573,10 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             self.shadowPBRWildlifeOpaquePipeline = try makePBRShadowPipeline(vert: shadowPBRWildlifeVert, frag: nil)
             self.shadowPBRWildlifeMaskPipeline = try makePBRShadowPipeline(vert: shadowPBRWildlifeVert, frag: shadowPBRMaskFrag)
 
-            guard let defaultTex = PBRAssetDefaultTextures(device: device) else { return nil }
+            guard let defaultTex = PBRAssetDefaultTextures(device: device),
+                  let fallbackJersey = CustomJerseyTextureBuilder.makeFallbackTexture(device: device) else { return nil }
             self.pbrDefaultTextures = defaultTex
+            self.fallbackJerseyTexture = fallbackJersey
             self.worldPBRTextures = WorldPBRTextureLibrary(device: device, commandQueue: commandQueue)
 
             let shadowTexDesc = MTLTextureDescriptor.texture2DDescriptor(
@@ -850,8 +866,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         (out.boulderInstBuffer, out.boulderDistances) = makeIBuf(data.boulderInstances)
 
         for species in WildlifeSpecies.allCases {
-            // Dynamic corvid flocks stream per-frame via triple-buffered shared rings; skip redundant static GPU buffer
-            if species.isDynamicFlock { continue }
+            // Dynamic corvid flocks & terrain-walking ground wildlife stream per-frame via triple-buffered shared rings
+            if species.isDynamicFlock || species.isDynamicGroundWalker { continue }
             guard let instances = data.wildlife.instances[species], !instances.isEmpty else { continue }
             if let buf = device.makeBuffer(
                 bytes: instances,
@@ -862,6 +878,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             }
         }
         out.flockPlans = data.wildlife.flockPlans
+        out.walkerPlans = data.wildlife.walkerPlans
+        out.wildlifeTerrainQuery = data.wildlife.terrainQuery
 
         out.uploadedCourseVersion = version
         return out
@@ -871,12 +889,14 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         let data = NatureMeshBuilder.buildCourseData(course: course)
         forestValleyBuffers = makeNatureWorldBuffers(from: data, version: version)
         forestFlockSimulator.reset()
+        forestGroundSimulator.reset()
     }
 
     private func uploadAlpineHighCourse(_ course: Course, version: Int) {
         let data = AlpineHighMeshBuilder.buildCourseData(course: course)
         alpineHighBuffers = makeNatureWorldBuffers(from: data, version: version)
         alpineFlockSimulator.reset()
+        alpineGroundSimulator.reset()
     }
 
     private func ensureDynamicFlockBuffer(for species: WildlifeSpecies, instanceCount: Int) -> MTLBuffer? {
@@ -953,6 +973,59 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     public func prepareForUnfreeze() {
         lastFrameDate = Date()
         taaHistoryValid = false
+    }
+
+    /// Uploads (or clears) a baked custom jersey photo atlas directly (used by headless rendering and unit tests).
+    public func setCustomJerseyImage(_ source: CGImage?, settings: CustomJerseySettings = .default) {
+        customJerseyBakeGeneration += 1
+        if let source, settings.isEnabled {
+            customJerseyTexture = CustomJerseyTextureBuilder.buildTexture(
+                device: device,
+                commandQueue: commandQueue,
+                source: source,
+                settings: settings
+            )
+            requestedCustomJerseySettings = settings
+        } else {
+            customJerseyTexture = nil
+            requestedCustomJerseySettings = nil
+        }
+        requestedCustomJerseyPhotoID = nil
+        taaHistoryValid = false
+    }
+
+    private func ensureCustomJerseyTexture(engine: RideEngine) {
+        guard engine.customJersey.isEnabled,
+              let photoID = engine.customJerseyPhotoID,
+              let source = engine.customJerseySourceCGImage else {
+            if customJerseyTexture != nil || requestedCustomJerseyPhotoID != nil {
+                customJerseyBakeGeneration += 1
+                customJerseyTexture = nil
+                requestedCustomJerseyPhotoID = nil
+                requestedCustomJerseySettings = nil
+                taaHistoryValid = false
+            }
+            return
+        }
+        guard requestedCustomJerseyPhotoID != photoID || requestedCustomJerseySettings != engine.customJersey else {
+            return
+        }
+        requestedCustomJerseyPhotoID = photoID
+        requestedCustomJerseySettings = engine.customJersey
+        customJerseyBakeGeneration += 1
+        let gen = customJerseyBakeGeneration
+        let settings = engine.customJersey
+        let device = self.device
+        let queue = self.commandQueue
+
+        customJerseyBakeQueue.async { [weak self] in
+            guard let rgba = CustomJerseyTextureBuilder.bakeAtlasRGBA(source: source, settings: settings) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.customJerseyBakeGeneration == gen else { return }
+                self.customJerseyTexture = CustomJerseyTextureBuilder.uploadAtlasRGBA(rgba, device: device, commandQueue: queue)
+                self.taaHistoryValid = false
+            }
+        }
     }
 
     private func ensureHDRTargets(width: Int, height: Int) -> HDRRenderTargets? {
@@ -1043,6 +1116,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         if engine.sectionMarkerStyle == .roadSign {
             ensureSectionSigns(course: engine.course, version: engine.courseVersion, ftp: engine.ftp, intensityBias: engine.intensityBias, ergMode: engine.ergControlMode)
         }
+        ensureCustomJerseyTexture(engine: engine)
 
         let now = Date()
         let dt = min(0.1, max(0, now.timeIntervalSince(lastFrameDate)))
@@ -1379,7 +1453,9 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 Float(course.gates.count),
                 0,
                 0
-            )
+            ),
+            wildlifeLegIK: .zero,
+            wildlifeGaitParams: .zero
         )
 
         // Build articulated cyclist + bicycle geometry using the synchronized frame pose so it casts real shadows AND renders cleanly.
@@ -1415,13 +1491,14 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             ))
             // Tag rider/bike pixels in HDR alpha (0.0 vs. 1.0 static world) for exact TAA rider motion reprojection
             riderUniforms.markerParams.z = 1.0
+            riderUniforms.markerParams.w = (snapshot.customJerseyEnabled && customJerseyTexture != nil) ? 1.0 : 0.0
             riderBufForFrame = riderBuf
         }
 
         let riderDist = Float(riderSample.distance)
         let buffers = snapshot.style == .alpineHigh ? alpineHighBuffers : forestValleyBuffers
 
-        // Update visible dynamic corvid flocks (crows & mountain jays) once per frame before shadow & main passes
+        // Update visible dynamic corvid flocks & terrain-walking ground wildlife once per frame before shadow & main passes
         var dynamicFlocksForFrame: [WildlifeSpecies: (buffer: MTLBuffer, count: Int)] = [:]
         if snapshot.wildlifeDensities.anyEnabled {
             let flockSim = snapshot.style == .alpineHigh ? alpineFlockSimulator : forestFlockSimulator
@@ -1459,6 +1536,64 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                     dynamicFlocksForFrame[species] = (buf, dynamicFlockScratch.count)
                 }
             }
+
+            let groundSim = snapshot.style == .alpineHigh ? alpineGroundSimulator : forestGroundSimulator
+            let riderWorldPos = riderSample.position
+            let riderSpeedF = Float(snapshot.speedMS)
+            for species in WildlifeSpecies.allCases where species.isDynamicGroundWalker {
+                let spDensity = Float(snapshot.wildlifeDensities[species])
+                if spDensity <= 0.005 {
+                    if frameDelta != nil {
+                        forestGroundSimulator.clear(species: species)
+                        alpineGroundSimulator.clear(species: species)
+                    }
+                    continue
+                }
+                guard let plans = buffers.walkerPlans[species], !plans.isEmpty else { continue }
+                if let dt = frameDelta {
+                    groundSim.step(
+                        species: species,
+                        plans: plans,
+                        course: course,
+                        terrainQuery: buffers.wildlifeTerrainQuery,
+                        riderPos: riderWorldPos,
+                        riderDist: riderDist,
+                        riderSpeed: riderSpeedF,
+                        worldTime: snapshot.visualTime,
+                        dt: dt,
+                        minDist: flockMinDist,
+                        maxDist: flockMaxDist,
+                        density: spDensity,
+                        into: &dynamicFlockScratch
+                    )
+                } else {
+                    WildlifeGroundAnimalSimulator.evaluateSnapshot(
+                        species: species,
+                        plans: plans,
+                        course: course,
+                        terrainQuery: buffers.wildlifeTerrainQuery,
+                        riderPos: riderWorldPos,
+                        riderSpeed: riderSpeedF,
+                        worldTime: snapshot.visualTime,
+                        minDist: flockMinDist,
+                        maxDist: flockMaxDist,
+                        density: spDensity,
+                        into: &dynamicFlockScratch
+                    )
+                }
+                if !dynamicFlockScratch.isEmpty,
+                   let buf = ensureDynamicFlockBuffer(for: species, instanceCount: dynamicFlockScratch.count) {
+                    dynamicFlockScratch.withUnsafeBytes { raw in
+                        if let src = raw.baseAddress {
+                            memcpy(buf.contents(), src, raw.count)
+                        }
+                    }
+                    dynamicFlocksForFrame[species] = (buf, dynamicFlockScratch.count)
+                }
+            }
+        } else if frameDelta != nil {
+            forestGroundSimulator.reset()
+            alpineGroundSimulator.reset()
         }
 
         // 0. 3-Cascade Directional Sun Shadow Map Passes (depth-only 2048x2048 x 3 array slices)
@@ -2177,6 +2312,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         encoder.setFragmentTexture(worldPBRTextures.foliageAlbedoArray, index: 4)
         encoder.setFragmentTexture(worldPBRTextures.foliageNormalArray, index: 5)
         encoder.setFragmentTexture(worldPBRTextures.foliageArmArray, index: 6)
+        encoder.setFragmentTexture(customJerseyTexture ?? fallbackJerseyTexture, index: 7)
     }
 
     /// Renders a single standalone `PBRModelData` through the static PBR Cook-Torrance GGX + HDR + ACES pipeline.
@@ -2224,7 +2360,9 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             rideParams: .zero,
             sunDir: SIMD4<Float>(nSun, 0),
             wildlifeParams: SIMD4<Float>(1, 1, 0, 0),
-            markerParams: .zero
+            markerParams: .zero,
+            wildlifeLegIK: .zero,
+            wildlifeGaitParams: .zero
         )
 
         // Shadow pass into slice 0 (and clear slices 1..2)
@@ -2401,7 +2539,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             let instBuffer: MTLBuffer
             let instOffsetBytes: Int
             let instCount: Int
-            if species.isDynamicFlock {
+            if species.isDynamicFlock || species.isDynamicGroundWalker {
                 guard let dyn = dynamicFlocks[species], dyn.count > 0 else { continue }
                 instBuffer = dyn.buffer
                 instOffsetBytes = 0
@@ -2417,13 +2555,29 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
 
             spUniforms.wildlifeParams.x = Float(density)
             spUniforms.wildlifeParams.y = 1.0
-            // Explicit PBR rigid-pose mode hint: 1 = dynamic CPU flock (crow/jay), 2 = songbird flit (bluebird/wren), 0 = default
+            // Explicit animation/PBR mode hint in wildlifeParams.z:
+            // 1 = dynamic CPU flock (crow/jay), 2 = songbird flit (bluebird/wren),
+            // 3 = dynamic CPU terrain-walking/running ground wildlife, 0 = default
             if species.isDynamicFlock {
                 spUniforms.wildlifeParams.z = 1.0
+                spUniforms.wildlifeParams.w = 0.0
+                spUniforms.wildlifeLegIK = .zero
+                spUniforms.wildlifeGaitParams = .zero
             } else if species == .bluebird || species == .wren {
                 spUniforms.wildlifeParams.z = 2.0
+                spUniforms.wildlifeParams.w = 0.0
+                spUniforms.wildlifeLegIK = .zero
+                spUniforms.wildlifeGaitParams = .zero
+            } else if species.isDynamicGroundWalker, let spec = species.groundWalkSpec {
+                spUniforms.wildlifeParams.z = 3.0
+                spUniforms.wildlifeParams.w = spec.swingAmp
+                spUniforms.wildlifeLegIK = spec.legIKParams
+                spUniforms.wildlifeGaitParams = SIMD4<Float>(spec.duty, spec.runDuty, spec.runStrideBoost, spec.swingAmp)
             } else {
                 spUniforms.wildlifeParams.z = 0.0
+                spUniforms.wildlifeParams.w = 0.0
+                spUniforms.wildlifeLegIK = .zero
+                spUniforms.wildlifeGaitParams = .zero
             }
             encoder.setVertexBytes(&spUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
 

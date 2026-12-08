@@ -123,6 +123,8 @@ public struct RideRenderSnapshot: Sendable {
     public var intensityBias: Double = 1.0
     /// Target rider head & chase-camera glance yaw in radians (- = look left, + = look right, 0 = straight ahead).
     public var lookYaw: Float = 0.0
+    /// True when the cyclist's jersey should sample the user's custom photo atlas instead of active zone color.
+    public var customJerseyEnabled: Bool = false
 
     public var powerFraction: Double {
         targetWatts / max(1, ftp)

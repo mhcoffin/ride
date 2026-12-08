@@ -110,6 +110,169 @@ public enum WildlifeSpecies: Int, CaseIterable, Identifiable, Codable, Hashable,
     public var isDynamicFlock: Bool {
         self == .crow || self == .jay
     }
+
+    /// True for ground-dwelling mammals, dinosaurs & ground birds evaluated along real 3D terrain-following paths.
+    public var isDynamicGroundWalker: Bool {
+        switch self {
+        case .stag, .ibex, .bear, .walkingBird, .brachiosaurus, .triceratops:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Locomotion & terrain-path constraints shared between path generation, CPU gait evaluation, and GPU vertex shaders.
+    public var groundWalkSpec: WildlifeGroundWalkSpec? {
+        switch self {
+        case .brachiosaurus:
+            return WildlifeGroundWalkSpec(
+                minRoadLat: 16.5, maxLat: 94.0, minRoadClearance: 13.0,
+                minTurnRadius: 11.0, turnRefRadius: 16.0,
+                radiusCandidates: [20.0, 15.5, 11.5],
+                straightCandidates: [36.0, 22.0, 10.0, 3.0],
+                maxSlope: 0.44, maxRelH: 34.0,
+                cruiseSpeed: 1.45, swingAmp: 0.86, duty: 0.68,
+                wheelbase: 3.64, maxPitch: 0.18, footSink: 0.10, halfStanceX: 1.12,
+                boutWalkBase: 28.0, boutWalkSpan: 14.0, boutPauseBase: 4.5, boutPauseSpan: 4.0,
+                rampDuration: 2.4, companionArcSpacing: 24.0,
+                legIKParams: SIMD4<Float>(4.55, -1.74, 3.72, 1.84),
+                runSpeed: 2.55, runDuty: 0.56, runStrideBoost: 0.22,
+                curiousDistance: 85.0, fleeDistance: 19.0, safeDistance: 34.0,
+                speedFearFactor: 0.18, minFleeDuration: 3.5, fleeMaxSlope: 0.44,
+                maxFleeTurnRate: 0.42, maxLookYaw: 1.05, curiousHeadPitch: -0.22
+            )
+        case .triceratops:
+            return WildlifeGroundWalkSpec(
+                minRoadLat: 12.0, maxLat: 78.0, minRoadClearance: 9.5,
+                minTurnRadius: 8.0, turnRefRadius: 12.0,
+                radiusCandidates: [14.0, 11.0, 8.4],
+                straightCandidates: [26.0, 18.0, 10.0, 4.0],
+                maxSlope: 0.36, maxRelH: 26.0,
+                cruiseSpeed: 1.18, swingAmp: 0.36, duty: 0.62,
+                wheelbase: 2.56, maxPitch: 0.22, footSink: 0.08, halfStanceX: 0.86,
+                boutWalkBase: 22.0, boutWalkSpan: 12.0, boutPauseBase: 4.0, boutPauseSpan: 3.8,
+                rampDuration: 2.0, companionArcSpacing: 13.0,
+                legIKParams: SIMD4<Float>(1.48, -1.24, 1.64, 1.26),
+                runSpeed: 3.85, runDuty: 0.46, runStrideBoost: 0.38,
+                curiousDistance: 58.0, fleeDistance: 14.0, safeDistance: 30.0,
+                speedFearFactor: 0.25, minFleeDuration: 3.0, fleeMaxSlope: 0.40,
+                maxFleeTurnRate: 1.60, maxLookYaw: 0.72, curiousHeadPitch: 0.10
+            )
+        case .stag:
+            return WildlifeGroundWalkSpec(
+                minRoadLat: 8.5, maxLat: 58.0, minRoadClearance: 6.5,
+                minTurnRadius: 6.0, turnRefRadius: 9.0,
+                radiusCandidates: [12.0, 9.2, 6.5],
+                straightCandidates: [26.0, 16.0, 8.0, 3.0],
+                maxSlope: 0.36, maxRelH: 26.0,
+                cruiseSpeed: 1.30, swingAmp: 0.28, duty: 0.62,
+                wheelbase: 0.95, maxPitch: 0.28, footSink: 0.05, halfStanceX: 0.17,
+                boutWalkBase: 19.0, boutWalkSpan: 11.0, boutPauseBase: 4.0, boutPauseSpan: 4.0,
+                rampDuration: 1.8, companionArcSpacing: 7.5,
+                legIKParams: SIMD4<Float>(1.15, -0.44, -1.16, 0.50),
+                runSpeed: 6.20, runDuty: 0.38, runStrideBoost: 0.55,
+                curiousDistance: 56.0, fleeDistance: 20.0, safeDistance: 42.0,
+                speedFearFactor: 0.42, minFleeDuration: 3.2, fleeMaxSlope: 0.46,
+                maxFleeTurnRate: 2.60, maxLookYaw: 0.95, curiousHeadPitch: 0.14
+            )
+        case .bear:
+            return WildlifeGroundWalkSpec(
+                minRoadLat: 10.0, maxLat: 60.0, minRoadClearance: 7.5,
+                minTurnRadius: 6.5, turnRefRadius: 9.5,
+                radiusCandidates: [12.5, 9.5, 6.8],
+                straightCandidates: [24.0, 16.0, 8.0, 3.0],
+                maxSlope: 0.36, maxRelH: 26.0,
+                cruiseSpeed: 1.12, swingAmp: 0.28, duty: 0.62,
+                wheelbase: 1.16, maxPitch: 0.26, footSink: 0.05, halfStanceX: 0.30,
+                boutWalkBase: 20.0, boutWalkSpan: 12.0, boutPauseBase: 4.0, boutPauseSpan: 3.5,
+                rampDuration: 1.8, companionArcSpacing: 8.5,
+                legIKParams: SIMD4<Float>(0.96, -0.54, 0.96, 0.59),
+                runSpeed: 4.65, runDuty: 0.44, runStrideBoost: 0.44,
+                curiousDistance: 48.0, fleeDistance: 15.0, safeDistance: 34.0,
+                speedFearFactor: 0.30, minFleeDuration: 3.0, fleeMaxSlope: 0.44,
+                maxFleeTurnRate: 1.85, maxLookYaw: 0.88, curiousHeadPitch: 0.12
+            )
+        case .ibex:
+            return WildlifeGroundWalkSpec(
+                minRoadLat: 11.0, maxLat: 62.0, minRoadClearance: 8.0,
+                minTurnRadius: 5.0, turnRefRadius: 7.5,
+                radiusCandidates: [9.5, 7.0, 5.2],
+                straightCandidates: [16.0, 10.0, 4.0],
+                maxSlope: 0.50, maxRelH: 34.0,
+                cruiseSpeed: 0.96, swingAmp: 0.22, duty: 0.62,
+                wheelbase: 0.71, maxPitch: 0.30, footSink: 0.04, halfStanceX: 0.15,
+                boutWalkBase: 15.0, boutWalkSpan: 9.0, boutPauseBase: 5.0, boutPauseSpan: 4.5,
+                rampDuration: 1.6, companionArcSpacing: 5.5,
+                legIKParams: SIMD4<Float>(0.80, -0.34, -0.82, 0.36),
+                runSpeed: 5.40, runDuty: 0.40, runStrideBoost: 0.50,
+                curiousDistance: 52.0, fleeDistance: 18.0, safeDistance: 38.0,
+                speedFearFactor: 0.36, minFleeDuration: 3.0, fleeMaxSlope: 0.60,
+                maxFleeTurnRate: 2.80, maxLookYaw: 0.95, curiousHeadPitch: 0.14
+            )
+        case .walkingBird:
+            return WildlifeGroundWalkSpec(
+                minRoadLat: 6.6, maxLat: 34.0, minRoadClearance: 5.2,
+                minTurnRadius: 2.8, turnRefRadius: 4.5,
+                radiusCandidates: [5.5, 4.0, 3.0],
+                straightCandidates: [10.0, 6.0, 2.5],
+                maxSlope: 0.30, maxRelH: 22.0,
+                cruiseSpeed: 0.66, swingAmp: 0.11, duty: 0.56,
+                wheelbase: 0.30, maxPitch: 0.22, footSink: 0.025, halfStanceX: 0.08,
+                boutWalkBase: 10.0, boutWalkSpan: 7.0, boutPauseBase: 2.5, boutPauseSpan: 3.0,
+                rampDuration: 1.1, companionArcSpacing: 3.2,
+                legIKParams: SIMD4<Float>(0.28, 0.01, 0.0, 0.0),
+                runSpeed: 2.85, runDuty: 0.42, runStrideBoost: 0.45,
+                curiousDistance: 34.0, fleeDistance: 13.0, safeDistance: 25.0,
+                speedFearFactor: 0.35, minFleeDuration: 2.2, fleeMaxSlope: 0.38,
+                maxFleeTurnRate: 3.40, maxLookYaw: 0.95, curiousHeadPitch: 0.12
+            )
+        default:
+            return nil
+        }
+    }
+}
+
+/// Species-specific locomotion, turning-radius, stride calibration, curiosity/fear & terrain-following parameters.
+public struct WildlifeGroundWalkSpec: Sendable {
+    public let minRoadLat: Float
+    public let maxLat: Float
+    public let minRoadClearance: Float
+    public let minTurnRadius: Float
+    public let turnRefRadius: Float
+    public let radiusCandidates: [Float]
+    public let straightCandidates: [Float]
+    public let maxSlope: Float
+    public let maxRelH: Float
+    public let cruiseSpeed: Float
+    public let swingAmp: Float
+    public let duty: Float
+    public let wheelbase: Float
+    public let maxPitch: Float
+    public let footSink: Float
+    public let halfStanceX: Float
+    public let boutWalkBase: Float
+    public let boutWalkSpan: Float
+    public let boutPauseBase: Float
+    public let boutPauseSpan: Float
+    public let rampDuration: Float
+    public let companionArcSpacing: Float
+    /// 2-bone analytical leg IK geometry: x = frontHipY, y = frontHipZ, z = signedRearHipY (+ forward knee, - backward hock), w = rearHipZ.
+    public let legIKParams: SIMD4<Float>
+    /// Running/fleeing speed (m/s), stance duty factor at full run, and fractional stride reach expansion.
+    public let runSpeed: Float
+    public let runDuty: Float
+    public let runStrideBoost: Float
+    /// Cyclist curiosity detection distance, fear/spook trigger distance, and safe post-flee distance (meters).
+    public let curiousDistance: Float
+    public let fleeDistance: Float
+    public let safeDistance: Float
+    /// Extra fear distance added per m/s of cyclist approach speed (so fast downhill riders spook skittish wildlife sooner).
+    public let speedFearFactor: Float
+    public let minFleeDuration: Float
+    public let fleeMaxSlope: Float
+    public let maxFleeTurnRate: Float
+    public let maxLookYaw: Float
+    public let curiousHeadPitch: Float
 }
 
 /// Per-species wildlife density map (each species independently adjustable 0.0 ... 1.0).
@@ -177,11 +340,12 @@ public struct WildlifeDensitySettings: Equatable, Codable, Sendable {
     }
 }
 
-/// 48-byte GPU per-instance payload shared with `wildlifeVertex` / `shadowWildlifeVertex`.
+/// 64-byte cache-line-aligned GPU per-instance payload shared with `wildlifeVertex` / `shadowWildlifeVertex`.
 public struct WildlifeInstance {
-    public var positionAndScale: SIMD4<Float> // xyz = world anchor pos, w = uniform scale
-    public var motionParams: SIMD4<Float>     // x = baseYaw, y = orbitRadiusOrWalkAmp (or pitch for dynamic flocks), z = phase, w = courseDistance
-    public var behaviorParams: SIMD4<Float>   // x = densityThreshold (0.01..1.0), y = hueShift (-1..1), z = animSpeed (or bankRoll for dynamic flocks), w = isPrehistoric (0/1) or flightBlend (0..1) for dynamic flocks
+    public var positionAndScale: SIMD4<Float> // xyz = world pos, w = uniform scale
+    public var motionParams: SIMD4<Float>     // x = yaw, y = orbitRadiusOrWalkAmp (or pitch for flocks/walkers), z = phase (or stridePhase), w = courseDistance
+    public var behaviorParams: SIMD4<Float>   // x = densityThreshold (0.01..1.0), y = hueShift (-1..1), z = animSpeed (or bankRoll/turnBias), w = isPrehistoric (0/1) or flightBlend/gaitBlend
+    public var poseParams: SIMD4<Float>       // x = lookYaw (curious head turn toward cyclist, rad), y = alertLevel (0..1), z = runBlend (0..1, walk->run/gallop), w = headPitch (rad)
 
     public init(
         position: SIMD3<Float>,
@@ -193,11 +357,13 @@ public struct WildlifeInstance {
         densityThreshold: Float,
         hueShift: Float,
         animSpeed: Float,
-        isPrehistoric: Bool
+        isPrehistoric: Bool,
+        poseParams: SIMD4<Float> = .zero
     ) {
         self.positionAndScale = SIMD4<Float>(position.x, position.y, position.z, scale)
         self.motionParams = SIMD4<Float>(yaw, orbitOrWalk, phase, courseDistance)
         self.behaviorParams = SIMD4<Float>(densityThreshold, hueShift, animSpeed, isPrehistoric ? 1.0 : 0.0)
+        self.poseParams = poseParams
     }
 }
 
@@ -241,17 +407,66 @@ public struct FlockBirdFlightPlan: Sendable {
     public let isTreePerch: Bool
 }
 
-/// Per-course distance-sorted wildlife instance buckets & dynamic corvid flock plans.
+/// Grounded 3D terrain waypoint along a smooth closed world-walking circuit for mammals, dinosaurs & ground birds.
+public struct GroundWalkWaypoint: Sendable {
+    public let position: SIMD3<Float>
+    public let yaw: Float
+    public let pitch: Float
+    public let curvature: Float
+    public let arcLength: Float
+    public let courseDistance: Float
+}
+
+/// Deterministic terrain-following world-walking plan for an individual ground animal.
+/// Supports sweeping closed 3D meadow circuits, long valley corridor trails (with slow stepping turnarounds),
+/// and peaceful stationary browsing.
+public struct GroundWalkPlan: Sendable {
+    public let species: WildlifeSpecies
+    public let waypoints: [GroundWalkWaypoint]
+    public let isClosedLoop: Bool
+    public let totalLength: Float
+    public let courseDistance: Float
+    public let minCourseDistance: Float
+    public let maxCourseDistance: Float
+    public let scale: Float
+    public let cruiseSpeed: Float
+    public let swingAmp: Float
+    public let duty: Float
+    public let turnRefRadius: Float
+    public let turnFootRadius: Float
+    public let maxTurnYawRate: Float
+    public let startArcOffset: Float
+    public let timeOffset: Float
+    public let boutWalkDuration: Float
+    public let boutPauseDuration: Float
+    public let rampDuration: Float
+    public let densityThreshold: Float
+    public let hueShift: Float
+    public let phaseSeed: Float
+
+    /// True when this individual actively walks a verified terrain-conforming multi-waypoint path.
+    public var isWalking: Bool {
+        waypoints.count >= 4 && totalLength > 4.0 && cruiseSpeed > 0.05
+    }
+}
+
+/// Per-course distance-sorted wildlife instance buckets, dynamic corvid flock plans, terrain-walking plans & live terrain query.
 public struct WildlifeCourseData {
     public let instances: [WildlifeSpecies: [WildlifeInstance]]
     public let flockPlans: [WildlifeSpecies: [FlockBirdFlightPlan]]
+    public let walkerPlans: [WildlifeSpecies: [GroundWalkPlan]]
+    public let terrainQuery: WildlifeTerrainQuery?
 
     public init(
         instances: [WildlifeSpecies: [WildlifeInstance]],
-        flockPlans: [WildlifeSpecies: [FlockBirdFlightPlan]] = [:]
+        flockPlans: [WildlifeSpecies: [FlockBirdFlightPlan]] = [:],
+        walkerPlans: [WildlifeSpecies: [GroundWalkPlan]] = [:],
+        terrainQuery: WildlifeTerrainQuery? = nil
     ) {
         self.instances = instances
         self.flockPlans = flockPlans
+        self.walkerPlans = walkerPlans
+        self.terrainQuery = terrainQuery
     }
 
     public var totalCount: Int {
@@ -376,7 +591,13 @@ public enum WildlifeSystem {
         guard totalDist > 30 else { return WildlifeCourseData(instances: [:]) }
 
         var buckets: [WildlifeSpecies: [WildlifeInstance]] = [:]
-        for sp in WildlifeSpecies.allCases { buckets[sp] = [] }
+        var walkerPlans: [WildlifeSpecies: [GroundWalkPlan]] = [:]
+        for sp in WildlifeSpecies.allCases {
+            buckets[sp] = []
+            if sp.isDynamicGroundWalker {
+                walkerPlans[sp] = []
+            }
+        }
 
         func isNearBridge(_ d: Float, margin: Float = 16.0) -> Bool {
             query.bridgeCrossings.contains { abs($0.courseDist - d) < $0.halfSpan + margin }
@@ -449,130 +670,792 @@ public enum WildlifeSystem {
             }
         }
 
-        // Helper: find the flattest contour-aligned oval stroll around (d, side, lat) that stays dry, gentle & clear of the road.
-        // Probes multiple contour angles & stepped walk radii, samples 8 perimeter points around each candidate ellipse,
-        // rejects curve-distorted road-frame footprints, and bounds the elevation span across all 9 samples (center + 8 perimeter).
-        func verifyContourWalk(
+        // Helper: build a smooth, curvature-bounded, 3D terrain-following closed walking circuit in world space.
+        // Uses a rounded organic stadium profile (semicircular turns of radius R >= spec.minTurnRadius, never skinny hairpin ovals!),
+        // verifies dry/gentle terrain & world road clearance at every point, subdivides with closed Catmull-Rom re-sampled onto
+        // exact terrain height, and precomputes smooth headings, terrain slope pitch, and turning curvature.
+        func buildGroundWalkCircuit(
             dCenter: Double,
             side: Float,
-            lat: Float,
-            anchorY: Float,
-            desiredAmp: Float,
-            maxSlope: Float,
-            maxVertSpan: Float,
-            minRoadLat: Float
-        ) -> (walkAmp: Float, contourYaw: Float?, minOvalY: Float) {
-            guard desiredAmp > 0.15 else { return (0.0, nil, anchorY) }
-            let ampCandidates: [Float] = [desiredAmp, desiredAmp * 0.68, desiredAmp * 0.45, 2.4]
-            let angleCandidates: [Float] = [0.0, 0.32, -0.32, 0.65, -0.65, 1.00, -1.00, 1.35, -1.35]
+            latCenter: Float,
+            spec: WildlifeGroundWalkSpec,
+            radius R: Float,
+            straightHalf S: Float,
+            cwSign: Float,
+            meanderSeed: Float
+        ) -> (waypoints: [GroundWalkWaypoint], totalLength: Float, minD: Float, maxD: Float)? {
+            guard R >= spec.minTurnRadius * 0.95 else { return nil }
+            let coarseN = 32
+            let perimeter = 2.0 * Float.pi * R + 4.0 * S
+            let seg0 = 2.0 * S
+            let seg1 = Float.pi * R
+            let seg2 = 2.0 * S
 
-            for amp in ampCandidates where amp >= 1.15 && amp <= desiredAmp + 0.01 {
-                let halfWid = amp * 0.28
-                var bestYaw: Float? = nil
-                var bestSpan: Float = .greatestFiniteMagnitude
-                var bestMinY: Float = anchorY
+            let h1 = hash21(meanderSeed * 3.1, 17.3) * Float.pi * 2.0
+            let h2 = hash21(meanderSeed * 5.7, 29.9) * Float.pi * 2.0
 
-                for theta in angleCandidates {
-                    let cosT = cos(theta)
-                    let sinT = sin(theta)
-                    var valid = true
-                    var minY = anchorY
-                    var maxY = anchorY
-                    var posMajorPos = SIMD3<Float>.zero
-                    var negMajorPos = SIMD3<Float>.zero
-                    var posMinorPos = SIMD3<Float>.zero
-                    var negMinorPos = SIMD3<Float>.zero
+            var dPts = [Double](repeating: 0.0, count: coarseN)
+            var latPts = [Float](repeating: 0.0, count: coarseN)
 
-                    // Sample 8 evenly spaced points around the ellipse perimeter (ang = 0, pi/4, ..., 7pi/4)
-                    for k in 0..<8 {
-                        let a = Float(k) * (.pi * 0.25)
-                        let u = cos(a) * amp       // along major axis
-                        let v = sin(a) * halfWid   // along minor axis
-                        let dd = Double(cosT * u - sinT * v)
-                        let dl = sinT * u + cosT * v
-                        let sampleLat = lat + dl
-                        let sampleD = dCenter + dd
-                        if sampleLat < minRoadLat || sampleD < 12.0 || sampleD > totalDist - 12.0 {
-                            valid = false
-                            break
-                        }
-                        let r = query.evaluate(course.sample(atDistance: sampleD), side, sampleLat)
-                        if r.isWetOrWater || r.slope > maxSlope {
-                            valid = false
-                            break
-                        }
-                        minY = min(minY, r.position.y)
-                        maxY = max(maxY, r.position.y)
-                        if k == 0 { posMajorPos = r.position }
-                        else if k == 2 { posMinorPos = r.position }
-                        else if k == 4 { negMajorPos = r.position }
-                        else if k == 6 { negMinorPos = r.position }
-                    }
-                    guard valid else { continue }
-
-                    let spanY = maxY - minY
-                    guard spanY <= maxVertSpan, spanY < bestSpan else { continue }
-
-                    // Reject tight inner/outer curves where road-frame (dd, dl) distorts world-space loop dimensions by >15%
-                    let majorDelta = posMajorPos - negMajorPos
-                    let majorLen = hypot(majorDelta.x, majorDelta.z)
-                    let minorDelta = posMinorPos - negMinorPos
-                    let minorLen = hypot(minorDelta.x, minorDelta.z)
-                    guard majorLen >= amp * 1.70 && majorLen <= amp * 2.30,
-                          minorLen >= halfWid * 1.50 && minorLen <= halfWid * 2.50 else { continue }
-
-                    // Animal meshes face -Z at yaw = 0, so rotP(0,0,-1) = (sin(yaw), 0, -cos(yaw));
-                    // yaw = atan2(dx, -dz) points the nose exactly along -major -> +major.
-                    bestSpan = spanY
-                    bestMinY = minY
-                    bestYaw = atan2(majorDelta.x, -majorDelta.z)
+            for k in 0..<coarseN {
+                let idx = cwSign >= 0 ? k : (coarseN - 1 - k)
+                let u = (Float(idx) / Float(coarseN)) * perimeter
+                let dOffBase: Float
+                let latOffBase: Float
+                if u < seg0 {
+                    dOffBase = -S + u
+                    latOffBase = R
+                } else if u < seg0 + seg1 {
+                    let a = Float.pi * 0.5 - (u - seg0) / R
+                    dOffBase = S + R * cos(a)
+                    latOffBase = R * sin(a)
+                } else if u < seg0 + seg1 + seg2 {
+                    dOffBase = S - (u - seg0 - seg1)
+                    latOffBase = -R
+                } else {
+                    let a = -Float.pi * 0.5 - (u - seg0 - seg1 - seg2) / R
+                    dOffBase = -S + R * cos(a)
+                    latOffBase = R * sin(a)
                 }
+                let theta = (Float(k) / Float(coarseN)) * Float.pi * 2.0
+                let organicLat = (sin(2.0 * theta + h1) * 0.08 + cos(3.0 * theta + h2) * 0.04) * R
+                let organicD   = cos(2.0 * theta + h2) * 0.06 * R
+                dPts[k] = dCenter + Double(dOffBase + organicD)
+                latPts[k] = latCenter + latOffBase + organicLat
+            }
 
-                if let yaw = bestYaw {
-                    return (amp, yaw, bestMinY)
+            // 3 passes of periodic clothoid-like smoothing on (d, lat) for C2 straight-to-curve transitions
+            var tmpD = [Double](repeating: 0.0, count: coarseN)
+            var tmpLat = [Float](repeating: 0.0, count: coarseN)
+            for _ in 0..<3 {
+                for k in 0..<coarseN {
+                    let km = (k + coarseN - 1) % coarseN
+                    let kp = (k + 1) % coarseN
+                    tmpD[k] = 0.25 * dPts[km] + 0.50 * dPts[k] + 0.25 * dPts[kp]
+                    tmpLat[k] = 0.25 * latPts[km] + 0.50 * latPts[k] + 0.25 * latPts[kp]
+                }
+                dPts = tmpD
+                latPts = tmpLat
+            }
+
+            // Fast 8-point cardinal pre-rejection before full evaluation
+            for k in stride(from: 0, to: coarseN, by: 4) {
+                let dk = dPts[k]
+                let lk = latPts[k]
+                if dk < 18.0 || dk > totalDist - 18.0 || lk < spec.minRoadLat || lk > spec.maxLat {
+                    return nil
+                }
+                if isNearBridge(Float(dk), margin: 16.0) { return nil }
+                let ev = query.evaluate(course.sample(atDistance: dk), side, lk)
+                if ev.isWetOrWater || ev.slope > spec.maxSlope || ev.relH > spec.maxRelH {
+                    return nil
                 }
             }
-            return (0.0, nil, anchorY)
-        }
 
-        // 3. Iconic Brachiosaurus Encounters Beside Alpine Tarns (Scenic Glacial Lake Browsers & Walkers!)
-        for (idx, tarn) in query.tarns.enumerated() {
-            let d = max(25.0, min(Float(totalDist - 25.0), tarn.courseDist + 14.0))
-            let s = course.sample(atDistance: Double(d))
-            // Stand or slowly stroll along the scenic far shore or meadow edge beside the glacial lake
-            let shoreLat: Float = 26.0 + tarn.radiusAcross * 1.15
-            let res = query.evaluate(s, tarn.side, shoreLat)
-            if !res.isWetOrWater && res.slope < 0.38 {
-                let roadYaw = atan2(s.tangent.x, -s.tangent.z)
-                let desiredWalk: Float = 5.8 + hash21(Float(idx) * 4.1, 11.3) * 3.4
-                let walkCheck = verifyContourWalk(
-                    dCenter: Double(d),
-                    side: tarn.side,
-                    lat: shoreLat,
-                    anchorY: res.position.y,
-                    desiredAmp: desiredWalk,
-                    maxSlope: 0.38,
-                    maxVertSpan: 0.62,
-                    minRoadLat: 16.0
-                )
-                let finalYaw = walkCheck.contourYaw ?? (roadYaw + (tarn.side > 0 ? -.pi * 0.55 : .pi * 0.55))
-                let groundedY = walkCheck.walkAmp > 0 ? (walkCheck.minOvalY - 0.12) : (res.position.y - 0.18)
-                buckets[.brachiosaurus]?.append(WildlifeInstance(
-                    position: SIMD3<Float>(res.position.x, groundedY, res.position.z),
-                    scale: 1.05 + hash21(Float(idx) * 2.9, 4.1) * 0.25,
-                    yaw: finalYaw,
-                    orbitOrWalk: walkCheck.walkAmp,
-                    phase: Float(idx) * 2.1,
-                    courseDistance: d,
-                    densityThreshold: nextThreshold(for: .brachiosaurus, seed: Float(idx) * 9.3, priorityBoost: 0.22),
-                    hueShift: (hash21(Float(idx), 6.7) - 0.5) * 1.2,
-                    animSpeed: 0.66 + hash21(Float(idx) * 3.3, 8.1) * 0.20,
-                    isPrehistoric: true
+            // Helper: verify a candidate (d, lat) point on terrain & against nearby road centerline
+            func evalValidPoint(_ dk: Double, _ lk: Float) -> (pos: SIMD3<Float>, slope: Float)? {
+                guard dk >= 18.0 && dk <= totalDist - 18.0 && lk >= spec.minRoadLat && lk <= spec.maxLat else {
+                    return nil
+                }
+                if isNearBridge(Float(dk), margin: 16.0) { return nil }
+                let s = course.sample(atDistance: dk)
+                let ev = query.evaluate(s, side, lk)
+                if ev.isWetOrWater || ev.slope > spec.maxSlope || ev.relH > spec.maxRelH {
+                    return nil
+                }
+                let pXZ = SIMD2<Float>(ev.position.x, ev.position.z)
+                // Check world-space road clearance at dk and nearby ±12m so inner bends never clip the asphalt
+                let sXZ = SIMD2<Float>(s.position.x, s.position.z)
+                if simd_distance(pXZ, sXZ) < spec.minRoadClearance { return nil }
+                let dPrev = max(5.0, dk - 12.0)
+                let sPrev = course.sample(atDistance: dPrev)
+                if simd_distance(pXZ, SIMD2<Float>(sPrev.position.x, sPrev.position.z)) < spec.minRoadClearance { return nil }
+                let dNext = min(totalDist - 5.0, dk + 12.0)
+                let sNext = course.sample(atDistance: dNext)
+                if simd_distance(pXZ, SIMD2<Float>(sNext.position.x, sNext.position.z)) < spec.minRoadClearance { return nil }
+                return (ev.position, ev.slope)
+            }
+
+            // Evaluate all 32 coarse points & reject pinched curves or excessive world-space curvature
+            var coarsePos = [SIMD3<Float>](repeating: .zero, count: coarseN)
+            var coarseSlope = [Float](repeating: 0.0, count: coarseN)
+            for k in 0..<coarseN {
+                guard let valid = evalValidPoint(dPts[k], latPts[k]) else { return nil }
+                coarsePos[k] = valid.pos
+                coarseSlope[k] = valid.slope
+            }
+
+            let maxCoarseKappa = 1.0 / (spec.minTurnRadius * 0.85)
+            for k in 0..<coarseN {
+                let km = (k + coarseN - 1) % coarseN
+                let kp = (k + 1) % coarseN
+                let v0 = SIMD2<Float>(coarsePos[k].x - coarsePos[km].x, coarsePos[k].z - coarsePos[km].z)
+                let v1 = SIMD2<Float>(coarsePos[kp].x - coarsePos[k].x, coarsePos[kp].z - coarsePos[k].z)
+                let l0 = simd_length(v0)
+                let l1 = simd_length(v1)
+                if l0 < 0.8 || l1 < 0.8 || l0 > 22.0 || l1 > 22.0 { return nil }
+                let t0 = v0 / l0
+                let t1 = v1 / l1
+                let dYaw = atan2(t0.x * t1.y - t0.y * t1.x, simd_dot(t0, t1))
+                let kappa = abs(dYaw) / max(0.5, 0.5 * (l0 + l1))
+                if kappa > maxCoarseKappa { return nil }
+            }
+
+            // Subdivide 32 -> 64 dense waypoints via closed cubic Catmull-Rom in (d, lat) & re-evaluate exact terrain height!
+            let denseN = coarseN * 2
+            var denseD = [Double](repeating: 0.0, count: denseN)
+            var densePos = [SIMD3<Float>](repeating: .zero, count: denseN)
+            var denseSlope = [Float](repeating: 0.0, count: denseN)
+
+            for k in 0..<coarseN {
+                denseD[k * 2] = dPts[k]
+                densePos[k * 2] = coarsePos[k]
+                denseSlope[k * 2] = coarseSlope[k]
+
+                let km1 = (k + coarseN - 1) % coarseN
+                let kp1 = (k + 1) % coarseN
+                let kp2 = (k + 2) % coarseN
+                let midD = 0.5625 * (dPts[k] + dPts[kp1]) - 0.0625 * (dPts[km1] + dPts[kp2])
+                let midLat = 0.5625 * (latPts[k] + latPts[kp1]) - 0.0625 * (latPts[km1] + latPts[kp2])
+                guard let midValid = evalValidPoint(midD, midLat) else { return nil }
+                denseD[k * 2 + 1] = midD
+                densePos[k * 2 + 1] = midValid.pos
+                denseSlope[k * 2 + 1] = midValid.slope
+            }
+
+            // Apply grounded footpad offset (including subtle sidehill clearance so downhill feet never hover)
+            for k in 0..<denseN {
+                let sideSink = min(0.18, denseSlope[k] * spec.halfStanceX * 0.35)
+                densePos[k].y -= (spec.footSink + sideSink)
+            }
+
+            // Compute cumulative arc length in world XZ
+            var arcLen = [Float](repeating: 0.0, count: denseN)
+            var cumArc: Float = 0.0
+            for k in 0..<denseN {
+                arcLen[k] = cumArc
+                let kp = (k + 1) % denseN
+                let segXZ = hypot(densePos[kp].x - densePos[k].x, densePos[kp].z - densePos[k].z)
+                if segXZ < 0.35 { return nil }
+                cumArc += segXZ
+            }
+            let totalLength = cumArc
+            guard totalLength >= 14.0 else { return nil }
+
+            // Compute smoothed unit XZ tangents -> headings (yaw)
+            var tangents = [SIMD2<Float>](repeating: SIMD2<Float>(0, -1), count: denseN)
+            for k in 0..<denseN {
+                let km = (k + denseN - 1) % denseN
+                let kp = (k + 1) % denseN
+                let delta = SIMD2<Float>(densePos[kp].x - densePos[km].x, densePos[kp].z - densePos[km].z)
+                let len = simd_length(delta)
+                tangents[k] = len > 1e-4 ? (delta / len) : SIMD2<Float>(0, -1)
+            }
+            var smoothTan = tangents
+            for _ in 0..<2 {
+                var nextTan = smoothTan
+                for k in 0..<denseN {
+                    let km = (k + denseN - 1) % denseN
+                    let kp = (k + 1) % denseN
+                    let sum = smoothTan[km] * 0.25 + smoothTan[k] * 0.50 + smoothTan[kp] * 0.25
+                    let len = simd_length(sum)
+                    nextTan[k] = len > 1e-4 ? (sum / len) : smoothTan[k]
+                }
+                smoothTan = nextTan
+            }
+
+            var yaws = [Float](repeating: 0.0, count: denseN)
+            for k in 0..<denseN {
+                // Meshes face -Z at yaw = 0, so rotP(0,0,-1) = (sin(yaw), 0, -cos(yaw)) -> yaw = atan2(tx, -tz)
+                yaws[k] = atan2(smoothTan[k].x, -smoothTan[k].y)
+            }
+
+            // Compute signed turning curvature d(yaw)/ds (rad/m) & verify final dense curvature bound
+            var curvatures = [Float](repeating: 0.0, count: denseN)
+            let maxDenseKappa = 1.0 / (spec.minTurnRadius * 0.80)
+            for k in 0..<denseN {
+                let km = (k + denseN - 1) % denseN
+                let kp = (k + 1) % denseN
+                let tPrev = smoothTan[km]
+                let tNext = smoothTan[kp]
+                let dYaw = atan2(tPrev.x * tNext.y - tPrev.y * tNext.x, simd_dot(tPrev, tNext))
+                let dsPrev = (k == 0) ? (totalLength - arcLen[denseN - 1]) : (arcLen[k] - arcLen[km])
+                let dsNext = (kp == 0) ? (totalLength - arcLen[k]) : (arcLen[kp] - arcLen[k])
+                let kappa = dYaw / max(0.5, dsPrev + dsNext)
+                if abs(kappa) > maxDenseKappa { return nil }
+                curvatures[k] = kappa
+            }
+            // Smooth curvature over 2 passes so neck/tail bend glides smoothly into & out of curves
+            for _ in 0..<2 {
+                var nextK = curvatures
+                for k in 0..<denseN {
+                    let km = (k + denseN - 1) % denseN
+                    let kp = (k + 1) % denseN
+                    nextK[k] = 0.25 * curvatures[km] + 0.50 * curvatures[k] + 0.25 * curvatures[kp]
+                }
+                curvatures = nextK
+            }
+
+            // Helper: sample dense closed loop position at an arbitrary wrapped arc-length for accurate wheelbase pitch
+            func sampleDensePos(atArc rawS: Float) -> SIMD3<Float> {
+                var s = rawS.truncatingRemainder(dividingBy: totalLength)
+                if s < 0 { s += totalLength }
+                var lo = 0, hi = denseN - 1
+                while lo < hi {
+                    let mid = (lo + hi + 1) >> 1
+                    if arcLen[mid] <= s { lo = mid } else { hi = mid - 1 }
+                }
+                let i0 = lo
+                let i1 = (i0 + 1) % denseN
+                let s0 = arcLen[i0]
+                let s1 = (i1 == 0) ? totalLength : arcLen[i1]
+                let frac = (s - s0) / max(1e-4, s1 - s0)
+                return densePos[i0] + (densePos[i1] - densePos[i0]) * frac
+            }
+
+            var pitches = [Float](repeating: 0.0, count: denseN)
+            let halfWB = max(0.25, spec.wheelbase * 0.5)
+            for k in 0..<denseN {
+                let pFront = sampleDensePos(atArc: arcLen[k] + halfWB)
+                let pRear  = sampleDensePos(atArc: arcLen[k] - halfWB)
+                let horiz  = max(0.25, hypot(pFront.x - pRear.x, pFront.z - pRear.z))
+                let rawP   = atan2(pFront.y - pRear.y, horiz)
+                pitches[k] = max(-spec.maxPitch, min(spec.maxPitch, rawP))
+            }
+            for _ in 0..<2 {
+                var nextP = pitches
+                for k in 0..<denseN {
+                    let km = (k + denseN - 1) % denseN
+                    let kp = (k + 1) % denseN
+                    nextP[k] = max(-spec.maxPitch, min(spec.maxPitch, 0.25 * pitches[km] + 0.50 * pitches[k] + 0.25 * pitches[kp]))
+                }
+                pitches = nextP
+            }
+
+            var minD = Float.greatestFiniteMagnitude
+            var maxD = -Float.greatestFiniteMagnitude
+            var outWaypoints: [GroundWalkWaypoint] = []
+            outWaypoints.reserveCapacity(denseN)
+            for k in 0..<denseN {
+                let cd = Float(denseD[k])
+                minD = min(minD, cd)
+                maxD = max(maxD, cd)
+                outWaypoints.append(GroundWalkWaypoint(
+                    position: densePos[k],
+                    yaw: yaws[k],
+                    pitch: pitches[k],
+                    curvature: curvatures[k],
+                    arcLength: arcLen[k],
+                    courseDistance: cd
                 ))
             }
+            return (outWaypoints, totalLength, minD, maxD)
         }
 
-        // 4. Scenic Ground Wildlife & Dinosaurs Along the Entire Course (Every ~52m, density-gated!)
+        // Helper: trace a long, gentle, terrain-conforming valley corridor trail (40..150m) when a narrow valley
+        // (such as a forested riverbank or steep mountain shelf) cannot fit a wide 2*R closed loop.
+        func buildGroundWalkCorridor(
+            dCenter: Double,
+            side: Float,
+            anchorLat: Float,
+            spec: WildlifeGroundWalkSpec,
+            seed: Float
+        ) -> (waypoints: [GroundWalkWaypoint], totalLength: Float, minD: Float, maxD: Float)? {
+            let minCorridorLen: Float = (spec.minTurnRadius >= 10.0) ? 32.0 : ((spec.minTurnRadius >= 6.0) ? 22.0 : 12.0)
+            let stepD: Double = 4.0
+            let maxHalfSteps = 18 // up to ~72m each way (~144m total!)
+            let hWave = hash21(seed * 3.9, 23.7) * Float.pi * 2.0
+
+            func evalCorridorPt(_ dk: Double, _ lk: Float) -> (pos: SIMD3<Float>, slope: Float)? {
+                guard dk >= 18.0 && dk <= totalDist - 18.0 && lk >= spec.minRoadLat && lk <= spec.maxLat else {
+                    return nil
+                }
+                if isNearBridge(Float(dk), margin: 16.0) { return nil }
+                let s = course.sample(atDistance: dk)
+                let ev = query.evaluate(s, side, lk)
+                if ev.isWetOrWater || ev.slope > spec.maxSlope || ev.relH > spec.maxRelH {
+                    return nil
+                }
+                let pXZ = SIMD2<Float>(ev.position.x, ev.position.z)
+                let sXZ = SIMD2<Float>(s.position.x, s.position.z)
+                if simd_distance(pXZ, sXZ) < spec.minRoadClearance { return nil }
+                let sPrev = course.sample(atDistance: max(5.0, dk - 12.0))
+                if simd_distance(pXZ, SIMD2<Float>(sPrev.position.x, sPrev.position.z)) < spec.minRoadClearance { return nil }
+                let sNext = course.sample(atDistance: min(totalDist - 5.0, dk + 12.0))
+                if simd_distance(pXZ, SIMD2<Float>(sNext.position.x, sNext.position.z)) < spec.minRoadClearance { return nil }
+                return (ev.position, ev.slope)
+            }
+
+            // Pick a valid starting lateral position near anchorLat
+            let startCandidates: [Float] = [
+                max(spec.minRoadLat + 0.5, min(spec.maxLat - 1.0, anchorLat)),
+                spec.minRoadLat + 2.5,
+                spec.minRoadLat + 7.0,
+                spec.minRoadLat + 13.0,
+                spec.minRoadLat + 22.0
+            ]
+            var startLat: Float? = nil
+            for cand in startCandidates where cand <= spec.maxLat - 0.5 {
+                if evalCorridorPt(dCenter, cand) != nil {
+                    startLat = cand
+                    break
+                }
+            }
+            guard let seedLat = startLat else { return nil }
+
+            func traceDirection(dirSign: Double) -> [(d: Double, lat: Float)] {
+                var pts: [(d: Double, lat: Float)] = []
+                var curLat = seedLat
+                for step in 1...maxHalfSteps {
+                    let dk = dCenter + dirSign * Double(step) * stepD
+                    let targetLat = max(spec.minRoadLat + 0.5, min(spec.maxLat - 0.5, seedLat + sin(Float(dk) * 0.045 + hWave) * 3.0))
+                    let offsets: [Float] = [0.0, 1.4, -1.4, 2.8, -2.8]
+                    var bestLat: Float? = nil
+                    var bestScore: Float = Float.greatestFiniteMagnitude
+                    for off in offsets {
+                        let candLat = curLat + off
+                        if let ev = evalCorridorPt(dk, candLat) {
+                            let score = ev.slope * 6.0 + abs(candLat - targetLat) * 0.25 + abs(off) * 0.18
+                            if score < bestScore {
+                                bestScore = score
+                                bestLat = candLat
+                            }
+                        }
+                    }
+                    guard let chosenLat = bestLat else { break }
+                    pts.append((dk, chosenLat))
+                    curLat = chosenLat
+                }
+                return pts
+            }
+
+            let backPts = traceDirection(dirSign: -1.0)
+            let fwdPts  = traceDirection(dirSign:  1.0)
+            var rawPts: [(d: Double, lat: Float)] = []
+            rawPts.reserveCapacity(backPts.count + 1 + fwdPts.count)
+            for p in backPts.reversed() { rawPts.append(p) }
+            rawPts.append((dCenter, seedLat))
+            rawPts.append(contentsOf: fwdPts)
+            guard rawPts.count >= 6 else { return nil }
+
+            // 3 passes of interior smoothing on (d, lat) to eliminate zigzagging
+            for _ in 0..<3 {
+                var nextPts = rawPts
+                for k in 1..<(rawPts.count - 1) {
+                    nextPts[k].d = 0.25 * rawPts[k - 1].d + 0.50 * rawPts[k].d + 0.25 * rawPts[k + 1].d
+                    nextPts[k].lat = 0.25 * rawPts[k - 1].lat + 0.50 * rawPts[k].lat + 0.25 * rawPts[k + 1].lat
+                }
+                rawPts = nextPts
+            }
+
+            // Subdivide 2x onto exact terrain surface
+            var denseD: [Double] = []
+            var densePos: [SIMD3<Float>] = []
+            var denseSlope: [Float] = []
+            denseD.reserveCapacity(rawPts.count * 2)
+            densePos.reserveCapacity(rawPts.count * 2)
+            denseSlope.reserveCapacity(rawPts.count * 2)
+
+            for k in 0..<rawPts.count {
+                guard let ev = evalCorridorPt(rawPts[k].d, rawPts[k].lat) else { return nil }
+                denseD.append(rawPts[k].d)
+                densePos.append(ev.pos)
+                denseSlope.append(ev.slope)
+                if k + 1 < rawPts.count {
+                    let midD = 0.5 * (rawPts[k].d + rawPts[k + 1].d)
+                    let midLat = 0.5 * (rawPts[k].lat + rawPts[k + 1].lat)
+                    guard let midEv = evalCorridorPt(midD, midLat) else { return nil }
+                    denseD.append(midD)
+                    densePos.append(midEv.pos)
+                    denseSlope.append(midEv.slope)
+                }
+            }
+
+            let denseN = densePos.count
+            guard denseN >= 10 else { return nil }
+
+            for k in 0..<denseN {
+                let sideSink = min(0.18, denseSlope[k] * spec.halfStanceX * 0.35)
+                densePos[k].y -= (spec.footSink + sideSink)
+            }
+
+            var arcLen = [Float](repeating: 0.0, count: denseN)
+            var cumArc: Float = 0.0
+            for k in 0..<denseN {
+                arcLen[k] = cumArc
+                if k + 1 < denseN {
+                    let segXZ = hypot(densePos[k + 1].x - densePos[k].x, densePos[k + 1].z - densePos[k].z)
+                    if segXZ < 0.30 { return nil }
+                    cumArc += segXZ
+                }
+            }
+            let totalLength = cumArc
+            guard totalLength >= minCorridorLen else { return nil }
+
+            var tangents = [SIMD2<Float>](repeating: SIMD2<Float>(0, -1), count: denseN)
+            for k in 0..<denseN {
+                let km = max(0, k - 1)
+                let kp = min(denseN - 1, k + 1)
+                let delta = SIMD2<Float>(densePos[kp].x - densePos[km].x, densePos[kp].z - densePos[km].z)
+                let len = simd_length(delta)
+                tangents[k] = len > 1e-4 ? (delta / len) : SIMD2<Float>(0, -1)
+            }
+            var smoothTan = tangents
+            for _ in 0..<2 {
+                var nextTan = smoothTan
+                for k in 1..<(denseN - 1) {
+                    let sum = smoothTan[k - 1] * 0.25 + smoothTan[k] * 0.50 + smoothTan[k + 1] * 0.25
+                    let len = simd_length(sum)
+                    nextTan[k] = len > 1e-4 ? (sum / len) : smoothTan[k]
+                }
+                smoothTan = nextTan
+            }
+
+            var yaws = [Float](repeating: 0.0, count: denseN)
+            for k in 0..<denseN {
+                yaws[k] = atan2(smoothTan[k].x, -smoothTan[k].y)
+            }
+
+            var curvatures = [Float](repeating: 0.0, count: denseN)
+            let maxDenseKappa = 1.0 / (spec.minTurnRadius * 0.78)
+            for k in 1..<(denseN - 1) {
+                let tPrev = smoothTan[k - 1]
+                let tNext = smoothTan[k + 1]
+                let dYaw = atan2(tPrev.x * tNext.y - tPrev.y * tNext.x, simd_dot(tPrev, tNext))
+                let ds = max(0.5, arcLen[k + 1] - arcLen[k - 1])
+                let kappa = dYaw / ds
+                if abs(kappa) > maxDenseKappa { return nil }
+                curvatures[k] = kappa
+            }
+            curvatures[0] = curvatures[1]
+            curvatures[denseN - 1] = curvatures[denseN - 2]
+
+            func sampleClampedPos(atArc rawS: Float) -> SIMD3<Float> {
+                let s = max(0.0, min(totalLength, rawS))
+                var lo = 0, hi = denseN - 1
+                while lo < hi {
+                    let mid = (lo + hi + 1) >> 1
+                    if arcLen[mid] <= s { lo = mid } else { hi = mid - 1 }
+                }
+                let i0 = min(lo, denseN - 2)
+                let i1 = i0 + 1
+                let frac = (s - arcLen[i0]) / max(1e-4, arcLen[i1] - arcLen[i0])
+                return densePos[i0] + (densePos[i1] - densePos[i0]) * frac
+            }
+
+            var pitches = [Float](repeating: 0.0, count: denseN)
+            let halfWB = max(0.25, spec.wheelbase * 0.5)
+            for k in 0..<denseN {
+                let pFront = sampleClampedPos(atArc: arcLen[k] + halfWB)
+                let pRear  = sampleClampedPos(atArc: arcLen[k] - halfWB)
+                let horiz  = max(0.25, hypot(pFront.x - pRear.x, pFront.z - pRear.z))
+                pitches[k] = max(-spec.maxPitch, min(spec.maxPitch, atan2(pFront.y - pRear.y, horiz)))
+            }
+            for _ in 0..<2 {
+                var nextP = pitches
+                for k in 1..<(denseN - 1) {
+                    nextP[k] = max(-spec.maxPitch, min(spec.maxPitch, 0.25 * pitches[k - 1] + 0.50 * pitches[k] + 0.25 * pitches[k + 1]))
+                }
+                pitches = nextP
+            }
+
+            var minD = Float.greatestFiniteMagnitude
+            var maxD = -Float.greatestFiniteMagnitude
+            var outWaypoints: [GroundWalkWaypoint] = []
+            outWaypoints.reserveCapacity(denseN)
+            for k in 0..<denseN {
+                let cd = Float(denseD[k])
+                minD = min(minD, cd)
+                maxD = max(maxD, cd)
+                outWaypoints.append(GroundWalkWaypoint(
+                    position: densePos[k],
+                    yaw: yaws[k],
+                    pitch: pitches[k],
+                    curvature: curvatures[k],
+                    arcLength: arcLen[k],
+                    courseDistance: cd
+                ))
+            }
+            return (outWaypoints, totalLength, minD, maxD)
+        }
+
+        func findBestGroundWalkCircuit(
+            dCenter: Double,
+            preferredSide: Float,
+            anchorLat: Float,
+            spec: WildlifeGroundWalkSpec,
+            seed: Float,
+            tryAlternateSide: Bool,
+            customLatCenters: [Float]? = nil,
+            customDCenters: [Double]? = nil
+        ) -> (waypoints: [GroundWalkWaypoint], isClosedLoop: Bool, totalLength: Float, minD: Float, maxD: Float, chosenSide: Float)? {
+            let cwSign: Float = hash21(seed * 4.7, 23.1) > 0.5 ? 1.0 : -1.0
+            let sides: [Float] = tryAlternateSide ? [preferredSide, -preferredSide] : [preferredSide]
+            let dCenters = customDCenters ?? [dCenter]
+            var attempts = 0
+
+            for R in spec.radiusCandidates {
+                let minValidLat = spec.minRoadLat + R + 1.5
+                let maxValidLat = spec.maxLat - R - 1.5
+                guard maxValidLat >= minValidLat else { continue }
+
+                let latList: [Float]
+                if let custom = customLatCenters {
+                    latList = custom.map { max(minValidLat, min(maxValidLat, $0)) }
+                } else {
+                    let c0 = max(minValidLat, min(maxValidLat, anchorLat))
+                    let c1 = minValidLat + 1.0
+                    let c2 = max(minValidLat, min(maxValidLat, anchorLat + 14.0))
+                    let c3 = maxValidLat - 2.0
+                    var list: [Float] = [c0]
+                    for cand in [c1, c2, c3] where list.allSatisfy({ abs($0 - cand) > 3.5 }) {
+                        list.append(cand)
+                    }
+                    latList = list
+                }
+
+                // Cap attempts per radius so large radii never starve smaller turning-radius candidates!
+                var attemptsThisRadius = 0
+                let maxPerRadius = 36
+                radiusSearch: for sideTry in sides {
+                    for dTry in dCenters {
+                        for latTry in latList {
+                            for S in spec.straightCandidates {
+                                attempts += 1
+                                attemptsThisRadius += 1
+                                if let circuit = buildGroundWalkCircuit(
+                                    dCenter: dTry,
+                                    side: sideTry,
+                                    latCenter: latTry,
+                                    spec: spec,
+                                    radius: R,
+                                    straightHalf: S,
+                                    cwSign: cwSign,
+                                    meanderSeed: seed + Float(attempts) * 1.3
+                                ) {
+                                    return (circuit.waypoints, true, circuit.totalLength, circuit.minD, circuit.maxD, sideTry)
+                                }
+                                if attemptsThisRadius >= maxPerRadius { break radiusSearch }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Narrow-valley fallback (e.g. forested riverbanks or mountain shelves): trace a long scenic corridor trail!
+            for sideTry in sides {
+                for dTry in dCenters {
+                    if let corr = buildGroundWalkCorridor(
+                        dCenter: dTry,
+                        side: sideTry,
+                        anchorLat: anchorLat,
+                        spec: spec,
+                        seed: seed
+                    ) {
+                        return (corr.waypoints, false, corr.totalLength, corr.minD, corr.maxD, sideTry)
+                    }
+                }
+            }
+            return nil
+        }
+
+        @discardableResult
+        func emitGroundWalker(
+            species: WildlifeSpecies,
+            spec: WildlifeGroundWalkSpec,
+            circuit: (waypoints: [GroundWalkWaypoint], isClosedLoop: Bool, totalLength: Float, minD: Float, maxD: Float)?,
+            fallbackPos: SIMD3<Float>,
+            fallbackYaw: Float,
+            fallbackPitch: Float,
+            anchorCourseDist: Float,
+            scale: Float,
+            densityThreshold: Float,
+            hueShift: Float,
+            seed: Float,
+            startArcOverride: Float? = nil,
+            cruiseSpeedOverride: Float? = nil,
+            boutOverride: (walkDur: Float, pauseDur: Float, rampDur: Float, timeOffset: Float)? = nil
+        ) -> (walkDur: Float, pauseDur: Float, rampDur: Float, timeOffset: Float) {
+            let hSpd   = hash21(seed * 2.9, 11.7)
+            let hWalk  = hash21(seed * 4.3, 19.3)
+            let hPause = hash21(seed * 6.1, 31.1)
+            let hStart = hash21(seed * 8.3, 47.7)
+            let hTime  = hash21(seed * 9.7, 61.3)
+
+            let cruiseSpeed = cruiseSpeedOverride ?? (spec.cruiseSpeed * (0.88 + hSpd * 0.24))
+            let turnFootRadius = hypot(spec.halfStanceX, spec.wheelbase * 0.5) * scale
+            let maxTurnYawRate = min(0.55, max(0.14, cruiseSpeed / max(4.0, spec.minTurnRadius)))
+            let snappedWalkDur: Float
+            let pauseDur: Float
+            let rampDur: Float
+            let timeOffset: Float
+            if let ov = boutOverride {
+                snappedWalkDur = ov.walkDur
+                pauseDur = ov.pauseDur
+                rampDur = ov.rampDur
+                timeOffset = ov.timeOffset
+            } else {
+                let rawWalkDur = spec.boutWalkBase + hWalk * spec.boutWalkSpan
+                pauseDur = spec.boutPauseBase + hPause * spec.boutPauseSpan
+                rampDur = min(spec.rampDuration, rawWalkDur * 0.30)
+
+                // Snap each walk bout's traveled distance to an integer multiple of one full gait cycle
+                // so deceleration naturally completes the final step cleanly before planting feet to browse!
+                let gaitCycleDist = max(0.25, (2.0 * spec.swingAmp * scale) / spec.duty)
+                let rawBoutDist = cruiseSpeed * max(1.0, rawWalkDur - rampDur)
+                let cycles = max(2.0, (rawBoutDist / gaitCycleDist).rounded())
+                snappedWalkDur = (cycles * gaitCycleDist) / max(0.1, cruiseSpeed) + rampDur
+                timeOffset = hTime * (snappedWalkDur + pauseDur)
+            }
+
+            if let c = circuit {
+                let startArc = startArcOverride ?? (hStart * c.totalLength)
+                let plan = GroundWalkPlan(
+                    species: species,
+                    waypoints: c.waypoints,
+                    isClosedLoop: c.isClosedLoop,
+                    totalLength: c.totalLength,
+                    courseDistance: (c.minD + c.maxD) * 0.5,
+                    minCourseDistance: c.minD,
+                    maxCourseDistance: c.maxD,
+                    scale: scale,
+                    cruiseSpeed: cruiseSpeed,
+                    swingAmp: spec.swingAmp,
+                    duty: spec.duty,
+                    turnRefRadius: spec.turnRefRadius,
+                    turnFootRadius: turnFootRadius,
+                    maxTurnYawRate: maxTurnYawRate,
+                    startArcOffset: startArc,
+                    timeOffset: timeOffset,
+                    boutWalkDuration: snappedWalkDur,
+                    boutPauseDuration: pauseDur,
+                    rampDuration: rampDur,
+                    densityThreshold: densityThreshold,
+                    hueShift: hueShift,
+                    phaseSeed: seed * 2.17
+                )
+                walkerPlans[species]?.append(plan)
+
+                // Mirror initial world-anchored pose into `instances` for inspection, sorting & preview camera framing
+                let wp0 = WildlifeGroundWalkerEvaluator.sampleLoopWaypoint(plan: plan, atArc: startArc)
+                buckets[species]?.append(WildlifeInstance(
+                    position: wp0.position,
+                    scale: scale,
+                    yaw: wp0.yaw,
+                    orbitOrWalk: max(2.0, c.totalLength / (2.0 * Float.pi)),
+                    phase: seed * 2.17,
+                    courseDistance: wp0.courseDistance,
+                    densityThreshold: densityThreshold,
+                    hueShift: hueShift,
+                    animSpeed: cruiseSpeed / max(0.5, spec.cruiseSpeed),
+                    isPrehistoric: species.isPrehistoric
+                ))
+            } else {
+                let stationaryWp = GroundWalkWaypoint(
+                    position: fallbackPos,
+                    yaw: fallbackYaw,
+                    pitch: max(-spec.maxPitch, min(spec.maxPitch, fallbackPitch)),
+                    curvature: 0.0,
+                    arcLength: 0.0,
+                    courseDistance: anchorCourseDist
+                )
+                let plan = GroundWalkPlan(
+                    species: species,
+                    waypoints: [stationaryWp],
+                    isClosedLoop: false,
+                    totalLength: 0.0,
+                    courseDistance: anchorCourseDist,
+                    minCourseDistance: anchorCourseDist,
+                    maxCourseDistance: anchorCourseDist,
+                    scale: scale,
+                    cruiseSpeed: 0.0,
+                    swingAmp: spec.swingAmp,
+                    duty: spec.duty,
+                    turnRefRadius: spec.turnRefRadius,
+                    turnFootRadius: turnFootRadius,
+                    maxTurnYawRate: maxTurnYawRate,
+                    startArcOffset: 0.0,
+                    timeOffset: 0.0,
+                    boutWalkDuration: 0.0,
+                    boutPauseDuration: 10.0,
+                    rampDuration: 1.0,
+                    densityThreshold: densityThreshold,
+                    hueShift: hueShift,
+                    phaseSeed: seed * 2.17
+                )
+                walkerPlans[species]?.append(plan)
+                buckets[species]?.append(WildlifeInstance(
+                    position: fallbackPos,
+                    scale: scale,
+                    yaw: fallbackYaw,
+                    orbitOrWalk: 0.0,
+                    phase: seed * 2.17,
+                    courseDistance: anchorCourseDist,
+                    densityThreshold: densityThreshold,
+                    hueShift: hueShift,
+                    animSpeed: 1.0,
+                    isPrehistoric: species.isPrehistoric
+                ))
+            }
+            return (snappedWalkDur, pauseDur, rampDur, timeOffset)
+        }
+
+        // 3. Iconic Brachiosaurus Encounters Beside Alpine Tarns (Sweeping Glacial-Lake Meadow Walkers & Browsers!)
+        if let brachSpec = WildlifeSpecies.brachiosaurus.groundWalkSpec {
+            for (idx, tarn) in query.tarns.enumerated() {
+                let d = max(25.0, min(Float(totalDist - 25.0), tarn.courseDist + 14.0))
+                let s = course.sample(atDistance: Double(d))
+                let farShoreLat: Float = 26.0 + tarn.radiusAcross * 1.15
+                let res = query.evaluate(s, tarn.side, farShoreLat)
+                let tSeed = 300.0 + Float(idx) * 11.3
+
+                let customLats: [Float] = [
+                    farShoreLat + 18.0,
+                    farShoreLat + 10.0,
+                    brachSpec.minRoadLat + 20.0
+                ]
+                let customDs: [Double] = [
+                    Double(tarn.courseDist),
+                    Double(min(Float(totalDist) - 45.0, tarn.courseDist + tarn.radiusAlong + 24.0)),
+                    Double(max(45.0, tarn.courseDist - tarn.radiusAlong - 24.0))
+                ]
+                let circuitFound = findBestGroundWalkCircuit(
+                    dCenter: Double(tarn.courseDist),
+                    preferredSide: tarn.side,
+                    anchorLat: farShoreLat + 16.0,
+                    spec: brachSpec,
+                    seed: tSeed,
+                    tryAlternateSide: false,
+                    customLatCenters: customLats,
+                    customDCenters: customDs
+                )
+
+                if circuitFound != nil || (!res.isWetOrWater && res.slope < brachSpec.maxSlope) {
+                    let roadYaw = atan2(s.tangent.x, -s.tangent.z)
+                    let fallbackYaw = roadYaw + (tarn.side > 0 ? -.pi * 0.55 : .pi * 0.55)
+                    let fallbackPos = SIMD3<Float>(res.position.x, res.position.y - 0.16, res.position.z)
+                    let scale: Float = 1.05 + hash21(Float(idx) * 2.9, 4.1) * 0.25
+                    let thresh = nextThreshold(for: .brachiosaurus, seed: Float(idx) * 9.3, priorityBoost: 0.22)
+                    let hue = (hash21(Float(idx), 6.7) - 0.5) * 1.2
+                    let circuitTuple = circuitFound.map { ($0.waypoints, $0.isClosedLoop, $0.totalLength, $0.minD, $0.maxD) }
+                    emitGroundWalker(
+                        species: .brachiosaurus,
+                        spec: brachSpec,
+                        circuit: circuitTuple,
+                        fallbackPos: fallbackPos,
+                        fallbackYaw: fallbackYaw,
+                        fallbackPitch: 0.0,
+                        anchorCourseDist: d,
+                        scale: scale,
+                        densityThreshold: thresh,
+                        hueShift: hue,
+                        seed: tSeed
+                    )
+                }
+            }
+        }
+
+        // 4. Scenic Ground Wildlife & Dinosaurs Along the Entire Course (Terrain-Conforming World Walkers!)
         var d: Double = 42.0
         var seed: Float = 1.0
         while d < totalDist - 25.0 {
@@ -590,126 +1473,136 @@ public enum WildlifeSystem {
                 let species: WildlifeSpecies
                 let lat: Float
                 let scale: Float
-                let walkAmp: Float
-                let maxSlope: Float
+                let wantsWalk: Bool
                 if hKind < 0.24 {
                     species = .stag
-                    lat = 10.0 + hLat * 24.0
+                    lat = 11.0 + hLat * 24.0
                     scale = 1.02 + hHue * 0.24
-                    walkAmp = hYaw > 0.42 ? (3.2 + hHue * 2.2) : 0.0
-                    maxSlope = 0.34
+                    wantsWalk = hYaw > 0.28
                 } else if hKind < 0.40 {
                     species = .ibex
                     lat = 14.0 + hLat * 28.0
                     scale = 0.96 + hHue * 0.22
-                    walkAmp = 0.0
-                    maxSlope = 0.56
+                    wantsWalk = hYaw > 0.52
                 } else if hKind < 0.54 {
                     species = .walkingBird
-                    lat = 6.8 + hLat * 7.5
+                    lat = 7.5 + hLat * 9.5
                     scale = 1.05 + hHue * 0.25
-                    walkAmp = 1.8 + hHue * 1.0
-                    maxSlope = 0.28
+                    wantsWalk = true
                 } else if hKind < 0.66 {
                     species = .bear
-                    lat = 13.0 + hLat * 24.0
+                    lat = 13.5 + hLat * 24.0
                     scale = 1.05 + hHue * 0.24
-                    walkAmp = 3.6 + hHue * 2.2
-                    maxSlope = 0.34
+                    wantsWalk = hYaw > 0.18
                 } else if hKind < 0.84 {
                     species = .triceratops
-                    lat = 16.0 + hLat * 28.0
+                    lat = 17.0 + hLat * 28.0
                     scale = 0.95 + hHue * 0.32
-                    walkAmp = hYaw > 0.32 ? (4.2 + hHue * 2.6) : 0.0
-                    maxSlope = 0.30
+                    wantsWalk = hYaw > 0.20
                 } else {
                     species = .brachiosaurus
-                    lat = 24.0 + hLat * 34.0
+                    lat = 26.0 + hLat * 30.0
                     scale = 0.95 + hHue * 0.35
-                    // Let terrain contour verification decide which Brachiosaurus take majestic strolls vs browse in place!
-                    walkAmp = 5.8 + hHue * 3.2
-                    maxSlope = 0.38
+                    wantsWalk = true
                 }
 
-                // Try chosen side, fall back to opposite side if water/cliff
-                var chosenRes = query.evaluate(s, side, lat)
-                var chosenSide = side
-                if chosenRes.isWetOrWater || chosenRes.slope > maxSlope || chosenRes.relH > 26.0 {
-                    let alt = query.evaluate(s, -side, lat)
-                    if !alt.isWetOrWater && alt.slope <= maxSlope && alt.relH <= 26.0 {
-                        chosenRes = alt
-                        chosenSide = -side
-                    }
-                }
-
-                if !chosenRes.isWetOrWater && chosenRes.slope <= maxSlope && chosenRes.relH <= 26.0 {
-                    let roadYaw = atan2(s.tangent.x, -s.tangent.z)
-                    let minClearLat: Float = (species == .brachiosaurus) ? 16.0 : ((species == .triceratops) ? 11.0 : 6.6)
-                    let maxWalkSpan: Float = (species == .brachiosaurus) ? 0.62 : ((species == .triceratops) ? 0.34 : ((species == .walkingBird) ? 0.10 : 0.24))
-                    let walkCheck = verifyContourWalk(
+                if let spec = species.groundWalkSpec {
+                    // Try to find a wide, sweeping, curvature-safe terrain-following closed walking circuit first!
+                    let foundCircuit = wantsWalk ? findBestGroundWalkCircuit(
                         dCenter: d,
-                        side: chosenSide,
-                        lat: lat,
-                        anchorY: chosenRes.position.y,
-                        desiredAmp: walkAmp,
-                        maxSlope: maxSlope,
-                        maxVertSpan: maxWalkSpan,
-                        minRoadLat: minClearLat
-                    )
-                    let baseYaw = walkCheck.contourYaw ?? (roadYaw + (hYaw - 0.5) * .pi * 1.4)
-                    let staticSinkY: Float = (species == .walkingBird) ? -0.04 : ((species == .brachiosaurus) ? -0.18 : -0.12)
-                    let walkSinkY: Float = (species == .walkingBird) ? -0.03 : ((species == .brachiosaurus) ? -0.12 : -0.07)
-                    let groundedY = walkCheck.walkAmp > 0 ? (walkCheck.minOvalY + walkSinkY) : (chosenRes.position.y + staticSinkY)
-                    let animSpd: Float = (species == .brachiosaurus) ? (0.66 + hLat * 0.22) : (0.85 + hLat * 0.35)
-                    let thresh = nextThreshold(for: species, seed: seed * 3.1, priorityBoost: (species == .stag || species == .triceratops || species == .brachiosaurus) ? 0.08 : 0.0)
-                    let leaderPos = SIMD3<Float>(chosenRes.position.x, groundedY, chosenRes.position.z)
-                    buckets[species]?.append(WildlifeInstance(
-                        position: leaderPos,
-                        scale: scale,
-                        yaw: baseYaw,
-                        orbitOrWalk: walkCheck.walkAmp,
-                        phase: seed * 2.17,
-                        courseDistance: df,
-                        densityThreshold: thresh,
-                        hueShift: (hHue - 0.5) * 1.6,
-                        animSpeed: animSpd,
-                        isPrehistoric: species.isPrehistoric
-                    ))
+                        preferredSide: side,
+                        anchorLat: lat,
+                        spec: spec,
+                        seed: seed,
+                        tryAlternateSide: true
+                    ) : nil
 
-                    // Occasionally spawn a companion: if the leader walks, trail single-file on the exact same verified loop at a phase offset
-                    // (same center, yaw & speed so companions never walk through each other!); if stationary, stand nearby.
-                    if (species == .stag || species == .walkingBird || species == .ibex) && hYaw > 0.62 {
-                        if walkCheck.walkAmp > 0.15 {
-                            buckets[species]?.append(WildlifeInstance(
-                                position: leaderPos,
-                                scale: scale * 0.86,
-                                yaw: baseYaw,
-                                orbitOrWalk: walkCheck.walkAmp,
-                                phase: seed * 2.17 + 2.6,
-                                courseDistance: df,
-                                densityThreshold: min(0.98, thresh + 0.18),
-                                hueShift: (hHue - 0.3) * 1.4,
-                                animSpeed: animSpd,
-                                isPrehistoric: false
-                            ))
-                        } else {
-                            let compLat = lat + (species == .walkingBird ? 1.8 : 4.6)
-                            let compD = min(totalDist - 15.0, d + 4.5)
-                            let compS = course.sample(atDistance: compD)
-                            let compRes = query.evaluate(compS, chosenSide, compLat)
-                            if !compRes.isWetOrWater && compRes.slope <= maxSlope {
-                                buckets[species]?.append(WildlifeInstance(
-                                    position: SIMD3<Float>(compRes.position.x, compRes.position.y + staticSinkY, compRes.position.z),
+                    // Fallback anchor evaluation if stationary or if valley corridor is too narrow for a wide turn
+                    var chosenRes = query.evaluate(s, side, lat)
+                    var chosenSide = side
+                    if chosenRes.isWetOrWater || chosenRes.slope > spec.maxSlope || chosenRes.relH > spec.maxRelH {
+                        let alt = query.evaluate(s, -side, lat)
+                        if !alt.isWetOrWater && alt.slope <= spec.maxSlope && alt.relH <= spec.maxRelH {
+                            chosenRes = alt
+                            chosenSide = -side
+                        }
+                    }
+
+                    if foundCircuit != nil || (!chosenRes.isWetOrWater && chosenRes.slope <= spec.maxSlope && chosenRes.relH <= spec.maxRelH) {
+                        let roadYaw = atan2(s.tangent.x, -s.tangent.z)
+                        let fallbackYaw = roadYaw + (hYaw - 0.5) * .pi * 1.4
+                        let staticSinkY: Float = (species == .walkingBird) ? 0.04 : ((species == .brachiosaurus) ? 0.16 : 0.10)
+                        let fallbackPos = SIMD3<Float>(chosenRes.position.x, chosenRes.position.y - staticSinkY, chosenRes.position.z)
+                        let thresh = nextThreshold(for: species, seed: seed * 3.1, priorityBoost: (species == .stag || species == .triceratops || species == .brachiosaurus) ? 0.08 : 0.0)
+                        let hue = (hHue - 0.5) * 1.6
+                        let circuitTuple = foundCircuit.map { ($0.waypoints, $0.isClosedLoop, $0.totalLength, $0.minD, $0.maxD) }
+                        let leaderStartArc = circuitTuple.map { hash21(seed * 8.3, 47.7) * $0.2 }
+                        let leaderSpeed = spec.cruiseSpeed * (0.88 + hash21(seed * 2.9, 11.7) * 0.24)
+
+                        let leaderBout = emitGroundWalker(
+                            species: species,
+                            spec: spec,
+                            circuit: circuitTuple,
+                            fallbackPos: fallbackPos,
+                            fallbackYaw: fallbackYaw,
+                            fallbackPitch: 0.0,
+                            anchorCourseDist: df,
+                            scale: scale,
+                            densityThreshold: thresh,
+                            hueShift: hue,
+                            seed: seed,
+                            startArcOverride: leaderStartArc,
+                            cruiseSpeedOverride: leaderSpeed
+                        )
+
+                        // Occasionally spawn a companion: on closed circuits, trail single-file on the exact same verified loop
+                        // at an arc-length offset & matched bout schedule so companions form a cohesive herd and never overtake!
+                        let wantsCompanion = (species == .stag || species == .walkingBird || species == .ibex || species == .triceratops || species == .brachiosaurus) && hYaw > 0.64
+                        if wantsCompanion {
+                            if let c = circuitTuple, c.1, c.2 > spec.companionArcSpacing * 2.4, let leadArc = leaderStartArc {
+                                var compArc = (leadArc - spec.companionArcSpacing).truncatingRemainder(dividingBy: c.2)
+                                if compArc < 0 { compArc += c.2 }
+                                emitGroundWalker(
+                                    species: species,
+                                    spec: spec,
+                                    circuit: c,
+                                    fallbackPos: fallbackPos,
+                                    fallbackYaw: fallbackYaw,
+                                    fallbackPitch: 0.0,
+                                    anchorCourseDist: df,
                                     scale: scale * 0.86,
-                                    yaw: baseYaw + 0.65,
-                                    orbitOrWalk: 0.0,
-                                    phase: seed * 2.17 + 1.8,
-                                    courseDistance: Float(compD),
-                                    densityThreshold: min(0.98, thresh + 0.18),
+                                    densityThreshold: min(0.98, thresh + 0.16),
                                     hueShift: (hHue - 0.3) * 1.4,
-                                    animSpeed: 0.90 + hSide * 0.25,
-                                    isPrehistoric: false
-                                ))
+                                    seed: seed + 41.0,
+                                    startArcOverride: compArc,
+                                    cruiseSpeedOverride: leaderSpeed,
+                                    boutOverride: (
+                                        walkDur: leaderBout.walkDur,
+                                        pauseDur: leaderBout.pauseDur,
+                                        rampDur: leaderBout.rampDur,
+                                        timeOffset: leaderBout.timeOffset + 0.9
+                                    )
+                                )
+                            } else if species == .stag || species == .walkingBird || species == .ibex {
+                                let compLat = lat + (species == .walkingBird ? 1.8 : 4.6)
+                                let compD = min(totalDist - 15.0, d + 4.5)
+                                let compS = course.sample(atDistance: compD)
+                                let compRes = query.evaluate(compS, chosenSide, compLat)
+                                if !compRes.isWetOrWater && compRes.slope <= spec.maxSlope {
+                                    emitGroundWalker(
+                                        species: species,
+                                        spec: spec,
+                                        circuit: nil,
+                                        fallbackPos: SIMD3<Float>(compRes.position.x, compRes.position.y - staticSinkY, compRes.position.z),
+                                        fallbackYaw: fallbackYaw + 0.65,
+                                        fallbackPitch: 0.0,
+                                        anchorCourseDist: Float(compD),
+                                        scale: scale * 0.86,
+                                        densityThreshold: min(0.98, thresh + 0.18),
+                                        hueShift: (hHue - 0.3) * 1.4,
+                                        seed: seed + 41.0
+                                    )
+                                }
                             }
                         }
                     }
@@ -1260,12 +2153,13 @@ public enum WildlifeSystem {
             vultSeed += 1.0
         }
 
-        // Ensure every species bucket & flock plan list is strictly sorted by courseDistance for binary-search windowing!
+        // Ensure every species bucket, flock plan list & ground walker plan list is strictly sorted by courseDistance!
         for sp in WildlifeSpecies.allCases {
             buckets[sp]?.sort { $0.motionParams.w < $1.motionParams.w }
             flockPlans[sp]?.sort { $0.courseDistance < $1.courseDistance }
+            walkerPlans[sp]?.sort { $0.courseDistance < $1.courseDistance }
         }
-        return WildlifeCourseData(instances: buckets, flockPlans: flockPlans)
+        return WildlifeCourseData(instances: buckets, flockPlans: flockPlans, walkerPlans: walkerPlans, terrainQuery: query)
     }
 
     // MARK: - 1. Red Deer Stag (Chestnut Coat, Graceful Neck, Branching Crown Antlers)
@@ -1330,26 +2224,32 @@ public enum WildlifeSystem {
             addSimpleLimb(from: a2, to: a2 + SIMD3<Float>(side * -0.06, 0.22, 0.08), r0: 0.010, r1: 0.005, sides: 5, color: antlerCol, finish: finHorn, chan: 2, w0: 1.00, w1: 1.00, animMode: animQuadruped, into: &out)
         }
 
-        // Four slender articulated deer legs + hooves
+        // Four slender articulated deer legs + hooves (7 rings for smooth 2-bone knee/hock bending!)
         for side: Float in [-1, 1] {
-            // Front leg
+            // Front leg (forward-bending carpus/knee at w = 0.50)
             let fChan: Float = side < 0 ? 1 : -1
             addOrganicLoft(
                 stations: [
-                    (SIMD3<Float>(side * 0.16, 1.15, -0.44), 0.085, 0.095, coatDark, finFur, 0.85, fChan, 0.0),
-                    (SIMD3<Float>(side * 0.16, 0.64, -0.42), 0.044, 0.048, coatWarm, finFur, 0.90, fChan, 0.50),
-                    (SIMD3<Float>(side * 0.16, 0.10, -0.44), 0.032, 0.034, coatWarm, finFur, 0.92, fChan, 0.92),
+                    (SIMD3<Float>(side * 0.16, 1.15, -0.44), 0.085, 0.095, coatDark, finFur, 0.85, fChan, 0.00),
+                    (SIMD3<Float>(side * 0.16, 0.90, -0.44), 0.064, 0.072, coatDark, finFur, 0.88, fChan, 0.22),
+                    (SIMD3<Float>(side * 0.16, 0.70, -0.45), 0.050, 0.055, coatWarm, finFur, 0.90, fChan, 0.39),
+                    (SIMD3<Float>(side * 0.16, 0.58, -0.47), 0.047, 0.052, coatWarm, finFur, 0.91, fChan, 0.50),
+                    (SIMD3<Float>(side * 0.16, 0.44, -0.44), 0.038, 0.042, coatWarm, finFur, 0.91, fChan, 0.62),
+                    (SIMD3<Float>(side * 0.16, 0.12, -0.44), 0.032, 0.034, coatWarm, finFur, 0.92, fChan, 0.90),
                     (SIMD3<Float>(side * 0.16, 0.00, -0.45), 0.038, 0.044, hoofCol,  finHorn, 0.70, fChan, 1.00)
                 ],
                 sides: 8, animMode: animQuadruped, capStart: false, capEnd: true, into: &out
             )
-            // Rear leg (classic angled hock)
+            // Rear leg (classic backward-angled deer hock at w = 0.50)
             let rChan: Float = side < 0 ? 3 : -3
             addOrganicLoft(
                 stations: [
-                    (SIMD3<Float>(side * 0.17, 1.16, 0.50), 0.115, 0.135, coatWarm, finFur, 0.86, rChan, 0.0),
-                    (SIMD3<Float>(side * 0.17, 0.66, 0.62), 0.052, 0.062, coatWarm, finFur, 0.90, rChan, 0.48),
-                    (SIMD3<Float>(side * 0.17, 0.10, 0.52), 0.034, 0.038, coatWarm, finFur, 0.92, rChan, 0.92),
+                    (SIMD3<Float>(side * 0.17, 1.16, 0.50), 0.115, 0.135, coatWarm, finFur, 0.86, rChan, 0.00),
+                    (SIMD3<Float>(side * 0.17, 0.92, 0.54), 0.084, 0.098, coatWarm, finFur, 0.88, rChan, 0.22),
+                    (SIMD3<Float>(side * 0.17, 0.72, 0.60), 0.058, 0.068, coatWarm, finFur, 0.90, rChan, 0.39),
+                    (SIMD3<Float>(side * 0.17, 0.60, 0.63), 0.052, 0.062, coatWarm, finFur, 0.90, rChan, 0.50),
+                    (SIMD3<Float>(side * 0.17, 0.45, 0.57), 0.042, 0.048, coatWarm, finFur, 0.91, rChan, 0.63),
+                    (SIMD3<Float>(side * 0.17, 0.12, 0.52), 0.034, 0.038, coatWarm, finFur, 0.92, rChan, 0.90),
                     (SIMD3<Float>(side * 0.17, 0.00, 0.50), 0.038, 0.044, hoofCol,  finHorn, 0.70, rChan, 1.00)
                 ],
                 sides: 8, animMode: animQuadruped, capStart: false, capEnd: true, into: &out
@@ -1417,13 +2317,17 @@ public enum WildlifeSystem {
             )
         }
 
-        // Sturdy climbing legs
+        // Sturdy climbing legs (7 rings for smooth 2-bone knee/hock articulation)
         for side: Float in [-1, 1] {
             let fChan: Float = side < 0 ? 1 : -1
             addOrganicLoft(
                 stations: [
-                    (SIMD3<Float>(side * 0.14, 0.80, -0.34), 0.074, 0.080, coatDark, finFur, 0.86, fChan, 0.0),
-                    (SIMD3<Float>(side * 0.14, 0.42, -0.33), 0.044, 0.048, coatDark, finFur, 0.90, fChan, 0.52),
+                    (SIMD3<Float>(side * 0.14, 0.80, -0.34), 0.074, 0.080, coatDark, finFur, 0.86, fChan, 0.00),
+                    (SIMD3<Float>(side * 0.14, 0.62, -0.34), 0.058, 0.064, coatDark, finFur, 0.88, fChan, 0.23),
+                    (SIMD3<Float>(side * 0.14, 0.48, -0.35), 0.048, 0.053, coatDark, finFur, 0.90, fChan, 0.40),
+                    (SIMD3<Float>(side * 0.14, 0.40, -0.36), 0.046, 0.050, coatDark, finFur, 0.90, fChan, 0.50),
+                    (SIMD3<Float>(side * 0.14, 0.30, -0.34), 0.042, 0.045, coatDark, finFur, 0.90, fChan, 0.63),
+                    (SIMD3<Float>(side * 0.14, 0.10, -0.34), 0.039, 0.042, coatDark, finFur, 0.86, fChan, 0.88),
                     (SIMD3<Float>(side * 0.14, 0.00, -0.35), 0.040, 0.044, hoofCol,  finHorn, 0.70, fChan, 1.00)
                 ],
                 sides: 7, animMode: animQuadruped, capStart: false, capEnd: true, into: &out
@@ -1431,8 +2335,12 @@ public enum WildlifeSystem {
             let rChan: Float = side < 0 ? 3 : -3
             addOrganicLoft(
                 stations: [
-                    (SIMD3<Float>(side * 0.15, 0.82, 0.36), 0.095, 0.108, coatGrey, finFur, 0.86, rChan, 0.0),
-                    (SIMD3<Float>(side * 0.15, 0.44, 0.44), 0.048, 0.056, coatDark, finFur, 0.90, rChan, 0.50),
+                    (SIMD3<Float>(side * 0.15, 0.82, 0.36), 0.095, 0.108, coatGrey, finFur, 0.86, rChan, 0.00),
+                    (SIMD3<Float>(side * 0.15, 0.64, 0.39), 0.072, 0.082, coatGrey, finFur, 0.88, rChan, 0.22),
+                    (SIMD3<Float>(side * 0.15, 0.50, 0.43), 0.054, 0.062, coatDark, finFur, 0.90, rChan, 0.39),
+                    (SIMD3<Float>(side * 0.15, 0.42, 0.45), 0.048, 0.056, coatDark, finFur, 0.90, rChan, 0.50),
+                    (SIMD3<Float>(side * 0.15, 0.31, 0.41), 0.044, 0.049, coatDark, finFur, 0.90, rChan, 0.63),
+                    (SIMD3<Float>(side * 0.15, 0.10, 0.37), 0.040, 0.044, coatDark, finFur, 0.86, rChan, 0.88),
                     (SIMD3<Float>(side * 0.15, 0.00, 0.36), 0.040, 0.044, hoofCol,  finHorn, 0.70, rChan, 1.00)
                 ],
                 sides: 7, animMode: animQuadruped, capStart: false, capEnd: true, into: &out
@@ -1480,25 +2388,31 @@ public enum WildlifeSystem {
             chan: 2, w: 0.76, animMode: animQuadruped, into: &out
         )
 
-        // Four powerful heavy legs & broad paws
+        // Four powerful heavy legs & broad paws (7 rings for smooth 2-bone plantigrade knee articulation)
         for side: Float in [-1, 1] {
             let fChan: Float = side < 0 ? 1 : -1
             addOrganicLoft(
                 stations: [
-                    (SIMD3<Float>(side * 0.29, 0.96, -0.50), 0.18, 0.20, furDark, finFur, 0.82, fChan, 0.0),
-                    (SIMD3<Float>(side * 0.29, 0.46, -0.52), 0.13, 0.14, furDark, finFur, 0.88, fChan, 0.55),
-                    (SIMD3<Float>(side * 0.29, 0.09, -0.55), 0.12, 0.15, furDark, finFur, 0.80, fChan, 0.95),
-                    (SIMD3<Float>(side * 0.29, 0.00, -0.60), 0.11, 0.16, noseCol, finHorn, 0.65, fChan, 1.00)
+                    (SIMD3<Float>(side * 0.29, 0.96, -0.50), 0.18, 0.20, furDark, finFur, 0.82, fChan, 0.00),
+                    (SIMD3<Float>(side * 0.29, 0.74, -0.52), 0.155, 0.17, furDark, finFur, 0.85, fChan, 0.23),
+                    (SIMD3<Float>(side * 0.29, 0.57, -0.55), 0.14, 0.155, furDark, finFur, 0.88, fChan, 0.40),
+                    (SIMD3<Float>(side * 0.29, 0.48, -0.58), 0.135, 0.15, furDark, finFur, 0.89, fChan, 0.50),
+                    (SIMD3<Float>(side * 0.29, 0.35, -0.55), 0.125, 0.145, furDark, finFur, 0.87, fChan, 0.64),
+                    (SIMD3<Float>(side * 0.29, 0.10, -0.56), 0.12, 0.15, furDark, finFur, 0.80, fChan, 0.90),
+                    (SIMD3<Float>(side * 0.29, 0.00, -0.58), 0.11, 0.16, noseCol, finHorn, 0.65, fChan, 1.00)
                 ],
                 sides: 9, animMode: animQuadruped, capStart: false, capEnd: true, into: &out
             )
             let rChan: Float = side < 0 ? 3 : -3
             addOrganicLoft(
                 stations: [
-                    (SIMD3<Float>(side * 0.30, 0.96, 0.62), 0.20, 0.22, furMid,  finFur, 0.84, rChan, 0.0),
-                    (SIMD3<Float>(side * 0.30, 0.48, 0.68), 0.14, 0.15, furDark, finFur, 0.88, rChan, 0.55),
-                    (SIMD3<Float>(side * 0.30, 0.09, 0.60), 0.12, 0.15, furDark, finFur, 0.80, rChan, 0.95),
-                    (SIMD3<Float>(side * 0.30, 0.00, 0.56), 0.11, 0.16, noseCol, finHorn, 0.65, rChan, 1.00)
+                    (SIMD3<Float>(side * 0.30, 0.96, 0.62), 0.20, 0.22, furMid,  finFur, 0.84, rChan, 0.00),
+                    (SIMD3<Float>(side * 0.30, 0.74, 0.60), 0.17, 0.185, furMid,  finFur, 0.86, rChan, 0.23),
+                    (SIMD3<Float>(side * 0.30, 0.57, 0.57), 0.15, 0.165, furDark, finFur, 0.88, rChan, 0.40),
+                    (SIMD3<Float>(side * 0.30, 0.48, 0.55), 0.14, 0.155, furDark, finFur, 0.89, rChan, 0.50),
+                    (SIMD3<Float>(side * 0.30, 0.35, 0.59), 0.13, 0.145, furDark, finFur, 0.87, rChan, 0.64),
+                    (SIMD3<Float>(side * 0.30, 0.10, 0.58), 0.12, 0.15, furDark, finFur, 0.80, rChan, 0.90),
+                    (SIMD3<Float>(side * 0.30, 0.00, 0.57), 0.11, 0.16, noseCol, finHorn, 0.65, rChan, 1.00)
                 ],
                 sides: 9, animMode: animQuadruped, capStart: false, capEnd: true, into: &out
             )
@@ -1725,21 +2639,25 @@ public enum WildlifeSystem {
             sides: 11, animMode: animSauropod, capStart: false, capEnd: true, into: &out
         )
 
-        // Four massive articulated walking pillar legs (front legs longer than rear legs — classic Brachiosaurus!)
-        // Rigged on diagonal quadruped walking channels: front ±1, rear ±3, weights 0 (hip/shoulder) -> 1 (foot).
+        // Four massive elephant-style articulated walking pillar legs (9 anatomical rings per leg with sculpted forward-bending
+        // knees/carpi at w = 0.50 so 2-bone analytical IK bends smoothly with zero kinking & flat-planted footpads!)
         for side: Float in [-1, 1] {
             let fChan: Float = side < 0 ? 1 : -1
             addOrganicLoft(
                 stations: [
-                    (SIMD3<Float>(side * 1.14, 4.55, -1.74), 0.68, 0.74, hideTop,  finReptile, 0.84, fChan, 0.00),
-                    (SIMD3<Float>(side * 1.13, 3.10, -1.70), 0.52, 0.56, hideTop,  finReptile, 0.90, fChan, 0.34),
-                    (SIMD3<Float>(side * 1.12, 1.65, -1.73), 0.45, 0.48, hideMid,  finReptile, 0.90, fChan, 0.70),
-                    (SIMD3<Float>(side * 1.12, 0.42, -1.76), 0.44, 0.48, hideMid,  finReptile, 0.84, fChan, 0.94),
-                    (SIMD3<Float>(side * 1.12, 0.00, -1.80), 0.52, 0.56, footPad,  finReptile, 0.72, fChan, 1.00)
+                    (SIMD3<Float>(side * 1.14, 4.55, -1.74), 0.70, 0.76, hideTop,  finReptile, 0.84, fChan, 0.00),
+                    (SIMD3<Float>(side * 1.13, 3.65, -1.78), 0.58, 0.63, hideTop,  finReptile, 0.88, fChan, 0.20),
+                    (SIMD3<Float>(side * 1.13, 2.75, -1.89), 0.50, 0.55, hideTop,  finReptile, 0.91, fChan, 0.39),
+                    (SIMD3<Float>(side * 1.12, 2.22, -1.96), 0.49, 0.54, hideMid,  finReptile, 0.93, fChan, 0.50), // sculpted front knee/carpus!
+                    (SIMD3<Float>(side * 1.12, 1.72, -1.87), 0.45, 0.48, hideMid,  finReptile, 0.90, fChan, 0.62),
+                    (SIMD3<Float>(side * 1.12, 1.05, -1.81), 0.43, 0.46, hideMid,  finReptile, 0.89, fChan, 0.77),
+                    (SIMD3<Float>(side * 1.12, 0.48, -1.79), 0.44, 0.48, hideMid,  finReptile, 0.84, fChan, 0.90),
+                    (SIMD3<Float>(side * 1.12, 0.18, -1.80), 0.50, 0.54, footPad,  finReptile, 0.78, fChan, 0.96),
+                    (SIMD3<Float>(side * 1.12, 0.00, -1.80), 0.53, 0.57, footPad,  finReptile, 0.72, fChan, 1.00)
                 ],
                 sides: 11, animMode: animSauropod, capStart: false, capEnd: true, into: &out
             )
-            // Front elephantine keratin toenails (move with foot at fChan, w = 1.0)
+            // Front elephantine keratin toenails (rigidly attached to flat-leveling footpad at fChan, w = 0.98..1.00)
             for toeIdx in -1...1 {
                 let ang = Float(toeIdx) * 0.46
                 let tx = side * 1.12 + sin(ang) * 0.44
@@ -1754,15 +2672,19 @@ public enum WildlifeSystem {
             let rChan: Float = side < 0 ? 3 : -3
             addOrganicLoft(
                 stations: [
-                    (SIMD3<Float>(side * 1.05, 3.72, 1.84), 0.68, 0.76, hideMid,  finReptile, 0.84, rChan, 0.00),
-                    (SIMD3<Float>(side * 1.05, 2.55, 2.02), 0.52, 0.58, hideMid,  finReptile, 0.90, rChan, 0.34),
-                    (SIMD3<Float>(side * 1.04, 1.35, 1.94), 0.43, 0.47, hideMid,  finReptile, 0.90, rChan, 0.70),
-                    (SIMD3<Float>(side * 1.04, 0.38, 1.88), 0.42, 0.46, hideMid,  finReptile, 0.84, rChan, 0.94),
-                    (SIMD3<Float>(side * 1.04, 0.00, 1.84), 0.50, 0.54, footPad,  finReptile, 0.72, rChan, 1.00)
+                    (SIMD3<Float>(side * 1.05, 3.72, 1.84), 0.70, 0.78, hideMid,  finReptile, 0.84, rChan, 0.00),
+                    (SIMD3<Float>(side * 1.05, 2.95, 1.78), 0.58, 0.65, hideMid,  finReptile, 0.88, rChan, 0.21),
+                    (SIMD3<Float>(side * 1.05, 2.25, 1.68), 0.49, 0.54, hideMid,  finReptile, 0.91, rChan, 0.39),
+                    (SIMD3<Float>(side * 1.04, 1.84, 1.61), 0.48, 0.53, hideMid,  finReptile, 0.93, rChan, 0.50), // sculpted forward elephant knee (stifle)!
+                    (SIMD3<Float>(side * 1.04, 1.42, 1.71), 0.44, 0.47, hideMid,  finReptile, 0.90, rChan, 0.62),
+                    (SIMD3<Float>(side * 1.04, 0.88, 1.81), 0.42, 0.45, hideMid,  finReptile, 0.88, rChan, 0.77),
+                    (SIMD3<Float>(side * 1.04, 0.42, 1.85), 0.42, 0.46, hideMid,  finReptile, 0.84, rChan, 0.90),
+                    (SIMD3<Float>(side * 1.04, 0.16, 1.84), 0.48, 0.52, footPad,  finReptile, 0.78, rChan, 0.96),
+                    (SIMD3<Float>(side * 1.04, 0.00, 1.84), 0.51, 0.55, footPad,  finReptile, 0.72, rChan, 1.00)
                 ],
                 sides: 11, animMode: animSauropod, capStart: false, capEnd: true, into: &out
             )
-            // Rear elephantine keratin toenails (move with foot at rChan, w = 1.0)
+            // Rear elephantine keratin toenails (rigidly attached to flat-leveling footpad at rChan, w = 0.98..1.00)
             for toeIdx in -1...1 {
                 let ang = Float(toeIdx) * 0.46
                 let tx = side * 1.04 + sin(ang) * 0.42
@@ -1866,23 +2788,31 @@ public enum WildlifeSystem {
             r0: 0.095, r1: 0.020, sides: 7, color: hornIvory, finish: finHorn, chan: 2, w0: 0.92, w1: 1.00, animMode: animQuadruped, into: &out
         )
 
-        // Four stout armored legs
+        // Four stout armored legs (7 rings with sculpted elephant/rhino-like forward knees for 2-bone IK)
         for side: Float in [-1, 1] {
             let fChan: Float = side < 0 ? 1 : -1
             addOrganicLoft(
                 stations: [
-                    (SIMD3<Float>(side * 0.84, 1.48, -1.20), 0.36, 0.38, hideDark,  finReptile, 0.84, fChan, 0.0),
-                    (SIMD3<Float>(side * 0.92, 0.72, -1.25), 0.25, 0.27, hideOchre, finReptile, 0.90, fChan, 0.55),
-                    (SIMD3<Float>(side * 0.88, 0.00, -1.28), 0.27, 0.30, hideDark,  finHorn,    0.72, fChan, 1.00)
+                    (SIMD3<Float>(side * 0.84, 1.48, -1.20), 0.36, 0.38, hideDark,  finReptile, 0.84, fChan, 0.00),
+                    (SIMD3<Float>(side * 0.88, 1.15, -1.24), 0.31, 0.33, hideDark,  finReptile, 0.87, fChan, 0.22),
+                    (SIMD3<Float>(side * 0.91, 0.89, -1.30), 0.27, 0.29, hideOchre, finReptile, 0.90, fChan, 0.40),
+                    (SIMD3<Float>(side * 0.91, 0.74, -1.33), 0.26, 0.28, hideOchre, finReptile, 0.92, fChan, 0.50), // front knee!
+                    (SIMD3<Float>(side * 0.90, 0.54, -1.28), 0.24, 0.26, hideOchre, finReptile, 0.89, fChan, 0.64),
+                    (SIMD3<Float>(side * 0.89, 0.20, -1.26), 0.25, 0.27, hideDark,  finReptile, 0.82, fChan, 0.87),
+                    (SIMD3<Float>(side * 0.88, 0.00, -1.26), 0.28, 0.31, hideDark,  finHorn,    0.72, fChan, 1.00)
                 ],
                 sides: 9, animMode: animQuadruped, capStart: false, capEnd: true, into: &out
             )
             let rChan: Float = side < 0 ? 3 : -3
             addOrganicLoft(
                 stations: [
-                    (SIMD3<Float>(side * 0.86, 1.64, 1.25), 0.42, 0.46, hideOchre, finReptile, 0.84, rChan, 0.0),
-                    (SIMD3<Float>(side * 0.86, 0.82, 1.42), 0.27, 0.30, hideDark,  finReptile, 0.90, rChan, 0.55),
-                    (SIMD3<Float>(side * 0.86, 0.00, 1.28), 0.27, 0.30, hideDark,  finHorn,    0.72, rChan, 1.00)
+                    (SIMD3<Float>(side * 0.86, 1.64, 1.25), 0.42, 0.46, hideOchre, finReptile, 0.84, rChan, 0.00),
+                    (SIMD3<Float>(side * 0.86, 1.28, 1.22), 0.35, 0.39, hideOchre, finReptile, 0.87, rChan, 0.22),
+                    (SIMD3<Float>(side * 0.86, 0.99, 1.18), 0.29, 0.32, hideDark,  finReptile, 0.90, rChan, 0.40),
+                    (SIMD3<Float>(side * 0.86, 0.82, 1.15), 0.28, 0.31, hideDark,  finReptile, 0.92, rChan, 0.50), // rear knee!
+                    (SIMD3<Float>(side * 0.86, 0.60, 1.22), 0.25, 0.28, hideDark,  finReptile, 0.89, rChan, 0.64),
+                    (SIMD3<Float>(side * 0.86, 0.22, 1.27), 0.25, 0.28, hideDark,  finReptile, 0.82, rChan, 0.87),
+                    (SIMD3<Float>(side * 0.86, 0.00, 1.27), 0.28, 0.31, hideDark,  finHorn,    0.72, rChan, 1.00)
                 ],
                 sides: 9, animMode: animQuadruped, capStart: false, capEnd: true, into: &out
             )
@@ -2704,6 +3634,1043 @@ public final class WildlifeFlockSimulator {
             inst.behaviorParams.w = flightBlend
             return inst
         }
+    }
+
+    private static func smoothstep01(_ edge0: Float, _ edge1: Float, _ x: Float) -> Float {
+        let t = max(0.0, min(1.0, (x - edge0) / max(1e-5, edge1 - edge0)))
+        return t * t * (3.0 - 2.0 * t)
+    }
+
+    private static func lerpAngle(_ a: Float, _ b: Float, _ t: Float) -> Float {
+        let diff = atan2(sin(b - a), cos(b - a))
+        return a + diff * t
+    }
+}
+
+/// Deterministic, pause-proof CPU evaluator for terrain-following ground wildlife (Brachiosaurus, Triceratops,
+/// Red Deer Stag, Brown Bear, Alpine Ibex, Walking Grouse).
+/// Computes exact C1 walk-and-browse motion along each verified 3D terrain circuit with zero-slip stride phase
+/// integration, smooth terrain slope pitch, and curvature-driven neck/tail turning bend.
+public enum WildlifeGroundWalkerEvaluator {
+    /// Analytical walk-and-browse motion state at `worldTime`.
+    public struct LocomotionState: Sendable {
+        public let traveledDistance: Double
+        public let linearSpeed: Float
+        public let gaitBlend: Float
+        public let stridePhase: Float
+    }
+
+    /// Evaluates exact analytical C1 distance traveled, instantaneous speed, gait blend (0=browsing, 1=striding),
+    /// and zero-slip wrapped stride phase at `worldTime` (in Double precision so multi-hour rides never drift).
+    public static func evaluateLocomotion(plan: GroundWalkPlan, at worldTime: Double) -> LocomotionState {
+        guard plan.isWalking else {
+            return LocomotionState(
+                traveledDistance: 0.0,
+                linearSpeed: 0.0,
+                gaitBlend: 0.0,
+                stridePhase: plan.phaseSeed
+            )
+        }
+
+        let vMax = Double(plan.cruiseSpeed)
+        let tWalk = max(0.5, Double(plan.boutWalkDuration))
+        let tPause = max(0.0, Double(plan.boutPauseDuration))
+        let tRamp = min(Double(plan.rampDuration), tWalk * 0.45)
+        let tBout = tWalk + tPause
+        let sBout = vMax * (tWalk - tRamp)
+
+        let tShift = max(0.0, worldTime + Double(plan.timeOffset))
+        let boutIndex = floor(tShift / tBout)
+        let tau = tShift - boutIndex * tBout
+
+        let sInBout: Double
+        let speedNow: Double
+        if tau < tRamp {
+            // Smooth raised-cosine acceleration: v(tau) = 0.5 * vMax * (1 - cos(pi * tau / tRamp))
+            let a = Double.pi * tau / max(1e-6, tRamp)
+            sInBout = vMax * (0.5 * tau - (tRamp / (2.0 * Double.pi)) * sin(a))
+            speedNow = 0.5 * vMax * (1.0 - cos(a))
+        } else if tau < tWalk - tRamp {
+            // Steady natural cruising stride
+            let sRamp = 0.5 * vMax * tRamp
+            sInBout = sRamp + vMax * (tau - tRamp)
+            speedNow = vMax
+        } else if tau < tWalk {
+            // Smooth raised-cosine deceleration into a calm browsing/grazing pause
+            let u = tau - (tWalk - tRamp)
+            let a = Double.pi * u / max(1e-6, tRamp)
+            let sBeforeDecel = vMax * (tWalk - 1.5 * tRamp)
+            sInBout = sBeforeDecel + vMax * (0.5 * u + (tRamp / (2.0 * Double.pi)) * sin(a))
+            speedNow = 0.5 * vMax * (1.0 + cos(a))
+        } else {
+            // Calm browsing / grazing pause (feet firmly planted, zero body rotation)
+            sInBout = sBout
+            speedNow = 0.0
+        }
+
+        let totalTraveled = boutIndex * sBout + sInBout
+        let speedFrac = Float(speedNow / max(1e-6, vMax))
+        let gaitBlend = smoothstep01(0.0, 0.36, speedFrac)
+
+        // Exact zero-slip stride phase calibration:
+        // During stance (fraction `duty` of a 2*pi cycle), foot moves backward by 2 * swingAmp * scale;
+        // matching forward travel deltaS gives d(phase)/dS = (pi * duty) / (swingAmp * scale).
+        let radPerMeter = (Double.pi * Double(plan.duty)) / max(0.05, Double(plan.swingAmp) * Double(plan.scale))
+        let rawPhase = Double(plan.phaseSeed) + totalTraveled * radPerMeter
+        var wrappedPhase = rawPhase.truncatingRemainder(dividingBy: 2.0 * Double.pi)
+        if wrappedPhase < 0 { wrappedPhase += 2.0 * Double.pi }
+
+        return LocomotionState(
+            traveledDistance: totalTraveled,
+            linearSpeed: Float(speedNow),
+            gaitBlend: gaitBlend,
+            stridePhase: Float(wrappedPhase)
+        )
+    }
+
+    /// Samples a closed terrain-walking circuit at `rawArc` meters using smooth Catmull-Rom XZ interpolation,
+    /// terrain-clamped Y elevation, circular yaw interpolation, and smooth slope pitch & curvature.
+    public static func sampleLoopWaypoint(plan: GroundWalkPlan, atArc rawArc: Float) -> GroundWalkWaypoint {
+        let wps = plan.waypoints
+        guard wps.count >= 2 && plan.totalLength > 1e-3 else {
+            return wps.first ?? GroundWalkWaypoint(
+                position: .zero, yaw: 0, pitch: 0, curvature: 0, arcLength: 0, courseDistance: plan.courseDistance
+            )
+        }
+        let n = wps.count
+        let s: Float
+        let i0: Int
+        let i1: Int
+        let iPrev: Int
+        let iNext: Int
+        let s0: Float
+        let s1: Float
+        if plan.isClosedLoop {
+            var wrapped = rawArc.truncatingRemainder(dividingBy: plan.totalLength)
+            if wrapped < 0 { wrapped += plan.totalLength }
+            s = wrapped
+            var lo = 0, hi = n - 1
+            while lo < hi {
+                let mid = (lo + hi + 1) >> 1
+                if wps[mid].arcLength <= s { lo = mid } else { hi = mid - 1 }
+            }
+            i0 = lo
+            i1 = (i0 + 1) % n
+            iPrev = (i0 + n - 1) % n
+            iNext = (i1 + 1) % n
+            s0 = wps[i0].arcLength
+            s1 = (i1 == 0) ? plan.totalLength : wps[i1].arcLength
+        } else {
+            s = max(0.0, min(plan.totalLength, rawArc))
+            var lo = 0, hi = n - 1
+            while lo < hi {
+                let mid = (lo + hi + 1) >> 1
+                if wps[mid].arcLength <= s { lo = mid } else { hi = mid - 1 }
+            }
+            i0 = min(lo, n - 2)
+            i1 = i0 + 1
+            iPrev = max(0, i0 - 1)
+            iNext = min(n - 1, i1 + 1)
+            s0 = wps[i0].arcLength
+            s1 = wps[i1].arcLength
+        }
+
+        let u = max(0.0, min(1.0, (s - s0) / max(1e-4, s1 - s0)))
+
+        let pPrev = wps[iPrev].position
+        let p0 = wps[i0].position
+        let p1 = wps[i1].position
+        let pNext = wps[iNext].position
+
+        // Smooth cubic Catmull-Rom in XZ for fluid non-polygonal gliding, with clamped Y so feet never overshoot hills
+        let u2 = u * u
+        let u3 = u2 * u
+        let c0 = -0.5 * u3 + u2 - 0.5 * u
+        let c1 =  1.5 * u3 - 2.5 * u2 + 1.0
+        let c2 = -1.5 * u3 + 2.0 * u2 + 0.5 * u
+        let c3 =  0.5 * u3 - 0.5 * u2
+
+        let px = pPrev.x * c0 + p0.x * c1 + p1.x * c2 + pNext.x * c3
+        let pz = pPrev.z * c0 + p0.z * c1 + p1.z * c2 + pNext.z * c3
+        let rawY = pPrev.y * c0 + p0.y * c1 + p1.y * c2 + pNext.y * c3
+        let minY = min(p0.y, p1.y) - 0.06
+        let maxY = max(p0.y, p1.y) + 0.06
+        let py = max(minY, min(maxY, rawY))
+
+        let yaw = lerpAngle(wps[i0].yaw, wps[i1].yaw, u)
+        let pitch = wps[i0].pitch + (wps[i1].pitch - wps[i0].pitch) * u
+        let curvature = wps[i0].curvature + (wps[i1].curvature - wps[i0].curvature) * u
+        let courseDist = wps[i0].courseDistance + (wps[i1].courseDistance - wps[i0].courseDistance) * u
+
+        return GroundWalkWaypoint(
+            position: SIMD3<Float>(px, py, pz),
+            yaw: yaw,
+            pitch: pitch,
+            curvature: curvature,
+            arcLength: s,
+            courseDistance: courseDist
+        )
+    }
+
+    /// Smooth raised-cosine trapezoidal motion integral over `[0, duration]` with total displacement `totalDisp`.
+    /// Velocity ramps smoothly `0 -> vPeak` over `[0, ramp]`, holds `vPeak`, and ramps `vPeak -> 0` over `[duration - ramp, duration]`.
+    private static func evalTrapezoid(tau: Double, duration: Double, ramp: Double, totalDisp: Double) -> (disp: Double, rate: Double, peakRate: Double) {
+        let r = min(ramp, duration * 0.45)
+        let peakRate = totalDisp / max(1e-6, duration - r)
+        if tau <= 0.0 {
+            return (0.0, 0.0, peakRate)
+        } else if tau >= duration {
+            return (totalDisp, 0.0, peakRate)
+        } else if tau < r {
+            let a = Double.pi * tau / max(1e-6, r)
+            let d = peakRate * (0.5 * tau - (r / (2.0 * Double.pi)) * sin(a))
+            let v = 0.5 * peakRate * (1.0 - cos(a))
+            return (d, v, peakRate)
+        } else if tau < duration - r {
+            let d = 0.5 * peakRate * r + peakRate * (tau - r)
+            return (d, peakRate, peakRate)
+        } else {
+            let u = tau - (duration - r)
+            let a = Double.pi * u / max(1e-6, r)
+            let dBefore = peakRate * (duration - 1.5 * r)
+            let d = dBefore + peakRate * (0.5 * u + (r / (2.0 * Double.pi)) * sin(a))
+            let v = 0.5 * peakRate * (1.0 + cos(a))
+            return (d, v, peakRate)
+        }
+    }
+
+    /// Evaluates a single ground walker plan into a live GPU `WildlifeInstance` at `worldTime`.
+    public static func evaluatePlan(_ plan: GroundWalkPlan, at worldTime: Double) -> WildlifeInstance {
+        if !plan.isWalking {
+            let wp = plan.waypoints.first ?? GroundWalkWaypoint(
+                position: .zero, yaw: 0, pitch: 0, curvature: 0, arcLength: 0, courseDistance: plan.courseDistance
+            )
+            var inst = WildlifeInstance(
+                position: wp.position,
+                scale: plan.scale,
+                yaw: wp.yaw,
+                orbitOrWalk: wp.pitch,
+                phase: plan.phaseSeed,
+                courseDistance: wp.courseDistance,
+                densityThreshold: plan.densityThreshold,
+                hueShift: plan.hueShift,
+                animSpeed: 0.0, // turnBias = 0 when stationary
+                isPrehistoric: false
+            )
+            inst.behaviorParams.w = 0.0 // gaitBlend = 0 (calm browsing / grazing)
+            return inst
+        }
+
+        if plan.isClosedLoop {
+            let loco = evaluateLocomotion(plan: plan, at: worldTime)
+            let totalLenD = Double(plan.totalLength)
+            var liveArcD = (Double(plan.startArcOffset) + loco.traveledDistance).truncatingRemainder(dividingBy: totalLenD)
+            if liveArcD < 0 { liveArcD += totalLenD }
+            let wp = sampleLoopWaypoint(plan: plan, atArc: Float(liveArcD))
+
+            // Curvature-driven turning bend smoothly relaxes toward 0 as the animal slows to a browsing pause
+            let turnBias = max(-1.0, min(1.0, wp.curvature * plan.turnRefRadius)) * loco.gaitBlend
+
+            var inst = WildlifeInstance(
+                position: wp.position,
+                scale: plan.scale,
+                yaw: wp.yaw,
+                orbitOrWalk: wp.pitch,
+                phase: loco.stridePhase,
+                courseDistance: wp.courseDistance,
+                densityThreshold: plan.densityThreshold,
+                hueShift: plan.hueShift,
+                animSpeed: turnBias,
+                isPrehistoric: false
+            )
+            inst.behaviorParams.w = loco.gaitBlend
+            return inst
+        }
+
+        // Open scenic valley corridor trail: smooth out-and-back stroll with calm end pauses
+        // and stately active-stepping 180° turns (never rigid frozen-leg spinning!).
+        let L = Double(plan.totalLength)
+        let vMax = max(0.15, Double(plan.cruiseSpeed))
+        let walkRamp = min(Double(plan.rampDuration), (L / vMax) * 0.35)
+        let legWalkDur = L / vMax + walkRamp
+        let endPause = max(2.5, Double(plan.boutPauseDuration))
+        let maxYawRate = max(0.12, Double(plan.maxTurnYawRate))
+        let turnRamp = min(2.2, (Double.pi / maxYawRate) * 0.25)
+        let turnDur = Double.pi / maxYawRate + turnRamp
+        let postPause = 1.5
+        let halfCycle = legWalkDur + endPause + turnDur + postPause
+        let fullCycle = 2.0 * halfCycle
+
+        let turnStepDistPerHalf = Double.pi * Double(plan.turnFootRadius)
+        let stepDistPerFullCycle = 2.0 * (L + turnStepDistPerHalf)
+
+        let initPhaseTime = (Double(plan.startArcOffset) / max(1.0, L)) * legWalkDur + Double(plan.timeOffset)
+        let tShift = max(0.0, worldTime + initPhaseTime)
+        let cycleIdx = floor(tShift / fullCycle)
+        let tInCycle = tShift - cycleIdx * fullCycle
+        let isReturn = tInCycle >= halfCycle
+        let tau = isReturn ? (tInCycle - halfCycle) : tInCycle
+        let baseStepDist = cycleIdx * stepDistPerFullCycle + (isReturn ? (L + turnStepDistPerHalf) : 0.0)
+
+        let arcPos: Double
+        let yawOffset: Double
+        let extraStepDist: Double
+        let gaitBlend: Float
+        let turnBiasOverride: Float?
+        let dirSign: Float = isReturn ? -1.0 : 1.0
+        let turnSign: Double = isReturn ? -1.0 : 1.0
+
+        if tau < legWalkDur {
+            let tr = evalTrapezoid(tau: tau, duration: legWalkDur, ramp: walkRamp, totalDisp: L)
+            arcPos = isReturn ? (L - tr.disp) : tr.disp
+            yawOffset = 0.0
+            extraStepDist = tr.disp
+            gaitBlend = smoothstep01(0.0, 0.36, Float(tr.rate / max(1e-6, tr.peakRate)))
+            turnBiasOverride = nil
+        } else if tau < legWalkDur + endPause {
+            arcPos = isReturn ? 0.0 : L
+            yawOffset = 0.0
+            extraStepDist = L
+            gaitBlend = 0.0
+            turnBiasOverride = 0.0
+        } else if tau < legWalkDur + endPause + turnDur {
+            // Stately active-stepping turn: legs physically step around the turn at turnFootRadius!
+            let tTurn = tau - (legWalkDur + endPause)
+            let tr = evalTrapezoid(tau: tTurn, duration: turnDur, ramp: turnRamp, totalDisp: Double.pi)
+            arcPos = isReturn ? 0.0 : L
+            yawOffset = turnSign * tr.disp
+            extraStepDist = L + tr.disp * Double(plan.turnFootRadius)
+            let rateFrac = Float(tr.rate / max(1e-6, tr.peakRate))
+            gaitBlend = smoothstep01(0.0, 0.32, rateFrac) * 0.72
+            turnBiasOverride = Float(turnSign) * gaitBlend
+        } else {
+            arcPos = isReturn ? 0.0 : L
+            yawOffset = turnSign * Double.pi
+            extraStepDist = L + turnStepDistPerHalf
+            gaitBlend = 0.0
+            turnBiasOverride = 0.0
+        }
+
+        let wp = sampleLoopWaypoint(plan: plan, atArc: Float(arcPos))
+        let baseHeading = isReturn ? (wp.yaw + Float.pi) : wp.yaw
+        let liveYaw = atan2(sin(baseHeading + Float(yawOffset)), cos(baseHeading + Float(yawOffset)))
+        // Pitch smoothly inverts across the 180° turnaround: cos(yawOffset) goes +1 -> 0 -> -1 cleanly!
+        let livePitch = (wp.pitch * dirSign) * Float(cos(yawOffset))
+        let liveTurnBias = turnBiasOverride ?? (max(-1.0, min(1.0, wp.curvature * dirSign * plan.turnRefRadius)) * gaitBlend)
+
+        let totalStepDist = baseStepDist + extraStepDist
+        let radPerMeter = (Double.pi * Double(plan.duty)) / max(0.05, Double(plan.swingAmp) * Double(plan.scale))
+        let rawPhase = Double(plan.phaseSeed) + totalStepDist * radPerMeter
+        var wrappedPhase = rawPhase.truncatingRemainder(dividingBy: 2.0 * Double.pi)
+        if wrappedPhase < 0 { wrappedPhase += 2.0 * Double.pi }
+
+        var inst = WildlifeInstance(
+            position: wp.position,
+            scale: plan.scale,
+            yaw: liveYaw,
+            orbitOrWalk: livePitch,
+            phase: Float(wrappedPhase),
+            courseDistance: wp.courseDistance,
+            densityThreshold: plan.densityThreshold,
+            hueShift: plan.hueShift,
+            animSpeed: liveTurnBias,
+            isPrehistoric: false
+        )
+        inst.behaviorParams.w = gaitBlend
+        return inst
+    }
+
+    /// Evaluates all visible ground walkers within `[minDist, maxDist]` into `outInstances` for GPU upload.
+    public static func evaluateWindow(
+        plans: [GroundWalkPlan],
+        worldTime: Double,
+        minDist: Float,
+        maxDist: Float,
+        into outInstances: inout [WildlifeInstance]
+    ) {
+        outInstances.removeAll(keepingCapacity: true)
+        guard !plans.isEmpty else { return }
+
+        // Pad binary search window so wide ~120m circuits whose anchor is outside still evaluate when the animal walks inside!
+        let scanMin = minDist - 160.0
+        let scanMax = maxDist + 160.0
+        var lo = 0, hi = plans.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if plans[mid].courseDistance < scanMin { lo = mid + 1 } else { hi = mid }
+        }
+
+        var idx = lo
+        while idx < plans.count && plans[idx].courseDistance <= scanMax {
+            let plan = plans[idx]
+            if plan.maxCourseDistance >= minDist && plan.minCourseDistance <= maxDist {
+                let inst = evaluatePlan(plan, at: worldTime)
+                let liveDist = inst.motionParams.w
+                if liveDist >= minDist && liveDist <= maxDist {
+                    outInstances.append(inst)
+                }
+            }
+            idx += 1
+        }
+    }
+
+    private static func smoothstep01(_ edge0: Float, _ edge1: Float, _ x: Float) -> Float {
+        let t = max(0.0, min(1.0, (x - edge0) / max(1e-5, edge1 - edge0)))
+        return t * t * (3.0 - 2.0 * t)
+    }
+
+    private static func lerpAngle(_ a: Float, _ b: Float, _ t: Float) -> Float {
+        let diff = atan2(sin(b - a), cos(b - a))
+        return a + diff * t
+    }
+}
+
+/// Real-time interactive behavior & locomotion simulator for all land animals (Red Deer Stag, Alpine Ibex,
+/// Brown Bear, Walking Grouse, Triceratops, Brachiosaurus):
+/// - Roams calmly along verified 3D terrain paths (`GroundWalkPlan`)
+/// - Shows natural curiosity toward the approaching cyclist (slowing/pausing, raising head, smoothly tracking rider)
+/// - Spooks & flees into a species-authentic running/bounding/scurrying gait over live dry 3D terrain if cyclist gets too close
+/// - Smoothly recovers and walks back once the cyclist has safely passed (pause-proof & scrub-safe!).
+public final class WildlifeGroundAnimalSimulator {
+    public enum BehaviorPhase: Equatable, Sendable {
+        case roaming
+        case curious
+        case fleeing
+        case returning
+    }
+
+    private struct AnimalState {
+        var phase: BehaviorPhase = .roaming
+        var position: SIMD3<Float> = .zero
+        var yaw: Float = 0.0
+        var pitch: Float = 0.0
+        var courseDistance: Float = 0.0
+        var side: Float = 1.0
+        var lateralDist: Float = 20.0
+        var speed: Float = 0.0
+        var stridePhase: Double = 0.0
+        var gaitBlend: Float = 0.0
+        var runBlend: Float = 0.0
+        var turnBias: Float = 0.0
+        var lookYaw: Float = 0.0
+        var alertLevel: Float = 0.0
+        var headPitch: Float = 0.0
+        var stateTimer: Float = 0.0
+        var blockedTimer: Float = 0.0
+        var pathTimeShift: Double = 0.0
+        var initialized: Bool = false
+    }
+
+    private var statesBySpecies: [WildlifeSpecies: [AnimalState]] = [:]
+    private var lastRiderDistBySpecies: [WildlifeSpecies: Float] = [:]
+
+    public init() {}
+
+    public func reset() {
+        statesBySpecies.removeAll(keepingCapacity: true)
+        lastRiderDistBySpecies.removeAll(keepingCapacity: true)
+    }
+
+    public func clear(species: WildlifeSpecies) {
+        statesBySpecies.removeValue(forKey: species)
+        lastRiderDistBySpecies.removeValue(forKey: species)
+    }
+
+    public func phases(for species: WildlifeSpecies) -> [BehaviorPhase] {
+        (statesBySpecies[species] ?? []).map { $0.phase }
+    }
+
+    /// Advances visible land animals in real time (`dt`), applying curiosity head-tracking, fear-triggered fleeing
+    /// across live dry 3D terrain, smooth walk <-> run/gallop transitions, and calm post-escape recovery.
+    public func step(
+        species: WildlifeSpecies,
+        plans: [GroundWalkPlan],
+        course: Course,
+        terrainQuery: WildlifeTerrainQuery?,
+        riderPos: SIMD3<Float>,
+        riderDist: Float,
+        riderSpeed: Float,
+        worldTime: Double,
+        dt: Float,
+        minDist: Float,
+        maxDist: Float,
+        density: Float = 1.0,
+        into outInstances: inout [WildlifeInstance]
+    ) {
+        outInstances.removeAll(keepingCapacity: true)
+        guard !plans.isEmpty, let spec = species.groundWalkSpec else { return }
+        if density <= 0.005 {
+            clear(species: species)
+            return
+        }
+
+        var states = statesBySpecies[species] ?? []
+        if states.count != plans.count {
+            states = [AnimalState](repeating: AnimalState(), count: plans.count)
+        }
+
+        // Detect large timeline scrubs independently per species so every species resets cleanly
+        let didScrub: Bool
+        if let prevD = lastRiderDistBySpecies[species], abs(riderDist - prevD) > 220.0 {
+            didScrub = true
+        } else {
+            didScrub = false
+        }
+        lastRiderDistBySpecies[species] = riderDist
+
+        let clampedDt = max(0.0, min(0.1, dt))
+        let totalCourseDist = Float(course.totalDistance)
+        let scanMin = minDist - 160.0
+        let scanMax = maxDist + 160.0
+
+        var lo = 0, hi = plans.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if plans[mid].courseDistance < scanMin { lo = mid + 1 } else { hi = mid }
+        }
+
+        var idx = lo
+        while idx < plans.count && plans[idx].courseDistance <= scanMax {
+            let plan = plans[idx]
+            if plan.densityThreshold > density {
+                states[idx].initialized = false
+                idx += 1
+                continue
+            }
+            if plan.maxCourseDistance + 60.0 < minDist || plan.minCourseDistance - 60.0 > maxDist {
+                states[idx].initialized = false
+                idx += 1
+                continue
+            }
+
+            var st = states[idx]
+            if !st.initialized || didScrub {
+                let resetInst = WildlifeGroundWalkerEvaluator.evaluatePlan(plan, at: worldTime)
+                st = Self.makeInitialState(from: resetInst, plan: plan, course: course)
+            } else if riderDist < plan.minCourseDistance - 150.0 && st.phase != .roaming {
+                // Scrubbed far upstream before this animal's territory: reset smoothly to roaming
+                let resetInst = WildlifeGroundWalkerEvaluator.evaluatePlan(plan, at: worldTime)
+                st = Self.makeInitialState(from: resetInst, plan: plan, course: course)
+            }
+
+            // Pause the animal's local path clock while curious/fleeing/returning so its home target
+            // waits right where it left off instead of drifting away and forcing an unnatural teleport!
+            if st.phase != .roaming {
+                st.pathTimeShift -= Double(clampedDt)
+            }
+            let effectivePlanTime = max(0.0, worldTime + st.pathTimeShift)
+            let homeInst = WildlifeGroundWalkerEvaluator.evaluatePlan(plan, at: effectivePlanTime)
+
+            // Relative geometry to cyclist in world XZ
+            let toRiderXZ = SIMD2<Float>(riderPos.x - st.position.x, riderPos.z - st.position.z)
+            let distToRider = simd_length(toRiderXZ)
+            let toRiderDir = distToRider > 1e-3 ? (toRiderXZ / distToRider) : SIMD2<Float>(0, -1)
+            let fwdXZ = SIMD2<Float>(sin(st.yaw), -cos(st.yaw))
+            let rightXZ = SIMD2<Float>(cos(st.yaw), sin(st.yaw))
+            let relAngle = atan2(simd_dot(toRiderDir, rightXZ), simd_dot(toRiderDir, fwdXZ))
+            let clampedLook = max(-spec.maxLookYaw, min(spec.maxLookYaw, relAngle))
+
+            let effectiveFleeDist = spec.fleeDistance + min(5.0, max(0.0, riderSpeed) * spec.speedFearFactor)
+            let curiousEnterDist = spec.curiousDistance
+            let curiousExitDist = spec.curiousDistance * 1.18
+
+            // State machine transitions
+            switch st.phase {
+            case .roaming:
+                if distToRider < effectiveFleeDist {
+                    st.phase = .fleeing
+                    st.stateTimer = 0.0
+                } else if distToRider < curiousEnterDist && (abs(relAngle) < 2.5 || distToRider < curiousEnterDist * 0.72) {
+                    st.phase = .curious
+                    st.stateTimer = 0.0
+                }
+            case .curious:
+                if distToRider < effectiveFleeDist {
+                    st.phase = .fleeing
+                    st.stateTimer = 0.0
+                } else if distToRider > curiousExitDist {
+                    let homeDistXZ = hypot(homeInst.positionAndScale.x - st.position.x, homeInst.positionAndScale.z - st.position.z)
+                    st.phase = homeDistXZ > 1.2 ? .returning : .roaming
+                    st.stateTimer = 0.0
+                }
+            case .fleeing:
+                if (distToRider >= spec.safeDistance && st.stateTimer >= spec.minFleeDuration) || st.stateTimer >= 12.0 {
+                    st.phase = .returning
+                    st.stateTimer = 0.0
+                }
+            case .returning:
+                if distToRider < effectiveFleeDist {
+                    st.phase = .fleeing
+                    st.stateTimer = 0.0
+                } else {
+                    let homeDistXZ = hypot(homeInst.positionAndScale.x - st.position.x, homeInst.positionAndScale.z - st.position.z)
+                    if st.stateTimer >= 2.6 && homeDistXZ < 1.8 {
+                        st.phase = .roaming
+                        st.stateTimer = 0.0
+                    }
+                }
+            }
+
+            st.stateTimer += clampedDt
+            let dampSlow = 1.0 - exp(-clampedDt * 3.5)
+            let dampMed  = 1.0 - exp(-clampedDt * 5.2)
+            let dampFast = 1.0 - exp(-clampedDt * 7.5)
+
+            // Per-state locomotion & pose update
+            switch st.phase {
+            case .roaming:
+                // Smoothly track home terrain-walking plan (damping handles any seamless handoff from returning/curious)
+                let snapBlend = min(1.0, clampedDt * 4.5)
+                let distErr = hypot(homeInst.positionAndScale.x - st.position.x, homeInst.positionAndScale.z - st.position.z)
+                if distErr < 0.35 || clampedDt <= 0.0 {
+                    st.position = SIMD3<Float>(homeInst.positionAndScale.x, homeInst.positionAndScale.y, homeInst.positionAndScale.z)
+                    st.yaw = homeInst.motionParams.x
+                    st.pitch = homeInst.motionParams.y
+                    st.stridePhase = Double(homeInst.motionParams.z)
+                    st.courseDistance = homeInst.motionParams.w
+                } else {
+                    let targetP = SIMD3<Float>(homeInst.positionAndScale.x, homeInst.positionAndScale.y, homeInst.positionAndScale.z)
+                    st.position = st.position + (targetP - st.position) * snapBlend
+                    st.yaw = Self.lerpAngle(st.yaw, homeInst.motionParams.x, snapBlend)
+                    st.pitch = st.pitch + (homeInst.motionParams.y - st.pitch) * snapBlend
+                    st.stridePhase = Double(homeInst.motionParams.z)
+                    st.courseDistance = st.courseDistance + (homeInst.motionParams.w - st.courseDistance) * snapBlend
+                }
+                st.turnBias = homeInst.behaviorParams.z
+                st.gaitBlend = homeInst.behaviorParams.w
+                st.speed = plan.isWalking ? (plan.cruiseSpeed * st.gaitBlend) : 0.0
+                st.runBlend += (0.0 - st.runBlend) * dampMed
+                st.lookYaw += (0.0 - st.lookYaw) * dampSlow
+                st.alertLevel += (0.0 - st.alertLevel) * dampSlow
+                st.headPitch += (0.0 - st.headPitch) * dampSlow
+
+            case .curious:
+                // Slow/pause calmly in place, lift head out of grazing, and smoothly turn head/neck to watch the cyclist!
+                let targetSpeed: Float = (species == .brachiosaurus && plan.isWalking) ? (plan.cruiseSpeed * 0.25) : 0.0
+                st.speed += (targetSpeed - st.speed) * dampSlow
+                st.runBlend += (0.0 - st.runBlend) * dampMed
+
+                if st.speed > 0.04, let query = terrainQuery {
+                    Self.advanceOnTerrain(
+                        state: &st,
+                        targetDirXZ: fwdXZ,
+                        maxTurnRate: 0.25,
+                        maxSlope: spec.maxSlope,
+                        spec: spec,
+                        plan: plan,
+                        course: course,
+                        totalCourseDist: totalCourseDist,
+                        query: query,
+                        dt: clampedDt
+                    )
+                } else {
+                    st.turnBias += (0.0 - st.turnBias) * dampMed
+                }
+
+                let speedFrac = st.speed / max(0.2, spec.cruiseSpeed)
+                let targetGait = Self.smoothstep01(0.0, 0.36, speedFrac)
+                st.gaitBlend += (targetGait - st.gaitBlend) * dampMed
+                st.lookYaw += (clampedLook - st.lookYaw) * dampMed
+                st.alertLevel += (1.0 - st.alertLevel) * dampMed
+                st.headPitch += (spec.curiousHeadPitch - st.headPitch) * dampSlow
+
+            case .fleeing:
+                // Steer directly away from both cyclist and road across verified dry, gentle 3D terrain!
+                let refS = course.sample(atDistance: Double(max(5.0, min(totalCourseDist - 5.0, st.courseDistance))))
+                let outwardRoadXZ = simd_normalize(SIMD2<Float>(refS.right.x, refS.right.z)) * st.side
+                let awayRiderXZ = -toRiderDir
+                let rawEscape = awayRiderXZ * 0.62 + outwardRoadXZ * 0.72
+                let escapeDir = simd_length(rawEscape) > 1e-3 ? simd_normalize(rawEscape) : outwardRoadXZ
+
+                let accelRate: Float = (species == .brachiosaurus) ? 2.2 : 5.8
+                let speedDamp = 1.0 - exp(-clampedDt * accelRate)
+                st.speed += (spec.runSpeed - st.speed) * speedDamp
+
+                if let query = terrainQuery {
+                    let moved = Self.advanceOnTerrain(
+                        state: &st,
+                        targetDirXZ: escapeDir,
+                        maxTurnRate: spec.maxFleeTurnRate,
+                        maxSlope: spec.fleeMaxSlope,
+                        spec: spec,
+                        plan: plan,
+                        course: course,
+                        totalCourseDist: totalCourseDist,
+                        query: query,
+                        dt: clampedDt
+                    )
+                    if !moved {
+                        // Boxed against cliff/water: stop warily instead of ever entering water or cliffs!
+                        st.speed += (0.0 - st.speed) * dampFast
+                    }
+                } else {
+                    // Fallback terrain-free flee if no terrain query is provided
+                    let desiredYaw = atan2(escapeDir.x, -escapeDir.y)
+                    let maxStepYaw = spec.maxFleeTurnRate * clampedDt
+                    let dYaw = max(-maxStepYaw, min(maxStepYaw, atan2(sin(desiredYaw - st.yaw), cos(desiredYaw - st.yaw))))
+                    st.yaw = atan2(sin(st.yaw + dYaw), cos(st.yaw + dYaw))
+                    let liveFwd = SIMD2<Float>(sin(st.yaw), -cos(st.yaw))
+                    st.position.x += liveFwd.x * st.speed * clampedDt
+                    st.position.z += liveFwd.y * st.speed * clampedDt
+                    Self.advanceStridePhase(state: &st, distStep: st.speed * clampedDt, absYawDelta: abs(dYaw), spec: spec, plan: plan)
+                }
+
+                let walkFrac = Self.smoothstep01(0.0, 0.36, st.speed / max(0.2, spec.cruiseSpeed))
+                let targetRun = Self.smoothstep01(spec.cruiseSpeed * 1.05, spec.runSpeed * 0.82, st.speed)
+                st.gaitBlend += (walkFrac - st.gaitBlend) * dampFast
+                st.runBlend += (targetRun - st.runBlend) * dampMed
+                st.lookYaw += (0.0 - st.lookYaw) * dampMed
+                st.alertLevel += (1.0 - st.alertLevel) * dampFast
+                st.headPitch += ((species == .walkingBird ? -0.14 : 0.08) - st.headPitch) * dampMed
+
+            case .returning:
+                if st.stateTimer < 2.5 {
+                    // Post-escape cautious pause: decelerate smoothly & glance back at the cyclist!
+                    st.speed += (0.0 - st.speed) * dampMed
+                    if st.speed > 0.05, let query = terrainQuery {
+                        Self.advanceOnTerrain(
+                            state: &st,
+                            targetDirXZ: fwdXZ,
+                            maxTurnRate: 0.4,
+                            maxSlope: spec.fleeMaxSlope,
+                            spec: spec,
+                            plan: plan,
+                            course: course,
+                            totalCourseDist: totalCourseDist,
+                            query: query,
+                            dt: clampedDt
+                        )
+                    } else {
+                        st.turnBias += (0.0 - st.turnBias) * dampMed
+                    }
+                    let targetGait = Self.smoothstep01(0.0, 0.36, st.speed / max(0.2, spec.cruiseSpeed))
+                    st.gaitBlend += (targetGait - st.gaitBlend) * dampMed
+                    st.runBlend += (0.0 - st.runBlend) * dampMed
+                    st.lookYaw += (clampedLook - st.lookYaw) * dampSlow
+                    st.alertLevel += (0.85 - st.alertLevel) * dampSlow
+                    st.headPitch += (spec.curiousHeadPitch * 0.65 - st.headPitch) * dampSlow
+                } else {
+                    // Calmly walk back toward waiting home spot (at up to 1.3x cruise speed, never sliding through hills!)
+                    let toHomeXZ = SIMD2<Float>(homeInst.positionAndScale.x - st.position.x, homeInst.positionAndScale.z - st.position.z)
+                    let homeDist = simd_length(toHomeXZ)
+                    let returnCruise = max(plan.cruiseSpeed, spec.cruiseSpeed) * 1.30
+                    let targetWalkSpeed = min(returnCruise, max(0.25, homeDist * 0.75))
+                    st.speed += (targetWalkSpeed - st.speed) * dampSlow
+                    st.runBlend += (0.0 - st.runBlend) * dampMed
+
+                    if homeDist > 0.4, let query = terrainQuery {
+                        let homeDir = toHomeXZ / homeDist
+                        let moved = Self.advanceOnTerrain(
+                            state: &st,
+                            targetDirXZ: homeDir,
+                            maxTurnRate: min(1.2, max(0.22, spec.maxFleeTurnRate * 0.55)),
+                            maxSlope: spec.fleeMaxSlope,
+                            spec: spec,
+                            plan: plan,
+                            course: course,
+                            totalCourseDist: totalCourseDist,
+                            query: query,
+                            dt: clampedDt
+                        )
+                        if moved {
+                            st.blockedTimer = 0.0
+                        } else {
+                            st.speed += (0.0 - st.speed) * dampMed
+                            st.blockedTimer += clampedDt
+                        }
+                    }
+
+                    // Out-of-view escape hatch: if boxed in or far behind the rider after returning,
+                    // cleanly re-seed on the live home path so an animal never freezes permanently.
+                    let behindRider = st.courseDistance < riderDist - 20.0
+                    if behindRider && ((st.blockedTimer >= 4.0 && distToRider > 85.0) || (st.stateTimer >= 18.0 && distToRider > 120.0)) {
+                        let freshInst = WildlifeGroundWalkerEvaluator.evaluatePlan(plan, at: worldTime)
+                        st = Self.makeInitialState(from: freshInst, plan: plan, course: course)
+                    } else {
+                        let targetGait = Self.smoothstep01(0.0, 0.36, st.speed / max(0.2, spec.cruiseSpeed))
+                        st.gaitBlend += (targetGait - st.gaitBlend) * dampMed
+                        st.lookYaw += (0.0 - st.lookYaw) * dampSlow
+                        st.alertLevel += (0.0 - st.alertLevel) * dampSlow
+                        st.headPitch += (0.0 - st.headPitch) * dampSlow
+                    }
+                }
+            }
+
+            states[idx] = st
+
+            if st.courseDistance >= minDist && st.courseDistance <= maxDist {
+                outInstances.append(Self.makeInstance(state: st, plan: plan))
+            }
+            idx += 1
+        }
+
+        statesBySpecies[species] = states
+    }
+
+    /// Pure deterministic evaluator for offline snapshots (captures curiosity head-tracking & fleeing poses cleanly).
+    public static func evaluateSnapshot(
+        species: WildlifeSpecies,
+        plans: [GroundWalkPlan],
+        course: Course,
+        terrainQuery: WildlifeTerrainQuery?,
+        riderPos: SIMD3<Float>,
+        riderSpeed: Float,
+        worldTime: Double,
+        minDist: Float,
+        maxDist: Float,
+        density: Float = 1.0,
+        into outInstances: inout [WildlifeInstance]
+    ) {
+        outInstances.removeAll(keepingCapacity: true)
+        guard !plans.isEmpty, density > 0.005, let spec = species.groundWalkSpec else { return }
+
+        let scanMin = minDist - 160.0
+        let scanMax = maxDist + 160.0
+        var lo = 0, hi = plans.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if plans[mid].courseDistance < scanMin { lo = mid + 1 } else { hi = mid }
+        }
+
+        let effectiveFleeDist = spec.fleeDistance + min(5.0, max(0.0, riderSpeed) * spec.speedFearFactor)
+        var idx = lo
+        while idx < plans.count && plans[idx].courseDistance <= scanMax {
+            let plan = plans[idx]
+            if plan.densityThreshold > density {
+                idx += 1
+                continue
+            }
+            if plan.maxCourseDistance >= minDist && plan.minCourseDistance <= maxDist {
+                var inst = WildlifeGroundWalkerEvaluator.evaluatePlan(plan, at: worldTime)
+                let pos = SIMD3<Float>(inst.positionAndScale.x, inst.positionAndScale.y, inst.positionAndScale.z)
+                let toRiderXZ = SIMD2<Float>(riderPos.x - pos.x, riderPos.z - pos.z)
+                let distToRider = simd_length(toRiderXZ)
+                if distToRider < spec.curiousDistance {
+                    let toRiderDir = distToRider > 1e-3 ? (toRiderXZ / distToRider) : SIMD2<Float>(0, -1)
+                    let yaw = inst.motionParams.x
+                    let fwdXZ = SIMD2<Float>(sin(yaw), -cos(yaw))
+                    let rightXZ = SIMD2<Float>(cos(yaw), sin(yaw))
+                    let relAngle = atan2(simd_dot(toRiderDir, rightXZ), simd_dot(toRiderDir, fwdXZ))
+
+                    if distToRider < effectiveFleeDist {
+                        // Show fleeing run pose angled away from cyclist & road
+                        let refS = course.sample(atDistance: Double(inst.motionParams.w))
+                        let signedLat = simd_dot(pos - refS.position, refS.right)
+                        let side: Float = signedLat >= 0 ? 1.0 : -1.0
+                        let outwardXZ = simd_normalize(SIMD2<Float>(refS.right.x, refS.right.z)) * side
+                        let esc = simd_normalize((-toRiderDir) * 0.6 + outwardXZ * 0.7)
+                        inst.motionParams.x = atan2(esc.x, -esc.y)
+                        inst.behaviorParams.w = 1.0 // full gait
+                        inst.poseParams = SIMD4<Float>(0.0, 1.0, 0.85, species == .walkingBird ? -0.14 : 0.08)
+                    } else {
+                        // Curious watching pose: turns head smoothly toward cyclist!
+                        let alertFade = 1.0 - smoothstep01(spec.curiousDistance * 0.65, spec.curiousDistance, distToRider)
+                        let lookYaw = max(-spec.maxLookYaw, min(spec.maxLookYaw, relAngle)) * alertFade
+                        inst.poseParams = SIMD4<Float>(lookYaw, alertFade, 0.0, spec.curiousHeadPitch * alertFade)
+                    }
+                }
+                if inst.motionParams.w >= minDist && inst.motionParams.w <= maxDist {
+                    outInstances.append(inst)
+                }
+            }
+            idx += 1
+        }
+    }
+
+    private static func makeInitialState(from inst: WildlifeInstance, plan: GroundWalkPlan, course: Course) -> AnimalState {
+        let pos = SIMD3<Float>(inst.positionAndScale.x, inst.positionAndScale.y, inst.positionAndScale.z)
+        let d = inst.motionParams.w
+        let s = course.sample(atDistance: Double(max(0.0, min(Float(course.totalDistance), d))))
+        let signedLat = simd_dot(pos - s.position, s.right)
+        // Exact lateral distance matches query.evaluate's unit-vector lateral offset even on curved road bends!
+        let exactLat = hypot(pos.x - s.position.x, pos.z - s.position.z)
+        var st = AnimalState()
+        st.phase = .roaming
+        st.position = pos
+        st.yaw = inst.motionParams.x
+        st.pitch = inst.motionParams.y
+        st.courseDistance = d
+        st.side = signedLat >= 0 ? 1.0 : -1.0
+        st.lateralDist = max(plan.species.groundWalkSpec?.minRoadLat ?? 10.0, exactLat)
+        st.speed = plan.isWalking ? (plan.cruiseSpeed * inst.behaviorParams.w) : 0.0
+        st.stridePhase = Double(inst.motionParams.z)
+        st.gaitBlend = inst.behaviorParams.w
+        st.turnBias = inst.behaviorParams.z
+        st.initialized = true
+        return st
+    }
+
+    @discardableResult
+    private static func advanceOnTerrain(
+        state st: inout AnimalState,
+        targetDirXZ: SIMD2<Float>,
+        maxTurnRate: Float,
+        maxSlope: Float,
+        spec: WildlifeGroundWalkSpec,
+        plan: GroundWalkPlan,
+        course: Course,
+        totalCourseDist: Float,
+        query: WildlifeTerrainQuery,
+        dt: Float
+    ) -> Bool {
+        guard dt > 1e-6 else { return true }
+        let fleeMaxLat = min(135.0, spec.maxLat + 24.0)
+        let fleeMaxRelH = spec.maxRelH + 14.0
+
+        // Compute exact local world-XZ tangent basis for native terrain (d, lat) coordinates
+        let dClamped = max(18.0, min(totalCourseDist - 18.0, st.courseDistance))
+        let latClamped = max(spec.minRoadLat, min(fleeMaxLat, st.lateralDist))
+        let sHere = course.sample(atDistance: Double(dClamped))
+        let pHere = query.evaluate(sHere, st.side, latClamped).position
+        let dStepRef: Float = (dClamped + 2.0 <= totalCourseDist - 12.0) ? 2.0 : -2.0
+        let pPlusD = query.evaluate(course.sample(atDistance: Double(dClamped + dStepRef)), st.side, latClamped).position
+        let pPlusLat = query.evaluate(sHere, st.side, latClamped + 2.0).position
+
+        let vecD = SIMD2<Float>(pPlusD.x - pHere.x, pPlusD.z - pHere.z) * (dStepRef > 0 ? 1.0 : -1.0)
+        let vecLat = SIMD2<Float>(pPlusLat.x - pHere.x, pPlusLat.z - pHere.z)
+        let rawLenD = simd_length(vecD)
+        let rawLenLat = simd_length(vecLat)
+        // Guard against inner-hairpin coordinate folding where the (d, lat) Jacobian degenerates
+        guard rawLenD > 0.35 && rawLenLat > 0.35 else { return false }
+        let eD = vecD / rawLenD
+        let eLat = vecLat / rawLenLat
+        let scaleD = rawLenD * 0.5
+        let scaleLat = rawLenLat * 0.5
+
+        func evalTerrainDL(_ candD: Float, _ candLat: Float) -> (pos: SIMD3<Float>, d: Float, lat: Float, slope: Float)? {
+            guard candD >= 18.0 && candD <= totalCourseDist - 18.0 && candLat >= spec.minRoadLat && candLat <= fleeMaxLat else {
+                return nil
+            }
+            if query.bridgeCrossings.contains(where: { abs($0.courseDist - candD) < $0.halfSpan + 16.0 }) {
+                return nil
+            }
+            let s = course.sample(atDistance: Double(candD))
+            let ev = query.evaluate(s, st.side, candLat)
+            guard !ev.isWetOrWater && ev.slope <= maxSlope && ev.relH <= fleeMaxRelH else { return nil }
+            let evXZ = SIMD2<Float>(ev.position.x, ev.position.z)
+            // Verify road clearance at candD and ±12m to protect the road apex and inside of tight bends
+            if simd_distance(evXZ, SIMD2<Float>(s.position.x, s.position.z)) < spec.minRoadClearance { return nil }
+            let sPrev = course.sample(atDistance: Double(max(5.0, candD - 12.0)))
+            if simd_distance(evXZ, SIMD2<Float>(sPrev.position.x, sPrev.position.z)) < spec.minRoadClearance { return nil }
+            let sNext = course.sample(atDistance: Double(min(totalCourseDist - 5.0, candD + 12.0)))
+            if simd_distance(evXZ, SIMD2<Float>(sNext.position.x, sNext.position.z)) < spec.minRoadClearance { return nil }
+            return (ev.position, candD, candLat, ev.slope)
+        }
+
+        // Probe an 11-ray ±112° fan so fleeing animals route smoothly around cliffs, tarns, rivers & hillocks along open contours!
+        let probeDist = max(2.2, min(4.2, st.speed * 0.60))
+        let angleOffsets: [Float] = [0.0, 0.32, -0.32, 0.65, -0.65, 1.05, -1.05, 1.48, -1.48, 1.95, -1.95]
+        var bestDir: SIMD2<Float>? = nil
+        var bestScore: Float = Float.greatestFiniteMagnitude
+        for angOff in angleOffsets {
+            let c = cos(angOff), s = sin(angOff)
+            let candDir = SIMD2<Float>(targetDirXZ.x * c - targetDirXZ.y * s, targetDirXZ.x * s + targetDirXZ.y * c)
+            let dd = simd_dot(candDir, eD) * probeDist / max(0.45, scaleD)
+            let dl = simd_dot(candDir, eLat) * probeDist / max(0.45, scaleLat)
+            if let probe = evalTerrainDL(dClamped + dd, latClamped + dl) {
+                let score = abs(angOff) * 1.35 + probe.slope * 2.0
+                if score < bestScore {
+                    bestScore = score
+                    bestDir = candDir
+                }
+            }
+        }
+        guard let chosenDir = bestDir else { return false }
+
+        // Smoothly steer heading toward chosenDir capped at maxTurnRate
+        let targetYaw = atan2(chosenDir.x, -chosenDir.y)
+        let rawDelta = atan2(sin(targetYaw - st.yaw), cos(targetYaw - st.yaw))
+        let maxDelta = maxTurnRate * dt
+        let appliedDelta = max(-maxDelta, min(maxDelta, rawDelta))
+        st.yaw = atan2(sin(st.yaw + appliedDelta), cos(st.yaw + appliedDelta))
+
+        let liveFwd = SIMD2<Float>(sin(st.yaw), -cos(st.yaw))
+        let stepDist = st.speed * dt
+        let stepDD = simd_dot(liveFwd, eD) * stepDist / max(0.45, scaleD)
+        let stepDL = simd_dot(liveFwd, eLat) * stepDist / max(0.45, scaleLat)
+
+        let nextGround: (pos: SIMD3<Float>, d: Float, lat: Float, slope: Float)
+        if let g = evalTerrainDL(dClamped + stepDD, latClamped + stepDL) {
+            nextGround = g
+        } else {
+            // While turning away from a boundary/obstacle, step along the verified chosenDir!
+            let altDD = simd_dot(chosenDir, eD) * stepDist / max(0.45, scaleD)
+            let altDL = simd_dot(chosenDir, eLat) * stepDist / max(0.45, scaleLat)
+            guard let gAlt = evalTerrainDL(dClamped + altDD, latClamped + altDL) else { return false }
+            nextGround = gAlt
+        }
+
+        // Guard against stepping into a folded inner-bend region where the local (d, lat) Jacobian would degenerate
+        let nextDStepRef: Float = (nextGround.d + 2.0 <= totalCourseDist - 12.0) ? 2.0 : -2.0
+        let nextPlusD = query.evaluate(course.sample(atDistance: Double(nextGround.d + nextDStepRef)), st.side, nextGround.lat).position
+        if hypot(nextPlusD.x - nextGround.pos.x, nextPlusD.z - nextGround.pos.z) <= 0.35 {
+            return false
+        }
+
+        let sideSink = min(0.18, nextGround.slope * spec.halfStanceX * 0.35)
+        let groundedY = nextGround.pos.y - spec.footSink - sideSink
+        let nextPos = SIMD3<Float>(nextGround.pos.x, groundedY, nextGround.pos.z)
+
+        // Smooth terrain pitch along live heading using wheelbase lookahead
+        let wbHalf = max(0.35, spec.wheelbase * 0.5)
+        let wbDD = simd_dot(liveFwd, eD) * wbHalf / max(0.45, scaleD)
+        let wbDL = simd_dot(liveFwd, eLat) * wbHalf / max(0.45, scaleLat)
+        let pitchTarget: Float
+        if let frontGround = evalTerrainDL(nextGround.d + wbDD, nextGround.lat + wbDL) {
+            let fY = frontGround.pos.y - spec.footSink - min(0.18, frontGround.slope * spec.halfStanceX * 0.35)
+            pitchTarget = max(-spec.maxPitch, min(spec.maxPitch, atan2(fY - groundedY, wbHalf)))
+        } else {
+            pitchTarget = max(-spec.maxPitch, min(spec.maxPitch, atan2(groundedY - st.position.y, max(0.05, stepDist))))
+        }
+
+        let actualStep = hypot(nextPos.x - st.position.x, nextPos.z - st.position.z)
+        st.position = nextPos
+        st.courseDistance = nextGround.d
+        st.lateralDist = nextGround.lat
+        let pitchDamp = 1.0 - exp(-dt * 5.0)
+        st.pitch += (pitchTarget - st.pitch) * pitchDamp
+
+        let yawRate = appliedDelta / dt
+        let targetTurnBias = max(-1.0, min(1.0, yawRate / max(0.25, maxTurnRate * 0.75)))
+        let turnDamp = 1.0 - exp(-dt * 6.0)
+        st.turnBias += (targetTurnBias - st.turnBias) * turnDamp
+
+        advanceStridePhase(state: &st, distStep: actualStep, absYawDelta: abs(appliedDelta), spec: spec, plan: plan)
+        return true
+    }
+
+    private static func advanceStridePhase(
+        state st: inout AnimalState,
+        distStep: Float,
+        absYawDelta: Float,
+        spec: WildlifeGroundWalkSpec,
+        plan: GroundWalkPlan
+    ) {
+        let liveDuty = spec.duty + (spec.runDuty - spec.duty) * st.runBlend
+        let liveSwingAmp = spec.swingAmp * (1.0 + spec.runStrideBoost * st.runBlend)
+        let turnStep = absYawDelta * plan.turnFootRadius * 0.75
+        let effectiveDist = Double(distStep + turnStep)
+        let radPerMeter = (Double.pi * Double(liveDuty)) / max(0.05, Double(liveSwingAmp * plan.scale))
+        st.stridePhase = (st.stridePhase + effectiveDist * radPerMeter).truncatingRemainder(dividingBy: 2.0 * Double.pi)
+        if st.stridePhase < 0 { st.stridePhase += 2.0 * Double.pi }
+    }
+
+    private static func makeInstance(state st: AnimalState, plan: GroundWalkPlan) -> WildlifeInstance {
+        var inst = WildlifeInstance(
+            position: st.position,
+            scale: plan.scale,
+            yaw: st.yaw,
+            orbitOrWalk: st.pitch,
+            phase: Float(st.stridePhase),
+            courseDistance: st.courseDistance,
+            densityThreshold: plan.densityThreshold,
+            hueShift: plan.hueShift,
+            animSpeed: st.turnBias,
+            isPrehistoric: false,
+            poseParams: SIMD4<Float>(st.lookYaw, st.alertLevel, st.runBlend, st.headPitch)
+        )
+        inst.behaviorParams.w = st.gaitBlend
+        return inst
     }
 
     private static func smoothstep01(_ edge0: Float, _ edge1: Float, _ x: Float) -> Float {

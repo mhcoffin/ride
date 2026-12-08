@@ -468,17 +468,23 @@ final class RideTests: XCTestCase {
             }
         }
 
-        // 1b. Brachiosaurus archetype must have articulated walking front (±1) & rear (±3) legs
+        // 1b. Brachiosaurus archetype must have articulated walking front (±1) & rear (±3) legs with sculpted mid-leg knee rings
         if let brachVerts = arch.meshes[.brachiosaurus] {
             let frontLeft  = brachVerts.filter { abs($0.uv.x - 1.0) < 0.05 && $0.uv.y > 0.8 }.count
             let frontRight = brachVerts.filter { abs($0.uv.x + 1.0) < 0.05 && $0.uv.y > 0.8 }.count
             let rearLeft   = brachVerts.filter { abs($0.uv.x - 3.0) < 0.05 && $0.uv.y > 0.8 }.count
             let rearRight  = brachVerts.filter { abs($0.uv.x + 3.0) < 0.05 && $0.uv.y > 0.8 }.count
+            let frontKnees = brachVerts.filter { abs(abs($0.uv.x) - 1.0) < 0.05 && $0.uv.y >= 0.38 && $0.uv.y <= 0.62 }.count
+            let rearKnees  = brachVerts.filter { abs(abs($0.uv.x) - 3.0) < 0.05 && $0.uv.y >= 0.38 && $0.uv.y <= 0.62 }.count
             XCTAssertGreaterThan(frontLeft, 15, "Brachiosaurus left front leg must be rigged for walking")
             XCTAssertGreaterThan(frontRight, 15, "Brachiosaurus right front leg must be rigged for walking")
             XCTAssertGreaterThan(rearLeft, 15, "Brachiosaurus left rear leg must be rigged for walking")
             XCTAssertGreaterThan(rearRight, 15, "Brachiosaurus right rear leg must be rigged for walking")
+            XCTAssertGreaterThan(frontKnees, 40, "Brachiosaurus front legs must include dense knee rings for 2-bone elephant IK")
+            XCTAssertGreaterThan(rearKnees, 40, "Brachiosaurus rear legs must include dense knee rings for 2-bone elephant IK")
         }
+        XCTAssertTrue(RideShaders.source.contains("applyTwoBoneLegIK"), "Wildlife shader must implement 2-bone analytical leg IK")
+        XCTAssertTrue(RideShaders.source.contains("evalElephantStepCycle"), "Wildlife shader must implement elephantine duty-factored step cycle")
 
         // 2. Alpine High and Forest Valley populate diverse wildlife with sorted distances & valid density thresholds
         let course = CourseGenerator.generate(from: Workout.arcadeShowcase)
@@ -526,24 +532,22 @@ final class RideTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(alpineBrachs.filter { $0.motionParams.y > 1.0 }.count, 1, "Alpine High should include contour-walking Brachiosaurus")
         XCTAssertGreaterThanOrEqual(forestBrachs.filter { $0.motionParams.y > 1.0 }.count, 1, "Forest Valley should include contour-walking Brachiosaurus")
 
-        // 3. Walking ground wildlife world-space oval endpoints must stay safely clear of the road centerline!
-        let groundWalkSpecies: [WildlifeSpecies] = [.stag, .bear, .walkingBird, .triceratops, .brachiosaurus]
+        // 3. Walking ground wildlife terrain-following circuit waypoints must stay safely clear of the road centerline!
+        let groundWalkSpecies: [WildlifeSpecies] = [.stag, .ibex, .bear, .walkingBird, .triceratops, .brachiosaurus]
         for species in groundWalkSpecies {
             let minRoadClearance: Float = (species == .brachiosaurus) ? 10.0 : ((species == .triceratops) ? 7.5 : 4.5)
-            for inst in alpineData.wildlife.instances[species] ?? [] where inst.motionParams.y > 0.15 {
-                let yaw = inst.motionParams.x
-                let L = inst.motionParams.y
-                let W = L * 0.28
-                let fwd = SIMD2<Float>(sin(yaw), -cos(yaw))
-                let right = SIMD2<Float>(cos(yaw), sin(yaw))
-                let center = SIMD2<Float>(inst.positionAndScale.x, inst.positionAndScale.z)
-                let sRoad = course.sample(atDistance: Double(inst.motionParams.w))
-                let roadXZ = SIMD2<Float>(sRoad.position.x, sRoad.position.z)
-                let roadRightXZ = SIMD2<Float>(sRoad.right.x, sRoad.right.z)
-                for (u, v) in [(L, Float(0)), (-L, Float(0)), (Float(0), W), (Float(0), -W)] {
-                    let pt = center + fwd * u + right * v
-                    let lateralDist = abs(simd_dot(pt - roadXZ, roadRightXZ))
-                    XCTAssertGreaterThan(lateralDist, minRoadClearance, "\(species) walking loop endpoint came within \(lateralDist)m of road centerline")
+            let plans = alpineData.wildlife.walkerPlans[species] ?? []
+            var prevPlanDist: Float = -Float.greatestFiniteMagnitude
+            for plan in plans {
+                XCTAssertGreaterThanOrEqual(plan.courseDistance, prevPlanDist, "\(species) walkerPlans must be sorted by courseDistance")
+                prevPlanDist = plan.courseDistance
+                guard plan.isWalking else { continue }
+                for wp in plan.waypoints {
+                    let sRoad = course.sample(atDistance: Double(wp.courseDistance))
+                    let roadXZ = SIMD2<Float>(sRoad.position.x, sRoad.position.z)
+                    let wpXZ = SIMD2<Float>(wp.position.x, wp.position.z)
+                    let roadDist = simd_distance(wpXZ, roadXZ)
+                    XCTAssertGreaterThan(roadDist, minRoadClearance, "\(species) walking waypoint came within \(roadDist)m of road centerline")
                 }
             }
         }
@@ -673,10 +677,12 @@ final class RideTests: XCTestCase {
     }
 
     func testCascadedShadowMapSpecsAndTexelSnapping() {
-        // 1. Verify exact Swift <-> MSL uniform layout parity (7 float4x4 = 448B, shadowCascadeParams @ 448, cameraPos @ 464, total 576B)
-        XCTAssertEqual(MemoryLayout<RideUniforms>.stride, 576)
+        // 1. Verify exact Swift <-> MSL uniform layout parity (7 float4x4 = 448B, 10 float4 = 160B, total 608B)
+        XCTAssertEqual(MemoryLayout<RideUniforms>.stride, 608)
         XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.shadowCascadeParams), 448)
         XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.cameraPos), 464)
+        XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.wildlifeLegIK), 576)
+        XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.wildlifeGaitParams), 592)
         XCTAssertTrue(ShadowCascadeBuilder.usesDepthClamp, "Shadow passes must enable hardware depth clamping for tall up-sun peaks")
 
         // 2. Verify 3 cascades with strictly increasing extents, split distances, and caster reach covering full shadow throw!
@@ -2900,5 +2906,598 @@ final class RideTests: XCTestCase {
         engine.trainerMode = .simulator
         XCTAssertTrue(engine.canFreeze)
         XCTAssertTrue(engine.simulatedTrainer.isRunning)
+    }
+
+    @MainActor
+    func testCustomJerseyAtlasBakingUVMappingAndMetalRender() throws {
+        let savedDefaults = UserDefaults.standard.object(forKey: "ride.customJerseySettings")
+        defer {
+            if let savedDefaults {
+                UserDefaults.standard.set(savedDefaults, forKey: "ride.customJerseySettings")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "ride.customJerseySettings")
+            }
+        }
+
+        // 1. Settings clamping and Codable round-trip
+        let extreme = CustomJerseySettings(
+            isEnabled: true,
+            zoom: 12.0,
+            offsetX: -9.0,
+            offsetY: 9.0,
+            rotationDegrees: 270.0,
+            flipHorizontal: true,
+            sleeveMode: .solidColor,
+            sleeveRed: 1.5,
+            sleeveGreen: -0.2,
+            sleeveBlue: 0.4,
+            brightness: 1.0,
+            saturation: 4.0
+        ).clamped()
+        XCTAssertEqual(extreme.zoom, 4.0, accuracy: 1e-6)
+        XCTAssertEqual(extreme.offsetX, -1.5, accuracy: 1e-6)
+        XCTAssertEqual(extreme.offsetY, 1.5, accuracy: 1e-6)
+        XCTAssertEqual(extreme.rotationDegrees, -90.0, accuracy: 1e-6)
+        XCTAssertEqual(extreme.sleeveRed, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(extreme.sleeveGreen, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(extreme.brightness, 0.30, accuracy: 1e-6)
+        XCTAssertEqual(extreme.saturation, 1.60, accuracy: 1e-6)
+        let encoded = try JSONEncoder().encode(extreme)
+        let decoded = try JSONDecoder().decode(CustomJerseySettings.self, from: encoded)
+        XCTAssertEqual(decoded, extreme)
+
+        // 2. Synthesize a 4-quadrant test jersey (Red top-left, Green top-right, Blue bottom-left, Yellow bottom-right)
+        let srcW = 256
+        let srcH = 256
+        var srcRGBA = [UInt8](repeating: 255, count: srcW * srcH * 4)
+        for y in 0..<srcH {
+            for x in 0..<srcW {
+                let idx = (y * srcW + x) * 4
+                let top = y < srcH / 2
+                let left = x < srcW / 2
+                if top && left {
+                    srcRGBA[idx] = 240; srcRGBA[idx + 1] = 25; srcRGBA[idx + 2] = 25       // Red
+                } else if top && !left {
+                    srcRGBA[idx] = 25; srcRGBA[idx + 1] = 235; srcRGBA[idx + 2] = 35       // Green
+                } else if !top && left {
+                    srcRGBA[idx] = 30; srcRGBA[idx + 1] = 60; srcRGBA[idx + 2] = 245       // Blue
+                } else {
+                    srcRGBA[idx] = 245; srcRGBA[idx + 1] = 230; srcRGBA[idx + 2] = 25      // Yellow
+                }
+            }
+        }
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let provider = try XCTUnwrap(CGDataProvider(data: Data(srcRGBA) as CFData))
+        let testCGImage = try XCTUnwrap(CGImage(
+            width: srcW, height: srcH, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: srcW * 4, space: srgb,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+        ))
+
+        func sampleAtlas(_ atlas: [UInt8], uv: SIMD2<Float>) -> (r: Int, g: Int, b: Int) {
+            let s = CustomJerseyAtlas.atlasSize
+            let px = max(0, min(s - 1, Int((uv.x * Float(s)).rounded(.down))))
+            let py = max(0, min(s - 1, Int((uv.y * Float(s)).rounded(.down))))
+            let idx = (py * s + px) * 4
+            return (Int(atlas[idx]), Int(atlas[idx + 1]), Int(atlas[idx + 2]))
+        }
+
+        // Verify exact upright & left-to-right orientation (zero vertical inversion or mirroring!)
+        let baseSettings = CustomJerseySettings(isEnabled: true, zoom: 1.0, sleeveMode: .fromShoulders, saturation: 1.0)
+        let baseAtlas = try XCTUnwrap(CustomJerseyTextureBuilder.bakeAtlasRGBA(source: testCGImage, settings: baseSettings))
+        let tl = sampleAtlas(baseAtlas, uv: CustomJerseyAtlas.torsoUV(uNorm: 0.25, vNorm: 0.25))
+        let tr = sampleAtlas(baseAtlas, uv: CustomJerseyAtlas.torsoUV(uNorm: 0.75, vNorm: 0.25))
+        let bl = sampleAtlas(baseAtlas, uv: CustomJerseyAtlas.torsoUV(uNorm: 0.25, vNorm: 0.75))
+        let br = sampleAtlas(baseAtlas, uv: CustomJerseyAtlas.torsoUV(uNorm: 0.75, vNorm: 0.75))
+        XCTAssertGreaterThan(tl.r, 200); XCTAssertLessThan(tl.g, 60)   // Top-left = Red
+        XCTAssertGreaterThan(tr.g, 200); XCTAssertLessThan(tr.r, 60)   // Top-right = Green
+        XCTAssertGreaterThan(bl.b, 200); XCTAssertLessThan(bl.r, 60)   // Bottom-left = Blue
+        XCTAssertGreaterThan(br.r, 200); XCTAssertGreaterThan(br.g, 190); XCTAssertLessThan(br.b, 60) // Bottom-right = Yellow
+
+        // Verify Match Shoulders populates left sleeve with Red and right sleeve with Green
+        let lSlv = sampleAtlas(baseAtlas, uv: CustomJerseyAtlas.sleeveUV(side: -1, uNorm: 0.5, vNorm: 0.3))
+        let rSlv = sampleAtlas(baseAtlas, uv: CustomJerseyAtlas.sleeveUV(side:  1, uNorm: 0.5, vNorm: 0.3))
+        XCTAssertGreaterThan(lSlv.r, 200); XCTAssertLessThan(lSlv.g, 60)
+        XCTAssertGreaterThan(rSlv.g, 200); XCTAssertLessThan(rSlv.r, 60)
+
+        // Verify flipHorizontal swaps left & right cleanly
+        var flipSettings = baseSettings
+        flipSettings.flipHorizontal = true
+        let flipAtlas = try XCTUnwrap(CustomJerseyTextureBuilder.bakeAtlasRGBA(source: testCGImage, settings: flipSettings))
+        let flipTL = sampleAtlas(flipAtlas, uv: CustomJerseyAtlas.torsoUV(uNorm: 0.25, vNorm: 0.25))
+        XCTAssertGreaterThan(flipTL.g, 200, "Horizontal flip should move Green from top-right to top-left")
+
+        // Verify clockwise +90 degree rotation moves Red (top-left) to top-right
+        var rotSettings = baseSettings
+        rotSettings.rotationDegrees = 90.0
+        let rotAtlas = try XCTUnwrap(CustomJerseyTextureBuilder.bakeAtlasRGBA(source: testCGImage, settings: rotSettings))
+        let rotTR = sampleAtlas(rotAtlas, uv: CustomJerseyAtlas.torsoUV(uNorm: 0.75, vNorm: 0.25))
+        XCTAssertGreaterThan(rotTR.r, 200, "+90 deg clockwise rotation should move Red from top-left to top-right")
+
+        // Verify solidColor sleeve mode fills both sleeves with chosen RGB
+        var solidSettings = baseSettings
+        solidSettings.sleeveMode = .solidColor
+        solidSettings.sleeveRed = 0.20; solidSettings.sleeveGreen = 0.40; solidSettings.sleeveBlue = 0.90
+        let solidAtlas = try XCTUnwrap(CustomJerseyTextureBuilder.bakeAtlasRGBA(source: testCGImage, settings: solidSettings))
+        let solidSlv = sampleAtlas(solidAtlas, uv: CustomJerseyAtlas.sleeveUV(side: -1, uNorm: 0.5, vNorm: 0.5))
+        XCTAssertEqual(solidSlv.r, 51, accuracy: 3)
+        XCTAssertEqual(solidSlv.g, 102, accuracy: 3)
+        XCTAssertEqual(solidSlv.b, 230, accuracy: 3)
+
+        // Verify offsetX > 0 pans photo right and offsetY > 0 pans photo down
+        var panSettings = baseSettings
+        panSettings.offsetX = 0.30
+        panSettings.offsetY = 0.30
+        let panAtlas = try XCTUnwrap(CustomJerseyTextureBuilder.bakeAtlasRGBA(source: testCGImage, settings: panSettings))
+        let panCenter = sampleAtlas(panAtlas, uv: CustomJerseyAtlas.torsoUV(uNorm: 0.55, vNorm: 0.55))
+        XCTAssertGreaterThan(panCenter.r, 200, "Positive offsetX/offsetY should pan top-left Red quadrant down-right past torso center")
+        XCTAssertLessThan(panCenter.g, 60)
+
+        // Verify Photo Sleeves rotates horizontal flat-lay sleeves so shoulder -> v=0 and outer cuff -> v=1 on BOTH arms!
+        let flatW = 512, flatH = 256
+        var flatRGBA = [UInt8](repeating: 255, count: flatW * flatH * 4)
+        for y in 0..<flatH {
+            for x in 0..<flatW {
+                let idx = (y * flatW + x) * 4
+                let fx = Double(x) / Double(flatW)
+                // Left sleeve region spans torso x = -0.34..-0.02 -> in 2:1 image at zoom=1, torso is x = 0.285..0.715
+                // Far left (fx < 0.21): Red cuff; inner left (0.21..0.28): Blue shoulder;
+                // Inner right (0.72..0.79): Blue shoulder; far right (fx > 0.79): Red cuff
+                if fx < 0.21 || fx > 0.79 {
+                    flatRGBA[idx] = 240; flatRGBA[idx + 1] = 25; flatRGBA[idx + 2] = 25  // Red cuff
+                } else {
+                    flatRGBA[idx] = 30; flatRGBA[idx + 1] = 70; flatRGBA[idx + 2] = 240  // Blue shoulder/torso
+                }
+            }
+        }
+        let flatProv = try XCTUnwrap(CGDataProvider(data: Data(flatRGBA) as CFData))
+        let flatCG = try XCTUnwrap(CGImage(
+            width: flatW, height: flatH, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: flatW * 4, space: srgb,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: flatProv, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+        ))
+        var photoSleeveSettings = baseSettings
+        photoSleeveSettings.sleeveMode = .fromPhotoSleeves
+        let photoSleeveAtlas = try XCTUnwrap(CustomJerseyTextureBuilder.bakeAtlasRGBA(source: flatCG, settings: photoSleeveSettings))
+        for side: Float in [-1, 1] {
+            let shoulderPx = sampleAtlas(photoSleeveAtlas, uv: CustomJerseyAtlas.sleeveUV(side: side, uNorm: 0.5, vNorm: 0.12))
+            let cuffPx     = sampleAtlas(photoSleeveAtlas, uv: CustomJerseyAtlas.sleeveUV(side: side, uNorm: 0.5, vNorm: 0.88))
+            XCTAssertGreaterThan(shoulderPx.b, 190, "Sleeve side \(side) top (v~0) should sample Blue shoulder")
+            XCTAssertGreaterThan(cuffPx.r, 190, "Sleeve side \(side) bottom (v~1) should sample Red outer cuff")
+        }
+
+        // Verify transparent PNG round-trip preserves alpha (composites over sleeve color, not black) & unbiased color sampling
+        let tpW = 128, tpH = 128
+        var tpRGBA = [UInt8](repeating: 0, count: tpW * tpH * 4) // fully transparent background
+        for y in 32..<96 {
+            for x in 32..<96 {
+                let idx = (y * tpW + x) * 4
+                tpRGBA[idx] = 230; tpRGBA[idx + 1] = 230; tpRGBA[idx + 2] = 230; tpRGBA[idx + 3] = 255 // opaque light gray center
+            }
+        }
+        let tpProv = try XCTUnwrap(CGDataProvider(data: Data(tpRGBA) as CFData))
+        let tpCG = try XCTUnwrap(CGImage(
+            width: tpW, height: tpH, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: tpW * 4, space: srgb,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: tpProv, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+        ))
+        let sampledTP = CustomJerseyTextureBuilder.sampleRepresentativeColor(from: tpCG)
+        XCTAssertGreaterThan(sampledTP.r, 0.82, "Representative color sampler must ignore transparent pixels rather than darkening")
+        let tmpTPURL = FileManager.default.temporaryDirectory.appendingPathComponent("ride_test_tp_\(UUID().uuidString).png")
+        try CustomJerseyTextureBuilder.savePNG(tpCG, to: tmpTPURL)
+        defer { try? FileManager.default.removeItem(at: tmpTPURL) }
+        let reloadedTP = try CustomJerseyTextureBuilder.loadOrientedImage(from: tmpTPURL)
+        var tpSettings = baseSettings
+        tpSettings.sleeveRed = 0.20; tpSettings.sleeveGreen = 0.70; tpSettings.sleeveBlue = 0.30
+        let tpAtlas = try XCTUnwrap(CustomJerseyTextureBuilder.bakeAtlasRGBA(source: reloadedTP, settings: tpSettings))
+        let cornerTP = sampleAtlas(tpAtlas, uv: CustomJerseyAtlas.torsoUV(uNorm: 0.05, vNorm: 0.05))
+        XCTAssertGreaterThan(cornerTP.g, 145, "Transparent PNG border must composite over sRGB sleeve color after reload, not turn black")
+
+        // 3. Verify RiderMeshBuilder separates jersey cloth (extra.z == 2.0, torso + both sleeves) from helmet aero rib (extra.z == 1.0)
+        //    AND back-facing torso vertices map rider-left (x < 0) -> uNorm < 0.5 and rider-right (x > 0) -> uNorm > 0.5!
+        var riderVerts: [RideVertex] = []
+        RiderMeshBuilder.build(pose: RiderAnimator.snapPose(cadenceRPM: 88, speedMS: 10, curvature: 0, powerFraction: 0.8), into: &riderVerts)
+        let clothVerts = riderVerts.filter { $0.extra.w > 0.62 && $0.extra.w < 0.88 && $0.extra.z > 1.5 }
+        let helmetRibVerts = riderVerts.filter { $0.extra.w > 0.62 && $0.extra.w < 0.88 && $0.extra.z < 1.5 }
+        XCTAssertGreaterThan(clothVerts.count, 500, "Torso and raglan sleeves should carry custom jersey UV channel (extra.z == 2.0)")
+        XCTAssertGreaterThan(helmetRibVerts.count, 20, "Helmet dorsal rib must remain on zone-color channel (extra.z == 1.0)")
+        let torsoUMin = Float(CustomJerseyAtlas.torsoOriginX) / Float(CustomJerseyAtlas.atlasSize)
+        let torsoUMax = Float(CustomJerseyAtlas.torsoOriginX + CustomJerseyAtlas.torsoWidth) / Float(CustomJerseyAtlas.atlasSize)
+        let sleeveUMin = Float(CustomJerseyAtlas.sleeveOriginX) / Float(CustomJerseyAtlas.atlasSize)
+        let torsoVerts = clothVerts.filter { $0.uv.x <= torsoUMax + 1e-4 }
+        XCTAssertFalse(torsoVerts.isEmpty, "Torso vertices must map into torso atlas rect")
+        XCTAssertTrue(clothVerts.contains(where: { $0.uv.x >= sleeveUMin - 1e-4 }), "Raglan sleeve vertices must map into sleeve atlas rect")
+        let backLeftVerts = torsoVerts.filter { $0.normal.z > 0.35 && $0.position.x < -0.05 }
+        let backRightVerts = torsoVerts.filter { $0.normal.z > 0.35 && $0.position.x > 0.05 }
+        XCTAssertFalse(backLeftVerts.isEmpty && backRightVerts.isEmpty)
+        for v in backLeftVerts {
+            let uNorm = (v.uv.x - torsoUMin) / max(1e-5, torsoUMax - torsoUMin)
+            XCTAssertLessThan(uNorm, 0.5, "Back-facing rider-left vertices (x < 0) must map to left half of photo (uNorm < 0.5)")
+        }
+        for v in backRightVerts {
+            let uNorm = (v.uv.x - torsoUMin) / max(1e-5, torsoUMax - torsoUMin)
+            XCTAssertGreaterThan(uNorm, 0.5, "Back-facing rider-right vertices (x > 0) must map to right half of photo (uNorm > 0.5)")
+        }
+
+        // 4. Verify hermetic RideEngine import, clamped UserDefaults persistence & render snapshot flag
+        let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("ride_test_jersey_\(UUID().uuidString).png")
+        try CustomJerseyTextureBuilder.savePNG(testCGImage, to: tmpURL)
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+
+        let engine = RideEngine(workout: .arcadeShowcase, loadPersistedCustomJersey: false)
+        XCTAssertTrue(engine.importCustomJerseyPhoto(from: tmpURL, persist: false))
+        XCTAssertTrue(engine.hasCustomJerseyPhoto)
+        XCTAssertTrue(engine.customJersey.isEnabled)
+        XCTAssertTrue(engine.makeRenderSnapshot(frameDelta: 0.016).customJerseyEnabled)
+
+        // Assigning out-of-range setting must clamp AND persist the clamped value to UserDefaults!
+        engine.customJersey.zoom = 99.0
+        XCTAssertEqual(engine.customJersey.zoom, 4.0, accuracy: 1e-6)
+        let savedData = try XCTUnwrap(UserDefaults.standard.data(forKey: "ride.customJerseySettings"))
+        let savedDecoded = try JSONDecoder().decode(CustomJerseySettings.self, from: savedData)
+        XCTAssertEqual(savedDecoded.zoom, 4.0, accuracy: 1e-6, "Clamped settings must be persisted to UserDefaults")
+
+        engine.customJersey.isEnabled = false
+        XCTAssertFalse(engine.makeRenderSnapshot(frameDelta: 0.016).customJerseyEnabled)
+
+        engine.clearCustomJerseyPhoto(removePersistedFile: false)
+        XCTAssertFalse(engine.hasCustomJerseyPhoto)
+        XCTAssertFalse(engine.customJersey.isEnabled)
+
+        // 5. End-to-end Metal GPU render check (both Alpine High & Forest Valley visually apply custom jersey)
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            throw XCTSkip("No Metal GPU available in this environment")
+        }
+        let renderer = try XCTUnwrap(MetalRideRenderer(loadCustomAssets: false))
+        let course = CourseGenerator.generate(from: .arcadeShowcase)
+        let sample = course.sample(atTime: 60.0)
+
+        for style in [VisualStyle.alpineHigh, VisualStyle.forestValley] {
+            let snapDefault = RideRenderSnapshot(
+                elapsed: 60.0, distance: sample.distance, physicalElevation: sample.physicalElevation,
+                grade: sample.grade, speedMS: sample.speed, targetWatts: 180, actualWatts: 180, ftp: 250,
+                cadenceRPM: 88, zone: .endurance, style: style, isPaused: false, visualTime: 12.0,
+                wildlifeDensities: .uniform(0.0), customJerseyEnabled: false
+            )
+            var snapCustom = snapDefault
+            snapCustom.customJerseyEnabled = true
+
+            renderer.setCustomJerseyImage(testCGImage, settings: baseSettings)
+            let imgDefault = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snapDefault, width: 320, height: 180))
+            let imgCustom  = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snapCustom, width: 320, height: 180))
+            XCTAssertNotEqual(imgDefault.tiffRepresentation, imgCustom.tiffRepresentation, "Custom jersey photo must visibly render on cyclist in \(style.title)")
+        }
+    }
+
+    @MainActor
+    func testGroundWildlifeNaturalWorldWalking() throws {
+        let course = CourseGenerator.generate(from: .arcadeShowcase)
+        let alpineData = AlpineHighMeshBuilder.buildCourseData(course: course)
+        let forestData = NatureMeshBuilder.buildCourseData(course: course)
+
+        // 1. Both courses must generate sweeping terrain-following circuits with bounded turning radii (zero spin moves!)
+        for (label, wildlife) in [("Alpine High", alpineData.wildlife), ("Forest Valley", forestData.wildlife)] {
+            let brachPlans = wildlife.walkerPlans[.brachiosaurus] ?? []
+            let walkingBrachs = brachPlans.filter { $0.isWalking }
+            XCTAssertGreaterThanOrEqual(walkingBrachs.count, 2, "\(label) should include multiple world-walking Brachiosaurus")
+
+            for species in WildlifeSpecies.allCases where species.isDynamicGroundWalker {
+                let spec = try XCTUnwrap(species.groundWalkSpec)
+                let plans = wildlife.walkerPlans[species] ?? []
+                let maxAllowedKappa = 1.0 / (spec.minTurnRadius * 0.78)
+                for plan in plans where plan.isWalking {
+                    // Long sweeping closed circuits or scenic valley corridors rather than tiny cramped ovals
+                    let minExpectedLen: Float
+                    if plan.isClosedLoop {
+                        minExpectedLen = (species == .brachiosaurus) ? 72.0 : ((species == .walkingBird) ? 16.0 : 32.0)
+                    } else {
+                        minExpectedLen = (species == .brachiosaurus) ? 30.0 : ((species == .walkingBird) ? 10.0 : 16.0)
+                    }
+                    XCTAssertGreaterThanOrEqual(plan.totalLength, minExpectedLen, "\(label) \(species) walking path should cover real world distance")
+                    XCTAssertGreaterThanOrEqual(plan.waypoints.count, 10)
+
+                    for wp in plan.waypoints {
+                        XCTAssertTrue(wp.position.x.isFinite && wp.position.y.isFinite && wp.position.z.isFinite)
+                        XCTAssertLessThanOrEqual(abs(wp.curvature), maxAllowedKappa, "\(label) \(species) turning curvature exceeded safe minTurnRadius")
+                        XCTAssertLessThanOrEqual(abs(wp.pitch), spec.maxPitch + 1e-4, "\(label) \(species) pitch must stay within safe terrain bounds")
+                    }
+                }
+            }
+        }
+
+        // 2. Time-stepped kinematic invariants on walking Brachiosaurus:
+        //    - Bounded angular velocity (no sudden spin move!)
+        //    - Zero body rotation whenever legs are stopped/browsing (gaitBlend == 0)
+        //    - Exact zero-slip stride phase locking to arc-length traveled
+        //    - Smooth walk <-> browse transitions with both walking and browsing phases observed
+        let testBrach = try XCTUnwrap(alpineData.wildlife.walkerPlans[.brachiosaurus]?.first(where: { $0.isWalking && $0.isClosedLoop }))
+        let dt: Double = 0.25
+        let totalSimSecs: Double = Double(testBrach.boutWalkDuration + testBrach.boutPauseDuration) * 1.4
+        var prevInst = WildlifeGroundWalkerEvaluator.evaluatePlan(testBrach, at: 0.0)
+        var prevLoco = WildlifeGroundWalkerEvaluator.evaluateLocomotion(plan: testBrach, at: 0.0)
+        var sawFullWalk = false
+        var sawFullPause = false
+        var maxYawRateRadPerSec: Float = 0.0
+        var totalWorldTravel: Float = 0.0
+
+        var t: Double = dt
+        while t <= totalSimSecs {
+            let inst = WildlifeGroundWalkerEvaluator.evaluatePlan(testBrach, at: t)
+            let loco = WildlifeGroundWalkerEvaluator.evaluateLocomotion(plan: testBrach, at: t)
+
+            let dYaw = atan2(sin(inst.motionParams.x - prevInst.motionParams.x), cos(inst.motionParams.x - prevInst.motionParams.x))
+            let yawRate = abs(dYaw) / Float(dt)
+            maxYawRateRadPerSec = max(maxYawRateRadPerSec, yawRate)
+
+            let dPosXZ = hypot(inst.positionAndScale.x - prevInst.positionAndScale.x, inst.positionAndScale.z - prevInst.positionAndScale.z)
+            totalWorldTravel += dPosXZ
+
+            if loco.gaitBlend > 0.98 { sawFullWalk = true }
+            if loco.linearSpeed <= 1e-6 && prevLoco.linearSpeed <= 1e-6 {
+                sawFullPause = true
+                // When legs are paused/browsing, body MUST NOT rotate or slide!
+                XCTAssertEqual(loco.gaitBlend, 0.0, accuracy: 1e-6)
+                XCTAssertLessThan(abs(dYaw), 1e-4, "Paused/browsing Brachiosaurus must never rotate its body with immobile legs")
+                XCTAssertLessThan(dPosXZ, 1e-4, "Paused/browsing Brachiosaurus must stay firmly planted")
+            }
+
+            // Exact zero-slip stride phase locking check
+            let dArc = loco.traveledDistance - prevLoco.traveledDistance
+            let expectedDPhase = dArc * (Double.pi * Double(testBrach.duty)) / (Double(testBrach.swingAmp) * Double(testBrach.scale))
+            var actualDPhase = Double(loco.stridePhase - prevLoco.stridePhase)
+            if actualDPhase < -Double.pi { actualDPhase += 2.0 * Double.pi }
+            if actualDPhase > Double.pi { actualDPhase -= 2.0 * Double.pi }
+            if expectedDPhase < Double.pi {
+                XCTAssertEqual(actualDPhase, expectedDPhase, accuracy: 1e-3, "Stride phase must stay 1:1 locked to ground distance traveled")
+            }
+
+            prevInst = inst
+            prevLoco = loco
+            t += dt
+        }
+
+        XCTAssertTrue(sawFullWalk, "Brachiosaurus should spend time actively walking along its world path")
+        XCTAssertTrue(sawFullPause, "Brachiosaurus should periodically pause smoothly to browse")
+        XCTAssertGreaterThan(totalWorldTravel, 20.0, "Brachiosaurus should visibly cover real ground across the world")
+        // Max yaw rate for a giant Brachiosaurus must stay stately (< ~12.6 deg/sec, vs ~111 deg/sec in the old tiny oval!)
+        XCTAssertLessThan(maxYawRateRadPerSec, 0.22, "Brachiosaurus turning rate must remain stately and never spin rapidly")
+
+        // 2b. Long-ride Double-precision stability (10 hours = 36,000 s): finite, continuous, zero drift!
+        let inst10hA = WildlifeGroundWalkerEvaluator.evaluatePlan(testBrach, at: 36_000.0)
+        let inst10hB = WildlifeGroundWalkerEvaluator.evaluatePlan(testBrach, at: 36_000.25)
+        XCTAssertTrue(inst10hA.positionAndScale.x.isFinite && inst10hA.positionAndScale.y.isFinite && inst10hA.motionParams.z.isFinite)
+        let step10h = hypot(inst10hB.positionAndScale.x - inst10hA.positionAndScale.x, inst10hB.positionAndScale.z - inst10hA.positionAndScale.z)
+        XCTAssertLessThanOrEqual(step10h, testBrach.cruiseSpeed * 0.25 + 0.08, "10-hour evaluation must remain smooth and drift-free")
+
+        // 2c. Verify Forest Valley open-corridor Brachiosaurus exists and never rotates with immobile legs!
+        let corridorBrach = try XCTUnwrap((forestData.wildlife.walkerPlans[.brachiosaurus] ?? []).first(where: { $0.isWalking && !$0.isClosedLoop }))
+        let cDt: Double = 0.25
+        var cPrev = WildlifeGroundWalkerEvaluator.evaluatePlan(corridorBrach, at: 0.0)
+        var cMaxYawRate: Float = 0.0
+        var cSawActiveTurnStepping = false
+        var cT: Double = cDt
+        let cSimMax: Double = Double(corridorBrach.totalLength / max(0.2, corridorBrach.cruiseSpeed)) + 45.0
+        while cT <= cSimMax {
+            let inst = WildlifeGroundWalkerEvaluator.evaluatePlan(corridorBrach, at: cT)
+            let dYaw = abs(atan2(sin(inst.motionParams.x - cPrev.motionParams.x), cos(inst.motionParams.x - cPrev.motionParams.x)))
+            let yRate = dYaw / Float(cDt)
+            cMaxYawRate = max(cMaxYawRate, yRate)
+            if yRate > 0.04 {
+                // Any active turn MUST have active leg stepping (gaitBlend > 0.20 and advancing stridePhase!)
+                XCTAssertGreaterThan(inst.behaviorParams.w, 0.20, "Corridor turnaround must actively step legs rather than rotating rigidly")
+                let dPhase = abs(atan2(sin(inst.motionParams.z - cPrev.motionParams.z), cos(inst.motionParams.z - cPrev.motionParams.z)))
+                XCTAssertGreaterThan(dPhase, 0.01, "Stride phase must advance while stepping through a corridor turnaround")
+                cSawActiveTurnStepping = true
+            }
+            cPrev = inst
+            cT += cDt
+        }
+        XCTAssertLessThan(cMaxYawRate, 0.22, "Corridor Brachiosaurus turnaround must stay slow and stately")
+        XCTAssertTrue(cSawActiveTurnStepping, "Corridor Brachiosaurus test should exercise the active-stepping turnaround")
+
+        // 3. Window culling keeps wide-roaming animals visible throughout their entire loop
+        var windowOut: [WildlifeInstance] = []
+        WildlifeGroundWalkerEvaluator.evaluateWindow(
+            plans: alpineData.wildlife.walkerPlans[.brachiosaurus] ?? [],
+            worldTime: 18.0,
+            minDist: testBrach.minCourseDistance - 5.0,
+            maxDist: testBrach.maxCourseDistance + 5.0,
+            into: &windowOut
+        )
+        XCTAssertFalse(windowOut.isEmpty, "Visible window evaluator must emit active walking Brachiosaurus")
+
+        // 4. End-to-end Metal GPU render of walking Brachiosaurus at identical visualTime (with vs without Brachiosaurus!)
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            throw XCTSkip("No Metal GPU available in this environment")
+        }
+        let renderer = try XCTUnwrap(MetalRideRenderer(loadCustomAssets: false))
+        let instA = WildlifeGroundWalkerEvaluator.evaluatePlan(testBrach, at: 12.0)
+        let approachDist = max(25.0, Double(instA.motionParams.w) - 34.0)
+        let sample = course.sample(atDistance: approachDist)
+        var brachOnly = WildlifeDensitySettings.uniform(0.0)
+        brachOnly[.brachiosaurus] = 1.0
+
+        let snapNoBrach = RideRenderSnapshot(
+            elapsed: sample.time, distance: sample.distance, physicalElevation: sample.physicalElevation,
+            grade: sample.grade, speedMS: sample.speed, targetWatts: 180, actualWatts: 180, ftp: 250,
+            cadenceRPM: 88, zone: .endurance, style: .alpineHigh, isPaused: false, visualTime: 12.0,
+            wildlifeDensities: .uniform(0.0)
+        )
+        let snapWithBrach = RideRenderSnapshot(
+            elapsed: sample.time, distance: sample.distance, physicalElevation: sample.physicalElevation,
+            grade: sample.grade, speedMS: sample.speed, targetWatts: 180, actualWatts: 180, ftp: 250,
+            cadenceRPM: 88, zone: .endurance, style: .alpineHigh, isPaused: false, visualTime: 12.0,
+            wildlifeDensities: brachOnly
+        )
+        let imgOff = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snapNoBrach, width: 320, height: 180))
+        let imgOn  = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snapWithBrach, width: 320, height: 180))
+        XCTAssertNotEqual(imgOff.tiffRepresentation, imgOn.tiffRepresentation, "Dynamic terrain-walking Brachiosaurus must visibly render in Metal at identical visualTime")
+    }
+
+    func testLandAnimalCuriosityFearAndRunningBehavior() throws {
+        // 1. Validate 64-byte cache-line GPU payload layout & all 6 land animal behavior/running specs
+        XCTAssertEqual(MemoryLayout<WildlifeInstance>.stride, 64, "WildlifeInstance must be 64-byte aligned (4 x float4)")
+        XCTAssertTrue(RideShaders.source.contains("applyNeckHeadLook"), "Wildlife shader must support curious head-turning toward the cyclist")
+
+        let landSpecies: [WildlifeSpecies] = [.stag, .ibex, .bear, .walkingBird, .triceratops, .brachiosaurus]
+        for sp in landSpecies {
+            let spec = try XCTUnwrap(sp.groundWalkSpec)
+            XCTAssertGreaterThan(spec.curiousDistance, spec.fleeDistance, "\(sp) must notice cyclist curiously before spooking")
+            XCTAssertGreaterThan(spec.safeDistance, spec.fleeDistance, "\(sp) safe post-flee distance must exceed flee trigger")
+            XCTAssertGreaterThan(spec.runSpeed, spec.cruiseSpeed, "\(sp) running speed must exceed walking cruise speed")
+            XCTAssertLessThan(spec.runDuty, spec.duty, "\(sp) running duty factor must shorten compared to walk")
+        }
+
+        // 2. Interactive curiosity -> fear/fleeing -> pause-proof escape -> calm recovery -> scrub reset!
+        let course = CourseGenerator.generate(from: .arcadeShowcase)
+        let alpineData = AlpineHighMeshBuilder.buildCourseData(course: course)
+        let terrainQuery = try XCTUnwrap(alpineData.wildlife.terrainQuery)
+
+        // Test skittish Red Deer Stag: roaming -> curious -> fleeing gallop -> safe recovery
+        let stagPlans = try XCTUnwrap(alpineData.wildlife.walkerPlans[.stag])
+        let testStag = try XCTUnwrap(stagPlans.first(where: { $0.isWalking }))
+        let singleStagPlan = [testStag]
+        let stagSpec = try XCTUnwrap(WildlifeSpecies.stag.groundWalkSpec)
+
+        let sim = WildlifeGroundAnimalSimulator()
+        var out: [WildlifeInstance] = []
+        var worldT: Double = 10.0
+        let stagInitInst = WildlifeGroundWalkerEvaluator.evaluatePlan(testStag, at: worldT)
+        let stagPos0 = SIMD3<Float>(stagInitInst.positionAndScale.x, stagInitInst.positionAndScale.y, stagInitInst.positionAndScale.z)
+        let stagD0 = stagInitInst.motionParams.w
+
+        // 2a. Rider far away (> 120m): stag remains calmly roaming with alertLevel == 0
+        let farD = max(5.0, stagD0 - 130.0)
+        let farS = course.sample(atDistance: Double(farD))
+        sim.step(
+            species: .stag, plans: singleStagPlan, course: course, terrainQuery: terrainQuery,
+            riderPos: farS.position, riderDist: farD, riderSpeed: 9.0,
+            worldTime: worldT, dt: 0.05, minDist: stagD0 - 180, maxDist: stagD0 + 180, into: &out
+        )
+        XCTAssertEqual(sim.phases(for: .stag).first, .roaming)
+
+        // 2b. Rider enters curiosity band at exact 60% of curiousDistance (geometry-independent!):
+        //     stag transitions to .curious and raises/turns head toward cyclist!
+        let stagRoadS = course.sample(atDistance: Double(stagD0))
+        let toRoadDir = simd_normalize(SIMD3<Float>(stagRoadS.position.x - stagPos0.x, 0, stagRoadS.position.z - stagPos0.z))
+        let curDistExact = (stagSpec.fleeDistance + stagSpec.curiousDistance) * 0.5
+        let curPos = stagPos0 + toRoadDir * curDistExact
+        for _ in 0..<25 {
+            worldT += 0.05
+            sim.step(
+                species: .stag, plans: singleStagPlan, course: course, terrainQuery: terrainQuery,
+                riderPos: curPos, riderDist: stagD0, riderSpeed: 0.0,
+                worldTime: worldT, dt: 0.05, minDist: stagD0 - 180, maxDist: stagD0 + 180, into: &out
+            )
+        }
+        XCTAssertEqual(sim.phases(for: .stag).first, .curious, "Stag within curiosity band should watch the cyclist")
+        let curiousInst = try XCTUnwrap(out.first)
+        XCTAssertGreaterThan(curiousInst.poseParams.y, 0.70, "Curious stag should raise head alertly")
+        XCTAssertLessThan(curiousInst.poseParams.z, 0.05, "Curious stag should not be galloping yet")
+
+        // 2c. Rider crowds too close (exact 40% of fleeDistance): stag spooks & bounds away in a running gallop!
+        let closePos = stagPos0 + toRoadDir * (stagSpec.fleeDistance * 0.40)
+        var maxRunBlend: Float = 0.0
+        var lastStagPos = stagPos0
+        for _ in 0..<40 {
+            worldT += 0.05
+            sim.step(
+                species: .stag, plans: singleStagPlan, course: course, terrainQuery: terrainQuery,
+                riderPos: closePos, riderDist: stagD0, riderSpeed: 0.0,
+                worldTime: worldT, dt: 0.05, minDist: stagD0 - 180, maxDist: stagD0 + 180, into: &out
+            )
+            if sim.phases(for: .stag).first == .fleeing, let live = out.first {
+                maxRunBlend = max(maxRunBlend, live.poseParams.z)
+                lastStagPos = SIMD3<Float>(live.positionAndScale.x, live.positionAndScale.y, live.positionAndScale.z)
+                // Must stay safely clear of the road at d AND ±12m (including hairpins!)
+                for dd in [-12.0, 0.0, 12.0] {
+                    let liveRoad = course.sample(atDistance: max(5.0, min(course.totalDistance - 5.0, Double(live.motionParams.w) + dd)))
+                    let roadDist = hypot(lastStagPos.x - liveRoad.position.x, lastStagPos.z - liveRoad.position.z)
+                    XCTAssertGreaterThanOrEqual(roadDist, stagSpec.minRoadClearance - 0.5, "Fleeing stag must never run onto the road or hairpin")
+                }
+            }
+        }
+        let fledDist = hypot(lastStagPos.x - stagPos0.x, lastStagPos.z - stagPos0.z)
+        XCTAssertGreaterThan(maxRunBlend, 0.60, "Spooked stag must transition smoothly into a bounding gallop")
+        XCTAssertGreaterThan(fledDist, 4.0, "Fleeing stag must cover real ground escaping from the cyclist")
+
+        // 2d. Rider moves far ahead -> stag finishes fleeing & enters returning/roaming recovery!
+        let passedD = min(Float(course.totalDistance) - 20.0, stagD0 + 140.0)
+        let passedS = course.sample(atDistance: Double(passedD))
+        for _ in 0..<80 {
+            worldT += 0.05
+            sim.step(
+                species: .stag, plans: singleStagPlan, course: course, terrainQuery: terrainQuery,
+                riderPos: passedS.position, riderDist: passedD, riderSpeed: 10.0,
+                worldTime: worldT, dt: 0.05, minDist: stagD0 - 180, maxDist: stagD0 + 180, into: &out
+            )
+        }
+        let postPhase = sim.phases(for: .stag).first
+        XCTAssertTrue(postPhase == .returning || postPhase == .roaming, "Stag should calm down and recover once cyclist rides past")
+
+        // 2e. Multi-species scrub reset: stepping BOTH stag & brachiosaurus across a +300m jump resets BOTH independently!
+        let brachPlans = try XCTUnwrap(alpineData.wildlife.walkerPlans[.brachiosaurus])
+        let testBrach = try XCTUnwrap(brachPlans.first(where: { $0.isWalking }))
+        let bInit = WildlifeGroundWalkerEvaluator.evaluatePlan(testBrach, at: worldT)
+        let bPos0 = SIMD3<Float>(bInit.positionAndScale.x, bInit.positionAndScale.y, bInit.positionAndScale.z)
+        let bD0 = bInit.motionParams.w
+        let multiSim = WildlifeGroundAnimalSimulator()
+        // Spook both stag and brachiosaurus
+        for _ in 0..<8 {
+            worldT += 0.05
+            multiSim.step(species: .stag, plans: singleStagPlan, course: course, terrainQuery: terrainQuery,
+                          riderPos: stagPos0 + SIMD3<Float>(2, 0, 2), riderDist: stagD0, riderSpeed: 8.0,
+                          worldTime: worldT, dt: 0.05, minDist: stagD0 - 180, maxDist: stagD0 + 180, into: &out)
+            multiSim.step(species: .brachiosaurus, plans: [testBrach], course: course, terrainQuery: terrainQuery,
+                          riderPos: bPos0 + SIMD3<Float>(2, 0, 2), riderDist: bD0, riderSpeed: 8.0,
+                          worldTime: worldT, dt: 0.05, minDist: bD0 - 180, maxDist: bD0 + 180, into: &out)
+        }
+        XCTAssertEqual(multiSim.phases(for: .stag).first, .fleeing)
+        XCTAssertEqual(multiSim.phases(for: .brachiosaurus).first, .fleeing)
+        // Jump +300m forward on BOTH species in the same frame — BOTH must detect the scrub independently!
+        let jumpStagD = min(Float(course.totalDistance) - 10.0, stagD0 + 300.0)
+        let jumpBrachD = min(Float(course.totalDistance) - 10.0, bD0 + 300.0)
+        multiSim.step(species: .stag, plans: singleStagPlan, course: course, terrainQuery: terrainQuery,
+                      riderPos: course.sample(atDistance: Double(jumpStagD)).position, riderDist: jumpStagD, riderSpeed: 8.0,
+                      worldTime: worldT, dt: 0.05, minDist: stagD0 - 180, maxDist: stagD0 + 400, into: &out)
+        multiSim.step(species: .brachiosaurus, plans: [testBrach], course: course, terrainQuery: terrainQuery,
+                      riderPos: course.sample(atDistance: Double(jumpBrachD)).position, riderDist: jumpBrachD, riderSpeed: 8.0,
+                      worldTime: worldT, dt: 0.05, minDist: bD0 - 180, maxDist: bD0 + 400, into: &out)
+        XCTAssertEqual(multiSim.phases(for: .stag).first, .roaming, "Forward scrub must reset stag to roaming")
+        XCTAssertEqual(multiSim.phases(for: .brachiosaurus).first, .roaming, "Per-species scrub detection must also reset second species (Brachiosaurus)")
+
+        // Density=0 CPU culling clears stale state so re-enabling density later places the animal cleanly on its current home path
+        multiSim.step(species: .brachiosaurus, plans: [testBrach], course: course, terrainQuery: terrainQuery,
+                      riderPos: bPos0, riderDist: bD0, riderSpeed: 0.0,
+                      worldTime: worldT, dt: 0.05, minDist: bD0 - 180, maxDist: bD0 + 180, density: 0.0, into: &out)
+        XCTAssertTrue(out.isEmpty, "density=0 must cull ground animals on CPU before GPU upload")
+        let laterWorldT = worldT + 18.0
+        let farLaterD = max(5.0, bD0 - 150.0)
+        multiSim.step(species: .brachiosaurus, plans: [testBrach], course: course, terrainQuery: terrainQuery,
+                      riderPos: course.sample(atDistance: Double(farLaterD)).position, riderDist: farLaterD, riderSpeed: 8.0,
+                      worldTime: laterWorldT, dt: 0.05, minDist: bD0 - 180, maxDist: bD0 + 180, density: 1.0, into: &out)
+        let reappeared = try XCTUnwrap(out.first)
+        let expectedHome = WildlifeGroundWalkerEvaluator.evaluatePlan(testBrach, at: laterWorldT)
+        let reAppearErr = hypot(reappeared.positionAndScale.x - expectedHome.positionAndScale.x,
+                                reappeared.positionAndScale.z - expectedHome.positionAndScale.z)
+        XCTAssertLessThan(reAppearErr, 0.25, "Re-enabling density must re-seed animal at its current world path with zero stale slide")
+        XCTAssertEqual(multiSim.phases(for: .brachiosaurus).first, .roaming)
+
+        // 3. Brachiosaurus gentle curiosity: turns neck and peers gently downward (headPitch < 0) at cyclist!
+        let bInst0 = WildlifeGroundWalkerEvaluator.evaluatePlan(testBrach, at: 15.0)
+        let bSnapD0 = bInst0.motionParams.w
+        let bApproachS = course.sample(atDistance: Double(max(10.0, bSnapD0 - 32.0)))
+        var snapOut: [WildlifeInstance] = []
+        WildlifeGroundAnimalSimulator.evaluateSnapshot(
+            species: .brachiosaurus, plans: [testBrach], course: course, terrainQuery: terrainQuery,
+            riderPos: bApproachS.position, riderSpeed: 8.0, worldTime: 15.0,
+            minDist: bSnapD0 - 120, maxDist: bSnapD0 + 120, into: &snapOut
+        )
+        let snapBrach = try XCTUnwrap(snapOut.first)
+        XCTAssertGreaterThan(snapBrach.poseParams.y, 0.3, "Approached Brachiosaurus should turn curiously toward cyclist")
+        XCTAssertLessThan(snapBrach.poseParams.w, -0.05, "Towering Brachiosaurus should tilt head gently downward to peer at cyclist")
     }
 }
