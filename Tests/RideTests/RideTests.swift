@@ -1,5 +1,6 @@
 import XCTest
 import Metal
+import MetalKit
 import ModelIO
 import ImageIO
 import UniformTypeIdentifiers
@@ -2808,5 +2809,96 @@ final class RideTests: XCTestCase {
         let imgOff = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snapOff, width: 320, height: 180))
         let imgOn  = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snapOn, width: 320, height: 180))
         XCTAssertNotEqual(imgOff.tiffRepresentation, imgOn.tiffRepresentation, "Enabling new bird species must visibly render birds in the scene")
+    }
+
+    @MainActor
+    func testDeskSimulatorFreezeSuspendsTimersAndRenderLoop() {
+        let engine = RideEngine(workout: .arcadeShowcase)
+        defer {
+            engine.unfreeze()
+            engine.trainerMode = .simulator
+        }
+
+        // Initial Desk Simulator state: active timers, freeze available
+        XCTAssertEqual(engine.trainerMode, .simulator)
+        XCTAssertTrue(engine.canFreeze)
+        XCTAssertFalse(engine.isFrozen)
+        XCTAssertTrue(engine.isClockRunning)
+        XCTAssertTrue(engine.simulatedTrainer.isRunning)
+
+        // Advance simulation & visual clock, then hold look-left before freezing
+        engine.advanceClock(dt: 4.0)
+        let snapBefore = engine.makeRenderSnapshot(frameDelta: 1.5)
+        engine.setLookLeftHeld(true)
+        XCTAssertLessThan(engine.lookYawTarget, -0.5)
+
+        let elapsedBeforeFreeze = engine.elapsed
+        let distanceBeforeFreeze = engine.rideDistanceMeters
+        let wattsBeforeFreeze = engine.currentWatts
+        let visualTimeBeforeFreeze = snapBefore.visualTime
+
+        // Freeze completely halts both timers and resets look yaw
+        engine.freeze()
+        XCTAssertTrue(engine.isFrozen)
+        XCTAssertFalse(engine.isClockRunning, "RideEngine 20 Hz timer must be invalidated while frozen")
+        XCTAssertFalse(engine.simulatedTrainer.isRunning, "SimulatedTrainer timer must be invalidated while frozen")
+        XCTAssertEqual(engine.lookYawTarget, 0.0, accuracy: 1e-6)
+
+        // Clock ticks, telemetry, look controls, play/pause, and seek are all ignored while frozen
+        engine.advanceClock(dt: 10.0)
+        XCTAssertEqual(engine.elapsed, elapsedBeforeFreeze, accuracy: 1e-6)
+        XCTAssertEqual(engine.rideDistanceMeters, distanceBeforeFreeze, accuracy: 1e-6)
+
+        engine.setLookRightHeld(true)
+        XCTAssertEqual(engine.lookYawTarget, 0.0, accuracy: 1e-6)
+
+        engine.injectTelemetryForTesting(TrainerTelemetry(watts: 420, cadenceRPM: 112, heartRateBPM: 175, timestamp: Date()))
+        XCTAssertEqual(engine.currentWatts, wattsBeforeFreeze, accuracy: 1e-6)
+
+        let wasPlayingBeforeFreeze = engine.isPlaying
+        engine.togglePlayPause()
+        XCTAssertEqual(engine.isPlaying, wasPlayingBeforeFreeze)
+        engine.seek(to: 120.0)
+        XCTAssertEqual(engine.elapsed, elapsedBeforeFreeze, accuracy: 1e-6)
+
+        let frozenSnap = engine.makeRenderSnapshot(frameDelta: 2.0)
+        XCTAssertEqual(frozenSnap.visualTime, visualTimeBeforeFreeze, accuracy: 1e-6, "Visual clock must stay frozen")
+        XCTAssertTrue(frozenSnap.isPaused)
+        XCTAssertEqual(frozenSnap.speedMS, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(frozenSnap.cadenceRPM, 0.0, accuracy: 1e-6)
+
+        // MetalRideView coordinator must pause/resume MTKView cleanly with freeze state
+        let mtkView = MTKView()
+        let coordinator = MetalRideView(engine: engine).makeCoordinator()
+        coordinator.syncFreezeState(on: mtkView, isFrozen: true, force: true)
+        XCTAssertTrue(mtkView.isPaused, "MTKView must be paused when frozen to stop CVDisplayLink")
+
+        // Unfreezing restores timers, Metal render loop, and seamless progression
+        engine.unfreeze()
+        XCTAssertFalse(engine.isFrozen)
+        XCTAssertTrue(engine.isClockRunning)
+        XCTAssertTrue(engine.simulatedTrainer.isRunning)
+        coordinator.syncFreezeState(on: mtkView, isFrozen: false)
+        XCTAssertFalse(mtkView.isPaused, "MTKView must resume when unfrozen")
+
+        engine.advanceClock(dt: 2.0)
+        XCTAssertGreaterThan(engine.elapsed, elapsedBeforeFreeze + 1.5)
+        let resumedSnap = engine.makeRenderSnapshot(frameDelta: 0.5)
+        XCTAssertEqual(resumedSnap.visualTime, visualTimeBeforeFreeze + 0.5, accuracy: 1e-6)
+
+        // Freeze is Desk Simulator only: switching to Bluetooth auto-unfreezes and disables freeze
+        engine.freeze()
+        XCTAssertTrue(engine.isFrozen)
+        engine.trainerMode = .bluetooth
+        XCTAssertFalse(engine.canFreeze)
+        XCTAssertFalse(engine.isFrozen, "Switching to Bluetooth trainer mode must automatically unfreeze")
+        XCTAssertTrue(engine.isClockRunning)
+        engine.freeze()
+        XCTAssertFalse(engine.isFrozen, "Freeze must be a no-op in Bluetooth trainer mode")
+
+        // Switching back to Simulator restores freeze capability cleanly
+        engine.trainerMode = .simulator
+        XCTAssertTrue(engine.canFreeze)
+        XCTAssertTrue(engine.simulatedTrainer.isRunning)
     }
 }

@@ -7,6 +7,7 @@ public final class SimulatedTrainer: TrainerController {
     public var onConnectionStateChange: ((TrainerConnectionState) -> Void)?
 
     private var timer: Timer?
+    public var isRunning: Bool { timer != nil }
     private var targetWatts: Double = 140
     private var simGradePercent: Double = 0.0
     private var currentWatts: Double = 140

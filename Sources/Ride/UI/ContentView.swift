@@ -55,22 +55,33 @@ public struct ContentView: View {
                 }
             }
             .padding(16)
+            .allowsHitTesting(!engine.isFrozen)
+
+            if engine.isFrozen {
+                FrozenOverlayView(engine: engine)
+            }
         }
         .frame(minWidth: 960, minHeight: 620)
         .sheet(isPresented: $showSetupSheet) {
             SetupSheetView(engine: engine)
         }
         .onChange(of: showSetupSheet) { _, isPresented in
-            lookKeyMonitor.isDisabled = isPresented
+            lookKeyMonitor.isDisabled = isPresented || engine.isFrozen
+        }
+        .onChange(of: engine.isFrozen) { _, isFrozen in
+            if isFrozen {
+                showSetupSheet = false
+            }
+            lookKeyMonitor.isDisabled = showSetupSheet || isFrozen
         }
         .onAppear {
             lookKeyMonitor.attach(to: engine)
-            lookKeyMonitor.isDisabled = showSetupSheet
+            lookKeyMonitor.isDisabled = showSetupSheet || engine.isFrozen
         }
         .onDisappear {
             lookKeyMonitor.detach()
         }
-        .background(KeyboardShortcutCatcher(engine: engine))
+        .background(KeyboardShortcutCatcher(engine: engine, isSheetPresented: showSetupSheet))
     }
 }
 
@@ -199,17 +210,46 @@ private final class HoldToLookKeyMonitor: ObservableObject {
 /// Hidden button group providing clean macOS keyboard shortcuts for live testing & riding.
 private struct KeyboardShortcutCatcher: View {
     @ObservedObject var engine: RideEngine
+    var isSheetPresented: Bool
 
     var body: some View {
         ZStack {
-            Button("") { engine.togglePlayPause() }.keyboardShortcut(.space, modifiers: [])
-            Button("") { engine.visualStyle = .forestValley }.keyboardShortcut("1", modifiers: [])
-            Button("") { engine.visualStyle = .alpineHigh }.keyboardShortcut("2", modifiers: [])
-            Button("") { engine.showMinimalHUD.toggle() }.keyboardShortcut("h", modifiers: [])
-            Button("") { engine.adjustIntensity(delta: -0.05) }.keyboardShortcut("[", modifiers: [])
-            Button("") { engine.adjustIntensity(delta: 0.05) }.keyboardShortcut("]", modifiers: [])
-            Button("") { engine.skipInterval(delta: -1) }.keyboardShortcut(.leftArrow, modifiers: [.option])
-            Button("") { engine.skipInterval(delta: 1) }.keyboardShortcut(.rightArrow, modifiers: [.option])
+            Button("") {
+                guard !isSheetPresented else { return }
+                engine.toggleFreeze()
+            }.keyboardShortcut("f", modifiers: [])
+            Button("") {
+                guard !isSheetPresented, !engine.isFrozen else { return }
+                engine.togglePlayPause()
+            }.keyboardShortcut(.space, modifiers: [])
+            Button("") {
+                guard !isSheetPresented, !engine.isFrozen else { return }
+                engine.visualStyle = .forestValley
+            }.keyboardShortcut("1", modifiers: [])
+            Button("") {
+                guard !isSheetPresented, !engine.isFrozen else { return }
+                engine.visualStyle = .alpineHigh
+            }.keyboardShortcut("2", modifiers: [])
+            Button("") {
+                guard !isSheetPresented, !engine.isFrozen else { return }
+                engine.showMinimalHUD.toggle()
+            }.keyboardShortcut("h", modifiers: [])
+            Button("") {
+                guard !isSheetPresented, !engine.isFrozen else { return }
+                engine.adjustIntensity(delta: -0.05)
+            }.keyboardShortcut("[", modifiers: [])
+            Button("") {
+                guard !isSheetPresented, !engine.isFrozen else { return }
+                engine.adjustIntensity(delta: 0.05)
+            }.keyboardShortcut("]", modifiers: [])
+            Button("") {
+                guard !isSheetPresented, !engine.isFrozen else { return }
+                engine.skipInterval(delta: -1)
+            }.keyboardShortcut(.leftArrow, modifiers: [.option])
+            Button("") {
+                guard !isSheetPresented, !engine.isFrozen else { return }
+                engine.skipInterval(delta: 1)
+            }.keyboardShortcut(.rightArrow, modifiers: [.option])
         }
         .opacity(0)
         .allowsHitTesting(false)

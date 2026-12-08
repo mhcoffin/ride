@@ -15,21 +15,36 @@ public struct MetalRideView: NSViewRepresentable {
     public func makeNSView(context: Context) -> MTKView {
         let view = MTKView()
         view.enableSetNeedsDisplay = false
-        view.isPaused = false
         context.coordinator.renderer?.configure(view: view)
+        context.coordinator.syncFreezeState(on: view, isFrozen: engine.isFrozen, force: true)
         return view
     }
 
     public func updateNSView(_ nsView: MTKView, context: Context) {
-        // Renderer reads live RideEngine state directly every frame
+        context.coordinator.syncFreezeState(on: nsView, isFrozen: engine.isFrozen)
     }
 
     @MainActor
     public final class Coordinator {
         let renderer: MetalRideRenderer?
+        private var appliedFrozenState: Bool = false
 
         init(engine: RideEngine) {
             self.renderer = MetalRideRenderer(engine: engine)
+        }
+
+        public func syncFreezeState(on view: MTKView, isFrozen: Bool, force: Bool = false) {
+            guard force || appliedFrozenState != isFrozen else { return }
+            let wasFrozen = appliedFrozenState
+            appliedFrozenState = isFrozen
+            if isFrozen {
+                view.isPaused = true
+            } else {
+                if wasFrozen {
+                    renderer?.prepareForUnfreeze()
+                }
+                view.isPaused = false
+            }
         }
     }
 }

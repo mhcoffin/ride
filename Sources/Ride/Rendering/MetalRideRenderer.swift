@@ -949,6 +949,12 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
 
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
+    /// Resets frame timing and TAA history when waking from Freeze mode so the first frame has no time-delta jump.
+    public func prepareForUnfreeze() {
+        lastFrameDate = Date()
+        taaHistoryValid = false
+    }
+
     private func ensureHDRTargets(width: Int, height: Int) -> HDRRenderTargets? {
         guard width > 0, height > 0 else { return nil }
         if let cached = hdrTargets, cached.width == width, cached.height == height {
@@ -1027,7 +1033,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     }
 
     public func draw(in view: MTKView) {
-        guard let engine else { return }
+        guard let engine, !engine.isFrozen else { return }
         if engine.visualStyle == .forestValley && forestValleyBuffers.uploadedCourseVersion != engine.courseVersion {
             uploadNatureCourse(engine.course, version: engine.courseVersion)
         }

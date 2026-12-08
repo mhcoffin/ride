@@ -110,6 +110,12 @@ public final class RideEngine: ObservableObject {
 
     // Ride state
     @Published public private(set) var isPlaying: Bool = true
+    /// True when Desk Simulator mode is completely frozen (Metal rendering + simulation timers halted to save power).
+    @Published public private(set) var isFrozen: Bool = false
+    /// Freeze mode is available in Desk Simulator mode.
+    public var canFreeze: Bool { trainerMode == .simulator }
+    /// True while the internal 20 Hz simulation timer is scheduled (exposed for unit tests).
+    public var isClockRunning: Bool { timer != nil }
     /// Maximum scenic head-turn & chase-camera glance angle in radians (~53 deg).
     public static let maxLookYawRadians: Float = 0.92
     /// Target rider head & camera glance yaw (- = look left, + = look right, 0 = straight ahead).
@@ -119,12 +125,14 @@ public final class RideEngine: ObservableObject {
     private var lookRightHeld: Bool = false
 
     public func setLookLeftHeld(_ held: Bool) {
+        if held && isFrozen { return }
         guard lookLeftHeld != held else { return }
         lookLeftHeld = held
         updateLookYawFromButtons()
     }
 
     public func setLookRightHeld(_ held: Bool) {
+        if held && isFrozen { return }
         guard lookRightHeld != held else { return }
         lookRightHeld = held
         updateLookYawFromButtons()
@@ -330,10 +338,17 @@ public final class RideEngine: ObservableObject {
     }
 
     private func switchTrainerMode() {
+        if isFrozen && trainerMode != .simulator {
+            isFrozen = false
+            lastTickDate = Date()
+            startClock()
+        }
         switch trainerMode {
         case .simulator:
             bluetoothTrainer.stop()
-            simulatedTrainer.start()
+            if !isFrozen {
+                simulatedTrainer.start()
+            }
             trainerState = .simulated
             pushERGTarget()
         case .bluetooth:
@@ -379,6 +394,9 @@ public final class RideEngine: ObservableObject {
     }
 
     public func selectWorkout(_ workout: Workout, startPlaying: Bool = true) {
+        if isFrozen {
+            unfreeze()
+        }
         currentWorkout = workout
         course = CourseGenerator.generate(from: workout)
         courseVersion += 1
@@ -407,7 +425,36 @@ public final class RideEngine: ObservableObject {
         }
     }
 
+    /// Completely suspends Metal rendering and simulation timers in Desk Simulator mode to minimize power draw.
+    public func freeze() {
+        guard trainerMode == .simulator, !isFrozen else { return }
+        isFrozen = true
+        stopClock()
+        simulatedTrainer.stop()
+        resetLook()
+    }
+
+    /// Resumes Metal rendering and simulation timers from a frozen state without a time-delta jump.
+    public func unfreeze() {
+        guard isFrozen else { return }
+        isFrozen = false
+        lastTickDate = Date()
+        if trainerMode == .simulator {
+            simulatedTrainer.start()
+        }
+        startClock()
+    }
+
+    public func toggleFreeze() {
+        if isFrozen {
+            unfreeze()
+        } else {
+            freeze()
+        }
+    }
+
     public func togglePlayPause() {
+        guard !isFrozen else { return }
         if isAutoPaused {
             // Clicking Play while auto-paused clears auto-pause and resumes cleanly
             isAutoPaused = false
@@ -432,6 +479,7 @@ public final class RideEngine: ObservableObject {
     }
 
     public func seek(to time: TimeInterval) {
+        guard !isFrozen else { return }
         let maxSeek = continueAfterWorkout ? max(currentWorkout.totalDuration, time) : currentWorkout.totalDuration
         elapsed = max(0, min(maxSeek, time))
         let s = course.sampleForRide(atElapsed: elapsed)
@@ -526,9 +574,12 @@ public final class RideEngine: ObservableObject {
     }
 
     public func makeRenderSnapshot(frameDelta: Double) -> RideRenderSnapshot {
-        // World clock ALWAYS advances so streams, wind, lupines, wildlife & soaring birds stay alive when paused!
-        visualClock += frameDelta
-        let effectivelyPaused = isEffectivelyPaused
+        // World clock advances even when paused (so streams, wind & wildlife stay alive),
+        // but halts completely when frozen to preserve the exact frame.
+        if !isFrozen {
+            visualClock += frameDelta
+        }
+        let effectivelyPaused = isEffectivelyPaused || isFrozen
         let dtSinceTick = effectivelyPaused ? 0.0 : max(0, min(0.15, Date().timeIntervalSince(lastTickDate)))
 
         let liveElapsed: TimeInterval
@@ -578,7 +629,7 @@ public final class RideEngine: ObservableObject {
     }
 
     private func startClock() {
-        timer?.invalidate()
+        stopClock()
         lastTickDate = Date()
         timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -587,7 +638,13 @@ public final class RideEngine: ObservableObject {
         }
     }
 
+    private func stopClock() {
+        timer?.invalidate()
+        timer = nil
+    }
+
     private func clockTick() {
+        guard !isFrozen else { return }
         let now = Date()
         let dt = min(0.25, max(0, now.timeIntervalSince(lastTickDate)))
         lastTickDate = now
@@ -596,6 +653,7 @@ public final class RideEngine: ObservableObject {
 
     /// Advances workout timeline & auto-pause / coast-to-stop kinematics by `dt` seconds (exposed for unit tests).
     public func advanceClock(dt: TimeInterval) {
+        guard !isFrozen else { return }
         guard isPlaying else {
             coastFactor = 0.0
             return
@@ -703,6 +761,7 @@ public final class RideEngine: ObservableObject {
     }
 
     private func applyTelemetry(_ t: TrainerTelemetry) {
+        guard !isFrozen else { return }
         if trainerMode == .simulator && !isPlaying {
             currentWatts = 0
             cadenceRPM = 0

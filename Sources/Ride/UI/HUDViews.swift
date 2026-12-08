@@ -103,6 +103,25 @@ public struct TopControlBar: View {
                 }
                 .buttonStyle(.plain)
                 .help("Preview Speed (1× / 4× / 12×)")
+
+                if engine.canFreeze {
+                    Button { engine.toggleFreeze() } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "snowflake")
+                                .font(.system(size: 11, weight: .bold))
+                            Text("Freeze")
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            engine.isFrozen ? Color.cyan.opacity(0.75) : Color.white.opacity(0.12),
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Freeze rendering & simulation to save power (F)")
+                }
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
@@ -165,6 +184,81 @@ public struct TopControlBar: View {
             .help("Toggle Minimal HUD (H)")
         }
         .foregroundStyle(.white)
+        .onChange(of: engine.isFrozen) { _, isFrozen in
+            if isFrozen {
+                showSettingsPopover = false
+            }
+        }
+    }
+}
+
+/// Full-window low-power overlay shown while Desk Simulator mode is frozen (Metal render loop + timers halted).
+public struct FrozenOverlayView: View {
+    @ObservedObject var engine: RideEngine
+
+    public var body: some View {
+        ZStack {
+            Color.black.opacity(0.46)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    engine.unfreeze()
+                }
+
+            VStack(spacing: 14) {
+                Image(systemName: "snowflake")
+                    .font(.system(size: 32, weight: .bold))
+                    .foregroundStyle(Color.cyan)
+
+                VStack(spacing: 4) {
+                    Text("RIDE FROZEN")
+                        .font(.system(size: 18, weight: .black, design: .rounded))
+                        .tracking(1.4)
+                        .foregroundStyle(.white)
+
+                    Text("3D rendering & simulation halted to save power")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.78))
+                }
+
+                Text("\(engine.currentWorkout.name) · \(formatTime(engine.elapsed)) / \(formatTime(engine.currentWorkout.totalDuration))")
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.65))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(.white.opacity(0.08), in: Capsule())
+
+                Button {
+                    engine.unfreeze()
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 12, weight: .bold))
+                        Text("Resume")
+                            .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                    }
+                    .foregroundStyle(.black.opacity(0.9))
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 9)
+                    .background(Color.cyan, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 2)
+
+                Text("Press F or click anywhere to resume")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.55))
+            }
+            .padding(.horizontal, 30)
+            .padding(.vertical, 24)
+            .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(Color.cyan.opacity(0.45), lineWidth: 1.2)
+            )
+            .shadow(color: .black.opacity(0.5), radius: 24, y: 10)
+        }
     }
 }
 
