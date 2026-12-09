@@ -137,9 +137,9 @@ public enum WildlifeSpecies: Int, CaseIterable, Identifiable, Codable, Hashable,
                 rampDuration: 2.4, companionArcSpacing: 24.0,
                 legIKParams: SIMD4<Float>(4.55, -1.78, 3.72, 1.84),
                 runSpeed: 2.55, runDuty: 0.58, runStrideBoost: 0.22,
-                curiousDistance: 85.0, fleeDistance: 19.0, safeDistance: 34.0,
-                speedFearFactor: 0.18, minFleeDuration: 3.5, fleeMaxSlope: 0.44,
-                maxFleeTurnRate: 0.42, maxLookYaw: 1.05, curiousHeadPitch: -0.26
+                curiousDistance: 135.0, fleeDistance: 38.0, safeDistance: 66.0,
+                speedFearFactor: 0.75, minFleeDuration: 4.0, fleeMaxSlope: 0.44,
+                maxFleeTurnRate: 0.62, maxLookYaw: 1.05, curiousHeadPitch: -0.26
             )
         case .triceratops:
             return WildlifeGroundWalkSpec(
@@ -154,8 +154,8 @@ public enum WildlifeSpecies: Int, CaseIterable, Identifiable, Codable, Hashable,
                 rampDuration: 2.0, companionArcSpacing: 13.0,
                 legIKParams: SIMD4<Float>(1.48, -1.22, 1.66, 1.22),
                 runSpeed: 4.10, runDuty: 0.46, runStrideBoost: 0.38,
-                curiousDistance: 58.0, fleeDistance: 14.0, safeDistance: 30.0,
-                speedFearFactor: 0.25, minFleeDuration: 3.0, fleeMaxSlope: 0.40,
+                curiousDistance: 105.0, fleeDistance: 34.0, safeDistance: 58.0,
+                speedFearFactor: 0.75, minFleeDuration: 3.5, fleeMaxSlope: 0.40,
                 maxFleeTurnRate: 1.60, maxLookYaw: 0.72, curiousHeadPitch: 0.12
             )
         case .stag:
@@ -171,8 +171,8 @@ public enum WildlifeSpecies: Int, CaseIterable, Identifiable, Codable, Hashable,
                 rampDuration: 1.8, companionArcSpacing: 7.5,
                 legIKParams: SIMD4<Float>(1.22, -0.48, -1.22, 0.48),
                 runSpeed: 6.40, runDuty: 0.38, runStrideBoost: 0.55,
-                curiousDistance: 56.0, fleeDistance: 20.0, safeDistance: 42.0,
-                speedFearFactor: 0.42, minFleeDuration: 3.2, fleeMaxSlope: 0.46,
+                curiousDistance: 96.0, fleeDistance: 34.0, safeDistance: 62.0,
+                speedFearFactor: 0.90, minFleeDuration: 3.4, fleeMaxSlope: 0.46,
                 maxFleeTurnRate: 2.60, maxLookYaw: 0.95, curiousHeadPitch: 0.14
             )
         case .bear:
@@ -187,10 +187,10 @@ public enum WildlifeSpecies: Int, CaseIterable, Identifiable, Codable, Hashable,
                 boutWalkBase: 20.0, boutWalkSpan: 12.0, boutPauseBase: 4.0, boutPauseSpan: 3.5,
                 rampDuration: 1.8, companionArcSpacing: 8.5,
                 legIKParams: SIMD4<Float>(1.04, -0.50, 0.98, 0.58),
-                runSpeed: 4.85, runDuty: 0.44, runStrideBoost: 0.44,
-                curiousDistance: 48.0, fleeDistance: 15.0, safeDistance: 34.0,
-                speedFearFactor: 0.30, minFleeDuration: 3.0, fleeMaxSlope: 0.44,
-                maxFleeTurnRate: 1.85, maxLookYaw: 0.88, curiousHeadPitch: 0.14
+                runSpeed: 3.40, runDuty: 0.46, runStrideBoost: 0.38,
+                curiousDistance: 85.0, fleeDistance: 11.5, safeDistance: 24.0,
+                speedFearFactor: 0.15, minFleeDuration: 2.8, fleeMaxSlope: 0.44,
+                maxFleeTurnRate: 1.55, maxLookYaw: 0.88, curiousHeadPitch: 0.14
             )
         case .ibex:
             return WildlifeGroundWalkSpec(
@@ -205,8 +205,8 @@ public enum WildlifeSpecies: Int, CaseIterable, Identifiable, Codable, Hashable,
                 rampDuration: 1.6, companionArcSpacing: 5.5,
                 legIKParams: SIMD4<Float>(0.84, -0.35, -0.86, 0.35),
                 runSpeed: 5.50, runDuty: 0.40, runStrideBoost: 0.50,
-                curiousDistance: 52.0, fleeDistance: 18.0, safeDistance: 38.0,
-                speedFearFactor: 0.36, minFleeDuration: 3.0, fleeMaxSlope: 0.60,
+                curiousDistance: 92.0, fleeDistance: 32.0, safeDistance: 58.0,
+                speedFearFactor: 0.80, minFleeDuration: 3.2, fleeMaxSlope: 0.60,
                 maxFleeTurnRate: 2.80, maxLookYaw: 0.95, curiousHeadPitch: 0.14
             )
         case .walkingBird:
@@ -222,8 +222,8 @@ public enum WildlifeSpecies: Int, CaseIterable, Identifiable, Codable, Hashable,
                 rampDuration: 1.1, companionArcSpacing: 3.2,
                 legIKParams: SIMD4<Float>(0.34, 0.02, 0.0, 0.0),
                 runSpeed: 2.95, runDuty: 0.42, runStrideBoost: 0.45,
-                curiousDistance: 34.0, fleeDistance: 13.0, safeDistance: 25.0,
-                speedFearFactor: 0.35, minFleeDuration: 2.2, fleeMaxSlope: 0.38,
+                curiousDistance: 54.0, fleeDistance: 21.0, safeDistance: 36.0,
+                speedFearFactor: 0.60, minFleeDuration: 2.4, fleeMaxSlope: 0.38,
                 maxFleeTurnRate: 3.40, maxLookYaw: 0.95, curiousHeadPitch: 0.12
             )
         default:
@@ -467,6 +467,12 @@ public struct GroundWalkPlan: Sendable {
     public var isWalking: Bool {
         waypoints.count >= 4 && totalLength > 4.0 && cruiseSpeed > 0.05
     }
+
+    /// True for bold grizzly individuals (~61% of bears) that inquisitively step toward an approaching
+    /// cyclist during `.curious` before halting safely clear of the road.
+    public var isBoldGrizzly: Bool {
+        species == .bear && sin(phaseSeed * 3.7) > -0.35
+    }
 }
 
 /// Per-course distance-sorted wildlife instance buckets, dynamic corvid flock plans, terrain-walking plans & live terrain query.
@@ -520,10 +526,11 @@ public enum WildlifeSystem {
     private static let matWildlife = RideMaterialID.wildlife.rawValue
 
     // Surface finish hints in `extra.y`
-    private static let finFur: Float     = 0.0
-    private static let finReptile: Float = 0.35
-    private static let finFeather: Float = 0.70
-    private static let finHorn: Float    = 1.00
+    private static let finFur: Float       = 0.0
+    private static let finFurShaggy: Float = 0.08
+    private static let finReptile: Float   = 0.35
+    private static let finFeather: Float   = 0.70
+    private static let finHorn: Float      = 1.00
 
     // Animation mode hints in `extra.w`
     private static let animQuadruped: Float  = 0.0
@@ -2476,93 +2483,196 @@ public enum WildlifeSystem {
         return out
     }
 
-    // MARK: - 3. Brown Bear (Hump-Shouldered Grizzly with True Plantigrade Limbs & Rolling Spine)
+    // MARK: - 3. Brown Bear (Grizzled Rocky Mountain Grizzly with Sculpted Hump, Proud Head/Ears & Plantigrade Paws)
 
     private static func buildBrownBearMesh() -> [RideVertex] {
         var out: [RideVertex] = []
-        let furDark  = SIMD4<Float>(0.22, 0.14, 0.09, 1.0)
-        let furMid   = SIMD4<Float>(0.34, 0.22, 0.14, 1.0)
-        let snoutCol = SIMD4<Float>(0.45, 0.34, 0.24, 1.0)
-        let noseCol  = SIMD4<Float>(0.10, 0.09, 0.09, 1.0)
-        let clawCol  = SIMD4<Float>(0.52, 0.46, 0.36, 1.0)
+        // Grizzled ("silver-tip") Rocky Mountain grizzly palette: rich golden-chestnut dorsal/hump,
+        // warm chestnut flanks, dark chocolate legs/brisket (never crushed black in shade), light tan muzzle & inner ears!
+        let furSilverTip = SIMD4<Float>(0.53, 0.38, 0.24, 1.0)
+        let furChestnut  = SIMD4<Float>(0.41, 0.27, 0.16, 1.0)
+        let furChocolate = SIMD4<Float>(0.29, 0.19, 0.12, 1.0)
+        let furMuzzle    = SIMD4<Float>(0.51, 0.39, 0.27, 1.0)
+        let noseCol      = SIMD4<Float>(0.09, 0.08, 0.08, 1.0)
+        let clawCol      = SIMD4<Float>(0.68, 0.61, 0.48, 1.0)
 
-        // Heavy barrel torso with continuous spine weights w = 0.0 -> 1.0 and prominent grizzly shoulder hump!
+        // 1. Sculpted 8-station grizzly torso with prominent shoulder hump, mid-back dip, deep chest & heavy haunches!
         addOrganicLoft(
             stations: [
-                (SIMD3<Float>(0, 0.94,  0.96), 0.24, 0.24, furDark, finFur, 0.82, 0, 0.00),
-                (SIMD3<Float>(0, 1.04,  0.64), 0.43, 0.42, furMid,  finFur, 0.94, 0, 0.14),
-                (SIMD3<Float>(0, 1.08,  0.10), 0.45, 0.46, furMid,  finFur, 0.96, 0, 0.50),
-                (SIMD3<Float>(0, 1.24, -0.44), 0.48, 0.54, furDark, finFur, 1.00, 0, 0.88),
-                (SIMD3<Float>(0, 1.15, -0.80), 0.34, 0.36, furDark, finFur, 0.94, 0, 1.00)
+                (SIMD3<Float>(0, 0.90,  0.96), 0.22, 0.21, furChestnut,  finFurShaggy, 0.84, 0, 0.00),
+                (SIMD3<Float>(0, 1.03,  0.72), 0.42, 0.41, furChestnut,  finFurShaggy, 0.94, 0, 0.10),
+                (SIMD3<Float>(0, 1.07,  0.46), 0.46, 0.45, furSilverTip, finFurShaggy, 0.97, 0, 0.24),
+                (SIMD3<Float>(0, 1.04,  0.12), 0.44, 0.45, furSilverTip, finFurShaggy, 0.96, 0, 0.48),
+                (SIMD3<Float>(0, 1.11, -0.20), 0.48, 0.49, furSilverTip, finFurShaggy, 0.99, 0, 0.70),
+                (SIMD3<Float>(0, 1.21, -0.48), 0.51, 0.54, furSilverTip, finFurShaggy, 1.02, 0, 0.86), // Prominent muscular grizzly shoulder hump!
+                (SIMD3<Float>(0, 1.15, -0.74), 0.42, 0.44, furChestnut,  finFurShaggy, 0.97, 0, 0.96),
+                (SIMD3<Float>(0, 1.13, -0.90), 0.31, 0.32, furChestnut,  finFurShaggy, 0.93, 0, 1.00)
             ],
-            sides: 12, animMode: animQuadruped, capStart: true, capEnd: true, into: &out
+            sides: 14, animMode: animQuadruped, capStart: true, capEnd: true, into: &out
         )
 
-        // Thick muscular neck (w = 0.0 -> 0.65) + rigid broad bear head & tapered snout (w = 1.00)
+        // Sculpted muscular dorsal grizzly shoulder hump ridge (adds ~8 cm scapular silhouette above the barrel torso!)
         addOrganicLoft(
             stations: [
-                (SIMD3<Float>(0, 1.14, -0.78), 0.28, 0.28, furDark,  finFur, 0.92, 2, 0.00),
-                (SIMD3<Float>(0, 1.10, -0.94), 0.25, 0.24, furDark,  finFur, 0.96, 2, 0.65),
-                (SIMD3<Float>(0, 1.06, -1.06), 0.23, 0.22, furMid,   finFur, 0.99, 2, 1.00),
-                (SIMD3<Float>(0, 0.99, -1.30), 0.125, 0.115, snoutCol, finFur, 1.00, 2, 1.00),
-                (SIMD3<Float>(0, 0.97, -1.40), 0.065, 0.060, noseCol, finHorn, 0.95, 2, 1.00)
+                (SIMD3<Float>(0, 1.44,  0.04), 0.20, 0.11, furSilverTip, finFurShaggy, 0.98, 0, 0.50),
+                (SIMD3<Float>(0, 1.58, -0.24), 0.30, 0.16, furSilverTip, finFurShaggy, 1.02, 0, 0.72),
+                (SIMD3<Float>(0, 1.65, -0.46), 0.32, 0.18, furSilverTip, finFurShaggy, 1.04, 0, 0.86),
+                (SIMD3<Float>(0, 1.50, -0.76), 0.22, 0.12, furChestnut,  finFurShaggy, 0.97, 0, 0.96)
             ],
-            sides: 10, animMode: animQuadruped, capStart: false, capEnd: true, into: &out
+            sides: 10, animMode: animQuadruped, capStart: true, capEnd: true, into: &out
         )
+
+        // Deep shaggy chest brisket & furry lower belly (tucked cleanly between forelegs to avoid leg-swing clipping!)
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.72,  0.34), 0.22, 0.13, furChocolate, finFurShaggy, 0.80, 0, 0.30),
+                (SIMD3<Float>(0, 0.67, -0.06), 0.25, 0.15, furChocolate, finFurShaggy, 0.82, 0, 0.60),
+                (SIMD3<Float>(0, 0.71, -0.48), 0.20, 0.15, furChocolate, finFurShaggy, 0.84, 0, 0.86),
+                (SIMD3<Float>(0, 0.83, -0.78), 0.17, 0.12, furChocolate, finFurShaggy, 0.86, 0, 0.98)
+            ],
+            sides: 10, animMode: animQuadruped, capStart: true, capEnd: true, into: &out
+        )
+
+        // 2. Muscular neck (w = 0.0 -> 0.56) + proud broad dish-faced grizzly cranium & boxy muzzle (rigid skull w = 1.00!)
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 1.13, -0.84), 0.31, 0.31, furChestnut,  finFurShaggy, 0.92, 2, 0.00),
+                (SIMD3<Float>(0, 1.17, -1.02), 0.27, 0.26, furChestnut,  finFurShaggy, 0.96, 2, 0.56),
+                (SIMD3<Float>(0, 1.23, -1.16), 0.265, 0.245, furChestnut, finFurShaggy, 1.00, 2, 0.92), // Broad crown clear of shoulders!
+                (SIMD3<Float>(0, 1.24, -1.25), 0.245, 0.225, furSilverTip, finFurShaggy, 1.02, 2, 1.00), // Prominent grizzly forehead/brow
+                (SIMD3<Float>(0, 1.15, -1.36), 0.155, 0.140, furMuzzle,  finFurShaggy, 1.01, 2, 1.00), // Clean dish-faced brow stop!
+                (SIMD3<Float>(0, 1.13, -1.50), 0.122, 0.112, furMuzzle,  finFurShaggy, 1.00, 2, 1.00), // Broad boxy grizzly snout
+                (SIMD3<Float>(0, 1.12, -1.60), 0.094, 0.086, furMuzzle,  finFurShaggy, 0.98, 2, 1.00),
+                (SIMD3<Float>(0, 1.11, -1.64), 0.068, 0.056, noseCol,    finHorn,      0.96, 2, 1.00) // Sculpted glossy black rhinarium nose!
+            ],
+            sides: 12, animMode: animQuadruped, capStart: false, capEnd: true, into: &out
+        )
+
+        // Separate lower jaw & chin for a clear bear mouth silhouette (rigid skull w = 1.00)
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 1.04, -1.24), 0.14, 0.072, furChocolate, finFurShaggy, 0.88, 2, 1.00),
+                (SIMD3<Float>(0, 1.03, -1.46), 0.095, 0.052, furMuzzle,   finFurShaggy, 0.92, 2, 1.00),
+                (SIMD3<Float>(0, 1.04, -1.56), 0.070, 0.040, furMuzzle,   finFurShaggy, 0.94, 2, 1.00)
+            ],
+            sides: 8, animMode: animQuadruped, capStart: true, capEnd: true, into: &out
+        )
+
+        // Subtle sculpted cheek ruffs + forward-facing round domed bear ears with proud tan inner-ear fur!
         for side: Float in [-1, 1] {
-            addSimpleLimb(from: SIMD3<Float>(side * 0.15, 1.23, -0.98), to: SIMD3<Float>(side * 0.19, 1.33, -0.97), r0: 0.065, r1: 0.046, sides: 7, color: furDark, finish: finFur, chan: 2, w0: 1.00, w1: 1.00, animMode: animQuadruped, into: &out)
+            // Subtle warm-chestnut cheek fullness (blends smoothly into cranium without chipmunk bulge!)
+            addOrganicLoft(
+                stations: [
+                    (SIMD3<Float>(side * 0.15, 1.18, -1.11), 0.085, 0.115, furChestnut, finFurShaggy, 0.94, 2, 1.00),
+                    (SIMD3<Float>(side * 0.185, 1.16, -1.20), 0.090, 0.120, furChestnut, finFurShaggy, 0.98, 2, 1.00),
+                    (SIMD3<Float>(side * 0.125, 1.13, -1.29), 0.065, 0.082, furChestnut, finFurShaggy, 0.97, 2, 1.00)
+                ],
+                sides: 8, animMode: animQuadruped, capStart: true, capEnd: true, into: &out
+            )
+            // Forward-facing round, blunt-domed grizzly bear ear lofted along -Z so rx/ry form a true wide circular disc!
+            addOrganicLoft(
+                stations: [
+                    (SIMD3<Float>(side * 0.195, 1.455, -1.125), 0.048, 0.050, furChocolate, finFurShaggy, 0.94, 2, 1.00),
+                    (SIMD3<Float>(side * 0.195, 1.455, -1.152), 0.068, 0.068, furChocolate, finFurShaggy, 0.99, 2, 1.00),
+                    (SIMD3<Float>(side * 0.195, 1.455, -1.178), 0.056, 0.056, furChocolate, finFurShaggy, 1.00, 2, 1.00)
+                ],
+                sides: 10, animMode: animQuadruped, capStart: true, capEnd: true, into: &out
+            )
+            // Warm tan inner-ear fur patch proud of the ear's front cap (`z = -1.178`) so the round ears read clearly!
+            addOrganicLoft(
+                stations: [
+                    (SIMD3<Float>(side * 0.192, 1.450, -1.176), 0.040, 0.040, furMuzzle, finFurShaggy, 0.97, 2, 1.00),
+                    (SIMD3<Float>(side * 0.192, 1.450, -1.188), 0.026, 0.026, furMuzzle, finFurShaggy, 1.01, 2, 1.00)
+                ],
+                sides: 8, animMode: animQuadruped, capStart: true, capEnd: true, into: &out
+            )
         }
+        // Dark glossy grizzly eyes seated right at the brow socket (~50% exposed outside the |x| ≈ 0.175 head surface)
         addEyePair(
-            xOffset: 0.148, y: 1.09, z: -1.16, radius: 0.028,
+            xOffset: 0.168, y: 1.225, z: -1.335, radius: 0.030,
             chan: 2, w: 1.00, animMode: animQuadruped, into: &out
         )
 
-        // Four powerful 3-bone plantigrade grizzly legs & broad clawed paws (exact match to LandAnimalRigSolver.bearDef!)
+        // 3. Four powerful shaggy 3-bone plantigrade grizzly legs, broad forward paws & curved ivory grizzly claws!
         for side: Float in [-1, 1] {
             let fChan: Float = side < 0 ? 1 : -1
             addOrganicLoft(
                 stations: [
-                    (SIMD3<Float>(side * 0.27, 1.08, -0.48), 0.19, 0.21, furDark, finFur, 0.82, fChan, 0.00),
-                    (SIMD3<Float>(side * 0.30, 0.87, -0.43), 0.175, 0.19, furDark, finFur, 0.85, fChan, 0.16),
-                    (SIMD3<Float>(side * 0.33, 0.66, -0.38), 0.16, 0.17, furDark, finFur, 0.88, fChan, 0.33),
-                    (SIMD3<Float>(side * 0.315, 0.48, -0.43), 0.145, 0.155, furDark, finFur, 0.89, fChan, 0.50),
-                    (SIMD3<Float>(side * 0.30, 0.30, -0.48), 0.135, 0.145, furDark, finFur, 0.88, fChan, 0.66),
-                    (SIMD3<Float>(side * 0.295, 0.19, -0.50), 0.13, 0.14, furDark, finFur, 0.85, fChan, 0.78),
-                    (SIMD3<Float>(side * 0.29, 0.08, -0.52), 0.13, 0.15, furDark, finFur, 0.80, fChan, 0.90),
-                    (SIMD3<Float>(side * 0.285, 0.035, -0.545), 0.135, 0.165, furDark, finFur, 0.74, fChan, 0.96),
-                    (SIMD3<Float>(side * 0.28, 0.00, -0.56), 0.135, 0.17, furDark, finFur, 0.68, fChan, 1.00)
+                    (SIMD3<Float>(side * 0.27, 1.08, -0.48), 0.215, 0.245, furChestnut,  finFurShaggy, 0.85, fChan, 0.00),
+                    (SIMD3<Float>(side * 0.30, 0.87, -0.43), 0.195, 0.215, furChestnut,  finFurShaggy, 0.88, fChan, 0.16),
+                    (SIMD3<Float>(side * 0.33, 0.66, -0.38), 0.175, 0.190, furChestnut,  finFurShaggy, 0.90, fChan, 0.33),
+                    (SIMD3<Float>(side * 0.315, 0.48, -0.43), 0.155, 0.168, furChocolate, finFurShaggy, 0.90, fChan, 0.50),
+                    (SIMD3<Float>(side * 0.30, 0.30, -0.48), 0.140, 0.152, furChocolate, finFurShaggy, 0.89, fChan, 0.66),
+                    (SIMD3<Float>(side * 0.295, 0.19, -0.50), 0.132, 0.142, furChocolate, finFurShaggy, 0.86, fChan, 0.78),
+                    (SIMD3<Float>(side * 0.29, 0.08, -0.52), 0.132, 0.150, furChocolate, finFurShaggy, 0.82, fChan, 0.90),
+                    (SIMD3<Float>(side * 0.285, 0.035, -0.545), 0.142, 0.168, furChocolate, finFurShaggy, 0.76, fChan, 0.96),
+                    (SIMD3<Float>(side * 0.28, 0.00, -0.56), 0.145, 0.172, furChocolate, finFurShaggy, 0.70, fChan, 1.00)
+                ],
+                sides: 10, animMode: animQuadruped, capStart: true, capEnd: true, into: &out
+            )
+            // Broad, flat furry forepaw pad extending forward on the ground (`w = 0.96..1.00`)
+            addOrganicLoft(
+                stations: [
+                    (SIMD3<Float>(side * 0.28, 0.072, -0.54), 0.145, 0.072, furChocolate, finFurShaggy, 0.80, fChan, 0.96),
+                    (SIMD3<Float>(side * 0.28, 0.058, -0.66), 0.158, 0.058, furChocolate, finFurShaggy, 0.78, fChan, 1.00),
+                    (SIMD3<Float>(side * 0.28, 0.042, -0.74), 0.132, 0.040, furChocolate, finFurShaggy, 0.74, fChan, 1.00)
                 ],
                 sides: 9, animMode: animQuadruped, capStart: true, capEnd: true, into: &out
             )
-            for cIdx in -1...1 {
-                let cx = side * 0.28 + Float(cIdx) * 0.055
+            // 5 signature long curved pale-ivory grizzly digging claws!
+            for cIdx in -2...2 {
+                let fIdx = Float(cIdx)
+                let cx = side * 0.28 + fIdx * 0.046
+                let zCurve = abs(fIdx) * 0.016
                 addSimpleLimb(
-                    from: SIMD3<Float>(cx, 0.035, -0.68),
-                    to:   SIMD3<Float>(cx, 0.004, -0.76),
-                    r0: 0.014, r1: 0.006, sides: 5, color: clawCol, finish: finHorn, chan: fChan, w0: 0.98, w1: 1.00, animMode: animQuadruped, into: &out
+                    from: SIMD3<Float>(cx, 0.044, -0.72 + zCurve),
+                    to:   SIMD3<Float>(cx + fIdx * 0.006, 0.005, -0.82 + zCurve),
+                    r0: 0.014, r1: 0.005, sides: 5, color: clawCol, finish: finHorn, chan: fChan, w0: 0.99, w1: 1.00, animMode: animQuadruped, into: &out
                 )
             }
 
             let rChan: Float = side < 0 ? 3 : -3
             addOrganicLoft(
                 stations: [
-                    (SIMD3<Float>(side * 0.23, 1.00, 0.58), 0.19, 0.22, furMid,  finFur, 0.84, rChan, 0.00),
-                    (SIMD3<Float>(side * 0.265, 0.82, 0.52), 0.178, 0.20, furMid,  finFur, 0.86, rChan, 0.16),
-                    (SIMD3<Float>(side * 0.30, 0.64, 0.46), 0.162, 0.178, furMid,  finFur, 0.89, rChan, 0.33),
-                    (SIMD3<Float>(side * 0.295, 0.45, 0.55), 0.142, 0.158, furDark, finFur, 0.89, rChan, 0.50),
-                    (SIMD3<Float>(side * 0.29, 0.26, 0.64), 0.128, 0.145, furDark, finFur, 0.86, rChan, 0.66),
-                    (SIMD3<Float>(side * 0.29, 0.16, 0.60), 0.125, 0.155, furDark, finFur, 0.82, rChan, 0.78),
-                    (SIMD3<Float>(side * 0.29, 0.07, 0.56), 0.125, 0.17, furDark, finFur, 0.78, rChan, 0.90),
-                    (SIMD3<Float>(side * 0.29, 0.03, 0.53), 0.128, 0.175, furDark, finFur, 0.72, rChan, 0.96),
-                    (SIMD3<Float>(side * 0.29, 0.00, 0.50), 0.128, 0.175, furDark, finFur, 0.68, rChan, 1.00)
+                    (SIMD3<Float>(side * 0.23, 1.00, 0.58), 0.220, 0.260, furChestnut,  finFurShaggy, 0.86, rChan, 0.00),
+                    (SIMD3<Float>(side * 0.265, 0.82, 0.52), 0.200, 0.230, furChestnut,  finFurShaggy, 0.88, rChan, 0.16),
+                    (SIMD3<Float>(side * 0.30, 0.64, 0.46), 0.180, 0.198, furChestnut,  finFurShaggy, 0.90, rChan, 0.33),
+                    (SIMD3<Float>(side * 0.295, 0.45, 0.55), 0.152, 0.170, furChocolate, finFurShaggy, 0.90, rChan, 0.50),
+                    (SIMD3<Float>(side * 0.29, 0.26, 0.64), 0.136, 0.155, furChocolate, finFurShaggy, 0.87, rChan, 0.66),
+                    (SIMD3<Float>(side * 0.29, 0.16, 0.60), 0.132, 0.160, furChocolate, finFurShaggy, 0.84, rChan, 0.78),
+                    (SIMD3<Float>(side * 0.29, 0.07, 0.56), 0.132, 0.172, furChocolate, finFurShaggy, 0.80, rChan, 0.90),
+                    (SIMD3<Float>(side * 0.29, 0.03, 0.53), 0.136, 0.176, furChocolate, finFurShaggy, 0.74, rChan, 0.96),
+                    (SIMD3<Float>(side * 0.29, 0.00, 0.50), 0.138, 0.178, furChocolate, finFurShaggy, 0.70, rChan, 1.00)
+                ],
+                sides: 10, animMode: animQuadruped, capStart: true, capEnd: true, into: &out
+            )
+            // Flat plantigrade bear hindsole & broad hindpaw extending forward (`w = 0.96..1.00`)
+            addOrganicLoft(
+                stations: [
+                    (SIMD3<Float>(side * 0.29, 0.068, 0.56), 0.138, 0.068, furChocolate, finFurShaggy, 0.80, rChan, 0.96),
+                    (SIMD3<Float>(side * 0.29, 0.056, 0.44), 0.148, 0.056, furChocolate, finFurShaggy, 0.78, rChan, 1.00),
+                    (SIMD3<Float>(side * 0.29, 0.040, 0.35), 0.125, 0.038, furChocolate, finFurShaggy, 0.74, rChan, 1.00)
                 ],
                 sides: 9, animMode: animQuadruped, capStart: true, capEnd: true, into: &out
             )
+            for cIdx in -1...2 {
+                let fIdx = Float(cIdx) - 0.5
+                let cx = side * 0.29 + fIdx * 0.048
+                addSimpleLimb(
+                    from: SIMD3<Float>(cx, 0.038, 0.36),
+                    to:   SIMD3<Float>(cx, 0.005, 0.29),
+                    r0: 0.012, r1: 0.005, sides: 5, color: clawCol, finish: finHorn, chan: rChan, w0: 0.99, w1: 1.00, animMode: animQuadruped, into: &out
+                )
+            }
         }
-        addSimpleLimb(
-            from: SIMD3<Float>(0, 0.96, 0.94),
-            to:   SIMD3<Float>(0, 0.84, 1.06),
-            r0: 0.068, r1: 0.036, sides: 6, color: furDark, finish: finFur, chan: -2, w0: 0.0, w1: 1.0, animMode: animQuadruped, into: &out
+        // Short, compact fuzzy bear stub tail tucked cleanly into the rump!
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.96, 0.94), 0.082, 0.078, furChestnut,  finFurShaggy, 0.90, -2, 0.00),
+                (SIMD3<Float>(0, 0.92, 1.00), 0.068, 0.064, furChestnut,  finFurShaggy, 0.94, -2, 0.55),
+                (SIMD3<Float>(0, 0.90, 1.04), 0.042, 0.040, furChocolate, finFurShaggy, 0.96, -2, 1.00)
+            ],
+            sides: 7, animMode: animQuadruped, capStart: true, capEnd: true, into: &out
         )
         return out
     }
@@ -4429,14 +4539,28 @@ public final class WildlifeGroundAnimalSimulator {
             let relAngle = atan2(simd_dot(toRiderDir, rightXZ), simd_dot(toRiderDir, fwdXZ))
             let clampedLook = max(-spec.maxLookYaw, min(spec.maxLookYaw, relAngle))
 
-            let effectiveFleeDist = spec.fleeDistance + min(5.0, max(0.0, riderSpeed) * spec.speedFearFactor)
+            // Approach-aware flight initiation (shared with `evaluateSnapshotWithRig` via `shouldTriggerFlee`):
+            // 1. Direct proximity (`distToRider < effectiveFleeDist`) always triggers flight.
+            // 2. For non-bear animals inside the roadside threat band (`st.lateralDist < spec.fleeDistance * 0.92`),
+            //    an actively approaching cyclist triggers flight earlier (~30–37° off-axis, plus looming bonus),
+            //    capped strictly inside `safeDistance` and disabled during `.returning` to prevent flee/return cycling.
+            let aheadDist = st.courseDistance - riderDist
+            let shouldFlee = Self.shouldTriggerFlee(
+                species: species,
+                spec: spec,
+                distToRider: distToRider,
+                aheadDist: aheadDist,
+                lateralDist: st.lateralDist,
+                riderSpeed: riderSpeed,
+                allowForwardZone: st.phase != .returning
+            )
             let curiousEnterDist = spec.curiousDistance
             let curiousExitDist = spec.curiousDistance * 1.18
 
             // State machine transitions
             switch st.phase {
             case .roaming:
-                if distToRider < effectiveFleeDist {
+                if shouldFlee {
                     st.phase = .fleeing
                     st.stateTimer = 0.0
                 } else if distToRider < curiousEnterDist && (abs(relAngle) < 2.5 || distToRider < curiousEnterDist * 0.72) {
@@ -4444,13 +4568,20 @@ public final class WildlifeGroundAnimalSimulator {
                     st.stateTimer = 0.0
                 }
             case .curious:
-                if distToRider < effectiveFleeDist {
+                if shouldFlee {
                     st.phase = .fleeing
                     st.stateTimer = 0.0
                 } else if distToRider > curiousExitDist {
                     let homeDistXZ = hypot(homeInst.positionAndScale.x - st.position.x, homeInst.positionAndScale.z - st.position.z)
-                    st.phase = homeDistXZ > 1.2 ? .returning : .roaming
-                    st.stateTimer = 0.0
+                    let homeYawErr = abs(atan2(sin(homeInst.motionParams.x - st.yaw), cos(homeInst.motionParams.x - st.yaw)))
+                    if homeDistXZ > 0.35 || homeYawErr > 0.25 {
+                        st.phase = .returning
+                        // Skip the 2.5s post-flee cautious pause since this animal was only watching/approaching
+                        st.stateTimer = 2.5
+                    } else {
+                        st.phase = .roaming
+                        st.stateTimer = 0.0
+                    }
                 }
             case .fleeing:
                 if (distToRider >= spec.safeDistance && st.stateTimer >= spec.minFleeDuration) || st.stateTimer >= 12.0 {
@@ -4458,12 +4589,13 @@ public final class WildlifeGroundAnimalSimulator {
                     st.stateTimer = 0.0
                 }
             case .returning:
-                if distToRider < effectiveFleeDist {
+                if shouldFlee {
                     st.phase = .fleeing
                     st.stateTimer = 0.0
                 } else {
                     let homeDistXZ = hypot(homeInst.positionAndScale.x - st.position.x, homeInst.positionAndScale.z - st.position.z)
-                    if (st.stateTimer >= 2.6 && homeDistXZ < 0.75) || (st.blockedTimer >= 6.0 && homeDistXZ < 2.2) {
+                    let homeYawErr = abs(atan2(sin(homeInst.motionParams.x - st.yaw), cos(homeInst.motionParams.x - st.yaw)))
+                    if (st.stateTimer >= 2.6 && homeDistXZ < 0.35 && homeYawErr < 0.20) || (st.blockedTimer >= 6.0 && homeDistXZ < 2.2) {
                         st.phase = .roaming
                         st.stateTimer = 0.0
                         st.blockedTimer = 0.0
@@ -4479,49 +4611,79 @@ public final class WildlifeGroundAnimalSimulator {
             // Per-state locomotion & pose update
             switch st.phase {
             case .roaming:
-                // Smoothly track home terrain-walking plan (speed-capped catch-up + continuous phase easing prevent any pop!)
-                let distErr = hypot(homeInst.positionAndScale.x - st.position.x, homeInst.positionAndScale.z - st.position.z)
+                // Smoothly track home terrain-walking plan: pivot in place while path clock pauses if heading
+                // is off by >0.28 rad, and scale forward catch-up by max(0, cos(travelErr)) so animals never crab-walk!
+                let dxHome = homeInst.positionAndScale.x - st.position.x
+                let dzHome = homeInst.positionAndScale.z - st.position.z
+                let distErr = hypot(dxHome, dzHome)
                 let homePhase = Double(homeInst.motionParams.z)
                 let homeGait = homeInst.behaviorParams.w
-                if distErr < 0.025 || clampedDt <= 0.0 {
-                    st.position = SIMD3<Float>(homeInst.positionAndScale.x, homeInst.positionAndScale.y, homeInst.positionAndScale.z)
-                    st.yaw = homeInst.motionParams.x
-                    st.pitch = homeInst.motionParams.y
-                    st.crossSlope = homeCrossSlope
-                    st.courseDistance = homeInst.motionParams.w
+                let maxCatchupYawRate = max(0.45, min(plan.maxTurnYawRate * 2.4, spec.maxFleeTurnRate))
+                let maxCatchupYawStep = maxCatchupYawRate * clampedDt
+                let desiredYaw = distErr > 0.25 ? atan2(dxHome, -dzHome) : homeInst.motionParams.x
+                let yawErr = atan2(sin(desiredYaw - st.yaw), cos(desiredYaw - st.yaw))
+                if clampedDt > 0.0 && abs(yawErr) > 0.28 {
+                    // Hold path clock while turning smoothly in place toward desired heading (zero sideways slide!)
+                    st.pathTimeShift -= Double(clampedDt)
+                    let appliedYaw = max(-maxCatchupYawStep, min(maxCatchupYawStep, yawErr))
+                    st.yaw = atan2(sin(st.yaw + appliedYaw), cos(st.yaw + appliedYaw))
+                    let angBlend = min(1.0, clampedDt * 4.5)
+                    st.pitch = st.pitch + (homeInst.motionParams.y - st.pitch) * angBlend
+                    st.crossSlope = st.crossSlope + (homeCrossSlope - st.crossSlope) * angBlend
+                    Self.advanceStridePhase(state: &st, distStep: 0.0, absYawDelta: abs(appliedYaw), spec: spec, plan: plan)
+                    let turnSpeed = abs(appliedYaw) * plan.turnRefRadius / max(1e-4, clampedDt)
+                    let targetTurnGait = Self.smoothstep01(0.0, 0.36, turnSpeed / max(0.2, spec.cruiseSpeed))
+                    st.gaitBlend += (targetTurnGait - st.gaitBlend) * dampMed
+                } else if distErr < 0.025 || clampedDt <= 0.0 || (!plan.isWalking && distErr < 0.25) {
+                    if distErr < 0.025 || clampedDt <= 0.0 {
+                        st.position = SIMD3<Float>(homeInst.positionAndScale.x, homeInst.positionAndScale.y, homeInst.positionAndScale.z)
+                        st.pitch = homeInst.motionParams.y
+                        st.crossSlope = homeCrossSlope
+                        st.courseDistance = homeInst.motionParams.w
+                    }
                     if clampedDt <= 0.0 {
+                        st.yaw = homeInst.motionParams.x
                         st.stridePhase = homePhase
                         st.gaitBlend = homeGait
                     } else {
-                        let phaseDiff = atan2(sin(homePhase - st.stridePhase), cos(homePhase - st.stridePhase))
-                        if abs(phaseDiff) < 0.04 {
-                            st.stridePhase = homePhase
+                        let appliedYaw = max(-maxCatchupYawStep, min(maxCatchupYawStep, yawErr))
+                        st.yaw = atan2(sin(st.yaw + appliedYaw), cos(st.yaw + appliedYaw))
+                        if !plan.isWalking && distErr >= 0.025 {
+                            Self.advanceStridePhase(state: &st, distStep: 0.0, absYawDelta: abs(appliedYaw), spec: spec, plan: plan)
+                            st.gaitBlend += (0.0 - st.gaitBlend) * dampFast
                         } else {
-                            let phaseBlend = min(1.0, Double(clampedDt) * 6.0)
-                            var pNext = (st.stridePhase + phaseDiff * phaseBlend).truncatingRemainder(dividingBy: 2.0 * Double.pi)
-                            if pNext < 0 { pNext += 2.0 * Double.pi }
-                            st.stridePhase = pNext
+                            let phaseDiff = atan2(sin(homePhase - st.stridePhase), cos(homePhase - st.stridePhase))
+                            if abs(phaseDiff) < 0.04 {
+                                st.stridePhase = homePhase
+                            } else {
+                                let phaseBlend = min(1.0, Double(clampedDt) * 6.0)
+                                var pNext = (st.stridePhase + phaseDiff * phaseBlend).truncatingRemainder(dividingBy: 2.0 * Double.pi)
+                                if pNext < 0 { pNext += 2.0 * Double.pi }
+                                st.stridePhase = pNext
+                            }
+                            st.gaitBlend += (homeGait - st.gaitBlend) * dampFast
                         }
-                        st.gaitBlend += (homeGait - st.gaitBlend) * dampFast
                     }
                 } else {
                     let prevPos = st.position
-                    let prevYaw = st.yaw
                     let targetP = SIMD3<Float>(homeInst.positionAndScale.x, homeInst.positionAndScale.y, homeInst.positionAndScale.z)
+                    let travelYaw = atan2(dxHome, -dzHome)
+                    let travelErr = atan2(sin(travelYaw - st.yaw), cos(travelYaw - st.yaw))
+                    let forwardFactor = max(0.0, cos(travelErr))
                     let maxCatchupStep = max(0.03, max(plan.cruiseSpeed, spec.cruiseSpeed) * 1.35 * clampedDt)
-                    let posBlend = min(1.0, maxCatchupStep / max(1e-4, distErr))
+                    let posBlend = min(1.0, maxCatchupStep / max(1e-4, distErr)) * forwardFactor
                     let angBlend = min(1.0, clampedDt * 4.5)
                     st.position = st.position + (targetP - st.position) * posBlend
-                    st.yaw = Self.lerpAngle(st.yaw, homeInst.motionParams.x, angBlend)
+                    let appliedYaw = max(-maxCatchupYawStep, min(maxCatchupYawStep, yawErr))
+                    st.yaw = atan2(sin(st.yaw + appliedYaw), cos(st.yaw + appliedYaw))
                     st.pitch = st.pitch + (homeInst.motionParams.y - st.pitch) * angBlend
                     st.crossSlope = st.crossSlope + (homeCrossSlope - st.crossSlope) * angBlend
                     st.courseDistance = st.courseDistance + (homeInst.motionParams.w - st.courseDistance) * posBlend
                     // Advance stride phase physically from actual catch-up motion (zero foot slip or leg pop!)
                     let catchupDist = hypot(st.position.x - prevPos.x, st.position.z - prevPos.z)
-                    let catchupYawDelta = abs(atan2(sin(st.yaw - prevYaw), cos(st.yaw - prevYaw)))
-                    Self.advanceStridePhase(state: &st, distStep: catchupDist, absYawDelta: catchupYawDelta, spec: spec, plan: plan)
+                    Self.advanceStridePhase(state: &st, distStep: catchupDist, absYawDelta: abs(appliedYaw), spec: spec, plan: plan)
                     let catchupSpeed = catchupDist / max(1e-4, clampedDt)
-                    let targetCatchupGait = max(homeGait, Self.smoothstep01(0.0, 0.36, catchupSpeed / max(0.2, spec.cruiseSpeed)))
+                    let targetCatchupGait = max(homeGait * forwardFactor, Self.smoothstep01(0.0, 0.36, catchupSpeed / max(0.2, spec.cruiseSpeed)))
                     st.gaitBlend += (targetCatchupGait - st.gaitBlend) * dampMed
                 }
                 // Keep live lateral terrain coordinates strictly synchronized while roaming along walking loops
@@ -4539,15 +4701,30 @@ public final class WildlifeGroundAnimalSimulator {
 
             case .curious:
                 // Slow/pause calmly in place, lift head out of grazing, and smoothly turn head/neck to watch the cyclist!
-                let targetSpeed: Float = (species == .brachiosaurus && plan.isWalking) ? (plan.cruiseSpeed * 0.25) : 0.0
+                // Apex-predator Grizzly Bears are not easily spooked: bold individuals (~61%) turn and lumber
+                // several paces toward the approaching cyclist before stopping safely clear of the road to watch!
+                let isBoldApproachingBear =
+                    plan.isBoldGrizzly &&
+                    aheadDist > 5.0 &&
+                    distToRider > 16.0 &&
+                    distToRider < 64.0 &&
+                    st.lateralDist > 12.0
+                let targetSpeed: Float
+                if isBoldApproachingBear {
+                    targetSpeed = spec.cruiseSpeed * 0.90
+                } else if species == .brachiosaurus && plan.isWalking {
+                    targetSpeed = plan.cruiseSpeed * 0.25
+                } else {
+                    targetSpeed = 0.0
+                }
                 st.speed += (targetSpeed - st.speed) * dampSlow
                 st.runBlend += (0.0 - st.runBlend) * dampMed
 
                 if st.speed > 0.04, let query = terrainQuery {
-                    Self.advanceOnTerrain(
+                    let moved = Self.advanceOnTerrain(
                         state: &st,
-                        targetDirXZ: fwdXZ,
-                        maxTurnRate: 0.25,
+                        targetDirXZ: isBoldApproachingBear ? toRiderDir : fwdXZ,
+                        maxTurnRate: isBoldApproachingBear ? 1.15 : 0.25,
                         maxSlope: spec.maxSlope,
                         spec: spec,
                         plan: plan,
@@ -4556,6 +4733,9 @@ public final class WildlifeGroundAnimalSimulator {
                         query: query,
                         dt: clampedDt
                     )
+                    if !moved {
+                        st.speed += (0.0 - st.speed) * dampFast
+                    }
                 } else {
                     st.turnBias += (0.0 - st.turnBias) * dampMed
                 }
@@ -4565,7 +4745,8 @@ public final class WildlifeGroundAnimalSimulator {
                 st.gaitBlend += (targetGait - st.gaitBlend) * dampMed
                 st.lookYaw += (clampedLook - st.lookYaw) * dampMed
                 st.alertLevel += (1.0 - st.alertLevel) * dampMed
-                st.headPitch += (spec.curiousHeadPitch - st.headPitch) * dampSlow
+                let targetCuriousHeadPitch = isBoldApproachingBear ? 0.04 : spec.curiousHeadPitch
+                st.headPitch += (targetCuriousHeadPitch - st.headPitch) * dampSlow
 
             case .fleeing:
                 // Steer directly away from both cyclist and road across verified dry, gentle 3D terrain!
@@ -4575,7 +4756,7 @@ public final class WildlifeGroundAnimalSimulator {
                 let rawEscape = awayRiderXZ * 0.62 + outwardRoadXZ * 0.72
                 let escapeDir = simd_length(rawEscape) > 1e-3 ? simd_normalize(rawEscape) : outwardRoadXZ
 
-                let accelRate: Float = (species == .brachiosaurus) ? 2.2 : 5.8
+                let accelRate: Float = (species == .brachiosaurus) ? 2.8 : 5.8
                 let speedDamp = 1.0 - exp(-clampedDt * accelRate)
                 st.speed += (spec.runSpeed - st.speed) * speedDamp
 
@@ -4643,20 +4824,24 @@ public final class WildlifeGroundAnimalSimulator {
                     st.alertLevel += (0.85 - st.alertLevel) * dampSlow
                     st.headPitch += (spec.curiousHeadPitch * 0.65 - st.headPitch) * dampSlow
                 } else {
-                    // Calmly walk back toward waiting home spot (at up to 1.3x cruise speed, never sliding through hills!)
+                    // Calmly walk back toward waiting home spot, then pivot cleanly in place to match home path heading!
                     let toHomeXZ = SIMD2<Float>(homeInst.positionAndScale.x - st.position.x, homeInst.positionAndScale.z - st.position.z)
                     let homeDist = simd_length(toHomeXZ)
-                    let returnCruise = max(plan.cruiseSpeed, spec.cruiseSpeed) * 1.30
-                    let targetWalkSpeed = min(returnCruise, max(0.25, homeDist * 0.75))
-                    st.speed += (targetWalkSpeed - st.speed) * dampSlow
+                    var turnStepSpeed: Float = 0.0
                     st.runBlend += (0.0 - st.runBlend) * dampMed
 
-                    if homeDist > 0.4, let query = terrainQuery {
+                    if homeDist > 0.25, let query = terrainQuery {
                         let homeDir = toHomeXZ / homeDist
+                        let homeDirYaw = atan2(homeDir.x, -homeDir.y)
+                        let dirErr = atan2(sin(homeDirYaw - st.yaw), cos(homeDirYaw - st.yaw))
+                        let returnCruise = max(plan.cruiseSpeed, spec.cruiseSpeed) * 1.30
+                        let rawWalkSpeed = min(returnCruise, max(0.18, homeDist * 0.85))
+                        let targetWalkSpeed = rawWalkSpeed * max(0.18, cos(dirErr))
+                        st.speed += (targetWalkSpeed - st.speed) * dampSlow
                         let moved = Self.advanceOnTerrain(
                             state: &st,
                             targetDirXZ: homeDir,
-                            maxTurnRate: min(1.2, max(0.22, spec.maxFleeTurnRate * 0.55)),
+                            maxTurnRate: min(1.25, max(0.35, spec.maxFleeTurnRate * 0.65)),
                             maxSlope: spec.fleeMaxSlope,
                             spec: spec,
                             plan: plan,
@@ -4671,16 +4856,34 @@ public final class WildlifeGroundAnimalSimulator {
                             st.speed += (0.0 - st.speed) * dampMed
                             st.blockedTimer += clampedDt
                         }
+                    } else {
+                        // Arrived at waiting home spot: stop forward walk and smoothly pivot in place to home path yaw
+                        // before switching to `.roaming`, preventing any post-return crab-walk!
+                        st.speed += (0.0 - st.speed) * dampFast
+                        st.blockedTimer = 0.0
+                        let alignYawErr = atan2(sin(homeInst.motionParams.x - st.yaw), cos(homeInst.motionParams.x - st.yaw))
+                        let alignRate = min(1.35, max(0.45, spec.maxFleeTurnRate * 0.72))
+                        let appliedYaw = max(-alignRate * clampedDt, min(alignRate * clampedDt, alignYawErr))
+                        st.yaw = atan2(sin(st.yaw + appliedYaw), cos(st.yaw + appliedYaw))
+                        let angBlend = min(1.0, clampedDt * 4.5)
+                        st.pitch = st.pitch + (homeInst.motionParams.y - st.pitch) * angBlend
+                        st.crossSlope = st.crossSlope + (homeCrossSlope - st.crossSlope) * angBlend
+                        Self.advanceStridePhase(state: &st, distStep: 0.0, absYawDelta: abs(appliedYaw), spec: spec, plan: plan)
+                        let yawRateNow = appliedYaw / max(1e-4, clampedDt)
+                        turnStepSpeed = abs(yawRateNow) * plan.turnRefRadius
+                        let targetTurnBias = max(-1.0, min(1.0, yawRateNow * 0.55))
+                        st.turnBias += (targetTurnBias - st.turnBias) * dampMed
                     }
 
-                    // Out-of-view escape hatch: if boxed in or far behind the rider after returning,
-                    // cleanly re-seed on the live home path so an animal never freezes permanently.
-                    let behindRider = st.courseDistance < riderDist - 20.0
-                    if behindRider && ((st.blockedTimer >= 4.0 && distToRider > 85.0) || (st.stateTimer >= 18.0 && distToRider > 120.0)) {
+                    // Out-of-view escape hatch: only re-seed once strictly outside the behind-rider render window
+                    // so a visible (or glance-back) animal can never pop or teleport!
+                    let behindRenderWindow = st.courseDistance < minDist
+                    if behindRenderWindow && ((st.blockedTimer >= 4.0 && distToRider > 85.0) || (st.stateTimer >= 18.0 && distToRider > 120.0)) {
                         let freshEval = WildlifeGroundWalkerEvaluator.evaluatePlanWithSlope(plan, at: worldTime)
                         st = Self.makeInitialState(from: freshEval.instance, crossSlope: freshEval.crossSlope, plan: plan, course: course)
                     } else {
-                        let targetGait = Self.smoothstep01(0.0, 0.36, st.speed / max(0.2, spec.cruiseSpeed))
+                        let effectiveStepSpeed = max(st.speed, turnStepSpeed)
+                        let targetGait = Self.smoothstep01(0.0, 0.36, effectiveStepSpeed / max(0.2, spec.cruiseSpeed))
                         st.gaitBlend += (targetGait - st.gaitBlend) * dampMed
                         st.lookYaw += (0.0 - st.lookYaw) * dampSlow
                         st.alertLevel += (0.0 - st.alertLevel) * dampSlow
@@ -4763,6 +4966,40 @@ public final class WildlifeGroundAnimalSimulator {
         )
     }
 
+    /// Shared approach-aware flight decision used by both live simulation (`stepWithRig`) and offline snapshots.
+    /// - `allowForwardZone`: true for `.roaming`/`.curious` and snapshots; false for `.returning` so a boxed-in
+    ///   animal near the corridor edge cannot cycle `.fleeing -> .returning -> .fleeing`.
+    internal static func shouldTriggerFlee(
+        species: WildlifeSpecies,
+        spec: WildlifeGroundWalkSpec,
+        distToRider: Float,
+        aheadDist: Float,
+        lateralDist: Float,
+        riderSpeed: Float,
+        allowForwardZone: Bool = true
+    ) -> Bool {
+        let isApproaching = aheadDist >= -6.0
+        let loomingBonus = isApproaching ? min(14.0, max(0.0, riderSpeed) * spec.speedFearFactor) : 0.0
+        let effectiveFleeDist = spec.fleeDistance + loomingBonus
+        if distToRider < effectiveFleeDist {
+            return true
+        }
+        guard allowForwardZone,
+              species != .bear,
+              riderSpeed > 1.5,
+              aheadDist > 4.0,
+              lateralDist < spec.fleeDistance * 0.92 else {
+            return false
+        }
+        let rawForwardLimit = max(effectiveFleeDist * 0.85, lateralDist * 1.35 + loomingBonus)
+        // Cap forward reach strictly inside `safeDistance` so a fleeing animal never exits `.fleeing`
+        // while still inside the forward trigger zone.
+        let safeForwardSq = spec.safeDistance * spec.safeDistance - lateralDist * lateralDist
+        guard safeForwardSq > 16.0 else { return false }
+        let safeForwardCap = max(4.0, sqrt(safeForwardSq) - 2.0)
+        return aheadDist < min(rawForwardLimit, safeForwardCap)
+    }
+
     /// Pure deterministic evaluator for offline snapshots writing both `outInstances` AND 25-bone rig skinning matrices.
     public static func evaluateSnapshotWithRig(
         species: WildlifeSpecies,
@@ -4794,7 +5031,6 @@ public final class WildlifeGroundAnimalSimulator {
             if plans[mid].courseDistance < scanMin { lo = mid + 1 } else { hi = mid }
         }
 
-        let effectiveFleeDist = spec.fleeDistance + min(5.0, max(0.0, riderSpeed) * spec.speedFearFactor)
         var rigScratch = [simd_float4x4](repeating: matrix_identity_float4x4, count: LandAnimalRigSolver.boneCount)
         var idx = lo
         while idx < plans.count && plans[idx].courseDistance <= scanMax {
@@ -4816,11 +5052,20 @@ public final class WildlifeGroundAnimalSimulator {
                     let fwdXZ = SIMD2<Float>(sin(yaw), -cos(yaw))
                     let rightXZ = SIMD2<Float>(cos(yaw), sin(yaw))
                     let relAngle = atan2(simd_dot(toRiderDir, rightXZ), simd_dot(toRiderDir, fwdXZ))
+                    let refS = course.sample(atDistance: Double(inst.motionParams.w))
+                    let signedLat = simd_dot(pos - refS.position, refS.right)
+                    let aheadDist = simd_dot(pos - riderPos, refS.tangent)
 
-                    if distToRider < effectiveFleeDist {
+                    if Self.shouldTriggerFlee(
+                        species: species,
+                        spec: spec,
+                        distToRider: distToRider,
+                        aheadDist: aheadDist,
+                        lateralDist: abs(signedLat),
+                        riderSpeed: riderSpeed,
+                        allowForwardZone: true
+                    ) {
                         // Show fleeing run pose angled away from cyclist & road
-                        let refS = course.sample(atDistance: Double(inst.motionParams.w))
-                        let signedLat = simd_dot(pos - refS.position, refS.right)
                         let side: Float = signedLat >= 0 ? 1.0 : -1.0
                         let outwardXZ = simd_normalize(SIMD2<Float>(refS.right.x, refS.right.z)) * side
                         let esc = simd_normalize((-toRiderDir) * 0.6 + outwardXZ * 0.7)
@@ -5105,12 +5350,26 @@ public final class WildlifeGroundAnimalSimulator {
         let nextGround: (pos: SIMD3<Float>, d: Float, lat: Float, slope: Float)
         if let g = evalTerrainDL(liveDL.d, liveDL.lat) {
             nextGround = g
-        } else {
-            // While turning away from a boundary/obstacle, step along the verified chosenDir!
+        } else if abs(rawDelta) <= 0.35 {
+            // Almost aligned with `chosenDir` (<= 20°): step along verified `chosenDir` along the contour boundary
             let altDL = worldOffsetToDL(dx: (st.position.x - pHere.x) + chosenDir.x * stepDist,
                                         dz: (st.position.z - pHere.z) + chosenDir.y * stepDist)
             guard let gAlt = evalTerrainDL(altDL.d, altDL.lat) else { return false }
             nextGround = gAlt
+        } else {
+            // Obstacle lies ahead along `liveFwd` while still turning toward `chosenDir`: pivot cleanly in place
+            // instead of crab-walking sideways/backwards along `chosenDir`!
+            let p0 = st.pitch
+            let c0 = st.crossSlope
+            let maxCross = min(0.45, spec.maxPitch * 1.35)
+            st.pitch = max(-spec.maxPitch, min(spec.maxPitch, p0 * cos(appliedDelta) + c0 * sin(appliedDelta)))
+            st.crossSlope = max(-maxCross, min(maxCross, -p0 * sin(appliedDelta) + c0 * cos(appliedDelta)))
+            st.speed += (min(st.speed, spec.cruiseSpeed * 0.45) - st.speed) * (1.0 - exp(-dt * 5.0))
+            let yawRate = appliedDelta / dt
+            let targetTurnBias = max(-1.0, min(1.0, yawRate / max(0.25, maxTurnRate * 0.75)))
+            st.turnBias += (targetTurnBias - st.turnBias) * (1.0 - exp(-dt * 6.0))
+            advanceStridePhase(state: &st, distStep: 0.0, absYawDelta: abs(appliedDelta), spec: spec, plan: plan)
+            return true
         }
 
         // Guard against stepping into a folded inner-bend region where the local (d, lat) Jacobian would degenerate

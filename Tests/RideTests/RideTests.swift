@@ -3499,6 +3499,256 @@ final class RideTests: XCTestCase {
         let snapBrach = try XCTUnwrap(snapOut.first)
         XCTAssertGreaterThan(snapBrach.poseParams.y, 0.3, "Approached Brachiosaurus should turn curiously toward cyclist")
         XCTAssertLessThan(snapBrach.poseParams.w, -0.05, "Towering Brachiosaurus should tilt head gently downward to peer at cyclist")
+
+        // 4. Forward-FOV flight anticipation for prey & herbivore giants (`stag`, `triceratops`, `brachiosaurus`):
+        //    must begin fleeing well ahead of a 10 m/s approaching cyclist (>20m), and specifically test the
+        //    forward-FOV corridor strictly beyond radial `effectiveFleeDist` plus `safeDistance` hysteresis cap!
+        for sp in [WildlifeSpecies.stag, .triceratops, .brachiosaurus] {
+            let plans = try XCTUnwrap(alpineData.wildlife.walkerPlans[sp])
+            let spec = try XCTUnwrap(sp.groundWalkSpec)
+            // Pick a roadside animal within the threat corridor (`lat < spec.fleeDistance * 0.85`)
+            let candidate = plans.first { p in
+                let inst0 = WildlifeGroundWalkerEvaluator.evaluatePlan(p, at: 12.0)
+                let s0 = course.sample(atDistance: Double(inst0.motionParams.w))
+                let lat = abs(simd_dot(SIMD3<Float>(inst0.positionAndScale.x, inst0.positionAndScale.y, inst0.positionAndScale.z) - s0.position, s0.right))
+                return lat < spec.fleeDistance * 0.85 && inst0.motionParams.w > 120.0
+            }
+            if let plan = candidate {
+                let approachSim = WildlifeGroundAnimalSimulator()
+                let inst0 = WildlifeGroundWalkerEvaluator.evaluatePlan(plan, at: 12.0)
+                let animalD = inst0.motionParams.w
+                var triggerAheadDist: Float? = nil
+                var tSim: Double = 12.0
+                var dRider = max(5.0, animalD - 110.0)
+                while dRider <= animalD {
+                    let rs = course.sample(atDistance: Double(dRider))
+                    approachSim.step(
+                        species: sp, plans: [plan], course: course, terrainQuery: terrainQuery,
+                        riderPos: rs.position, riderDist: dRider, riderSpeed: 10.0,
+                        worldTime: tSim, dt: 0.1, minDist: animalD - 160, maxDist: animalD + 160, into: &out
+                    )
+                    if approachSim.phases(for: sp).first == .fleeing, let live = out.first {
+                        triggerAheadDist = live.motionParams.w - dRider
+                        break
+                    }
+                    tSim += 0.1
+                    dRider += 1.0 // 10 m/s
+                }
+                let ahead = try XCTUnwrap(triggerAheadDist, "\(sp) inside roadside corridor must trigger flight before cyclist passes")
+                XCTAssertGreaterThan(ahead, 20.0, "\(sp) should start fleeing well ahead of rider (>20m) so movement is visible in forward view")
+            }
+        }
+
+        // 4b. Direct verification of the forward-FOV corridor (where radial `distToRider < effectiveFleeDist` CANNOT fire),
+        //     bear exclusion in that exact geometry, and `safeDistance` cap across all species up to 18 m/s!
+        let bearSpecCheck = try XCTUnwrap(WildlifeSpecies.bear.groundWalkSpec)
+        let corridorLat = stagSpec.fleeDistance * 0.85 // 28.9m
+        let riderSpeedTest: Float = 10.0
+        let stagEffFlee = stagSpec.fleeDistance + min(14.0, riderSpeedTest * stagSpec.speedFearFactor) // 43.0m
+        let radialOnlyAhead = sqrt(max(0.0, stagEffFlee * stagEffFlee - corridorLat * corridorLat)) // ~31.8m
+        let corridorOnlyAhead = radialOnlyAhead + 10.0 // ~41.8m -> distToRider ~50.8m > 43.0m!
+        let corridorDist = hypot(corridorOnlyAhead, corridorLat)
+        XCTAssertGreaterThan(corridorDist, stagEffFlee, "Test geometry must lie strictly outside radial effectiveFleeDist")
+        XCTAssertTrue(
+            WildlifeGroundAnimalSimulator.shouldTriggerFlee(
+                species: .stag, spec: stagSpec, distToRider: corridorDist,
+                aheadDist: corridorOnlyAhead, lateralDist: corridorLat, riderSpeed: riderSpeedTest, allowForwardZone: true
+            ),
+            "Stag in roadside corridor must flee via forward-FOV zone even when beyond radial effectiveFleeDist"
+        )
+        XCTAssertFalse(
+            WildlifeGroundAnimalSimulator.shouldTriggerFlee(
+                species: .stag, spec: stagSpec, distToRider: corridorDist,
+                aheadDist: corridorOnlyAhead, lateralDist: corridorLat, riderSpeed: riderSpeedTest, allowForwardZone: false
+            ),
+            "Returning stag must not re-trigger flight via forward-FOV zone outside radial effectiveFleeDist"
+        )
+        XCTAssertFalse(
+            WildlifeGroundAnimalSimulator.shouldTriggerFlee(
+                species: .bear, spec: bearSpecCheck, distToRider: corridorDist,
+                aheadDist: corridorOnlyAhead, lateralDist: corridorLat, riderSpeed: riderSpeedTest, allowForwardZone: true
+            ),
+            "Grizzly bear must never trigger forward-FOV prey flight"
+        )
+        // Also verify in live simulation with a synthetic roadside stag at `lat = 0.85 * fleeDistance`
+        let corridorCourseD: Double = 240.0
+        let corridorS = course.sample(atDistance: corridorCourseD)
+        let corridorPos = corridorS.position + corridorS.right * corridorLat
+        let syntheticStagPlan = GroundWalkPlan(
+            species: .stag,
+            waypoints: [GroundWalkWaypoint(position: corridorPos, yaw: 0.0, pitch: 0.0, crossSlope: 0.0, curvature: 0.0, arcLength: 0.0, courseDistance: Float(corridorCourseD))],
+            isClosedLoop: false, totalLength: 0.0,
+            courseDistance: Float(corridorCourseD), minCourseDistance: Float(corridorCourseD), maxCourseDistance: Float(corridorCourseD),
+            scale: 1.0, cruiseSpeed: 0.0, swingAmp: stagSpec.swingAmp, duty: stagSpec.duty,
+            turnRefRadius: stagSpec.turnRefRadius, turnFootRadius: stagSpec.turnRefRadius, maxTurnYawRate: 0.5,
+            startArcOffset: 0.0, timeOffset: 0.0, boutWalkDuration: 0.0, boutPauseDuration: 10.0, rampDuration: 1.0,
+            densityThreshold: 0.0, hueShift: 0.0, phaseSeed: 1.0
+        )
+        let zoneSim = WildlifeGroundAnimalSimulator()
+        var zoneTriggerAhead: Float? = nil
+        var zoneTriggerDist: Float? = nil
+        var zRiderD = Float(corridorCourseD) - 70.0
+        var zTime: Double = 5.0
+        while zRiderD <= Float(corridorCourseD) {
+            let rs = course.sample(atDistance: Double(zRiderD))
+            zoneSim.step(
+                species: .stag, plans: [syntheticStagPlan], course: course, terrainQuery: terrainQuery,
+                riderPos: rs.position, riderDist: zRiderD, riderSpeed: riderSpeedTest,
+                worldTime: zTime, dt: 0.1, minDist: Float(corridorCourseD) - 120, maxDist: Float(corridorCourseD) + 120, into: &out
+            )
+            if zoneSim.phases(for: .stag).first == .fleeing, let live = out.first {
+                zoneTriggerAhead = live.motionParams.w - zRiderD
+                zoneTriggerDist = hypot(rs.position.x - live.positionAndScale.x, rs.position.z - live.positionAndScale.z)
+                break
+            }
+            zTime += 0.1
+            zRiderD += 1.0
+        }
+        let zAhead = try XCTUnwrap(zoneTriggerAhead, "Roadside stag at lat=0.85*fleeDist must trigger flight via forward zone")
+        let zDist = try XCTUnwrap(zoneTriggerDist)
+        XCTAssertGreaterThan(zAhead, radialOnlyAhead + 2.0, "Forward-FOV corridor must trigger strictly earlier than radial fleeDistance")
+        XCTAssertGreaterThan(zDist, stagEffFlee, "Forward-FOV trigger point must exceed radial effectiveFleeDist")
+        XCTAssertLessThan(zDist, stagSpec.safeDistance, "Forward-FOV trigger point must remain strictly inside safeDistance")
+
+        // Verify for EVERY land species up to 18 m/s that forward zone never triggers at or beyond `safeDistance`!
+        for sp in [WildlifeSpecies.brachiosaurus, .triceratops, .stag, .ibex, .bear, .walkingBird] {
+            let spSpec = try XCTUnwrap(sp.groundWalkSpec)
+            let edgeLat = spSpec.fleeDistance * 0.91
+            let safeAhead = sqrt(max(0.0, spSpec.safeDistance * spSpec.safeDistance - edgeLat * edgeLat))
+            for testSpd: Float in [8.0, 10.0, 14.0, 18.0] {
+                let triggersAtSafe = WildlifeGroundAnimalSimulator.shouldTriggerFlee(
+                    species: sp, spec: spSpec, distToRider: spSpec.safeDistance + 0.05,
+                    aheadDist: safeAhead + 0.05, lateralDist: edgeLat, riderSpeed: testSpd, allowForwardZone: true
+                )
+                XCTAssertFalse(triggersAtSafe, "\(sp) at \(testSpd) m/s must never trigger flight beyond safeDistance (prevents flee/return cycling)")
+            }
+        }
+
+        // 5. Apex-predator Grizzly Bear composure, bold approach halt gates, non-bold calm, and close personal-space flee!
+        let bearPlans = try XCTUnwrap(alpineData.wildlife.walkerPlans[.bear])
+        let bearSpec = try XCTUnwrap(WildlifeSpecies.bear.groundWalkSpec)
+
+        // 5a. Bold grizzly during moving cyclist approach: never spooks at >18m, stays curious, steps closer
+        let boldBearPlan = try XCTUnwrap(bearPlans.first(where: { p in
+            let inst0 = WildlifeGroundWalkerEvaluator.evaluatePlan(p, at: 12.0)
+            let s0 = course.sample(atDistance: Double(inst0.motionParams.w))
+            let lat = abs(simd_dot(SIMD3<Float>(inst0.positionAndScale.x, inst0.positionAndScale.y, inst0.positionAndScale.z) - s0.position, s0.right))
+            return p.isBoldGrizzly && lat > 15.0 && inst0.motionParams.w > 120.0
+        }), "Alpine High must have at least one bold grizzly plan")
+        do {
+            let bearSim = WildlifeGroundAnimalSimulator()
+            let inst0 = WildlifeGroundWalkerEvaluator.evaluatePlan(boldBearPlan, at: 12.0)
+            let bearD = inst0.motionParams.w
+            let bearS0 = course.sample(atDistance: Double(bearD))
+            let startLat = abs(simd_dot(SIMD3<Float>(inst0.positionAndScale.x, inst0.positionAndScale.y, inst0.positionAndScale.z) - bearS0.position, bearS0.right))
+            var minObservedLat = startLat
+            var everSpookedEarly = false
+            var tSim: Double = 12.0
+            var dRider = max(5.0, bearD - 80.0)
+            while dRider <= bearD - 18.0 {
+                let rs = course.sample(atDistance: Double(dRider))
+                bearSim.step(
+                    species: .bear, plans: [boldBearPlan], course: course, terrainQuery: terrainQuery,
+                    riderPos: rs.position, riderDist: dRider, riderSpeed: 10.0,
+                    worldTime: tSim, dt: 0.1, minDist: bearD - 160, maxDist: bearD + 160, into: &out
+                )
+                if bearSim.phases(for: .bear).first == .fleeing {
+                    everSpookedEarly = true
+                }
+                if let live = out.first {
+                    let sLive = course.sample(atDistance: Double(live.motionParams.w))
+                    let livePos = SIMD3<Float>(live.positionAndScale.x, live.positionAndScale.y, live.positionAndScale.z)
+                    let lat = abs(simd_dot(livePos - sLive.position, sLive.right))
+                    minObservedLat = min(minObservedLat, lat)
+                    XCTAssertGreaterThanOrEqual(lat, 11.4, "Bold grizzly must stay clear of the 12m road-buffer halt threshold")
+                }
+                tSim += 0.1
+                dRider += 1.0
+            }
+            XCTAssertFalse(everSpookedEarly, "Grizzly bear should not spook and flee while cyclist is still >18m away")
+            XCTAssertEqual(bearSim.phases(for: .bear).first, .curious, "Grizzly should stay calmly alert/curious as cyclist approaches")
+            XCTAssertLessThan(minObservedLat, startLat - 0.5, "Bold grizzly should lumber slightly closer toward the approaching cyclist")
+        }
+
+        // 5b. Bold grizzly stationary-rider halt gate: lumber toward rider ~30m ahead, then stop cleanly at lat>=11.4 & dist>=15.2!
+        do {
+            let haltSim = WildlifeGroundAnimalSimulator()
+            let inst0 = WildlifeGroundWalkerEvaluator.evaluatePlan(boldBearPlan, at: 12.0)
+            let bearD = inst0.motionParams.w
+            let bearS0 = course.sample(atDistance: Double(bearD))
+            let startLat = abs(simd_dot(SIMD3<Float>(inst0.positionAndScale.x, inst0.positionAndScale.y, inst0.positionAndScale.z) - bearS0.position, bearS0.right))
+            let holdRiderD = max(5.0, bearD - 28.0)
+            let holdRiderS = course.sample(atDistance: Double(holdRiderD))
+            var minLat: Float = startLat
+            var minDistToRider: Float = 999.0
+            var tSim: Double = 12.0
+            for _ in 0..<240 { // 24 seconds — plenty of time to reach the 12m lateral or 16m radial halt gate
+                haltSim.step(
+                    species: .bear, plans: [boldBearPlan], course: course, terrainQuery: terrainQuery,
+                    riderPos: holdRiderS.position, riderDist: holdRiderD, riderSpeed: 0.0,
+                    worldTime: tSim, dt: 0.1, minDist: bearD - 160, maxDist: bearD + 160, into: &out
+                )
+                if let live = out.first {
+                    let livePos = SIMD3<Float>(live.positionAndScale.x, live.positionAndScale.y, live.positionAndScale.z)
+                    let sLive = course.sample(atDistance: Double(live.motionParams.w))
+                    let lat = abs(simd_dot(livePos - sLive.position, sLive.right))
+                    let distR = hypot(holdRiderS.position.x - livePos.x, holdRiderS.position.z - livePos.z)
+                    minLat = min(minLat, lat)
+                    minDistToRider = min(minDistToRider, distR)
+                }
+                tSim += 0.1
+            }
+            XCTAssertEqual(haltSim.phases(for: .bear).first, .curious, "Stationary rider 28m away should keep bold grizzly in curious mode")
+            XCTAssertLessThan(minLat, startLat - 1.0, "Bold grizzly should approach significantly toward stationary rider")
+            XCTAssertGreaterThanOrEqual(minLat, 11.4, "Bold grizzly must halt at the 12m road-clearance gate (with damping margin)")
+            XCTAssertGreaterThanOrEqual(minDistToRider, 15.2, "Bold grizzly must halt at the 16m rider-distance gate (with damping margin)")
+        }
+
+        // 5c. Non-bold grizzly stays calmly planted in `.curious` (does not approach)
+        if let calmBearPlan = bearPlans.first(where: { !$0.isBoldGrizzly && $0.courseDistance > 120.0 }) {
+            let calmSim = WildlifeGroundAnimalSimulator()
+            let inst0 = WildlifeGroundWalkerEvaluator.evaluatePlan(calmBearPlan, at: 12.0)
+            let bearD = inst0.motionParams.w
+            let holdRiderD = max(5.0, bearD - 30.0)
+            let holdRiderS = course.sample(atDistance: Double(holdRiderD))
+            var prevPos = SIMD3<Float>(inst0.positionAndScale.x, inst0.positionAndScale.y, inst0.positionAndScale.z)
+            var lastStepDist: Float = 0.0
+            var tSim: Double = 12.0
+            for stepIdx in 0..<40 {
+                calmSim.step(
+                    species: .bear, plans: [calmBearPlan], course: course, terrainQuery: terrainQuery,
+                    riderPos: holdRiderS.position, riderDist: holdRiderD, riderSpeed: 0.0,
+                    worldTime: tSim, dt: 0.1, minDist: bearD - 160, maxDist: bearD + 160, into: &out
+                )
+                if let live = out.first {
+                    let curPos = SIMD3<Float>(live.positionAndScale.x, live.positionAndScale.y, live.positionAndScale.z)
+                    if stepIdx == 39 {
+                        lastStepDist = hypot(curPos.x - prevPos.x, curPos.z - prevPos.z)
+                    }
+                    prevPos = curPos
+                }
+                tSim += 0.1
+            }
+            XCTAssertEqual(calmSim.phases(for: .bear).first, .curious, "Non-bold grizzly should watch calmly in curious mode")
+            XCTAssertLessThan(lastStepDist / 0.1, 0.08, "Non-bold grizzly should come to a calm halt instead of lumbering toward rider")
+        }
+
+        // 5d. Close personal-space pass-by (<11.5m) finally causes grizzly to lope away (`.fleeing`)
+        do {
+            let closeSim = WildlifeGroundAnimalSimulator()
+            let inst0 = WildlifeGroundWalkerEvaluator.evaluatePlan(boldBearPlan, at: 12.0)
+            let bearPos = SIMD3<Float>(inst0.positionAndScale.x, inst0.positionAndScale.y, inst0.positionAndScale.z)
+            let bearD = inst0.motionParams.w
+            // Place rider only 8m from the grizzly (strictly inside bearSpec.fleeDistance == 11.5m)
+            let closeRiderPos = bearPos + SIMD3<Float>(8.0, 0.0, 0.0)
+            closeSim.step(
+                species: .bear, plans: [boldBearPlan], course: course, terrainQuery: terrainQuery,
+                riderPos: closeRiderPos, riderDist: bearD, riderSpeed: 8.0,
+                worldTime: 12.0, dt: 0.1, minDist: bearD - 160, maxDist: bearD + 160, into: &out
+            )
+            XCTAssertLessThan(8.0, bearSpec.fleeDistance)
+            XCTAssertEqual(closeSim.phases(for: .bear).first, .fleeing, "Grizzly must still retreat when cyclist crowds inside personal-space fleeDistance")
+        }
     }
 
     func testLandAnimalBiomechanicalRigAndThreeBoneIK() throws {
@@ -3798,6 +4048,26 @@ final class RideTests: XCTestCase {
                 XCTAssertGreaterThan(fb.x, 0.10, "Fallback on uphill forelimb must use tangent plane (-z*tan(pitch)), not 0.0")
             }
         }
+
+        // 11. Verify Grizzly Bear mesh eyes sit visibly outside the head fur surface and shaggy fur finish is bear-only!
+        let archetypes = WildlifeSystem.buildArchetypes()
+        let bearVerts = archetypes.meshes[.bear] ?? []
+        let stagVerts = archetypes.meshes[.stag] ?? []
+        XCTAssertFalse(bearVerts.isEmpty)
+        let bearEyeVerts = bearVerts.filter { v in
+            v.extra.y > 0.90 && v.position.z < -1.28 && v.position.z > -1.40 && v.position.y > 1.18 && abs(v.position.x) > 0.10
+        }
+        let bearHeadFurNearEye = bearVerts.filter { v in
+            v.extra.y > 0.04 && v.extra.y < 0.20 && abs(v.position.z - (-1.335)) < 0.045 && abs(v.position.y - 1.225) < 0.045
+        }
+        XCTAssertFalse(bearEyeVerts.isEmpty, "Grizzly bear mesh must contain eye vertices near the brow")
+        XCTAssertFalse(bearHeadFurNearEye.isEmpty, "Grizzly bear mesh must contain shaggy head fur (`finFurShaggy`) near the brow")
+        let maxEyeX = bearEyeVerts.map { abs($0.position.x) }.max() ?? 0.0
+        let maxHeadSurfaceX = bearHeadFurNearEye.map { abs($0.position.x) }.max() ?? 0.0
+        XCTAssertGreaterThan(maxEyeX, maxHeadSurfaceX + 0.015, "Grizzly eyes must protrude visibly outside the head fur surface (not buried)")
+        // Ensure sleek cervids (stag) do NOT receive shaggy bear fur finish
+        let stagShaggyVerts = stagVerts.filter { $0.extra.y > 0.04 && $0.extra.y < 0.20 }
+        XCTAssertTrue(stagShaggyVerts.isEmpty, "Red Deer Stag must keep sleek fur (`finish <= 0.04`), not grizzly shag")
     }
 
     func testLandAnimalsNeverTeleportOrBlinkOutAcrossFullCourseRide() throws {
@@ -3811,10 +4081,11 @@ final class RideTests: XCTestCase {
             var outInsts: [WildlifeInstance] = []
             var outBones: [simd_float4x4] = []
 
-            // Track every animal by unique (species, hueShift, densityThreshold) key across the entire 620s ride!
+            // Track every animal by unique (species, hueShift, densityThreshold) key across the entire ride!
             struct TrackedAnimal {
                 var pos: SIMD3<Float>
                 var courseDist: Float
+                var yaw: Float
                 var stridePhase: Float
                 var gaitBlend: Float
                 var lastStep: Int
@@ -3826,6 +4097,8 @@ final class RideTests: XCTestCase {
             var blinkOutCount = 0
             var phasePopCount = 0
             var worstPhasePopDesc = ""
+            var crabWalkCount = 0
+            var worstCrabDesc = ""
 
             let dt: Float = 0.05 // 20Hz simulation across full workout
             let totalSteps = 5000 // 250 seconds (~2.5 km of riding encountering dozens of stags, bears, dinos)
@@ -3866,10 +4139,13 @@ final class RideTests: XCTestCase {
                     for inst in outInsts {
                         let key = "\(sp.rawValue)_\(Int((inst.behaviorParams.x * 10000).rounded()))_\(Int((inst.behaviorParams.y * 10000).rounded()))"
                         let pos = SIMD3<Float>(inst.positionAndScale.x, inst.positionAndScale.y, inst.positionAndScale.z)
+                        let yaw = inst.motionParams.x
                         let phase = inst.motionParams.z
                         let gaitB = inst.behaviorParams.w
                         if let prev = prevByKey[key] {
-                            let jumpXZ = hypot(pos.x - prev.pos.x, pos.z - prev.pos.z)
+                            let dx = pos.x - prev.pos.x
+                            let dz = pos.z - prev.pos.z
+                            let jumpXZ = hypot(dx, dz)
                             let jumpY = abs(pos.y - prev.pos.y)
                             let stepGap = stepIdx - prev.lastStep
                             if stepGap > 1 && prev.courseDist > riderDist - 60.0 && prev.courseDist < riderDist + 400.0 {
@@ -3889,14 +4165,25 @@ final class RideTests: XCTestCase {
                                     worstPhasePopDesc = "\(styleName) \(sp) at t=\(String(format: "%.2f", worldT))s phase jumped \(String(format: "%.2f", dPhase)) rad"
                                 }
                             }
+                            if stepGap == 1 && jumpXZ > 0.025 {
+                                let travelYaw = atan2(dx, -dz)
+                                let headingDiff = abs(atan2(sin(travelYaw - yaw), cos(travelYaw - yaw)))
+                                if headingDiff > 0.45 {
+                                    crabWalkCount += 1
+                                    if worstCrabDesc.isEmpty {
+                                        worstCrabDesc = "\(styleName) \(sp) at t=\(String(format: "%.2f", worldT))s moved \(String(format: "%.3f", jumpXZ))m at headingDiff=\(String(format: "%.2f", headingDiff)) rad"
+                                    }
+                                }
+                            }
                         }
-                        prevByKey[key] = TrackedAnimal(pos: pos, courseDist: inst.motionParams.w, stridePhase: phase, gaitBlend: gaitB, lastStep: stepIdx)
+                        prevByKey[key] = TrackedAnimal(pos: pos, courseDist: inst.motionParams.w, yaw: yaw, stridePhase: phase, gaitBlend: gaitB, lastStep: stepIdx)
                     }
                 }
             }
             XCTAssertEqual(teleportCount, 0, "\(styleName): detected \(teleportCount) single-frame teleports! Worst: \(worstJumpDesc)")
             XCTAssertEqual(blinkOutCount, 0, "\(styleName): detected \(blinkOutCount) mid-visibility blink-outs!")
             XCTAssertEqual(phasePopCount, 0, "\(styleName): detected \(phasePopCount) leg phase pops! Worst: \(worstPhasePopDesc)")
+            XCTAssertEqual(crabWalkCount, 0, "\(styleName): detected \(crabWalkCount) crab-walk/backwards-walk frames! First: \(worstCrabDesc)")
         }
     }
 }

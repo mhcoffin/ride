@@ -509,16 +509,16 @@ public enum LandAnimalRigSolver {
         gaitModel: .ursidPlantigrade,
         isBiped: false,
         pelvisPos: SIMD3<Float>(0, 1.02,  0.60),
-        lumbarPos: SIMD3<Float>(0, 1.08,  0.08),
-        thoraxPos: SIMD3<Float>(0, 1.20, -0.46), // Signature grizzly shoulder hump!
-        neck0Pos:  SIMD3<Float>(0, 1.14, -0.78),
-        neck1Pos:  SIMD3<Float>(0, 1.10, -0.92),
-        headPos:   SIMD3<Float>(0, 1.06, -1.02), // Broad low-slung bear skull!
-        snoutPos:  SIMD3<Float>(0, 0.97, -1.40),
+        lumbarPos: SIMD3<Float>(0, 1.05,  0.10),
+        thoraxPos: SIMD3<Float>(0, 1.22, -0.48), // Signature grizzly shoulder hump!
+        neck0Pos:  SIMD3<Float>(0, 1.13, -0.86),
+        neck1Pos:  SIMD3<Float>(0, 1.16, -1.04),
+        headPos:   SIMD3<Float>(0, 1.20, -1.18), // Proud broad grizzly skull clear of shoulders!
+        snoutPos:  SIMD3<Float>(0, 1.10, -1.64),
         tail0Pos:  SIMD3<Float>(0, 0.96,  0.94),
-        tail1Pos:  SIMD3<Float>(0, 0.90,  1.00),
-        tail2Pos:  SIMD3<Float>(0, 0.86,  1.04),
-        tailTipPos: SIMD3<Float>(0, 0.84, 1.07),
+        tail1Pos:  SIMD3<Float>(0, 0.93,  0.99),
+        tail2Pos:  SIMD3<Float>(0, 0.91,  1.02),
+        tailTipPos: SIMD3<Float>(0, 0.90, 1.04),
         forelimb: LimbBindDef(
             root:  SIMD3<Float>(0.27, 1.08, -0.48),
             mid1:  SIMD3<Float>(0.33, 0.66, -0.38), // Heavy backward/slightly outward elbow

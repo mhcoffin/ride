@@ -4625,38 +4625,62 @@ public enum RideShaders {
             float3 dustRim = mix(skyAmb, sunLight * 0.30, 0.35) * rim * 0.08;
             col = srgbToLinear(hideCol) * (skyAmb * 1.04 + sunLight * wrapNdl * 0.98) * ao + sunLight * leatherSpec + sssWing + dustRim;
         } else {
-            // MAMMALIAN FUR / COAT (Brown Bear, Red Deer Stag, Alpine Ibex):
-            // Directional clumped guard-hair strands with bump relief + natural coat mottling + warm velvet rim fuzz!
-            float furFade = 1.0 - smoothstep(0.008, 0.032, fwL);
-            float3 furP = float3(lp.x * 18.0, lp.y * 8.5 + lp.z * 3.5, lp.z * 16.0);
-            float tuft = (furFade > 0.02) ? vnoise3(furP) : 0.5;
+            // MAMMALIAN FUR / COAT:
+            // - Sleek short coat (`finish <= 0.04`: Red Deer Stag, Alpine Ibex): directional hair tufts + dorsal countershading.
+            // - Shaggy grizzly coat (`finish > 0.04`: Brown Bear): adds fast 2-octave shaggy lock clumps & sunlit silver-tip highlights!
+            bool isShaggyBear = (finish > 0.04);
+            float shagFade = isShaggyBear ? (1.0 - smoothstep(0.020, 0.075, fwL)) : 0.0;
+            float furFade  = 1.0 - smoothstep(0.008, 0.032, fwL);
+            float3 furP  = float3(lp.x * 18.0, lp.y * 8.5 + lp.z * 3.5, lp.z * 16.0);
+            float shagClump = 0.5;
+            float tuft      = (furFade > 0.02) ? vnoise3(furP) : 0.5;
             float macroCoat = fbm3(lp * 2.4 + float3(2.3, 1.1, 4.7));
+            float3 gL = float3(0.0);
+            if (shagFade > 0.02) {
+                float3 shagP = float3(lp.x * 7.2, lp.y * 4.2 + lp.z * 2.4, lp.z * 7.2);
+                shagClump = fbm3Fast2(shagP);
+                float es = 0.045;
+                float sx = fbm3Fast2(shagP + float3(es * 7.2, 0.0, 0.0));
+                float sy = fbm3Fast2(shagP + float3(0.0, es * 4.2, 0.0));
+                float sz = fbm3Fast2(shagP + float3(0.0, es * 2.4, es * 7.2));
+                gL += float3(sx - shagClump, sy - shagClump, sz - shagClump) / es * (0.065 * shagFade);
+            }
             if (furFade > 0.02) {
                 float e = 0.022;
                 float tx = vnoise3(furP + float3(e * 18.0, 0.0, 0.0));
                 float ty = vnoise3(furP + float3(0.0, e * 8.5, 0.0));
                 float tz = vnoise3(furP + float3(0.0, e * 3.5, e * 16.0));
-                float3 gL = float3(tx - tuft, ty - tuft, tz - tuft) / e * (0.045 * furFade);
+                gL += float3(tx - tuft, ty - tuft, tz - tuft) / e * (0.048 * furFade);
+            }
+            if (shagFade > 0.02 || furFade > 0.02) {
                 float3 gW = float3(gL.x * cyYaw - gL.z * syYaw, gL.y, gL.x * syYaw + gL.z * cyYaw);
                 n = normalize(nGeom - (gW - nGeom * dot(gW, nGeom)));
             }
             float bellyMask = smoothstep(0.15, -0.62, nGeom.y);
             float dorsalMask = smoothstep(0.05, 0.72, nGeom.y);
-            float3 furCol = baseCol * mix(0.84, 1.12, macroCoat);
-            // Subtle darker spine/shoulder grizzling & lighter countershaded underside
-            furCol *= mix(1.0, 0.84, dorsalMask * 0.45);
-            furCol = mix(furCol, furCol * 1.24 + float3(0.05, 0.04, 0.025), bellyMask * 0.38);
-            furCol *= mix(1.0, 0.82 + 0.34 * tuft, furFade);
+            float3 furCol = baseCol * mix(0.84, 1.14, macroCoat);
+            if (isShaggyBear) {
+                // Sunlit silver-tip guard-hair highlights along dorsal tufts + deep shaggy lock shading
+                float silverTip = smoothstep(0.54, 0.78, shagClump) * dorsalMask * shagFade;
+                furCol = mix(furCol, furCol * 1.22 + float3(0.05, 0.04, 0.025), silverTip * 0.42);
+                furCol *= mix(1.0, 0.84 + 0.32 * shagClump, shagFade * 0.65);
+            } else {
+                // Sleek cervids & alpine ungulates keep darker dorsal countershading
+                furCol *= mix(1.0, 0.84, dorsalMask * 0.45);
+            }
+            furCol = mix(furCol, furCol * 1.20 + float3(0.04, 0.03, 0.02), bellyMask * 0.32);
+            furCol *= mix(1.0, 0.84 + 0.32 * tuft, furFade * 0.75);
 
             // Dusty lower legs / paws
             float pawDust = smoothstep(0.32, 0.02, lp.y) * (0.4 + 0.6 * macroCoat);
-            furCol = mix(furCol, float3(0.30, 0.26, 0.21), pawDust * 0.32);
+            furCol = mix(furCol, float3(0.32, 0.27, 0.22), pawDust * 0.28);
 
-            float rim = pow(1.0 - max(0.0, dot(n, viewDir)), 2.8);
+            float rim = pow(1.0 - max(0.0, dot(n, viewDir)), 2.5);
             float3 skyAmb = evalDiffuseIBL(n, isAlpine);
-            float wrapNdl = clamp((dot(n, sunD) + 0.38) / 1.38, 0.0, 1.0) * riderShadow;
-            float3 furRim = mix(skyAmb, sunLight * 0.32, 0.55) * rim * 0.28 * (0.45 + 0.55 * shadow);
-            col = srgbToLinear(furCol) * (skyAmb * 1.24 + sunLight * wrapNdl * 0.98) * ao + furRim;
+            float wrapNdl = clamp((dot(n, sunD) + 0.42) / 1.42, 0.0, 1.0) * riderShadow;
+            float rimGain = isShaggyBear ? 0.34 : 0.28;
+            float3 furRim = mix(skyAmb, sunLight * 0.38, isShaggyBear ? 0.60 : 0.50) * rim * rimGain * (0.50 + 0.50 * shadow);
+            col = srgbToLinear(furCol) * (skyAmb * (isShaggyBear ? 1.28 : 1.18) + sunLight * wrapNdl * 0.98) * ao + furRim;
         }
 
         if (isAlpine) {
