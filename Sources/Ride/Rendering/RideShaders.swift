@@ -3715,6 +3715,116 @@ public enum RideShaders {
         n = normalize(n);
     }
 
+    // Exact 25-bone biomechanical skeletal skinning for all 6 land animals (Brachiosaurus, Triceratops, Stag, Ibex, Bear, Grouse).
+    // Uses continuous anatomical chain addressing from (chan, w) so spines bend, 3-bone limbs articulate smoothly
+    // across elbow/stifle/carpus/hock/fetlock, feet conform to exact terrain slope, and skulls stay 100% rigid!
+    inline void skinLandAnimalVertex(
+        thread float3& p,
+        thread float3& n,
+        float2 animUV,
+        float animMode,
+        const device float4x4* rigBones,
+        uint iid
+    ) {
+        uint base = iid * 25u;
+        float chan = animUV.x;
+        float w = clamp(animUV.y, 0.0, 1.0);
+        bool isBiped = (int(round(animMode)) == 3);
+
+        uint bA = 0u;
+        uint bB = 0u;
+        float blend = 0.0;
+
+        if (abs(chan) < 0.5) {
+            // Spine / Torso: pelvis (0) -> lumbar (1) -> thorax (2)
+            if (w < 0.5) {
+                bA = 0u; bB = 1u;
+                blend = smoothstep(0.05, 0.45, w);
+            } else {
+                bA = 1u; bB = 2u;
+                blend = smoothstep(0.55, 0.95, w);
+            }
+        } else if (chan > 1.5 && chan < 2.5) {
+            // Articulated Neck & 100% Rigid Skull: thorax (2) -> neck0 (3) -> neck1 (4) -> rigid head (5)
+            if (w < 0.34) {
+                bA = 2u; bB = 3u;
+                blend = smoothstep(0.00, 0.34, w);
+            } else if (w < 0.70) {
+                bA = 3u; bB = 4u;
+                blend = smoothstep(0.34, 0.70, w);
+            } else if (w < 0.92) {
+                bA = 4u; bB = 5u;
+                blend = smoothstep(0.70, 0.92, w);
+            } else {
+                bA = 5u; bB = 5u;
+                blend = 0.0;
+            }
+        } else if (chan < -1.5 && chan > -2.5) {
+            // Traveling-Wave Counterbalance Tail: pelvis (0) -> tail0 (6) -> tail1 (7) -> tail2 (8)
+            if (w < 0.34) {
+                bA = 0u; bB = 6u;
+                blend = smoothstep(0.00, 0.34, w);
+            } else if (w < 0.68) {
+                bA = 6u; bB = 7u;
+                blend = smoothstep(0.34, 0.68, w);
+            } else {
+                bA = 7u; bB = 8u;
+                blend = smoothstep(0.68, 0.98, w);
+            }
+        } else if (abs(chan) > 0.5 && abs(chan) < 1.5) {
+            // Forelimbs (or Left/Right avian legs on Walking Grouse): LF 9..12, RF 13..16
+            uint rootB = isBiped ? 0u : 2u;
+            uint limbBase = (chan > 0.0) ? 9u : 13u;
+            if (w < 0.14) {
+                bA = rootB; bB = limbBase + 0u;
+                blend = smoothstep(0.00, 0.14, w);
+            } else if (w < 0.48) {
+                bA = limbBase + 0u; bB = limbBase + 1u;
+                blend = smoothstep(0.24, 0.42, w);
+            } else if (w < 0.78) {
+                bA = limbBase + 1u; bB = limbBase + 2u;
+                blend = smoothstep(0.57, 0.75, w);
+            } else if (w < 0.94) {
+                bA = limbBase + 2u; bB = limbBase + 3u;
+                blend = smoothstep(0.84, 0.94, w);
+            } else {
+                bA = limbBase + 3u; bB = limbBase + 3u;
+                blend = 0.0;
+            }
+        } else if (abs(chan) > 2.5) {
+            // Hindlimbs (or Left/Right folded balance wings on Walking Grouse): LR 17..20, RR 21..24
+            uint rootB = isBiped ? 2u : 0u;
+            uint limbBase = (chan > 0.0) ? 17u : 21u;
+            if (w < 0.14) {
+                bA = rootB; bB = limbBase + 0u;
+                blend = smoothstep(0.00, 0.14, w);
+            } else if (w < 0.48) {
+                bA = limbBase + 0u; bB = limbBase + 1u;
+                blend = smoothstep(0.24, 0.42, w);
+            } else if (w < 0.78) {
+                bA = limbBase + 1u; bB = limbBase + 2u;
+                blend = smoothstep(0.57, 0.75, w);
+            } else if (w < 0.94) {
+                bA = limbBase + 2u; bB = limbBase + 3u;
+                blend = smoothstep(0.84, 0.94, w);
+            } else {
+                bA = limbBase + 3u; bB = limbBase + 3u;
+                blend = 0.0;
+            }
+        }
+
+        float4x4 mA = rigBones[base + bA];
+        float4x4 mB = rigBones[base + bB];
+        float4 pA = mA * float4(p, 1.0);
+        float4 pB = mB * float4(p, 1.0);
+        float3 nA = (mA * float4(n, 0.0)).xyz;
+        float3 nB = (mB * float4(n, 0.0)).xyz;
+        p = mix(pA.xyz, pB.xyz, blend);
+        float3 nMix = mix(nA, nB, blend);
+        float nLen = length(nMix);
+        n = (nLen > 1e-4) ? (nMix / nLen) : n;
+    }
+
     // Shared real-time skeletal/kinematic deformation helper used identically by main & shadow passes!
     void animateWildlifeVertex(
         float3 localP,
@@ -4256,6 +4366,7 @@ public enum RideShaders {
         VertexIn in [[stage_in]],
         constant RideUniforms& u [[buffer(1)]],
         const device WildlifeInstance* instances [[buffer(2)]],
+        const device float4x4* rigBones [[buffer(3)]],
         uint iid [[instance_id]]
     ) {
         WildlifeInstance inst = instances[iid];
@@ -4265,6 +4376,7 @@ public enum RideShaders {
         int animModeInt = int(round(in.extra.w));
         float density = u.wildlifeParams.x;
         bool allowPrehistoric = (u.wildlifeParams.y > 0.5);
+        bool isSkinnedRig = (u.wildlifeParams.z > 3.5);
         bool isDynamicGround = (u.wildlifeParams.z > 2.5);
         bool isPrehistoricGated = (animModeInt != 5) && !isDynamicGround && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
         if (inst.behaviorParams.x > density || isPrehistoricGated) {
@@ -4285,8 +4397,23 @@ public enum RideShaders {
         float3 wPos;
         float3 wNorm;
         float animYaw;
-        float wingOpen;
-        animateWildlifeVertex(in.position, in.normal, in.uv, in.extra.w, inst, u.cameraPos.w, isDynamicGround, u.wildlifeLegIK, u.wildlifeGaitParams, wPos, wNorm, animYaw, wingOpen);
+        float wingOpen = 1.0;
+        if (isSkinnedRig) {
+            float3 p = in.position;
+            float3 n = in.normal;
+            skinLandAnimalVertex(p, n, in.uv, in.extra.w, rigBones, iid);
+            float scale = inst.positionAndScale.w;
+            float yaw = inst.motionParams.x;
+            p *= scale;
+            float cy = cos(yaw), sy = sin(yaw);
+            float3 rotP = float3(p.x * cy - p.z * sy, p.y, p.x * sy + p.z * cy);
+            float3 rotN = normalize(float3(n.x * cy - n.z * sy, n.y, n.x * sy + n.z * cy));
+            wPos = inst.positionAndScale.xyz + rotP;
+            wNorm = rotN;
+            animYaw = yaw;
+        } else {
+            animateWildlifeVertex(in.position, in.normal, in.uv, in.extra.w, inst, u.cameraPos.w, isDynamicGround, u.wildlifeLegIK, u.wildlifeGaitParams, wPos, wNorm, animYaw, wingOpen);
+        }
 
         float aheadDist = inst.motionParams.w - u.rideParams.x;
         float distFade = 1.0 - smoothstep(460.0, 650.0, aheadDist);
@@ -4544,6 +4671,7 @@ public enum RideShaders {
         VertexIn in [[stage_in]],
         constant RideUniforms& u [[buffer(1)]],
         const device WildlifeInstance* instances [[buffer(2)]],
+        const device float4x4* rigBones [[buffer(3)]],
         uint iid [[instance_id]]
     ) {
         WildlifeInstance inst = instances[iid];
@@ -4551,6 +4679,7 @@ public enum RideShaders {
         int animModeInt = int(round(in.extra.w));
         float density = u.wildlifeParams.x;
         bool allowPrehistoric = (u.wildlifeParams.y > 0.5);
+        bool isSkinnedRig = (u.wildlifeParams.z > 3.5);
         bool isDynamicGround = (u.wildlifeParams.z > 2.5);
         bool isPrehistoricGated = (animModeInt != 5) && !isDynamicGround && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
         if (inst.behaviorParams.x > density || isPrehistoricGated) {
@@ -4561,8 +4690,20 @@ public enum RideShaders {
         float3 wPos;
         float3 wNorm;
         float animYaw;
-        float wingOpen;
-        animateWildlifeVertex(in.position, in.normal, in.uv, in.extra.w, inst, u.cameraPos.w, isDynamicGround, u.wildlifeLegIK, u.wildlifeGaitParams, wPos, wNorm, animYaw, wingOpen);
+        float wingOpen = 1.0;
+        if (isSkinnedRig) {
+            float3 p = in.position;
+            float3 n = in.normal;
+            skinLandAnimalVertex(p, n, in.uv, in.extra.w, rigBones, iid);
+            float scale = inst.positionAndScale.w;
+            float yaw = inst.motionParams.x;
+            p *= scale;
+            float cy = cos(yaw), sy = sin(yaw);
+            float3 rotP = float3(p.x * cy - p.z * sy, p.y, p.x * sy + p.z * cy);
+            wPos = inst.positionAndScale.xyz + rotP;
+        } else {
+            animateWildlifeVertex(in.position, in.normal, in.uv, in.extra.w, inst, u.cameraPos.w, isDynamicGround, u.wildlifeLegIK, u.wildlifeGaitParams, wPos, wNorm, animYaw, wingOpen);
+        }
         out.clipPos = u.lightViewProjection * float4(wPos, 1.0);
         return out;
     }
@@ -5019,7 +5160,7 @@ public enum RideShaders {
             // Dynamic CPU-simulated flocking corvid (crow / jay): live position, pitch & bankRoll already computed on CPU!
             outPitch = orbitOrWalk;
             outRoll = speed;
-        } else if (pbrAnimKind == 3) {
+        } else if (pbrAnimKind == 3 || pbrAnimKind == 4) {
             // Dynamic CPU-simulated terrain-walking/running ground animal (Brachiosaurus, Triceratops, Stag, Bear, Ibex, Grouse):
             // live grounded 3D position, heading & terrain slope pitch already computed on CPU!
             outPitch = orbitOrWalk;
@@ -5189,7 +5330,7 @@ public enum RideShaders {
         float density = u.wildlifeParams.x;
         bool allowPrehistoric = (u.wildlifeParams.y > 0.5);
         int pbrAnimKind = int(round(u.wildlifeParams.z));
-        bool isPrehistoricGated = (pbrAnimKind != 1) && (pbrAnimKind != 3) && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
+        bool isPrehistoricGated = (pbrAnimKind != 1) && (pbrAnimKind != 3) && (pbrAnimKind != 4) && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
         if (inst.behaviorParams.x > density || isPrehistoricGated) {
             out.clipPos = float4(2.0, 2.0, 2.0, 1.0);
             out.worldPos = float3(0);
@@ -5256,7 +5397,7 @@ public enum RideShaders {
         float density = u.wildlifeParams.x;
         bool allowPrehistoric = (u.wildlifeParams.y > 0.5);
         int pbrAnimKind = int(round(u.wildlifeParams.z));
-        bool isPrehistoricGated = (pbrAnimKind != 1) && (pbrAnimKind != 3) && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
+        bool isPrehistoricGated = (pbrAnimKind != 1) && (pbrAnimKind != 3) && (pbrAnimKind != 4) && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
         if (inst.behaviorParams.x > density || isPrehistoricGated) {
             out.clipPos = float4(2.0, 2.0, 2.0, 1.0);
             out.uv = float2(0);

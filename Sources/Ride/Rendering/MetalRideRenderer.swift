@@ -247,6 +247,9 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private let alpineGroundSimulator = WildlifeGroundAnimalSimulator()
     private var dynamicFlockRings: [WildlifeSpecies: (buffers: [MTLBuffer], capacity: Int, ringIndex: Int)] = [:]
     private var dynamicFlockScratch: [WildlifeInstance] = []
+    private var dynamicRigBoneRings: [WildlifeSpecies: (buffers: [MTLBuffer], capacity: Int, ringIndex: Int)] = [:]
+    private var dynamicRigBoneScratch: [simd_float4x4] = []
+    private let identityRigBoneBuffer: MTLBuffer
 
     // Compact 3D roadside section sign mesh & high-DPI mipmapped texture array (refreshes when course/FTP/bias changes)
     private var signVertexBuffer: MTLBuffer?
@@ -619,6 +622,14 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 options: .storageModeShared
             ) else { return nil }
             self.emptyWaterObstacleBuffer = emptyObsBuf
+
+            var idBones = [simd_float4x4](repeating: matrix_identity_float4x4, count: LandAnimalRigSolver.boneCount)
+            guard let idBoneBuf = device.makeBuffer(
+                bytes: &idBones,
+                length: idBones.count * MemoryLayout<simd_float4x4>.stride,
+                options: .storageModeShared
+            ) else { return nil }
+            self.identityRigBoneBuffer = idBoneBuf
         } catch {
             NSLog("Ride Metal pipeline init error: \(error)")
             return nil
@@ -916,6 +927,26 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         let buf = entry.buffers[entry.ringIndex % entry.buffers.count]
         entry.ringIndex = (entry.ringIndex + 1) % entry.buffers.count
         dynamicFlockRings[species] = entry
+        return buf
+    }
+
+    private func ensureDynamicRigBoneBuffer(for species: WildlifeSpecies, matrixCount: Int) -> MTLBuffer? {
+        guard matrixCount > 0 else { return nil }
+        let needed = max(matrixCount, LandAnimalRigSolver.boneCount * 16)
+        var entry = dynamicRigBoneRings[species] ?? (buffers: [], capacity: 0, ringIndex: 0)
+        if entry.buffers.count < 3 || needed > entry.capacity {
+            let allocCount = Int(Double(needed) * 1.35)
+            let byteLen = allocCount * MemoryLayout<simd_float4x4>.stride
+            var bufs: [MTLBuffer] = []
+            for _ in 0..<3 {
+                guard let b = device.makeBuffer(length: byteLen, options: .storageModeShared) else { return nil }
+                bufs.append(b)
+            }
+            entry = (buffers: bufs, capacity: allocCount, ringIndex: 0)
+        }
+        let buf = entry.buffers[entry.ringIndex % entry.buffers.count]
+        entry.ringIndex = (entry.ringIndex + 1) % entry.buffers.count
+        dynamicRigBoneRings[species] = entry
         return buf
     }
 
@@ -1499,7 +1530,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         let buffers = snapshot.style == .alpineHigh ? alpineHighBuffers : forestValleyBuffers
 
         // Update visible dynamic corvid flocks & terrain-walking ground wildlife once per frame before shadow & main passes
-        var dynamicFlocksForFrame: [WildlifeSpecies: (buffer: MTLBuffer, count: Int)] = [:]
+        var dynamicFlocksForFrame: [WildlifeSpecies: (buffer: MTLBuffer, count: Int, rigBuffer: MTLBuffer?)] = [:]
         if snapshot.wildlifeDensities.anyEnabled {
             let flockSim = snapshot.style == .alpineHigh ? alpineFlockSimulator : forestFlockSimulator
             let flockMinDist = riderDist - 120.0 - Float(abs(camYaw) > 0.0005 ? 50.0 : 0.0)
@@ -1533,7 +1564,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                             memcpy(buf.contents(), src, raw.count)
                         }
                     }
-                    dynamicFlocksForFrame[species] = (buf, dynamicFlockScratch.count)
+                    dynamicFlocksForFrame[species] = (buf, dynamicFlockScratch.count, nil)
                 }
             }
 
@@ -1550,8 +1581,9 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                     continue
                 }
                 guard let plans = buffers.walkerPlans[species], !plans.isEmpty else { continue }
+                let hasPBROverride = AssetSlot(wildlifeSpecies: species).flatMap { pbrAssets[$0] } != nil
                 if let dt = frameDelta {
-                    groundSim.step(
+                    groundSim.stepWithRig(
                         species: species,
                         plans: plans,
                         course: course,
@@ -1564,10 +1596,13 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                         minDist: flockMinDist,
                         maxDist: flockMaxDist,
                         density: spDensity,
-                        into: &dynamicFlockScratch
+                        into: &dynamicFlockScratch,
+                        outRigBones: &dynamicRigBoneScratch,
+                        emitRigBones: !hasPBROverride,
+                        applyRigidSideSlopeSink: hasPBROverride
                     )
                 } else {
-                    WildlifeGroundAnimalSimulator.evaluateSnapshot(
+                    WildlifeGroundAnimalSimulator.evaluateSnapshotWithRig(
                         species: species,
                         plans: plans,
                         course: course,
@@ -1578,7 +1613,10 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                         minDist: flockMinDist,
                         maxDist: flockMaxDist,
                         density: spDensity,
-                        into: &dynamicFlockScratch
+                        into: &dynamicFlockScratch,
+                        outRigBones: &dynamicRigBoneScratch,
+                        emitRigBones: !hasPBROverride,
+                        applyRigidSideSlopeSink: hasPBROverride
                     )
                 }
                 if !dynamicFlockScratch.isEmpty,
@@ -1588,7 +1626,18 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                             memcpy(buf.contents(), src, raw.count)
                         }
                     }
-                    dynamicFlocksForFrame[species] = (buf, dynamicFlockScratch.count)
+                    var rigBuf: MTLBuffer? = nil
+                    if !hasPBROverride,
+                       dynamicRigBoneScratch.count == dynamicFlockScratch.count * LandAnimalRigSolver.boneCount,
+                       let rb = ensureDynamicRigBoneBuffer(for: species, matrixCount: dynamicRigBoneScratch.count) {
+                        dynamicRigBoneScratch.withUnsafeBytes { raw in
+                            if let src = raw.baseAddress {
+                                memcpy(rb.contents(), src, raw.count)
+                            }
+                        }
+                        rigBuf = rb
+                    }
+                    dynamicFlocksForFrame[species] = (buf, dynamicFlockScratch.count, rigBuf)
                 }
             }
         } else if frameDelta != nil {
@@ -2522,7 +2571,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private func drawWildlifeWindow(
         encoder: MTLRenderCommandEncoder,
         buffers: NatureWorldBuffers,
-        dynamicFlocks: [WildlifeSpecies: (buffer: MTLBuffer, count: Int)],
+        dynamicFlocks: [WildlifeSpecies: (buffer: MTLBuffer, count: Int, rigBuffer: MTLBuffer?)],
         uniforms: RideUniforms,
         densities: WildlifeDensitySettings,
         minDist: Float,
@@ -2539,11 +2588,13 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             let instBuffer: MTLBuffer
             let instOffsetBytes: Int
             let instCount: Int
+            var activeRigBuffer: MTLBuffer? = nil
             if species.isDynamicFlock || species.isDynamicGroundWalker {
                 guard let dyn = dynamicFlocks[species], dyn.count > 0 else { continue }
                 instBuffer = dyn.buffer
                 instOffsetBytes = 0
                 instCount = dyn.count
+                activeRigBuffer = dyn.rigBuffer
             } else {
                 guard let bucket = buffers.wildlifeInstances[species], !bucket.distances.isEmpty else { continue }
                 let range = distanceWindowRange(distances: bucket.distances, minDist: minDist, maxDist: maxDist)
@@ -2557,7 +2608,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             spUniforms.wildlifeParams.y = 1.0
             // Explicit animation/PBR mode hint in wildlifeParams.z:
             // 1 = dynamic CPU flock (crow/jay), 2 = songbird flit (bluebird/wren),
-            // 3 = dynamic CPU terrain-walking/running ground wildlife, 0 = default
+            // 3 = dynamic CPU terrain-walking fallback, 4 = 25-bone biomechanical skeletal rig, 0 = default
             if species.isDynamicFlock {
                 spUniforms.wildlifeParams.z = 1.0
                 spUniforms.wildlifeParams.w = 0.0
@@ -2569,7 +2620,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 spUniforms.wildlifeLegIK = .zero
                 spUniforms.wildlifeGaitParams = .zero
             } else if species.isDynamicGroundWalker, let spec = species.groundWalkSpec {
-                spUniforms.wildlifeParams.z = 3.0
+                spUniforms.wildlifeParams.z = (activeRigBuffer != nil) ? 4.0 : 3.0
                 spUniforms.wildlifeParams.w = spec.swingAmp
                 spUniforms.wildlifeLegIK = spec.legIKParams
                 spUniforms.wildlifeGaitParams = SIMD4<Float>(spec.duty, spec.runDuty, spec.runStrideBoost, spec.swingAmp)
@@ -2604,6 +2655,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             }
             encoder.setVertexBuffer(mesh.buffer, offset: 0, index: 0)
             encoder.setVertexBuffer(instBuffer, offset: instOffsetBytes, index: 2)
+            encoder.setVertexBuffer(activeRigBuffer ?? identityRigBoneBuffer, offset: 0, index: 3)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.count, instanceCount: instCount)
         }
         if !isShadowPass {
