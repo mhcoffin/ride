@@ -246,16 +246,20 @@ public final class RiderAnimator {
 /// Local coordinate space: +X = right, +Y = up (road contact at y = 0), -Z = forward, +Z = rear.
 public enum RiderMeshBuilder {
     // Material hint stored in `extra.w` for matID == 5 (rider):
-    // 0.00 = matte fabric / rubber / carbon / bib shorts
-    // 0.25 = natural skin (soft wrap diffuse)
-    // 0.50 = gloss paint / metallic frame / helmet / shoes
-    // 0.75 = pro cycling jersey (tinted dynamically by active training zone)
-    // 1.00 = bright accent (rear LED taillight / helmet dorsal stripe)
-    private static let matMatte: Float = 0.0
-    private static let matSkin: Float = 0.25
-    private static let matGloss: Float = 0.50
+    // 0.00 = matte rubber / carbon / bar tape / saddle / hair
+    // 0.10 = technical Lycra bib shorts (satin knit micro-weave + seam sheen)
+    // 0.25 = natural skin (dual-lobe subsurface wrap + subtle specular)
+    // 0.40 = brushed metallic alloy (cassette, derailleur, disc rotors, spokes, chain, saddle rails, BOA dials)
+    // 0.54 = clearcoat carbon / gloss painted frame / vented aero helmet / cycling shoes / sunglasses
+    // 0.75 = pro cycling jersey (micro-knit cloth + folds, tinted dynamically by active zone or custom photo atlas)
+    // 1.00 = bright emissive accent (rear LED taillight)
+    private static let matMatte: Float  = 0.00
+    private static let matBib: Float    = 0.10
+    private static let matSkin: Float   = 0.25
+    private static let matMetal: Float  = 0.40
+    private static let matGloss: Float  = 0.54
     private static let matJersey: Float = 0.75
-    private static let matAccent: Float = 1.0
+    private static let matAccent: Float = 1.00
 
     /// Overall heroic scale factor so rider details read clearly from the chase camera.
     private static let riderScale: Float = 1.16
@@ -263,28 +267,32 @@ public enum RiderMeshBuilder {
     public static func build(pose: RiderPoseState, into out: inout [RideVertex]) {
         out.removeAll(keepingCapacity: true)
 
-        // Colors
-        let tireCol      = SIMD4<Float>(0.10, 0.10, 0.11, 1.0)
-        let rimCol       = SIMD4<Float>(0.24, 0.26, 0.29, 1.0)
-        let spokeCol     = SIMD4<Float>(0.58, 0.60, 0.64, 1.0)
-        let frameCol     = SIMD4<Float>(0.19, 0.22, 0.26, 1.0)
-        let metalCol     = SIMD4<Float>(0.68, 0.70, 0.74, 1.0)
+        // Physically calibrated sRGB colors for crisp rear-view contrast & material separation
+        let tireCol      = SIMD4<Float>(0.11, 0.11, 0.12, 1.0)
+        let rimCol       = SIMD4<Float>(0.21, 0.23, 0.27, 1.0)
+        let rimAccentCol = SIMD4<Float>(0.62, 0.65, 0.70, 1.0)
+        let spokeCol     = SIMD4<Float>(0.76, 0.78, 0.82, 1.0)
+        let frameCol     = SIMD4<Float>(0.24, 0.28, 0.34, 1.0) // satin metallic gunmetal-slate carbon
+        let frameAccent  = SIMD4<Float>(0.42, 0.47, 0.54, 1.0)
+        let metalCol     = SIMD4<Float>(0.78, 0.80, 0.84, 1.0) // brushed alloy drivetrain & rotors
+        let darkMetalCol = SIMD4<Float>(0.36, 0.38, 0.42, 1.0)
         let barTapeCol   = SIMD4<Float>(0.13, 0.13, 0.15, 1.0)
-        let saddleCol    = SIMD4<Float>(0.12, 0.12, 0.14, 1.0)
-        let taillightCol = SIMD4<Float>(0.96, 0.16, 0.14, 1.0)
+        let saddleCol    = SIMD4<Float>(0.15, 0.15, 0.17, 1.0)
+        let bottleCol    = SIMD4<Float>(0.84, 0.87, 0.90, 1.0)
+        let taillightCol = SIMD4<Float>(0.98, 0.16, 0.14, 1.0)
 
-        let bibCol       = SIMD4<Float>(0.13, 0.14, 0.17, 1.0)
+        let bibCol       = SIMD4<Float>(0.16, 0.17, 0.20, 1.0) // deep charcoal Lycra (avoids flat black crush!)
         let jerseyCol    = SIMD4<Float>(0.95, 0.95, 0.95, 1.0) // tinted by active zone in shader
-        let jerseyTrim   = SIMD4<Float>(0.16, 0.18, 0.22, 1.0)
+        let jerseyTrim   = SIMD4<Float>(0.18, 0.20, 0.24, 1.0)
         let skinCol      = SIMD4<Float>(0.83, 0.66, 0.54, 1.0)
         let sockCol      = SIMD4<Float>(0.93, 0.94, 0.95, 1.0)
-        let shoeCol      = SIMD4<Float>(0.91, 0.92, 0.94, 1.0)
-        let shoeSoleCol  = SIMD4<Float>(0.14, 0.15, 0.17, 1.0)
-        let gloveCol     = SIMD4<Float>(0.15, 0.16, 0.19, 1.0)
-        let helmetCol    = SIMD4<Float>(0.92, 0.93, 0.95, 1.0)
+        let shoeCol      = SIMD4<Float>(0.92, 0.93, 0.95, 1.0)
+        let shoeSoleCol  = SIMD4<Float>(0.15, 0.16, 0.18, 1.0)
+        let gloveCol     = SIMD4<Float>(0.16, 0.17, 0.20, 1.0)
+        let helmetCol    = SIMD4<Float>(0.93, 0.94, 0.96, 1.0)
         let helmetCradle = SIMD4<Float>(0.16, 0.17, 0.20, 1.0)
         let hairCol      = SIMD4<Float>(0.22, 0.17, 0.13, 1.0)
-        let visorCol     = SIMD4<Float>(0.12, 0.15, 0.20, 1.0)
+        let visorCol     = SIMD4<Float>(0.12, 0.16, 0.22, 1.0)
 
         // Smooth ease on standAmount & unclipAmount for natural biomechanics
         let st = pose.standAmount * pose.standAmount * (3.0 - 2.0 * pose.standAmount)
@@ -315,50 +323,95 @@ public enum RiderMeshBuilder {
             return steerPivot + SIMD3<Float>(d.x * c + d.z * s, d.y, -d.x * s + d.z * c)
         }
 
-        // Wheels (spoked torus wheels spinning with road speed)
-        addRoadWheel(center: rearAxle, radius: wheelR, spinAngle: pose.wheelAngle, steerYaw: 0, tireCol: tireCol, rimCol: rimCol, spokeCol: spokeCol, into: &out)
-        addRoadWheel(center: steerPoint(frontAxle), radius: wheelR, spinAngle: pose.wheelAngle, steerYaw: steerYaw, tireCol: tireCol, rimCol: rimCol, spokeCol: spokeCol, into: &out)
+        // Wheels (deep-section aero carbon rims + 16 crossed metallic spokes + rim decals)
+        addRoadWheel(center: rearAxle, radius: wheelR, spinAngle: pose.wheelAngle, steerYaw: 0, tireCol: tireCol, rimCol: rimCol, rimAccentCol: rimAccentCol, spokeCol: spokeCol, into: &out)
+        addRoadWheel(center: steerPoint(frontAxle), radius: wheelR, spinAngle: pose.wheelAngle, steerYaw: steerYaw, tireCol: tireCol, rimCol: rimCol, rimAccentCol: rimAccentCol, spokeCol: spokeCol, into: &out)
 
-        // Rear cassette + hub
-        addTube(from: rearAxle - SIMD3<Float>(0.065, 0, 0), to: rearAxle + SIMD3<Float>(0.065, 0, 0), rStart: 0.024, rEnd: 0.024, sides: 8, color: metalCol, mat: matGloss, into: &out)
-        addTube(from: rearAxle + SIMD3<Float>(0.025, 0, 0), to: rearAxle + SIMD3<Float>(0.055, 0, 0), rStart: 0.068, rEnd: 0.042, sides: 10, color: metalCol, mat: matGloss, into: &out)
+        // Rear hub shell + stepped 11-speed brushed-alloy cassette stack + rear derailleur cage & jockey pulleys
+        addTube(from: rearAxle - SIMD3<Float>(0.068, 0, 0), to: rearAxle + SIMD3<Float>(0.068, 0, 0), rStart: 0.022, rEnd: 0.022, sides: 10, color: darkMetalCol, mat: matMetal, into: &out)
+        // 5 concentric stepped cassette cogs on drive side (+X)
+        let cogSpecs: [(x0: Float, x1: Float, r: Float)] = [
+            (0.024, 0.030, 0.064),
+            (0.031, 0.036, 0.055),
+            (0.037, 0.042, 0.047),
+            (0.043, 0.048, 0.039),
+            (0.049, 0.055, 0.031)
+        ]
+        for cog in cogSpecs {
+            addTube(from: rearAxle + SIMD3<Float>(cog.x0, 0, 0), to: rearAxle + SIMD3<Float>(cog.x1, 0, 0), rStart: cog.r, rEnd: cog.r, sides: 14, color: metalCol, mat: matMetal, into: &out)
+        }
+        // Rear derailleur hanger, body & twin jockey pulley cage (distinctive road-bike silhouette from behind!)
+        let rdTop = rearAxle + SIMD3<Float>(0.072, -0.015, 0.008)
+        let rdBody = rearAxle + SIMD3<Float>(0.068, -0.068, 0.022)
+        let rdLower = rearAxle + SIMD3<Float>(0.058, -0.128, 0.006)
+        addTube(from: rdTop, to: rdBody, rStart: 0.011, rEnd: 0.014, sides: 8, color: darkMetalCol, mat: matMetal, into: &out)
+        addTube(from: rdBody, to: rdLower, rStart: 0.010, rEnd: 0.008, sides: 8, color: metalCol, mat: matMetal, into: &out)
+        addTube(from: rdLower - SIMD3<Float>(0.006, 0, 0), to: rdLower + SIMD3<Float>(0.006, 0, 0), rStart: 0.019, rEnd: 0.019, sides: 10, color: darkMetalCol, mat: matMetal, into: &out)
 
-        // Main diamond frame tubes
-        addTube(from: bb, to: seatCluster, rStart: 0.020, rEnd: 0.018, sides: 8, color: frameCol, mat: matGloss, into: &out)       // seat tube
-        addTube(from: seatCluster, to: headTop, rStart: 0.017, rEnd: 0.018, sides: 8, color: frameCol, mat: matGloss, into: &out)  // top tube
-        addTube(from: bb, to: headBot, rStart: 0.024, rEnd: 0.022, sides: 8, color: frameCol, mat: matGloss, into: &out)           // down tube
-        addTube(from: headBot, to: headTop, rStart: 0.022, rEnd: 0.021, sides: 8, color: frameCol, mat: matGloss, into: &out)      // head tube
-        addTube(from: seatCluster, to: saddleCenter - SIMD3<Float>(0, 0.02, 0), rStart: 0.014, rEnd: 0.014, sides: 8, color: barTapeCol, mat: matMatte, into: &out) // seatpost
+        // Left-side rear & front metallic disc brake rotors + rear flat-mount caliper
+        addTube(from: rearAxle + SIMD3<Float>(-0.048, 0, 0), to: rearAxle + SIMD3<Float>(-0.043, 0, 0), rStart: 0.074, rEnd: 0.074, sides: 16, color: metalCol, mat: matMetal, into: &out)
+        addTube(from: rearAxle + SIMD3<Float>(-0.054, 0.048, -0.048), to: rearAxle + SIMD3<Float>(-0.036, 0.060, -0.072), rStart: 0.015, rEnd: 0.014, sides: 8, color: darkMetalCol, mat: matMetal, into: &out)
+        let frontDiscCenter = steerPoint(frontAxle)
+        let frontRight = SIMD3<Float>(cos(steerYaw), 0, -sin(steerYaw))
+        addTube(from: frontDiscCenter - frontRight * 0.042, to: frontDiscCenter - frontRight * 0.037, rStart: 0.076, rEnd: 0.076, sides: 16, color: metalCol, mat: matMetal, into: &out)
 
-        // Twin chainstays & seatstays
+        // Main aero carbon diamond frame tubes + brushed-alloy seatpost collar
+        addTube(from: bb, to: seatCluster, rStart: 0.021, rEnd: 0.019, sides: 10, color: frameCol, mat: matGloss, into: &out)      // seat tube
+        addTube(from: seatCluster, to: headTop, rStart: 0.018, rEnd: 0.019, sides: 10, color: frameAccent, mat: matGloss, into: &out) // sculpted top tube
+        addTube(from: bb, to: headBot, rStart: 0.026, rEnd: 0.023, sides: 10, color: frameCol, mat: matGloss, into: &out)          // aero down tube
+        addTube(from: headBot, to: headTop, rStart: 0.023, rEnd: 0.022, sides: 10, color: frameCol, mat: matGloss, into: &out)     // head tube
+        addTube(from: seatCluster - SIMD3<Float>(0, 0.01, 0), to: seatCluster + SIMD3<Float>(0, 0.016, 0), rStart: 0.022, rEnd: 0.022, sides: 10, color: metalCol, mat: matMetal, into: &out) // alloy clamp
+        addTube(from: seatCluster, to: saddleCenter - SIMD3<Float>(0, 0.028, 0), rStart: 0.015, rEnd: 0.015, sides: 10, color: barTapeCol, mat: matGloss, into: &out) // aero carbon seatpost
+
+        // Twin water bottles (bidons) inside the frame triangle — classic cycling detail visible past the calves!
+        let dtBottleA = simd_mix(bb, headBot, SIMD3<Float>(repeating: 0.24)) + SIMD3<Float>(0, 0.068, 0.01)
+        let dtBottleB = simd_mix(bb, headBot, SIMD3<Float>(repeating: 0.62)) + SIMD3<Float>(0, 0.068, 0.01)
+        addTube(from: dtBottleA, to: dtBottleB, rStart: 0.036, rEnd: 0.035, sides: 10, color: bottleCol, mat: matGloss, into: &out)
+        let stBottleA = simd_mix(bb, seatCluster, SIMD3<Float>(repeating: 0.24)) + SIMD3<Float>(0, 0.02, -0.062)
+        let stBottleB = simd_mix(bb, seatCluster, SIMD3<Float>(repeating: 0.60)) + SIMD3<Float>(0, 0.02, -0.062)
+        addTube(from: stBottleA, to: stBottleB, rStart: 0.035, rEnd: 0.034, sides: 10, color: bottleCol, mat: matGloss, into: &out)
+
+        // Twin dropped aero seatstays & chainstays (modern road frame silhouette!)
         for side: Float in [-1, 1] {
-            let dropOut = rearAxle + SIMD3<Float>(side * 0.065, 0, 0)
-            let bbSide = bb + SIMD3<Float>(side * 0.038, 0, 0)
-            let seatSide = seatCluster + SIMD3<Float>(side * 0.018, -0.02, 0.01)
-            addTube(from: bbSide, to: dropOut, rStart: 0.013, rEnd: 0.010, sides: 6, color: frameCol, mat: matGloss, into: &out)
-            addTube(from: seatSide, to: dropOut, rStart: 0.010, rEnd: 0.009, sides: 6, color: frameCol, mat: matGloss, into: &out)
+            let dropOut = rearAxle + SIMD3<Float>(side * 0.068, 0, 0)
+            let bbSide = bb + SIMD3<Float>(side * 0.040, 0, 0)
+            let seatSide = seatCluster + SIMD3<Float>(side * 0.020, -0.065, 0.022) // dropped aero seatstays
+            addTube(from: bbSide, to: dropOut, rStart: 0.014, rEnd: 0.011, sides: 8, color: frameCol, mat: matGloss, into: &out)
+            addTube(from: seatSide, to: dropOut, rStart: 0.010, rEnd: 0.009, sides: 8, color: frameAccent, mat: matGloss, into: &out)
 
             // Front fork blades (steered)
-            let forkCrown = steerPoint(headBot + SIMD3<Float>(side * 0.025, -0.02, -0.01))
+            let forkCrown = steerPoint(headBot + SIMD3<Float>(side * 0.026, -0.02, -0.01))
             let frontDrop = steerPoint(frontAxle + SIMD3<Float>(side * 0.052, 0, 0))
-            addTube(from: forkCrown, to: frontDrop, rStart: 0.016, rEnd: 0.011, sides: 7, color: frameCol, mat: matGloss, into: &out)
+            addTube(from: forkCrown, to: frontDrop, rStart: 0.017, rEnd: 0.011, sides: 8, color: frameCol, mat: matGloss, into: &out)
         }
 
-        // Ergonomic sculpted saddle + glowing red rear taillight
+        // Visible brushed-steel chain (upper tension span + lower derailleur return span)
+        let chainTopF = bb + SIMD3<Float>(0.052, 0.088, 0.0)
+        let chainTopR = rearAxle + SIMD3<Float>(0.042, 0.048, 0.0)
+        let chainBotF = bb + SIMD3<Float>(0.052, -0.088, 0.0)
+        addTube(from: chainTopF, to: chainTopR, rStart: 0.0045, rEnd: 0.0045, sides: 6, color: metalCol, mat: matMetal, into: &out)
+        addTube(from: chainBotF, to: rdLower, rStart: 0.0045, rEnd: 0.0045, sides: 6, color: metalCol, mat: matMetal, into: &out)
+
+        // Ergonomic sculpted saddle + twin metallic saddle rails + sleek vertical aero LED taillight
+        for side: Float in [-1, 1] {
+            let railBack = saddleCenter + SIMD3<Float>(side * 0.030, -0.014, 0.068)
+            let railClamp = saddleCenter + SIMD3<Float>(side * 0.022, -0.028, 0.004)
+            let railNose = saddleCenter + SIMD3<Float>(side * 0.014, -0.014, -0.080)
+            addTube(from: railBack, to: railClamp, rStart: 0.0045, rEnd: 0.0045, sides: 6, color: metalCol, mat: matMetal, into: &out)
+            addTube(from: railClamp, to: railNose, rStart: 0.0045, rEnd: 0.0045, sides: 6, color: metalCol, mat: matMetal, into: &out)
+        }
         addEllipsoid(
             center: saddleCenter,
-            radii: SIMD3<Float>(0.072, 0.024, 0.135),
+            radii: SIMD3<Float>(0.072, 0.021, 0.138),
             forward: SIMD3<Float>(0, 0, -1),
             up: SIMD3<Float>(0, 1, 0),
-            rings: 5, segs: 10,
+            rings: 6, segs: 14,
             color: saddleCol, mat: matMatte, into: &out
         )
-        addEllipsoid(
-            center: SIMD3<Float>(0, 0.89, 0.275),
-            radii: SIMD3<Float>(0.018, 0.024, 0.016),
-            forward: SIMD3<Float>(0, 0, -1),
-            up: SIMD3<Float>(0, 1, 0),
-            rings: 4, segs: 8,
+        addTube(
+            from: SIMD3<Float>(0, 0.855, 0.258),
+            to: SIMD3<Float>(0, 0.908, 0.272),
+            rStart: 0.011, rEnd: 0.011, sides: 8,
             color: taillightCol, mat: matAccent, into: &out
         )
 
@@ -385,9 +438,9 @@ public enum RiderMeshBuilder {
             addTube(from: barFwd, to: hoodTop, rStart: 0.019, rEnd: 0.017, sides: 7, color: barTapeCol, mat: matMatte, into: &out)
         }
 
-        // Bottom bracket shell, right-side chainring, crank arms & pedals
-        addTube(from: bb - SIMD3<Float>(0.045, 0, 0), to: bb + SIMD3<Float>(0.045, 0, 0), rStart: 0.025, rEnd: 0.025, sides: 8, color: frameCol, mat: matGloss, into: &out)
-        addTube(from: bb + SIMD3<Float>(0.048, 0, 0), to: bb + SIMD3<Float>(0.056, 0, 0), rStart: 0.095, rEnd: 0.095, sides: 14, color: metalCol, mat: matGloss, into: &out)
+        // Bottom bracket shell, right-side alloy chainring, crank arms & pedals
+        addTube(from: bb - SIMD3<Float>(0.045, 0, 0), to: bb + SIMD3<Float>(0.045, 0, 0), rStart: 0.025, rEnd: 0.025, sides: 10, color: frameCol, mat: matGloss, into: &out)
+        addTube(from: bb + SIMD3<Float>(0.048, 0, 0), to: bb + SIMD3<Float>(0.056, 0, 0), rStart: 0.095, rEnd: 0.095, sides: 16, color: metalCol, mat: matMetal, into: &out)
 
         let crankLen: Float = 0.175
         let crankArmX: Float = 0.080
@@ -399,7 +452,7 @@ public enum RiderMeshBuilder {
         for (side, theta, pedalPos) in [(Float(1), thetaR, pedalR), (Float(-1), thetaL, pedalL)] {
             let crankRoot = bb + SIMD3<Float>(side * crankArmX, 0, 0)
             let crankTip  = bb + SIMD3<Float>(side * crankArmX, crankLen * cos(theta), -crankLen * sin(theta))
-            addTube(from: crankRoot, to: crankTip, rStart: 0.014, rEnd: 0.011, sides: 6, color: metalCol, mat: matGloss, into: &out)
+            addTube(from: crankRoot, to: crankTip, rStart: 0.014, rEnd: 0.011, sides: 8, color: metalCol, mat: matMetal, into: &out)
             addTube(from: crankTip, to: pedalPos + SIMD3<Float>(side * 0.02, 0, 0), rStart: 0.010, rEnd: 0.010, sides: 6, color: barTapeCol, mat: matMatte, into: &out)
         }
 
@@ -451,37 +504,10 @@ public enum RiderMeshBuilder {
         let headStandingOffset = SIMD3<Float>(0, 0.122, -0.082)
         let headCenter = neckBase + simd_mix(headSeatedOffset, headStandingOffset, SIMD3<Float>(repeating: st))
 
-        // --- Pelvis / Sculpted Glutes (Bib Shorts) ---
-        addEllipsoid(
-            center: pelvisCenter + SIMD3<Float>(0, -0.004, 0.010),
-            radii: SIMD3<Float>(0.138, 0.092, 0.115),
-            forward: spineDir,
-            up: torsoBack,
-            rings: 6, segs: 14,
-            color: bibCol, mat: matMatte, into: &out
-        )
-        // Left & right contoured glute muscles bridging pelvis seamlessly into each pedaling thigh
-        for (side, theta) in [(Float(1), thetaR), (Float(-1), thetaL)] {
-            let legLift = max(0, cos(theta)) * 0.012
-            let gluteCenter = pelvisCenter
-                + torsoRight * (side * 0.066)
-                + torsoBack * (0.044 + legLift * 0.4)
-                + spineDir * (-0.028)
-                + SIMD3<Float>(0, side * hipDropY * 0.5, 0)
-            addEllipsoid(
-                center: gluteCenter,
-                radii: SIMD3<Float>(0.082, 0.074, 0.094),
-                forward: spineDir,
-                up: torsoBack,
-                rings: 5, segs: 12,
-                color: bibCol, mat: matMatte, into: &out
-            )
-        }
-
-        // --- High-Resolution Anatomically Sculpted Torso, Trapezius & Cycling Jersey ---
-        // Features smooth 3D central-difference normals, spinal furrow, erector spinae,
-        // shoulder blades, sloped trapezius into neck collar, forward shoulder protraction,
-        // crisp jersey hem, and 3 sculpted rear jersey pockets!
+        // --- High-Resolution Anatomically Sculpted Pelvis, Bib Shorts, Torso, Trapezius & Cycling Jersey ---
+        // Continuous 21-ring × 36-segment mesh seamlessly bridging the saddle-seated bib-short pelvis
+        // (eliminating the old separate-sphere glute silhouette!) up through spinal furrow, dynamic cloth
+        // creases, 3 sculpted rear jersey pockets, shoulder blades, sloped trapezius, and mock-neck collar!
         addSculptedAnatomicalTorso(
             pelvis: pelvisCenter,
             spineDir: spineDir,
@@ -490,6 +516,7 @@ public enum RiderMeshBuilder {
             torsoTwist: torsoTwist,
             spineLen: spineLen,
             standAmount: st,
+            hipDropY: hipDropY,
             bibCol: bibCol,
             jerseyCol: jerseyCol,
             jerseyTrim: jerseyTrim,
@@ -555,60 +582,18 @@ public enum RiderMeshBuilder {
             rings: 5, segs: 12,
             color: hairCol, mat: matMatte, into: &out
         )
-        // Sleek sculpted aero road cycling helmet shell
-        addEllipsoid(
-            center: headCenter + headUp * 0.044 - headFwd * 0.014,
-            radii: SIMD3<Float>(0.099, 0.074, 0.142),
-            forward: headFwd,
-            up: headUp,
-            rings: 7, segs: 16,
-            color: helmetCol, mat: matGloss, into: &out
-        )
-        // Tapered aero rear helmet tail
-        addEllipsoid(
-            center: headCenter + headUp * 0.042 - headFwd * 0.082,
-            radii: SIMD3<Float>(0.068, 0.046, 0.078),
-            forward: headFwd,
-            up: headUp,
-            rings: 5, segs: 12,
-            color: helmetCol, mat: matGloss, into: &out
-        )
-        // Zone-colored center helmet aero rib
-        addEllipsoid(
-            center: headCenter + headUp * 0.066 - headFwd * 0.018,
-            radii: SIMD3<Float>(0.026, 0.054, 0.136),
-            forward: headFwd,
-            up: headUp,
-            rings: 5, segs: 12,
-            color: jerseyCol, mat: matJersey, into: &out
-        )
-        // Twin dark rear exhaust vents + retention cradle dial
-        for side: Float in [-1, 1] {
-            addEllipsoid(
-                center: headCenter + headUp * 0.036 - headFwd * 0.118 + headRight * (side * 0.034),
-                radii: SIMD3<Float>(0.020, 0.022, 0.024),
-                forward: headFwd,
-                up: headUp,
-                rings: 4, segs: 8,
-                color: helmetCradle, mat: matMatte, into: &out
-            )
-        }
-        addEllipsoid(
-            center: headCenter + headUp * 0.002 - headFwd * 0.084,
-            radii: SIMD3<Float>(0.058, 0.022, 0.032),
-            forward: headFwd,
-            up: headUp,
-            rings: 4, segs: 10,
-            color: helmetCradle, mat: matMatte, into: &out
-        )
-        // Wrap-around cycling sunglasses
-        addEllipsoid(
-            center: headCenter + headFwd * 0.076 + headUp * 0.006,
-            radii: SIMD3<Float>(0.076, 0.025, 0.028),
-            forward: headFwd,
-            up: headUp,
-            rings: 4, segs: 10,
-            color: visorCol, mat: matGloss, into: &out
+        // Sculpted modern vented aero road helmet with recessed rear exhaust channels, lower trim,
+        // retention cradle dial, chin Y-straps, dorsal zone aero stripe (extra.z = 1.0), & wrap sunglasses!
+        addSculptedAeroHelmet(
+            headCenter: headCenter,
+            headFwd: headFwd,
+            headUp: headUp,
+            headRight: headRight,
+            helmetCol: helmetCol,
+            helmetCradle: helmetCradle,
+            jerseyCol: jerseyCol,
+            visorCol: visorCol,
+            into: &out
         )
 
         // --- Left & Right Anatomically Lofted Legs (2-Bone Analytic IK -> Exact Pedal Sync OR Unclipped Right Foot on Tarmac!) ---
@@ -681,38 +666,38 @@ public enum RiderMeshBuilder {
             let calfTaper = simd_mix(kneeJoint, ankleJoint, SIMD3<Float>(repeating: 0.56))
             let sockTop   = simd_mix(kneeJoint, ankleJoint, SIMD3<Float>(repeating: 0.69))
 
-            // 1. Bib short thigh section (matte black Lycra)
+            // 1. Bib short thigh section (technical Lycra micro-knit + laser-cut gripper cuff)
             addLoftedLimb(
                 stations: [
-                    (pos: hipJoint + SIMD3<Float>(0, 0.02, 0.01), rx: 0.088, ry: 0.094, color: bibCol, mat: matMatte),
-                    (pos: thighMid, rx: 0.080, ry: 0.086, color: bibCol, mat: matMatte),
-                    (pos: bibEnd, rx: 0.070, ry: 0.074, color: bibCol, mat: matMatte),
-                    (pos: cuffEnd, rx: 0.068, ry: 0.072, color: jerseyTrim, mat: matMatte)
+                    (pos: hipJoint + SIMD3<Float>(0, 0.022, 0.012), rx: 0.089, ry: 0.095, color: bibCol, mat: matBib),
+                    (pos: thighMid, rx: 0.080, ry: 0.086, color: bibCol, mat: matBib),
+                    (pos: bibEnd, rx: 0.070, ry: 0.074, color: bibCol, mat: matBib),
+                    (pos: cuffEnd, rx: 0.068, ry: 0.072, color: jerseyTrim, mat: matBib)
                 ],
                 refUp: SIMD3<Float>(0, 0, -1),
-                sides: 12,
+                sides: 16,
                 capStart: true,
                 capEnd: false,
                 into: &out
             )
-            // 2. Muscular bare leg (lower quad -> sculpted knee -> twin-headed calf -> Achilles)
+            // 2. Muscular bare leg (lower quad -> sculpted knee -> twin-headed calf -> crisp Achilles taper)
             addLoftedLimb(
                 stations: [
                     (pos: cuffEnd, rx: 0.066, ry: 0.069, color: skinCol, mat: matSkin),
                     (pos: lowerQuad, rx: 0.058, ry: 0.060, color: skinCol, mat: matSkin),
                     (pos: kneeJoint, rx: 0.050, ry: 0.055, color: skinCol, mat: matSkin),
-                    (pos: calfTop, rx: 0.050, ry: 0.053, color: skinCol, mat: matSkin),
-                    (pos: calfPeak + SIMD3<Float>(0, 0, 0.008), rx: 0.056, ry: 0.061, color: skinCol, mat: matSkin),
-                    (pos: calfTaper, rx: 0.044, ry: 0.047, color: skinCol, mat: matSkin),
-                    (pos: sockTop, rx: 0.036, ry: 0.039, color: skinCol, mat: matSkin)
+                    (pos: calfTop, rx: 0.051, ry: 0.054, color: skinCol, mat: matSkin),
+                    (pos: calfPeak + SIMD3<Float>(0, 0, 0.010), rx: 0.058, ry: 0.063, color: skinCol, mat: matSkin),
+                    (pos: calfTaper, rx: 0.043, ry: 0.046, color: skinCol, mat: matSkin),
+                    (pos: sockTop, rx: 0.035, ry: 0.038, color: skinCol, mat: matSkin)
                 ],
                 refUp: SIMD3<Float>(0, 0, -1),
-                sides: 12,
+                sides: 16,
                 capStart: false,
                 capEnd: false,
                 into: &out
             )
-            // 3. Pro cycling sock down into shoe collar
+            // 3. Pro cycling sock with crisp top cuff down into shoe collar
             addLoftedLimb(
                 stations: [
                     (pos: sockTop, rx: 0.038, ry: 0.041, color: sockCol, mat: matMatte),
@@ -720,20 +705,37 @@ public enum RiderMeshBuilder {
                     (pos: ankleJoint, rx: 0.034, ry: 0.037, color: sockCol, mat: matMatte)
                 ],
                 refUp: SIMD3<Float>(0, 0, -1),
-                sides: 10,
+                sides: 14,
                 capStart: false,
                 capEnd: true,
                 into: &out
             )
 
-            // Cycling shoe (clipped onto pedal, or planted flat on the tarmac when unclipped!)
+            // Cycling shoe + dark heel stabilizer cup + metallic BOA closure dial
             addEllipsoid(
                 center: shoeCenter,
                 radii: SIMD3<Float>(0.043, 0.035, 0.118),
                 forward: footFwd,
                 up: footUp,
-                rings: 5, segs: 10,
+                rings: 6, segs: 12,
                 color: shoeCol, mat: matGloss, into: &out
+            )
+            addEllipsoid(
+                center: shoeCenter - footFwd * 0.088 + footUp * 0.008,
+                radii: SIMD3<Float>(0.039, 0.031, 0.036),
+                forward: footFwd,
+                up: footUp,
+                rings: 4, segs: 10,
+                color: shoeSoleCol, mat: matGloss, into: &out
+            )
+            let shoeRight = simd_normalize(simd_cross(footFwd, footUp))
+            addEllipsoid(
+                center: shoeCenter + shoeRight * (side * 0.041) + footUp * 0.016 - footFwd * 0.012,
+                radii: SIMD3<Float>(0.009, 0.012, 0.012),
+                forward: footFwd,
+                up: footUp,
+                rings: 4, segs: 8,
+                color: metalCol, mat: matMetal, into: &out
             )
             // Carbon shoe sole (clearly defines road contact under the white cycling shoe)
             addEllipsoid(
@@ -741,7 +743,7 @@ public enum RiderMeshBuilder {
                 radii: SIMD3<Float>(0.044, 0.015, 0.120),
                 forward: footFwd,
                 up: footUp,
-                rings: 4, segs: 8,
+                rings: 4, segs: 10,
                 color: shoeSoleCol, mat: matMatte, into: &out
             )
         }
@@ -899,6 +901,7 @@ public enum RiderMeshBuilder {
         steerYaw: Float,
         tireCol: SIMD4<Float>,
         rimCol: SIMD4<Float>,
+        rimAccentCol: SIMD4<Float>,
         spokeCol: SIMD4<Float>,
         into out: inout [RideVertex]
     ) {
@@ -906,22 +909,24 @@ public enum RiderMeshBuilder {
         let fwdAxis   = SIMD3<Float>(-sin(steerYaw), 0, -cos(steerYaw))
         let upAxis    = SIMD3<Float>(0, 1, 0)
 
-        // 1. Torus rubber tire + inner aero rim
-        let majorSegs = 20
-        let minorSegs = 6
-        let tireMinorR: Float = 0.020
+        // 1. Smooth 28-segment rubber tire + deep-section 45mm aero carbon rim + subtle rim decal accents
+        let majorSegs = 28
+        let minorSegs = 8
+        let tireMinorR: Float = 0.019
         let tireMajorR: Float = radius - tireMinorR
-        let rimMajorR: Float  = radius - 0.044
-        let rimMinorR: Float  = 0.015
+        let rimMajorR: Float  = radius - 0.052
+        let rimMinorR: Float  = 0.022
 
-        func addTorus(majorR: Float, minorR: Float, xStretch: Float, color: SIMD4<Float>, mat: Float) {
+        func addTorus(majorR: Float, minorR: Float, xStretch: Float, color: SIMD4<Float>, accentColor: SIMD4<Float>?, mat: Float) {
             for i in 0..<majorSegs {
-                let a0 = Float(i) / Float(majorSegs) * (.pi * 2.0)
-                let a1 = Float(i + 1) / Float(majorSegs) * (.pi * 2.0)
+                let a0 = spinAngle + Float(i) / Float(majorSegs) * (.pi * 2.0)
+                let a1 = spinAngle + Float(i + 1) / Float(majorSegs) * (.pi * 2.0)
                 let rad0 = upAxis * cos(a0) + fwdAxis * sin(a0)
                 let rad1 = upAxis * cos(a1) + fwdAxis * sin(a1)
                 let c0 = center + rad0 * majorR
                 let c1 = center + rad1 * majorR
+                let isDecal = (accentColor != nil) && ((i % 14 == 0) || (i % 14 == 1))
+                let segCol = isDecal ? (accentColor ?? color) : color
 
                 for j in 0..<minorSegs {
                     let b0 = Float(j) / Float(minorSegs) * (.pi * 2.0)
@@ -938,26 +943,28 @@ public enum RiderMeshBuilder {
                     let p11 = c1 + (rad1 * cos(b1) + rightAxis * (sin(b1) * xStretch)) * minorR
 
                     let ex = SIMD4<Float>(RideMaterialID.rider.rawValue, 0.5, 1.0, mat)
-                    appendSmoothQuad(p00, p10, p11, p01, n00, n10, n11, n01, color: color, extra: ex, into: &out)
+                    appendSmoothQuad(p00, p10, p11, p01, n00, n10, n11, n01, color: segCol, extra: ex, into: &out)
                 }
             }
         }
 
-        addTorus(majorR: tireMajorR, minorR: tireMinorR, xStretch: 0.85, color: tireCol, mat: matMatte)
-        addTorus(majorR: rimMajorR, minorR: rimMinorR, xStretch: 0.62, color: rimCol, mat: matGloss)
+        addTorus(majorR: tireMajorR, minorR: tireMinorR, xStretch: 0.85, color: tireCol, accentColor: nil, mat: matMatte)
+        addTorus(majorR: rimMajorR, minorR: rimMinorR, xStretch: 0.46, color: rimCol, accentColor: rimAccentCol, mat: matGloss)
 
-        // 2. Rotating thin spoke blades so wheel spin is visible
-        let spokeCount = 8
-        let spokeOuterR = rimMajorR - 0.005
-        let spokeHalfW: Float = 0.0045
+        // 2. 16 fine bladed brushed-alloy spokes (alternating hub flanges with tangential lacing!)
+        let spokeCount = 16
+        let spokeOuterR = rimMajorR - 0.012
+        let spokeHalfW: Float = 0.0026
         for k in 0..<spokeCount {
             let a = spinAngle + Float(k) / Float(spokeCount) * (.pi * 2.0)
             let radial = upAxis * cos(a) + fwdAxis * sin(a)
             let tang = -upAxis * sin(a) + fwdAxis * cos(a)
-            let hubFlange = center + rightAxis * ((k % 2 == 0 ? 1.0 : -1.0) * 0.022)
+            let flangeSign: Float = (k % 2 == 0) ? 1.0 : -1.0
+            let laceShift: Float = ((k % 4) < 2 ? 1.0 : -1.0) * 0.018
+            let hubFlange = center + rightAxis * (flangeSign * 0.024) + tang * laceShift
             let rimPt = center + radial * spokeOuterR
             let w = tang * spokeHalfW
-            let ex = SIMD4<Float>(RideMaterialID.rider.rawValue, 0.5, 1.0, matGloss)
+            let ex = SIMD4<Float>(RideMaterialID.rider.rawValue, 0.5, 1.0, matMetal)
             appendSmoothQuad(
                 hubFlange - w, hubFlange + w, rimPt + w, rimPt - w,
                 rightAxis, rightAxis, rightAxis, rightAxis,
@@ -1157,9 +1164,9 @@ public enum RiderMeshBuilder {
         if capEnd { addCap(idx: ringCount - 1, poleSign: 1.0) }
     }
 
-    /// Anatomically sculpted 16-ring × 28-segment pro cyclist torso with true 3D central-difference normals,
-    /// spinal furrow, erector spinae ridges, shoulder blades, sloped trapezius into neck collar,
-    /// forward-protracted shoulder stance, crisp jersey hem, and 3 sculpted rear jersey pockets!
+    /// Anatomically sculpted 21-ring × 36-segment continuous pelvis, bib shorts, torso & jersey mesh.
+    /// Eliminates separate-sphere glute seams, adds subtle dynamic lumbar/scapula cloth stretch creases,
+    /// spinal furrow, erector spinae, shoulder blades, sloped trapezius, crisp hem, and 3 sculpted rear pockets!
     private static func addSculptedAnatomicalTorso(
         pelvis: SIMD3<Float>,
         spineDir: SIMD3<Float>,
@@ -1168,6 +1175,7 @@ public enum RiderMeshBuilder {
         torsoTwist: Float,
         spineLen: Float,
         standAmount: Float,
+        hipDropY: Float,
         bibCol: SIMD4<Float>,
         jerseyCol: SIMD4<Float>,
         jerseyTrim: SIMD4<Float>,
@@ -1183,25 +1191,30 @@ public enum RiderMeshBuilder {
         // More rounded thoracic arch when seated aero; slightly straighter when climbing out of saddle
         let archScale: Float = 1.0 - standAmount * 0.22
         let specs: [RingSpec] = [
-            RingSpec(t: -0.02, archBack: 0.002 * archScale, rx: 0.136, ry: 0.090), // 0: pelvis base (bib)
-            RingSpec(t:  0.06, archBack: 0.012 * archScale, rx: 0.134, ry: 0.091), // 1: lower waist (bib)
-            RingSpec(t:  0.14, archBack: 0.026 * archScale, rx: 0.130, ry: 0.091), // 2: waist seam (bib -> hem)
-            RingSpec(t:  0.17, archBack: 0.032 * archScale, rx: 0.132, ry: 0.092), // 3: elastic jersey hem
-            RingSpec(t:  0.24, archBack: 0.045 * archScale, rx: 0.136, ry: 0.095), // 4: lower back / pockets bottom
-            RingSpec(t:  0.34, archBack: 0.060 * archScale, rx: 0.145, ry: 0.100), // 5: pocket top band
-            RingSpec(t:  0.46, archBack: 0.072 * archScale, rx: 0.156, ry: 0.106), // 6: mid-back / ribcage
-            RingSpec(t:  0.58, archBack: 0.078 * archScale, rx: 0.168, ry: 0.110), // 7: lower lats
-            RingSpec(t:  0.69, archBack: 0.075 * archScale, rx: 0.168, ry: 0.109), // 8: mid scapulae
-            RingSpec(t:  0.78, archBack: 0.065 * archScale, rx: 0.172, ry: 0.103), // 9: upper back -> meets rounded deltoids seamlessly
-            RingSpec(t:  0.85, archBack: 0.052 * archScale, rx: 0.158, ry: 0.095), // 10: smooth trapezius onset
-            RingSpec(t:  0.91, archBack: 0.038 * archScale, rx: 0.132, ry: 0.084), // 11: sloped trapezius mid
-            RingSpec(t:  0.96, archBack: 0.026 * archScale, rx: 0.100, ry: 0.074), // 12: upper trapezius -> neck base
-            RingSpec(t:  1.01, archBack: 0.018 * archScale, rx: 0.072, ry: 0.066), // 13: jersey collar base
-            RingSpec(t:  1.06, archBack: 0.015 * archScale, rx: 0.064, ry: 0.062)  // 14: mock-neck collar top
+            RingSpec(t: -0.15, archBack: -0.022,              rx: 0.088, ry: 0.056), // 0: saddle contact cap (bib)
+            RingSpec(t: -0.10, archBack: -0.008,              rx: 0.132, ry: 0.086), // 1: lower glute / saddle seat (bib)
+            RingSpec(t: -0.04, archBack:  0.004 * archScale,  rx: 0.146, ry: 0.098), // 2: mid pelvis / hip flare (bib)
+            RingSpec(t:  0.02, archBack:  0.010 * archScale,  rx: 0.144, ry: 0.096), // 3: upper hip (bib)
+            RingSpec(t:  0.08, archBack:  0.018 * archScale,  rx: 0.136, ry: 0.092), // 4: lower waist (bib)
+            RingSpec(t:  0.14, archBack:  0.027 * archScale,  rx: 0.130, ry: 0.091), // 5: waist seam (bib -> hem)
+            RingSpec(t:  0.17, archBack:  0.032 * archScale,  rx: 0.133, ry: 0.093), // 6: elastic jersey hem
+            RingSpec(t:  0.22, archBack:  0.042 * archScale,  rx: 0.136, ry: 0.095), // 7: lower pocket base
+            RingSpec(t:  0.28, archBack:  0.052 * archScale,  rx: 0.141, ry: 0.098), // 8: mid rear pockets
+            RingSpec(t:  0.34, archBack:  0.060 * archScale,  rx: 0.146, ry: 0.101), // 9: pocket top lip
+            RingSpec(t:  0.42, archBack:  0.069 * archScale,  rx: 0.153, ry: 0.104), // 10: lower ribcage
+            RingSpec(t:  0.50, archBack:  0.075 * archScale,  rx: 0.161, ry: 0.108), // 11: mid back
+            RingSpec(t:  0.59, archBack:  0.078 * archScale,  rx: 0.168, ry: 0.110), // 12: lower lats
+            RingSpec(t:  0.69, archBack:  0.075 * archScale,  rx: 0.169, ry: 0.109), // 13: mid scapulae
+            RingSpec(t:  0.78, archBack:  0.065 * archScale,  rx: 0.172, ry: 0.103), // 14: upper back -> deltoids
+            RingSpec(t:  0.85, archBack:  0.052 * archScale,  rx: 0.158, ry: 0.095), // 15: trapezius onset
+            RingSpec(t:  0.91, archBack:  0.038 * archScale,  rx: 0.132, ry: 0.084), // 16: sloped trapezius mid
+            RingSpec(t:  0.96, archBack:  0.026 * archScale,  rx: 0.100, ry: 0.074), // 17: upper trapezius -> neck
+            RingSpec(t:  1.01, archBack:  0.018 * archScale,  rx: 0.072, ry: 0.066), // 18: jersey collar base
+            RingSpec(t:  1.06, archBack:  0.015 * archScale,  rx: 0.064, ry: 0.062)  // 19: mock-neck collar top
         ]
 
         let ringCount = specs.count
-        let segs = 28
+        let segs = 36
         var gridPos = [SIMD3<Float>](repeating: .zero, count: ringCount * segs)
         var ringCenters = [SIMD3<Float>](repeating: .zero, count: ringCount)
 
@@ -1216,11 +1229,13 @@ public enum RiderMeshBuilder {
             let center = pelvis + spineDir * (spineLen * sp.t) + bAxis * sp.archBack
             ringCenters[r] = center
 
+            let pelvisEnv = (1.0 - smoothstepRider(-0.02, 0.14, sp.t)) * smoothstepRider(-0.16, -0.07, sp.t)
             let waistToNeck = smoothstepRider(0.06, 0.24, sp.t) * (1.0 - smoothstepRider(0.86, 1.00, sp.t))
             let scapulaEnv = exp(-pow((sp.t - 0.73) / 0.14, 2.0))
             let protractEnv = exp(-pow((sp.t - 0.80) / 0.14, 2.0))
             let pocketEnv = smoothstepRider(0.18, 0.22, sp.t) * (1.0 - smoothstepRider(0.32, 0.36, sp.t))
             let trapRidgeEnv = exp(-pow((sp.t - 0.90) / 0.09, 2.0))
+            let foldEnv = smoothstepRider(0.28, 0.44, sp.t) * (1.0 - smoothstepRider(0.76, 0.90, sp.t))
 
             for s in 0..<segs {
                 let phi = Float(s) / Float(segs) * (.pi * 2.0) // 0 = right, +pi/2 = center back, -pi/2 = center chest
@@ -1232,6 +1247,11 @@ public enum RiderMeshBuilder {
                 // Squircle flattening so back & chest aren't bloated cylindrical balloons
                 let flatBack: Float = 1.0 - 0.12 * pow(backMask, 2.0) * waistToNeck
                 let flatChest: Float = 1.0 - 0.16 * pow(chestMask, 2.0) * waistToNeck
+
+                // Seamless athletic glute contour (subtle ergonomic dual-curve + center cleft, zero separate spheres!)
+                let gluteLobe: Float = 0.016 * exp(-pow((abs(ca) - 0.44) / 0.32, 2.0)) * backMask * pelvisEnv
+                let gluteCleft: Float = -0.011 * exp(-pow(ca / 0.16, 2.0)) * backMask * pelvisEnv
+                let hipTilt: Float = ca * hipDropY * 0.45 * pelvisEnv
 
                 // 1. Spinal furrow (center groove) + flanking erector spinae muscle ridges
                 let spineGroove: Float = -0.012 * exp(-pow(ca / 0.21, 2.0)) * backMask * waistToNeck
@@ -1248,12 +1268,16 @@ public enum RiderMeshBuilder {
 
                 // 5. Three sculpted rear cycling jersey pockets across lower back
                 let pocketSpan = smoothstepRider(0.72, 0.42, abs(ca)) * backMask * pocketEnv
-                let pocketDivider = 0.65 + 0.35 * cos(ca * 9.5) // 3 distinct gentle pocket bays
-                let pocketBump: Float = 0.0075 * pocketSpan * pocketDivider
+                let pocketDivider = 0.62 + 0.38 * cos(ca * 9.5) // 3 distinct gentle pocket bays
+                let pocketBump: Float = 0.0085 * pocketSpan * pocketDivider
+
+                // 6. Subtle dynamic jersey cloth folds radiating from mid-back under torso arch & twist
+                let foldPhase = (sp.t * 26.0 + ca * 4.5 + torsoTwist * 18.0)
+                let clothFold: Float = (sin(foldPhase) * 0.0022 + sin(sp.t * 42.0 - abs(ca) * 7.0) * 0.0014) * backMask * foldEnv
 
                 let xDisp = ca * sp.rx
-                let bDisp = sa * sp.ry * flatBack * flatChest + spineGroove + erector + scapula + protractForward + trapLift + pocketBump
-                gridPos[r * segs + s] = center + rAxis * xDisp + bAxis * bDisp
+                let bDisp = sa * sp.ry * flatBack * flatChest + gluteLobe + gluteCleft + spineGroove + erector + scapula + protractForward + trapLift + pocketBump + clothFold
+                gridPos[r * segs + s] = center + rAxis * xDisp + bAxis * bDisp + spineDir * hipTilt
             }
         }
 
@@ -1281,27 +1305,27 @@ public enum RiderMeshBuilder {
 
         // Emit bands with CRISP garment boundaries (bib shorts -> dark elastic hem -> jersey -> pocket trim -> collar)!
         for r in 0..<(ringCount - 1) {
-            let isBibBand = (r <= 1)
-            let isHemBand = (r == 2)
+            let isBibBand = (r <= 4)
+            let isHemBand = (r == 5)
             let isCollarBand = (r == ringCount - 2)
 
             for s in 0..<segs {
                 let s1 = (s + 1) % segs
                 let phiMid = (Float(s) + 0.5) / Float(segs) * (.pi * 2.0)
                 let isBackCenter = sin(phiMid) > 0.45 && abs(cos(phiMid)) < 0.62
-                let isPocketTopLip = (r == 4 && isBackCenter)
+                let isPocketTopLip = (r == 8 && isBackCenter)
 
                 let bandColor: SIMD4<Float>
                 let bandMat: Float
                 if isBibBand {
                     bandColor = bibCol
-                    bandMat = matMatte
+                    bandMat = matBib
                 } else if isHemBand || isCollarBand {
                     bandColor = jerseyTrim
-                    bandMat = matMatte
+                    bandMat = matBib
                 } else if isPocketTopLip {
-                    // Subtle darker jersey shade on the pocket panel for authentic cycling kit realism
-                    bandColor = jerseyCol * SIMD4<Float>(0.86, 0.86, 0.88, 1.0)
+                    // Subtle darker jersey piping on the pocket top lip
+                    bandColor = jerseyCol * SIMD4<Float>(0.84, 0.84, 0.86, 1.0)
                     bandMat = matJersey
                 } else {
                     bandColor = jerseyCol
@@ -1313,10 +1337,7 @@ public enum RiderMeshBuilder {
                 let i10 = (r + 1) * segs + s
                 let i11 = (r + 1) * segs + s1
 
-                // Seamless jersey torso UVs:
-                // - Horizontal: phi = pi (rider left) -> 0.0, phi = pi/2 (center back) -> 0.5, phi = 0 (rider right) -> 1.0;
-                //   front mirrors continuously across side seams with zero UV wraparound jump!
-                // - Vertical: t = 1.01 (collar) -> 0.0 (image top), t = 0.17 (hem) -> 1.0 (image bottom).
+                // Seamless jersey torso UVs (100% compatible with CustomJerseyAtlas!)
                 func torsoUNorm(_ idx: Int) -> Float {
                     let phi = Float(idx % segs) / Float(segs) * (.pi * 2.0)
                     return (phi <= .pi) ? (1.0 - phi / .pi) : ((phi - .pi) / .pi)
@@ -1332,18 +1353,181 @@ public enum RiderMeshBuilder {
                 let uv11 = CustomJerseyAtlas.torsoUV(uNorm: uNorm1, vNorm: vNorm1)
 
                 // extra.z == 2.0 marks UV-mapped jersey cloth (torso/sleeves) so helmet aero rib (1.0) stays zone-colored!
+                // Interpolate normalized spine coordinate `t` per-vertex across each band so shader pocket seams & lip stay razor-crisp.
                 let jerseyTexChannel: Float = (bandMat == matJersey) ? 2.0 : 1.0
-                let ex = SIMD4<Float>(RideMaterialID.rider.rawValue, specs[r].t, jerseyTexChannel, bandMat)
+                let ex0 = SIMD4<Float>(RideMaterialID.rider.rawValue, specs[r].t, jerseyTexChannel, bandMat)
+                let ex1 = SIMD4<Float>(RideMaterialID.rider.rawValue, specs[r + 1].t, jerseyTexChannel, bandMat)
 
-                let v00 = RideVertex(position: gridPos[i00], normal: gridNorm[i00], color: bandColor, uv: uv00, extra: ex)
-                let v01 = RideVertex(position: gridPos[i01], normal: gridNorm[i01], color: bandColor, uv: uv01, extra: ex)
-                let v10 = RideVertex(position: gridPos[i10], normal: gridNorm[i10], color: bandColor, uv: uv10, extra: ex)
-                let v11 = RideVertex(position: gridPos[i11], normal: gridNorm[i11], color: bandColor, uv: uv11, extra: ex)
+                let v00 = RideVertex(position: gridPos[i00], normal: gridNorm[i00], color: bandColor, uv: uv00, extra: ex0)
+                let v01 = RideVertex(position: gridPos[i01], normal: gridNorm[i01], color: bandColor, uv: uv01, extra: ex0)
+                let v10 = RideVertex(position: gridPos[i10], normal: gridNorm[i10], color: bandColor, uv: uv10, extra: ex1)
+                let v11 = RideVertex(position: gridPos[i11], normal: gridNorm[i11], color: bandColor, uv: uv11, extra: ex1)
 
                 out.append(v00); out.append(v01); out.append(v11)
                 out.append(v00); out.append(v11); out.append(v10)
             }
         }
+    }
+
+    /// Sculpted modern vented aero road cycling helmet:
+    /// Multi-ring lofted polycarbonate shell with sculpted longitudinal aero ribs, physically recessed
+    /// rear exhaust vents exposing dark matte EPS foam, zone-colored central dorsal stripe (`extra.z = 1.0`),
+    /// retention cradle dial, slim chin Y-straps, and wrap-around cycling sunglasses with side temples!
+    private static func addSculptedAeroHelmet(
+        headCenter: SIMD3<Float>,
+        headFwd: SIMD3<Float>,
+        headUp: SIMD3<Float>,
+        headRight: SIMD3<Float>,
+        helmetCol: SIMD4<Float>,
+        helmetCradle: SIMD4<Float>,
+        jerseyCol: SIMD4<Float>,
+        visorCol: SIMD4<Float>,
+        into out: inout [RideVertex]
+    ) {
+        let shellCenter = headCenter + headUp * 0.044 - headFwd * 0.016
+        let latSteps = 10
+        let lonSteps = 28
+        var pos = [SIMD3<Float>](repeating: .zero, count: (latSteps + 1) * lonSteps)
+        var isVentCell = [Bool](repeating: false, count: (latSteps + 1) * lonSteps)
+        var isStripeCell = [Bool](repeating: false, count: (latSteps + 1) * lonSteps)
+        var isTrimCell = [Bool](repeating: false, count: (latSteps + 1) * lonSteps)
+
+        for ri in 0...latSteps {
+            // Sweep from lower polycarbonate rim (-0.18 rad) over crown dome (+pi/2)
+            let vFrac = Float(ri) / Float(latSteps)
+            let elev = -0.22 + vFrac * (Float.pi * 0.5 + 0.22)
+            let ce = cos(elev), se = sin(elev)
+
+            for si in 0..<lonSteps {
+                // phi = 0 (+headRight), +pi/2 (+headFwd nose), -pi/2 (-headFwd aero tail)
+                let phi = Float(si) / Float(lonSteps) * (.pi * 2.0)
+                let cp = cos(phi), sp = sin(phi)
+
+                // Tapered modern aero profile: sleek nose (+fwd), wide temple guard, swept chamfered Kamm-tail rear!
+                let isRear = max(0.0, -sp)
+                let isFront = max(0.0, sp)
+                let rx: Float = 0.098 * (1.0 - 0.16 * isRear * isRear - 0.06 * isFront)
+                let ry: Float = 0.078 * (1.0 - 0.10 * isRear * (1.0 - se))
+                let rz: Float = 0.144 + 0.032 * isRear * pow(max(0.0, ce), 1.4)
+
+                // Sculpted longitudinal aero ridges + recessed twin rear exhaust vent channels & upper cooling ports
+                let absX = abs(cp)
+                let rearVentZone = isRear > 0.58 && vFrac > 0.16 && vFrac < 0.62
+                let inInnerVent = rearVentZone && (absX > 0.18 && absX < 0.44)
+                let inOuterVent = rearVentZone && (absX > 0.54 && absX < 0.74) && vFrac < 0.48
+                let inVent = inInnerVent || inOuterVent
+                let aeroRib: Float = (absX < 0.16 && vFrac > 0.15) ? 0.0055 : ((absX > 0.44 && absX < 0.54 && isRear > 0.35) ? 0.0045 : 0.0)
+                let ventDepth: Float = inVent ? -0.011 : 0.0
+
+                let lx = cp * ce * (rx + ventDepth * 0.5)
+                let ly = se * (ry + aeroRib + ventDepth * 0.4)
+                let lz = sp * ce * (rz + ventDepth)
+
+                pos[ri * lonSteps + si] = shellCenter + headRight * lx + headUp * ly + headFwd * lz
+                isVentCell[ri * lonSteps + si] = inVent
+                isStripeCell[ri * lonSteps + si] = (absX < 0.16 && vFrac >= 0.12 && vFrac <= 0.96)
+                isTrimCell[ri * lonSteps + si] = (ri <= 1)
+            }
+        }
+
+        // Smooth central-difference normals across the aero shell
+        var norms = [SIMD3<Float>](repeating: headUp, count: (latSteps + 1) * lonSteps)
+        for ri in 0...latSteps {
+            let r0 = max(0, ri - 1)
+            let r1 = min(latSteps, ri + 1)
+            for si in 0..<lonSteps {
+                let s0 = (si + lonSteps - 1) % lonSteps
+                let s1 = (si + 1) % lonSteps
+                let dLat = pos[r1 * lonSteps + si] - pos[r0 * lonSteps + si]
+                let dLon = pos[ri * lonSteps + s1] - pos[ri * lonSteps + s0]
+                var n = simd_cross(dLon, dLat)
+                let l2 = simd_length_squared(n)
+                if l2 > 1e-10 {
+                    n /= sqrt(l2)
+                    if simd_dot(n, pos[ri * lonSteps + si] - shellCenter) < 0 { n = -n }
+                } else {
+                    n = headUp
+                }
+                norms[ri * lonSteps + si] = n
+            }
+        }
+
+        for ri in 0..<latSteps {
+            for si in 0..<lonSteps {
+                let si1 = (si + 1) % lonSteps
+                let i00 = ri * lonSteps + si
+                let i01 = ri * lonSteps + si1
+                let i10 = (ri + 1) * lonSteps + si
+                let i11 = (ri + 1) * lonSteps + si1
+
+                let vent = isVentCell[i00] || isVentCell[i01]
+                let stripe = !vent && isStripeCell[i00] && isStripeCell[i10]
+                let trim = isTrimCell[i00]
+
+                let col: SIMD4<Float>
+                let mat: Float
+                if vent {
+                    col = helmetCradle
+                    mat = matMatte
+                } else if trim {
+                    col = helmetCradle
+                    mat = matGloss
+                } else if stripe {
+                    col = jerseyCol
+                    mat = matJersey
+                } else {
+                    col = helmetCol
+                    mat = matGloss
+                }
+                // extra.z == 1.0 keeps helmet dorsal stripe on zone-color channel (distinct from custom jersey cloth 2.0!)
+                let ex = SIMD4<Float>(RideMaterialID.rider.rawValue, 0.5, 1.0, mat)
+                appendSmoothQuad(pos[i00], pos[i01], pos[i11], pos[i10], norms[i00], norms[i01], norms[i11], norms[i10], color: col, extra: ex, into: &out)
+            }
+        }
+
+        // Occipital retention cradle band + micro-adjust dial at the nape
+        let cradleCenter = headCenter + headUp * 0.002 - headFwd * 0.086
+        addEllipsoid(
+            center: cradleCenter,
+            radii: SIMD3<Float>(0.056, 0.017, 0.024),
+            forward: headFwd,
+            up: headUp,
+            rings: 4, segs: 12,
+            color: helmetCradle, mat: matMatte, into: &out
+        )
+        addEllipsoid(
+            center: cradleCenter - headFwd * 0.022,
+            radii: SIMD3<Float>(0.014, 0.014, 0.010),
+            forward: headFwd,
+            up: headUp,
+            rings: 4, segs: 10,
+            color: SIMD4<Float>(0.68, 0.70, 0.74, 1.0), mat: matMetal, into: &out
+        )
+
+        // Slim matte helmet chin Y-straps framing the ears + wrap-around cycling sunglasses & side temples
+        for side: Float in [-1, 1] {
+            let strapRear = headCenter + headRight * (side * 0.084) + headUp * 0.024 - headFwd * 0.036
+            let strapFront = headCenter + headRight * (side * 0.084) + headUp * 0.024 + headFwd * 0.020
+            let strapJoin = headCenter + headRight * (side * 0.072) - headUp * 0.028 - headFwd * 0.004
+            let strapChin = headCenter + headRight * (side * 0.034) - headUp * 0.080 + headFwd * 0.030
+            addTube(from: strapRear, to: strapJoin, rStart: 0.0055, rEnd: 0.005, sides: 6, color: helmetCradle, mat: matMatte, into: &out)
+            addTube(from: strapFront, to: strapJoin, rStart: 0.0055, rEnd: 0.005, sides: 6, color: helmetCradle, mat: matMatte, into: &out)
+            addTube(from: strapJoin, to: strapChin, rStart: 0.0055, rEnd: 0.005, sides: 6, color: helmetCradle, mat: matMatte, into: &out)
+
+            // Sunglasses side temple arm tucking over each ear
+            let templeF = headCenter + headRight * (side * 0.076) + headUp * 0.010 + headFwd * 0.064
+            let templeB = headCenter + headRight * (side * 0.083) + headUp * 0.014 - headFwd * 0.028
+            addTube(from: templeF, to: templeB, rStart: 0.005, rEnd: 0.004, sides: 6, color: helmetCol, mat: matGloss, into: &out)
+        }
+        // Wrap-around mirrored lens shield
+        addEllipsoid(
+            center: headCenter + headFwd * 0.078 + headUp * 0.006,
+            radii: SIMD3<Float>(0.078, 0.026, 0.028),
+            forward: headFwd,
+            up: headUp,
+            rings: 5, segs: 12,
+            color: visorCol, mat: matGloss, into: &out
+        )
     }
 
     private static func smoothstepRider(_ edge0: Float, _ edge1: Float, _ x: Float) -> Float {

@@ -18,6 +18,10 @@ public struct NatureArchetypeMeshes {
     public let coniferVertices: [RideVertex]
     public let broadleafVertices: [RideVertex]
     public let birchVertices: [RideVertex]
+    /// Multi-silhouette tree variants (3 conifers, 2 broadleaves, 2 birches) to break up forest repetition.
+    public let coniferVariants: [[RideVertex]]
+    public let broadleafVariants: [[RideVertex]]
+    public let birchVariants: [[RideVertex]]
     public let fernShrubVertices: [RideVertex]
     public let grassClumpVertices: [RideVertex]
     public let lupineVertices: [RideVertex]
@@ -111,10 +115,26 @@ public enum NatureMeshBuilder {
     // MARK: - Build Archetype Meshes (Once at Startup)
 
     public static func buildArchetypes() -> NatureArchetypeMeshes {
-        NatureArchetypeMeshes(
-            coniferVertices: buildConiferTreeMesh(),
-            broadleafVertices: buildBroadleafTreeMesh(),
-            birchVertices: buildBirchTreeMesh(),
+        let conifers = [
+            buildConiferTreeMesh(variant: 0),
+            buildConiferTreeMesh(variant: 1),
+            buildConiferTreeMesh(variant: 2)
+        ]
+        let broadleaves = [
+            buildBroadleafTreeMesh(variant: 0),
+            buildBroadleafTreeMesh(variant: 1)
+        ]
+        let birches = [
+            buildBirchTreeMesh(variant: 0),
+            buildBirchTreeMesh(variant: 1)
+        ]
+        return NatureArchetypeMeshes(
+            coniferVertices: conifers[0],
+            broadleafVertices: broadleaves[0],
+            birchVertices: birches[0],
+            coniferVariants: conifers,
+            broadleafVariants: broadleaves,
+            birchVariants: birches,
             fernShrubVertices: buildFernShrubMesh(),
             grassClumpVertices: buildGrassClumpMesh(),
             lupineVertices: buildLupineClusterMesh(),
@@ -742,22 +762,31 @@ public enum NatureMeshBuilder {
         }
     }
 
-    // MARK: - Archetype 1: Wild, Disorderly & Naturally Sagging Alpine Spruce / Douglas Fir
+    // MARK: - Archetype 1: Wild, Disorderly & Naturally Sagging Alpine Spruce / Douglas Fir (3 Distinct Silhouettes)
 
-    private static func buildConiferTreeMesh() -> [RideVertex] {
+    private static func buildConiferTreeMesh(variant: Int = 0) -> [RideVertex] {
         var out: [RideVertex] = []
         let barkMat = NatureMaterialID.barkDark.rawValue
         let needleMat = NatureMaterialID.coniferNeedles.rawValue
 
-        // 1. Gently crooked, naturally tapered furrowed bark trunk (y = -0.6 to 12.6m)
+        // Variant 0: Tall irregular alpine spruce
+        // Variant 1: Broad, dense lower-skirted Douglas fir
+        // Variant 2: Wind-sculpted asymmetric crooked sub-alpine spruce/pine
+        let seedOff: Float = Float(variant) * 37.3
+        let heightScale: Float = (variant == 1) ? 0.90 : ((variant == 2) ? 1.08 : 1.00)
+        let widthScale: Float  = (variant == 1) ? 1.24 : ((variant == 2) ? 0.86 : 1.00)
+        let leanX: Float       = (variant == 2) ? 0.34 : ((variant == 1) ? -0.10 : 0.0)
+        let leanZ: Float       = (variant == 2) ? -0.18 : ((variant == 1) ? 0.08 : 0.0)
+
+        // 1. Gently crooked, naturally tapered furrowed bark trunk
         let trunkRings: [(y: Float, r: Float, xOff: Float, zOff: Float)] = [
-            (-0.6, 0.36,  0.00,  0.00),
-            ( 0.7, 0.25,  0.03, -0.02),
-            ( 3.0, 0.19,  0.09,  0.04),
-            ( 5.8, 0.14,  0.04,  0.10),
-            ( 8.6, 0.09, -0.04,  0.06),
-            (11.0, 0.045, -0.02, -0.02),
-            (12.6, 0.014,  0.00,  0.00)
+            (-0.6, 0.38 * widthScale,  0.00,  0.00),
+            ( 0.7 * heightScale, 0.26 * widthScale,  0.03 + leanX * 0.12, -0.02 + leanZ * 0.12),
+            ( 3.0 * heightScale, 0.19 * widthScale,  0.09 + leanX * 0.35,  0.04 + leanZ * 0.35),
+            ( 5.8 * heightScale, 0.14 * widthScale,  0.04 + leanX * 0.62,  0.10 + leanZ * 0.62),
+            ( 8.6 * heightScale, 0.09 * widthScale, -0.04 + leanX * 0.84,  0.06 + leanZ * 0.84),
+            (11.0 * heightScale, 0.045, -0.02 + leanX * 0.96, -0.02 + leanZ * 0.96),
+            (12.6 * heightScale, 0.014,  leanX,  leanZ)
         ]
         addTaperedTube(
             rings: trunkRings,
@@ -862,38 +891,39 @@ public enum NatureMeshBuilder {
 
         // 3. Continuous, Disorderly Golden-Angle Branching (ZERO neat horizontal pagoda whorls!)
         //    84 irregular primary boughs + drooping secondary sub-fronds with varied heavy snow-sag J-curves!
-        let branchCount = 84
-        let yStart: Float = 1.65
-        let yEnd: Float = 12.10
+        let branchCount = (variant == 1) ? 90 : ((variant == 2) ? 74 : 84)
+        let yStart: Float = (variant == 1 ? 1.35 : (variant == 2 ? 2.45 : 1.65)) * heightScale
+        let yEnd: Float = 12.10 * heightScale
         let goldenAngle: Float = 2.3999632
 
         for i in 0..<branchCount {
             let baseT = Float(i) / Float(branchCount - 1) // 0 bottom -> 1 top
-            let h1 = hash21(Float(i) * 1.73, 11.3)
-            let h2 = hash21(Float(i) * 3.19, 23.7)
-            let h3 = hash21(Float(i) * 5.41, 37.1)
-            let h4 = hash21(Float(i) * 7.87, 53.9)
-            let h5 = hash21(Float(i) * 9.29, 71.3)
+            let h1 = hash21(Float(i) * 1.73 + seedOff, 11.3)
+            let h2 = hash21(Float(i) * 3.19 + seedOff, 23.7)
+            let h3 = hash21(Float(i) * 5.41 + seedOff, 37.1)
+            let h4 = hash21(Float(i) * 7.87 + seedOff, 53.9)
+            let h5 = hash21(Float(i) * 9.29 + seedOff, 71.3)
 
             // Occasional natural gap / wind-broken recess for authentic irregular wild-conifer character
-            if h5 < 0.09 && i > 4 && i < branchCount - 8 { continue }
+            let gapProb: Float = (variant == 2) ? 0.16 : 0.09
+            if h5 < gapProb && i > 4 && i < branchCount - 8 { continue }
 
             // Continuous irregular height along trunk (breaks up any horizontal layer bands completely!)
             let t = max(0.0, min(1.0, baseT + (h1 - 0.5) * 0.055))
             let yBase = yStart + t * (yEnd - yStart)
 
             // Golden-angle azimuth + strong chaotic jitter so branches cluster unevenly like real spruce
-            let angle = Float(i) * goldenAngle + (h2 - 0.5) * 0.78
+            let angle = Float(i) * goldenAngle + seedOff * 0.17 + (h2 - 0.5) * 0.78
             let horizDir = SIMD3<Float>(cos(angle), 0, sin(angle))
             let horizPerp = SIMD3<Float>(-sin(angle), 0, cos(angle))
 
             // Asymmetric organic crown envelope: wide irregular shaggy lower skirt tapering to jagged alpine spire
-            let asymMod: Float = 1.0 + 0.20 * sin(angle + 0.8) + 0.15 * cos(angle * 2.0 - 1.3)
-            let profile = pow(1.0 - t * 0.89, 0.78)
+            let asymMod: Float = 1.0 + 0.22 * sin(angle + 0.8 + seedOff) + 0.16 * cos(angle * 2.0 - 1.3)
+            let profile = pow(1.0 - t * (variant == 1 ? 0.84 : 0.89), variant == 1 ? 0.68 : 0.78)
             // Mix shorter inner filler branches (0.58x) with bold reaching character limbs (1.32x)!
-            let lenChar: Float = (h3 > 0.84) ? (1.16 + h4 * 0.24) : (0.58 + h3 * 0.58)
-            let bLen = (3.45 * profile + 0.36) * lenChar * asymMod
-            let bWid = (1.18 * profile + 0.30) * (0.76 + h4 * 0.44)
+            let lenChar: Float = (h3 > 0.84) ? (1.16 + h4 * 0.26) : (0.58 + h3 * 0.58)
+            let bLen = (3.45 * profile + 0.36) * lenChar * asymMod * widthScale
+            let bWid = (1.18 * profile + 0.30) * (0.76 + h4 * 0.44) * (0.85 + 0.15 * widthScale)
 
             // Natural disorderly sag! Lower & mid branches frequently sag steeply under snow/weight,
             // some curving sharply down into a spruce J-curve, others angling loosely out or gently up near the top!
@@ -991,7 +1021,7 @@ public enum NatureMeshBuilder {
         }
 
         // 4. Irregular wind-tufted alpine spruce leader crown (uneven vertical shoots, not a symmetric cone!)
-        let crownCenter = trunkCenter(at: 11.7)
+        let crownCenter = trunkCenter(at: 11.7 * heightScale)
         for k in 0..<4 {
             let ang = Float(k) * 1.57 + hash21(Float(k) * 3.1, 5.7) * 0.55
             let side = SIMD3<Float>(cos(ang), 0, sin(ang))
@@ -1013,30 +1043,34 @@ public enum NatureMeshBuilder {
         return out
     }
 
-    // MARK: - Archetype 2: Natural Multi-Leaf Broadleaf Oak / Maple (Alpha-to-Coverage Leaf Clusters!)
+    // MARK: - Archetype 2: Natural Multi-Leaf Broadleaf Oak / Maple (2 Distinct Crown Silhouettes)
 
-    private static func buildBroadleafTreeMesh() -> [RideVertex] {
+    private static func buildBroadleafTreeMesh(variant: Int = 0) -> [RideVertex] {
         var out: [RideVertex] = []
         let barkMat = NatureMaterialID.barkDark.rawValue
         let leafMat = NatureMaterialID.broadleafFoliage.rawValue
+        let tallMode = (variant == 1)
+        let hMul: Float = tallMode ? 1.18 : 1.00
+        let wMul: Float = tallMode ? 0.86 : 1.06
+        let seedOff: Float = Float(variant) * 53.7
 
         // 1. Flared trunk up to primary fork
         let mainTrunk: [(y: Float, r: Float, xOff: Float, zOff: Float)] = [
-            (-0.6, 0.46, 0.00, 0.00),
-            ( 0.4, 0.33, 0.02, -0.02),
-            ( 1.8, 0.27, 0.06, 0.02),
-            ( 3.1, 0.23, 0.04, 0.04)
+            (-0.6, 0.48 * wMul,  0.00,  0.00),
+            ( 0.4, 0.34 * wMul,  0.02, -0.02),
+            ( 1.9 * hMul, 0.27 * wMul, tallMode ? -0.08 : 0.06, 0.02),
+            ( 3.2 * hMul, 0.22 * wMul, tallMode ? -0.12 : 0.04, 0.04)
         ]
         addTaperedTube(rings: mainTrunk, sides: 8, materialID: barkMat, color: SIMD4<Float>(0.30, 0.22, 0.16, 1.0), into: &out)
 
         // 2. Five sturdy diverging primary & secondary limbs reaching into the crown
-        let forkOrigin = SIMD3<Float>(0.04, 2.85, 0.04)
+        let forkOrigin = SIMD3<Float>(tallMode ? -0.10 : 0.04, 2.95 * hMul, 0.04)
         let limbSpecs: [(end: SIMD3<Float>, r0: Float, r1: Float)] = [
-            (SIMD3<Float>( 2.35, 5.45,  0.90), 0.17, 0.055),
-            (SIMD3<Float>(-2.15, 5.60,  1.15), 0.16, 0.055),
-            (SIMD3<Float>( 0.70, 5.50, -2.25), 0.16, 0.055),
-            (SIMD3<Float>(-1.40, 5.95, -1.75), 0.15, 0.050),
-            (SIMD3<Float>( 0.15, 6.75,  0.30), 0.15, 0.045)
+            (SIMD3<Float>( 2.35 * wMul, 5.45 * hMul,  0.90 * wMul), 0.17, 0.055),
+            (SIMD3<Float>(-2.15 * wMul, 5.60 * hMul,  1.15 * wMul), 0.16, 0.055),
+            (SIMD3<Float>( 0.70 * wMul, 5.50 * hMul, -2.25 * wMul), 0.16, 0.055),
+            (SIMD3<Float>(-1.40 * wMul, 5.95 * hMul, -1.75 * wMul), 0.15, 0.050),
+            (SIMD3<Float>( 0.15 * wMul, 6.85 * hMul,  0.30 * wMul), 0.15, 0.045)
         ]
         for limb in limbSpecs {
             addBranchSegment(
@@ -1051,33 +1085,32 @@ public enum NatureMeshBuilder {
             )
         }
 
-        let canopyCenter = SIMD3<Float>(0.0, 6.45, 0.0)
+        let canopyCenter = SIMD3<Float>(0.0, 6.55 * hMul, 0.0)
 
-        // 3. Layered crossed botanical multi-leaf spray cards filling BOTH the shadowed interior crown & sunlit outer boughs!
-        // Replacing solid inner spheres with recessed leaf spray cards eliminates opaque dark blobs when looking up into the canopy.
+        // 3. Layered crossed botanical multi-leaf spray cards with rich internal canopy self-shadowing
         let lobeAnchors: [(center: SIMD3<Float>, spread: Float, cardSize: Float, count: Int, tone: Float)] = [
-            // Recessed inner crown leaf clusters (warm deep shaded interior around the main limb forks)
-            (SIMD3<Float>( 0.00, 6.15,  0.00), 1.35, 1.90, 8, 0.78),
-            (SIMD3<Float>( 1.05, 5.75,  0.45), 1.15, 1.80, 5, 0.80),
-            (SIMD3<Float>(-1.05, 5.95, -0.40), 1.15, 1.80, 5, 0.80),
+            // Recessed inner crown leaf clusters (deeper shaded interior around the main limb forks)
+            (SIMD3<Float>( 0.00, 6.15 * hMul,  0.00), 1.35 * wMul, 1.90, 8, 0.64),
+            (SIMD3<Float>( 1.05 * wMul, 5.75 * hMul,  0.45 * wMul), 1.15 * wMul, 1.80, 5, 0.68),
+            (SIMD3<Float>(-1.05 * wMul, 5.95 * hMul, -0.40 * wMul), 1.15 * wMul, 1.80, 5, 0.68),
             // Lower outer boughs
-            (SIMD3<Float>( 2.45, 5.10,  0.95), 1.35, 1.85, 7, 0.90),
-            (SIMD3<Float>(-2.35, 5.20,  1.15), 1.35, 1.85, 7, 0.88),
-            (SIMD3<Float>( 0.70, 5.05, -2.35), 1.35, 1.85, 7, 0.86),
-            (SIMD3<Float>(-1.50, 5.30, -1.90), 1.30, 1.80, 6, 0.89),
-            (SIMD3<Float>( 0.25, 5.10,  2.30), 1.30, 1.80, 6, 0.91),
+            (SIMD3<Float>( 2.45 * wMul, 5.10 * hMul,  0.95 * wMul), 1.35 * wMul, 1.85, 7, 0.84),
+            (SIMD3<Float>(-2.35 * wMul, 5.20 * hMul,  1.15 * wMul), 1.35 * wMul, 1.85, 7, 0.82),
+            (SIMD3<Float>( 0.70 * wMul, 5.05 * hMul, -2.35 * wMul), 1.35 * wMul, 1.85, 7, 0.80),
+            (SIMD3<Float>(-1.50 * wMul, 5.30 * hMul, -1.90 * wMul), 1.30 * wMul, 1.80, 6, 0.83),
+            (SIMD3<Float>( 0.25 * wMul, 5.10 * hMul,  2.30 * wMul), 1.30 * wMul, 1.80, 6, 0.85),
             // Mid crown body
-            (SIMD3<Float>( 1.65, 6.75,  1.20), 1.45, 1.95, 7, 0.98),
-            (SIMD3<Float>(-1.75, 6.85,  0.40), 1.45, 1.95, 7, 1.00),
-            (SIMD3<Float>( 1.25, 6.80, -1.55), 1.40, 1.90, 6, 0.96),
-            (SIMD3<Float>(-0.90, 7.00, -1.40), 1.40, 1.90, 6, 0.99),
+            (SIMD3<Float>( 1.65 * wMul, 6.75 * hMul,  1.20 * wMul), 1.45 * wMul, 1.95, 7, 0.94),
+            (SIMD3<Float>(-1.75 * wMul, 6.85 * hMul,  0.40 * wMul), 1.45 * wMul, 1.95, 7, 0.96),
+            (SIMD3<Float>( 1.25 * wMul, 6.80 * hMul, -1.55 * wMul), 1.40 * wMul, 1.90, 6, 0.92),
+            (SIMD3<Float>(-0.90 * wMul, 7.00 * hMul, -1.40 * wMul), 1.40 * wMul, 1.90, 6, 0.95),
             // Upper sunlit crown
-            (SIMD3<Float>( 0.85, 8.25,  0.45), 1.30, 1.85, 5, 1.08),
-            (SIMD3<Float>(-0.95, 8.35, -0.35), 1.30, 1.85, 5, 1.10),
-            (SIMD3<Float>( 0.05, 8.85,  0.05), 1.25, 1.80, 5, 1.14)
+            (SIMD3<Float>( 0.85 * wMul, 8.25 * hMul,  0.45 * wMul), 1.30 * wMul, 1.85, 5, 1.04),
+            (SIMD3<Float>(-0.95 * wMul, 8.35 * hMul, -0.35 * wMul), 1.30 * wMul, 1.85, 5, 1.06),
+            (SIMD3<Float>( 0.05 * wMul, 8.95 * hMul,  0.05 * wMul), 1.25 * wMul, 1.80, 5, 1.08)
         ]
 
-        var cardSeed: Float = 1.0
+        var cardSeed: Float = 1.0 + seedOff
         for lobe in lobeAnchors {
             for k in 0..<lobe.count {
                 let h1 = hash21(cardSeed * 2.3 + Float(k) * 5.7, 13.1)
@@ -1090,17 +1123,17 @@ public enum NatureMeshBuilder {
                 let cardCenter = lobe.center + offsetDir * (lobe.spread * (0.35 + h3 * 0.65))
 
                 let col = SIMD4<Float>(
-                    0.20 * lobe.tone * (0.90 + h1 * 0.22),
-                    0.46 * lobe.tone * (0.92 + h2 * 0.18),
-                    0.14 * lobe.tone * (0.90 + h3 * 0.20),
+                    0.18 * lobe.tone * (0.90 + h1 * 0.22),
+                    0.41 * lobe.tone * (0.92 + h2 * 0.18),
+                    0.13 * lobe.tone * (0.90 + h3 * 0.20),
                     1.0
                 )
                 addLeafSprayCrossCard(
                     center: cardCenter,
                     size: lobe.cardSize * (0.82 + h3 * 0.36),
                     canopyCenter: canopyCenter,
-                    canopyHeightMin: 3.7,
-                    canopyHeightMax: 10.2,
+                    canopyHeightMin: 3.7 * hMul,
+                    canopyHeightMax: 10.2 * hMul,
                     seed: cardSeed * 17.3 + Float(k) * 3.7,
                     materialID: leafMat,
                     color: col,
@@ -1113,52 +1146,65 @@ public enum NatureMeshBuilder {
         return out
     }
 
-    // MARK: - Archetype 3: Graceful Airy Silver Birch (Alpha-to-Coverage Sunlit Leaf Sprays!)
+    // MARK: - Archetype 3: Graceful Airy Silver Birch (2 Natural Forms + Tamed Botanical Foliage!)
 
-    private static func buildBirchTreeMesh() -> [RideVertex] {
+    private static func buildBirchTreeMesh(variant: Int = 0) -> [RideVertex] {
         var out: [RideVertex] = []
         let barkMat = NatureMaterialID.barkBirch.rawValue
         let leafMat = NatureMaterialID.broadleafFoliage.rawValue
+        let singleStem = (variant == 1)
+        let seedOff: Float = Float(variant) * 71.9
 
-        // Primary slender pale birch trunk
-        let mainTrunk: [(y: Float, r: Float, xOff: Float, zOff: Float)] = [
+        // Primary slender pale birch trunk (warmer natural silver-cream rather than stark chalk white)
+        let mainTrunk: [(y: Float, r: Float, xOff: Float, zOff: Float)] = singleStem ? [
+            (-0.5, 0.24,  0.00,  0.00),
+            ( 1.4, 0.17, -0.06,  0.05),
+            ( 3.6, 0.13, -0.18,  0.14),
+            ( 6.0, 0.085, -0.10, 0.22),
+            ( 8.6, 0.045,  0.04, 0.18)
+        ] : [
             (-0.5, 0.22, 0.00, 0.00),
             ( 1.2, 0.16, 0.08, 0.03),
             ( 3.2, 0.13, 0.16, 0.07),
             ( 5.4, 0.09, 0.12, 0.11),
             ( 7.8, 0.05, 0.05, 0.08)
         ]
-        addTaperedTube(rings: mainTrunk, sides: 7, materialID: barkMat, color: SIMD4<Float>(0.88, 0.86, 0.82, 1.0), into: &out)
+        addTaperedTube(rings: mainTrunk, sides: 7, materialID: barkMat, color: SIMD4<Float>(0.80, 0.77, 0.72, 1.0), into: &out)
 
-        // Companion twin stem
-        let twinTrunk: [(y: Float, r: Float, xOff: Float, zOff: Float)] = [
-            (-0.5, 0.16, -0.14, -0.08),
-            ( 1.4, 0.11, -0.34, -0.16),
-            ( 3.6, 0.085, -0.55, -0.22),
-            ( 6.0, 0.045, -0.72, -0.26)
-        ]
-        addTaperedTube(rings: twinTrunk, sides: 6, materialID: barkMat, color: SIMD4<Float>(0.86, 0.84, 0.80, 1.0), into: &out)
+        // Companion twin stem on variant 0; slender side fork on variant 1
+        if !singleStem {
+            let twinTrunk: [(y: Float, r: Float, xOff: Float, zOff: Float)] = [
+                (-0.5, 0.16, -0.14, -0.08),
+                ( 1.4, 0.11, -0.34, -0.16),
+                ( 3.6, 0.085, -0.55, -0.22),
+                ( 6.0, 0.045, -0.72, -0.26)
+            ]
+            addTaperedTube(rings: twinTrunk, sides: 6, materialID: barkMat, color: SIMD4<Float>(0.78, 0.75, 0.70, 1.0), into: &out)
+        } else {
+            addBranchSegment(from: SIMD3<Float>(-0.14, 3.2, 0.12), to: SIMD3<Float>(-1.45, 5.9, -0.55), rStart: 0.075, rEnd: 0.022, sides: 5, materialID: barkMat, color: SIMD4<Float>(0.77, 0.74, 0.69, 1.0), into: &out)
+        }
 
-        // Slender ascending white birch limbs
-        addBranchSegment(from: SIMD3<Float>(0.14, 3.8, 0.08), to: SIMD3<Float>(1.45, 6.2, 0.65), rStart: 0.065, rEnd: 0.022, sides: 5, materialID: barkMat, color: SIMD4<Float>(0.85, 0.83, 0.79, 1.0), into: &out)
-        addBranchSegment(from: SIMD3<Float>(0.12, 4.4, 0.09), to: SIMD3<Float>(-0.95, 7.1, 1.15), rStart: 0.06, rEnd: 0.022, sides: 5, materialID: barkMat, color: SIMD4<Float>(0.85, 0.83, 0.79, 1.0), into: &out)
-        addBranchSegment(from: SIMD3<Float>(0.10, 4.9, 0.10), to: SIMD3<Float>(0.55, 7.5, -1.25), rStart: 0.055, rEnd: 0.02, sides: 5, materialID: barkMat, color: SIMD4<Float>(0.85, 0.83, 0.79, 1.0), into: &out)
+        // Slender ascending silver birch limbs
+        addBranchSegment(from: SIMD3<Float>(0.14, 3.8, 0.08), to: SIMD3<Float>(1.45, 6.2, 0.65), rStart: 0.065, rEnd: 0.022, sides: 5, materialID: barkMat, color: SIMD4<Float>(0.77, 0.74, 0.69, 1.0), into: &out)
+        addBranchSegment(from: SIMD3<Float>(0.12, 4.4, 0.09), to: SIMD3<Float>(-0.95, 7.1, 1.15), rStart: 0.06, rEnd: 0.022, sides: 5, materialID: barkMat, color: SIMD4<Float>(0.77, 0.74, 0.69, 1.0), into: &out)
+        addBranchSegment(from: SIMD3<Float>(0.10, 4.9, 0.10), to: SIMD3<Float>(0.55, 7.5, -1.25), rStart: 0.055, rEnd: 0.02, sides: 5, materialID: barkMat, color: SIMD4<Float>(0.77, 0.74, 0.69, 1.0), into: &out)
 
-        let canopyCenter = SIMD3<Float>(0.0, 6.8, 0.0)
-        // Airy multi-leaf birch crown (inner recessed leaf sprays + outer sunlit clusters — zero solid inner blob!)
+        let canopyCenter = SIMD3<Float>(0.0, singleStem ? 7.2 : 6.8, 0.0)
+        let yShift: Float = singleStem ? 0.55 : 0.0
+        // Airy multi-leaf birch crown with deeper interior core shading & natural botanical foliage tones!
         let birchLobes: [(center: SIMD3<Float>, spread: Float, cardSize: Float, count: Int, tone: Float)] = [
-            (SIMD3<Float>( 0.05, 6.85,  0.05), 1.05, 1.65, 7, 0.84),
-            (SIMD3<Float>( 1.35, 5.85,  0.65), 1.10, 1.65, 6, 0.96),
-            (SIMD3<Float>(-1.25, 5.65, -0.45), 1.10, 1.65, 6, 0.94),
-            (SIMD3<Float>(-0.85, 6.85,  1.05), 1.15, 1.70, 6, 1.02),
-            (SIMD3<Float>( 0.60, 7.10, -1.15), 1.15, 1.70, 6, 1.00),
-            (SIMD3<Float>( 0.15, 7.65,  0.15), 1.25, 1.75, 6, 1.06),
-            (SIMD3<Float>(-0.70, 8.45,  0.20), 1.05, 1.60, 5, 1.10),
-            (SIMD3<Float>( 0.70, 8.55,  0.35), 1.05, 1.60, 5, 1.12),
-            (SIMD3<Float>( 0.10, 9.35,  0.05), 1.00, 1.55, 5, 1.16)
+            (SIMD3<Float>( 0.05, 6.85 + yShift,  0.05), 1.05, 1.65, 7, 0.68),
+            (SIMD3<Float>( 1.35, 5.85 + yShift,  0.65), 1.10, 1.65, 6, 0.84),
+            (SIMD3<Float>(-1.25, 5.65 + yShift, -0.45), 1.10, 1.65, 6, 0.82),
+            (SIMD3<Float>(-0.85, 6.85 + yShift,  1.05), 1.15, 1.70, 6, 0.90),
+            (SIMD3<Float>( 0.60, 7.10 + yShift, -1.15), 1.15, 1.70, 6, 0.88),
+            (SIMD3<Float>( 0.15, 7.65 + yShift,  0.15), 1.25, 1.75, 6, 0.94),
+            (SIMD3<Float>(-0.70, 8.45 + yShift,  0.20), 1.05, 1.60, 5, 0.98),
+            (SIMD3<Float>( 0.70, 8.55 + yShift,  0.35), 1.05, 1.60, 5, 1.00),
+            (SIMD3<Float>( 0.10, 9.35 + yShift,  0.05), 1.00, 1.55, 5, 1.04)
         ]
 
-        var seed: Float = 200.0
+        var seed: Float = 200.0 + seedOff
         for lobe in birchLobes {
             for k in 0..<lobe.count {
                 let h1 = hash21(seed * 3.1 + Float(k) * 7.3, 19.3)
@@ -1170,19 +1216,19 @@ public enum NatureMeshBuilder {
                 let offsetDir = SIMD3<Float>(cos(theta) * cos(phi), sin(phi), sin(theta) * cos(phi))
                 let cardCenter = lobe.center + offsetDir * (lobe.spread * (0.32 + h3 * 0.68))
 
-                // Sunlit vibrant chartreuse / spring birch green
+                // Natural sunlit mountain silver-birch olive-emerald foliage (no neon chartreuse glow!)
                 let col = SIMD4<Float>(
-                    0.34 * lobe.tone * (0.92 + h1 * 0.18),
-                    0.58 * lobe.tone * (0.92 + h2 * 0.16),
-                    0.17 * lobe.tone * (0.90 + h3 * 0.20),
+                    0.23 * lobe.tone * (0.90 + h1 * 0.20),
+                    0.44 * lobe.tone * (0.92 + h2 * 0.16),
+                    0.14 * lobe.tone * (0.88 + h3 * 0.20),
                     1.0
                 )
                 addLeafSprayCrossCard(
                     center: cardCenter,
                     size: lobe.cardSize * (0.80 + h3 * 0.38),
                     canopyCenter: canopyCenter,
-                    canopyHeightMin: 4.5,
-                    canopyHeightMax: 10.4,
+                    canopyHeightMin: 4.5 + yShift,
+                    canopyHeightMax: 10.4 + yShift,
                     seed: seed * 11.7 + Float(k) * 5.1,
                     materialID: leafMat,
                     color: col,

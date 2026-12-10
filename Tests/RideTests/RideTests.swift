@@ -4186,4 +4186,148 @@ final class RideTests: XCTestCase {
             XCTAssertEqual(crabWalkCount, 0, "\(styleName): detected \(crabWalkCount) crab-walk/backwards-walk frames! First: \(worstCrabDesc)")
         }
     }
+
+    @MainActor
+    func testVisualOverhaulVariantsTargetsRiderTorsoAndCompositeMasks() throws {
+        // 1. Multi-variant tree archetypes are non-empty, valid triangles, and geometrically distinct
+        let archetypes = NatureMeshBuilder.buildArchetypes()
+        XCTAssertEqual(archetypes.coniferVariants.count, 3, "Expected 3 conifer variants")
+        XCTAssertEqual(archetypes.broadleafVariants.count, 2, "Expected 2 broadleaf variants")
+        XCTAssertEqual(archetypes.birchVariants.count, 2, "Expected 2 birch variants")
+        for (name, variants) in [
+            ("conifer", archetypes.coniferVariants),
+            ("broadleaf", archetypes.broadleafVariants),
+            ("birch", archetypes.birchVariants)
+        ] {
+            for (idx, verts) in variants.enumerated() {
+                XCTAssertGreaterThan(verts.count, 90, "\(name) variant \(idx) should contain substantial geometry")
+                XCTAssertEqual(verts.count % 3, 0, "\(name) variant \(idx) must be complete triangles")
+            }
+            // Variant 0 and variant 1 must differ geometrically (distinct silhouette)
+            let v0 = variants[0]
+            let v1 = variants[1]
+            let sameCountAndPositions = (v0.count == v1.count) && zip(v0, v1).allSatisfy { simd_distance($0.position, $1.position) < 1e-4 }
+            XCTAssertFalse(sameCountAndPositions, "\(name) variants 0 and 1 must be distinct silhouettes")
+        }
+
+        // 2. partitionVariantInstances covers every instance exactly once and preserves sorted courseDist order
+        let synthInstances: [NatureInstance] = (0..<120).map { i in
+            let dist = Float(i) * 4.5
+            return NatureInstance(
+                position: SIMD3<Float>(sin(Float(i) * 0.7) * 40.0, 0.0, -dist),
+                scale: 1.0,
+                yaw: Float(i) * 0.2,
+                hueShift: 0.0,
+                swayPhase: Float(i) * 0.1,
+                courseDistance: dist
+            )
+        }
+        let buckets = MetalRideRenderer.partitionVariantInstances(synthInstances, variantCount: 3)
+        XCTAssertEqual(buckets.count, 3)
+        XCTAssertEqual(buckets.reduce(0) { $0 + $1.count }, synthInstances.count, "Every instance must be assigned to exactly one bucket")
+        var seenDists = Set<Float>()
+        for (bIdx, bucket) in buckets.enumerated() {
+            XCTAssertFalse(bucket.isEmpty, "Bucket \(bIdx) should receive instances across 120 spatially distributed trees")
+            var prevDist: Float = -Float.greatestFiniteMagnitude
+            for inst in bucket {
+                XCTAssertGreaterThanOrEqual(inst.params.w, prevDist, "Bucket \(bIdx) must preserve non-decreasing courseDist order")
+                prevDist = inst.params.w
+                XCTAssertTrue(seenDists.insert(inst.params.w).inserted, "Duplicate instance detected across variant buckets")
+            }
+        }
+        XCTAssertEqual(seenDists.count, synthInstances.count)
+
+        // 3. Sculpted anatomical torso: extra.z == 2.0 strictly on matJersey bands, per-vertex interpolated extra.y, valid UVs
+        var riderVerts: [RideVertex] = []
+        RiderMeshBuilder.build(pose: RiderAnimator.snapPose(cadenceRPM: 90, speedMS: 10.0, curvature: 0.0, powerFraction: 0.75), into: &riderVerts)
+        let clothVerts = riderVerts.filter { $0.extra.z > 1.5 }
+        XCTAssertFalse(clothVerts.isEmpty)
+        for v in clothVerts {
+            XCTAssertGreaterThan(v.extra.w, 0.62, "extra.z == 2.0 must only appear on matJersey vertices")
+            XCTAssertLessThan(v.extra.w, 0.88, "extra.z == 2.0 must not appear on taillight or non-jersey vertices")
+            XCTAssertGreaterThanOrEqual(v.uv.x, 0.0)
+            XCTAssertLessThanOrEqual(v.uv.x, 1.0)
+            XCTAssertGreaterThanOrEqual(v.uv.y, 0.0)
+            XCTAssertLessThanOrEqual(v.uv.y, 1.0)
+        }
+        // Verify triangles on the back torso interpolate extra.y (not flat per-band constants)
+        var interpolatedTriCount = 0
+        for tri in stride(from: 0, to: riderVerts.count - 2, by: 3) {
+            let a = riderVerts[tri], b = riderVerts[tri + 1], c = riderVerts[tri + 2]
+            if a.extra.z > 1.5 && b.extra.z > 1.5 && c.extra.z > 1.5 {
+                let span = max(a.extra.y, max(b.extra.y, c.extra.y)) - min(a.extra.y, min(b.extra.y, c.extra.y))
+                if span > 0.02 { interpolatedTriCount += 1 }
+            }
+        }
+        XCTAssertGreaterThan(interpolatedTriCount, 200, "Torso jersey bands must interpolate spine coordinate extra.y per vertex")
+
+        // 4. Alpine High treeline: zero birch and zero broadleaf trees placed above relH 13.5m
+        let course = CourseGenerator.generate(from: .arcadeShowcase)
+        let alpineTerrain = AlpineHighTerrain.generate(for: course)
+        let alpineData = AlpineHighMeshBuilder.buildCourseData(course: course)
+        for (species, insts) in [("birch", alpineData.birchInstances), ("broadleaf", alpineData.broadleafInstances)] {
+            for inst in insts {
+                let sample = course.sample(atDistance: Double(inst.params.w))
+                let relH = inst.positionAndScale.y - sample.position.y
+                XCTAssertLessThanOrEqual(relH, 13.6, "Alpine High \(species) at d=\(inst.params.w) placed above sheltered meadow treeline (relH=\(relH))")
+            }
+        }
+
+        // 5. Metal offscreen target allocation, odd-dimension resize, NaN/Inf check, rider alpha survival & water mask separation
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            throw XCTSkip("No Metal GPU available in this environment")
+        }
+        let renderer = try XCTUnwrap(MetalRideRenderer(loadCustomAssets: false))
+        // Pick the first glacial tarn approach in Alpine High so both foreground cyclist AND glacial tarn water are visible
+        let tarnDist: Double = alpineTerrain.tarns.first.map { max(20.0, Double($0.courseDist) - 36.0) } ?? (course.totalDistance * 0.42)
+        let tarnSample = course.sample(atDistance: tarnDist)
+        let snap = RideRenderSnapshot(
+            elapsed: tarnSample.time, distance: tarnSample.distance, physicalElevation: tarnSample.physicalElevation,
+            grade: tarnSample.grade, speedMS: tarnSample.speed, targetWatts: 190, actualWatts: 190, ftp: 250,
+            cadenceRPM: 86, zone: .tempo, style: .alpineHigh, isPaused: false, visualTime: 18.0,
+            wildlifeDensities: .uniform(0.0)
+        )
+
+        let img1 = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snap, width: 320, height: 180))
+        XCTAssertNotNil(img1.tiffRepresentation)
+        let dims1 = try XCTUnwrap(renderer.currentRenderTargetDimensions)
+        XCTAssertEqual(dims1.width, 320)
+        XCTAssertEqual(dims1.height, 180)
+        XCTAssertEqual(dims1.aoWidth, 160, "GTAO target width must be half resolution")
+        XCTAssertEqual(dims1.aoHeight, 90, "GTAO target height must be half resolution")
+        XCTAssertEqual(dims1.waterWidth, 320)
+        XCTAssertEqual(dims1.waterHeight, 180)
+
+        let masks = try XCTUnwrap(renderer.inspectLastCompositeMasks())
+        XCTAssertEqual(masks.nanOrInfCount, 0, "HDR composite must contain zero NaN/Inf pixels")
+        XCTAssertGreaterThan(masks.riderCorePixels, 100, "Rider core pixels (alpha ~ 0) must survive screen-space composite")
+        XCTAssertGreaterThan(masks.riderEdgePixels, 10, "Fractional MSAA rider silhouette alpha must survive composite for TAA")
+        XCTAssertGreaterThan(masks.waterPixels, 50, "Dedicated water mask should tag visible glacial tarn pixels")
+        XCTAssertEqual(masks.riderWaterOverlapPixels, 0, "Dedicated water mask must never overlap rider core pixels")
+
+        // Verify odd-dimension resize reallocates half-res GTAO and full-res water mask cleanly
+        let img2 = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snap, width: 333, height: 191))
+        XCTAssertNotNil(img2.tiffRepresentation)
+        let dims2 = try XCTUnwrap(renderer.currentRenderTargetDimensions)
+        XCTAssertEqual(dims2.width, 333)
+        XCTAssertEqual(dims2.height, 191)
+        XCTAssertEqual(dims2.aoWidth, 166)
+        XCTAssertEqual(dims2.aoHeight, 95)
+        XCTAssertEqual(dims2.waterWidth, 333)
+        XCTAssertEqual(dims2.waterHeight, 191)
+        let masks2 = try XCTUnwrap(renderer.inspectLastCompositeMasks())
+        XCTAssertEqual(masks2.nanOrInfCount, 0, "Odd-dimension HDR composite must contain zero NaN/Inf pixels")
+
+        // Verify composite -> TAA history path across consecutive frames with enableTAA: true
+        let taaImg1 = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snap, width: 320, height: 180, enableTAA: true))
+        var snapNext = snap
+        snapNext.elapsed += 0.05
+        snapNext.distance += 0.5
+        snapNext.visualTime += 0.05
+        let taaImg2 = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snapNext, width: 320, height: 180, enableTAA: true))
+        XCTAssertNotNil(taaImg1.tiffRepresentation)
+        XCTAssertNotNil(taaImg2.tiffRepresentation)
+        let taaMasks = try XCTUnwrap(renderer.inspectLastCompositeMasks())
+        XCTAssertEqual(taaMasks.nanOrInfCount, 0, "Multi-frame TAA composite must contain zero NaN/Inf pixels")
+    }
 }

@@ -2097,18 +2097,20 @@ public enum AlpineHighMeshBuilder {
                 let bandRanges: [(Float, Float)] = [
                     (9.2, 18.5),
                     (19.5, 36.0),
-                    (37.5, 64.0),
-                    (66.0, 98.0)
+                    (37.5, 68.0),
+                    (70.0, 108.0),
+                    (108.0, 146.0)
                 ]
                 for (bandIdx, range) in bandRanges.enumerated() {
                     let hSkip = hash21(tSeed * 1.9 + Float(bandIdx) * 11.3, side * 7.1)
-                    // Open sunlit alpine pass aesthetic: airy groves, clearings for lakes & snow-peak vistas
+                    // Open sunlit alpine pass aesthetic: airy foreground clearings with richer wooded mid-slopes
                     let skipThreshold: Float
                     switch bandIdx {
                     case 0: skipThreshold = 0.56 - 0.14 * groveWave
-                    case 1: skipThreshold = 0.46 - 0.14 * groveWave
-                    case 2: skipThreshold = 0.44 - 0.12 * groveWave
-                    default: skipThreshold = 0.52 - 0.12 * groveWave
+                    case 1: skipThreshold = 0.44 - 0.14 * groveWave
+                    case 2: skipThreshold = 0.36 - 0.14 * groveWave
+                    case 3: skipThreshold = 0.38 - 0.12 * groveWave
+                    default: skipThreshold = 0.44 - 0.10 * groveWave
                     }
                     if hSkip < skipThreshold { continue }
 
@@ -2126,20 +2128,21 @@ public enum AlpineHighMeshBuilder {
                     let effRight = alpineTerrainLateralDir(sampleRight: s.right, lat: lat)
                     let pt = terrain.evaluate(sample: s, side: side, lateralDist: lat, lateralDir: effRight)
 
-                    // Respect alpine treeline (~36m above pass road), water, and sheer granite cliffs
-                    if pt.isUnderwater || pt.wetness > 0.34 || pt.relH > 36.0 { continue }
+                    // Respect alpine treeline (~30m above pass road), water, exposed snow/granite ridges & sheer cliffs
+                    if pt.isUnderwater || pt.wetness > 0.34 || pt.relH > 30.0 { continue }
 
                     let latUp = lat + 2.5
                     let latDn = max(5.2, lat - 2.5)
                     let ptUp = terrain.evaluate(sample: s, side: side, lateralDist: latUp, lateralDir: alpineTerrainLateralDir(sampleRight: s.right, lat: latUp))
                     let ptDn = terrain.evaluate(sample: s, side: side, lateralDist: latDn, lateralDir: alpineTerrainLateralDir(sampleRight: s.right, lat: latDn))
                     let localSlope = abs(ptUp.position.y - ptDn.position.y) / max(1.0, latUp - latDn)
-                    if localSlope > 0.54 { continue }
+                    if localSlope > 0.48 { continue }
+                    if pt.relH > 19.0 && (localSlope > 0.38 || pt.ridgeExposure > 0.42) { continue }
 
-                    // True alpine ecology: ~76% alpine spruce/fir conifers, ~14% hardy silver birch near streams/tarns, ~10% alpine larch/broadleaf
-                    let treelineTaper: Float = 1.0 - smoothstep(20.0, 36.0, pt.relH) * 0.38
-                    let depthBoost: Float = bandIdx >= 2 ? 1.12 : 1.0
-                    let scale = (0.78 + hScale * 0.56) * depthBoost * treelineTaper
+                    // True alpine ecology: hardy conifers up to treeline; birches & broadleaves strictly in lower sheltered meadows!
+                    let treelineTaper: Float = 1.0 - smoothstep(18.0, 30.0, pt.relH) * 0.40
+                    let depthBoost: Float = bandIdx >= 2 ? 1.14 : 1.0
+                    let scale = (0.78 + hScale * 0.58) * depthBoost * treelineTaper
 
                     let inst = NatureInstance(
                         position: pt.position + SIMD3<Float>(0, -0.45 - localSlope * 0.65, 0),
@@ -2150,10 +2153,11 @@ public enum AlpineHighMeshBuilder {
                         courseDistance: Float(d)
                     )
 
+                    let allowDeciduous = pt.relH <= 13.5 && localSlope <= 0.38 && pt.ridgeExposure < 0.30
                     let nearWater = pt.wetness > 0.08 || pt.gullyConcavity > 0.30
-                    if nearWater && hSpecies > 0.52 {
+                    if allowDeciduous && nearWater && hSpecies > 0.52 {
                         birches.append(inst)
-                    } else if hSpecies < 0.78 || pt.relH > 14.0 {
+                    } else if !allowDeciduous || hSpecies < 0.78 {
                         conifers.append(inst)
                     } else if hSpecies < 0.90 {
                         birches.append(inst)
@@ -2300,7 +2304,7 @@ private func alpineTerrainLateralDir(sampleRight: SIMD3<Float>, lat: Float) -> S
     return simd_normalize(sampleRight * (1.0 - bendBlend) + SIMD3<Float>(1, 0, 0) * bendBlend)
 }
 
-/// Smooth continuous macro alpine terrain envelope with bold asymmetric snow-peak silhouettes.
+/// Smooth continuous macro alpine terrain envelope with erosion-sculpted glacial cirques and natural ridge aprons.
 private func computeAlpineMacroRelH(
     courseDist: Float,
     drama: Float,
@@ -2309,27 +2313,29 @@ private func computeAlpineMacroRelH(
     p: SIMD2<Float>
 ) -> Float {
     let latNorm = clamp((lateralDist - 4.9) / 185.0, 0.0, 1.0)
-    // Non-linear band curve matching Low-Poly Alpine's bold framing close to the pass
-    let t = pow(latNorm, 0.62)
+    // Concave glacial valley curve: gentle broad alpine meadows opening cleanly into sweeping ridges
+    let t = pow(latNorm, 0.72)
 
-    // Subtle organic domain warp on upper granite peaks so ridges feel eroded and natural
-    let warpAmt = smoothstep(0.18, 0.80, latNorm) * 16.0
-    let wx = p.x + (fbm(x: p.x * 0.008 + 3.1, y: p.y * 0.008 - 2.4) - 0.5) * warpAmt
-    let wz = p.y + (fbm(x: p.x * 0.008 - 5.7, y: p.y * 0.008 + 4.3) - 0.5) * warpAmt
+    // Multi-scale domain warp carves realistic eroded alpine shoulders rather than sharp geometric spikes
+    let warpAmt = smoothstep(0.16, 0.82, latNorm) * 20.0
+    let wx = p.x + (fbm(x: p.x * 0.0072 + 3.1, y: p.y * 0.0072 - 2.4) - 0.5) * warpAmt
+    let wz = p.y + (fbm(x: p.x * 0.0072 - 5.7, y: p.y * 0.0072 + 4.3) - 0.5) * warpAmt
 
-    let n1 = fbm(x: p.x * 0.016 + side * 7.3, y: p.y * 0.016)
-    let n2 = ridgedNoise(x: wx * 0.0085 - side * 3.1, y: wz * 0.0085)
-    let cragDetail = ridgedNoise(x: wx * 0.021 + 4.9, y: wz * 0.021 - 6.2)
+    let n1 = fbm(x: p.x * 0.015 + side * 7.3, y: p.y * 0.015)
+    let rawRidge = ridgedNoise(x: wx * 0.0072 - side * 3.1, y: wz * 0.0072)
+    // Slope-weighted erosion: smooth broad cirques below, crisp chiseled granite shoulders aloft
+    let erodedRidge = rawRidge * (0.38 + 0.62 * smoothstep(0.15, 0.88, rawRidge))
+    let cragDetail = ridgedNoise(x: wx * 0.0175 + 4.9, y: wz * 0.0175 - 6.2) * (0.30 + 0.70 * rawRidge)
 
     let valleyBowl: Float = -1.75 * (1.0 - t)
-    let ridgeEnvelope: Float = pow(t, 1.48) * 72.0 * drama
-    let rollingFoothills: Float = pow(t, 0.90) * 14.5 * drama
-    let cragLift: Float = smoothstep(0.28, 0.92, latNorm) * cragDetail * 11.5 * drama
+    let ridgeEnvelope: Float = pow(t, 1.54) * 64.0 * drama
+    let rollingFoothills: Float = pow(t, 0.96) * 14.0 * drama
+    let cragLift: Float = smoothstep(0.32, 0.94, latNorm) * cragDetail * 9.5 * drama
 
-    // Preserve Low-Poly Alpine's signature sweeping asymmetric valley corridor
-    let sideMod: Float = 0.78 + 0.38 * sin(courseDist * 0.0028 + (side > 0 ? 0.0 : 2.3))
+    // Sweeping asymmetric valley corridor with open alpine passes framing the multi-km skyline
+    let sideMod: Float = 0.76 + 0.36 * sin(courseDist * 0.0026 + (side > 0 ? 0.0 : 2.3))
 
-    return valleyBowl + (n2 * ridgeEnvelope + n1 * rollingFoothills + cragLift) * sideMod
+    return valleyBowl + (erodedRidge * ridgeEnvelope + n1 * rollingFoothills + cragLift) * sideMod
 }
 
 private func pointToSegmentDistance(_ p: SIMD2<Float>, _ a: SIMD2<Float>, _ b: SIMD2<Float>) -> (Float, Float) {

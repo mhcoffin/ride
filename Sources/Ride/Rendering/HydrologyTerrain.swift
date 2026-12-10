@@ -1585,21 +1585,25 @@ private func computeMacroEnvelopeY(
     let wp = SIMD2<Float>(p.x + warpX, p.y + warpZ)
 
     let macroRidge = ridgedNoise(x: wp.x * 0.0052, y: wp.y * 0.0052)
-    let detailRidge = ridgedNoise(x: wp.x * 0.013 + 2.1, y: wp.y * 0.013 - 3.4)
+    let erodedRidge = macroRidge * (0.42 + 0.58 * smoothstep(0.18, 0.86, macroRidge))
+    let detailRidge = ridgedNoise(x: wp.x * 0.013 + 2.1, y: wp.y * 0.013 - 3.4) * (0.35 + 0.65 * macroRidge)
     let rollingFbm = fbm(x: p.x * 0.018, y: p.y * 0.018)
+    // Broad valley-pass undulation carves sculpted passes instead of a flat-topped mesa wall while keeping prominent >30m peaks
+    let massifMod = 0.64 + 0.44 * smoothstep(0.16, 0.84, fbm(x: p.x * 0.0036 + 11.4, y: p.y * 0.0036 - 5.2))
 
     if side < 0 {
         let valleyFloorDrop = -smoothstep(7.0, 26.0, lateralDist) * (2.6 + 0.6 * rollingFbm)
         let farSlopeT = smoothstep(46.0, 240.0, lateralDist)
         let farFoothill = smoothstep(38.0, 115.0, lateralDist) * (10.5 + 8.5 * rollingFbm) * drama
-        let farAlpineMassif = pow(farSlopeT, 1.48) * (58.0 + 44.0 * macroRidge + 14.0 * detailRidge) * drama
+        let farAlpineMassif = pow(farSlopeT, 1.48) * (32.0 + 62.0 * erodedRidge + 18.0 * detailRidge) * massifMod * drama
         return roadY + valleyFloorDrop + farFoothill + farAlpineMassif
     } else {
+        // Keep near-field meadows & lower foothills identical so terrain-walking wildlife paths stay strictly grounded
         let meadowRoll = smoothstep(6.0, 28.0, lateralDist) * (2.8 + 3.2 * rollingFbm)
         let foothillT = smoothstep(18.0, 115.0, lateralDist)
         let alpineT = smoothstep(55.0, 240.0, lateralDist)
         let foothillLift = pow(foothillT, 1.25) * (22.0 + 12.0 * rollingFbm) * drama
-        let alpineMassif = pow(alpineT, 1.42) * (54.0 + 42.0 * macroRidge + 13.0 * detailRidge) * drama
+        let alpineMassif = pow(alpineT, 1.44) * (30.0 + 58.0 * erodedRidge + 16.0 * detailRidge) * massifMod * drama
         return roadY + meadowRoll + foothillLift + alpineMassif
     }
 }
