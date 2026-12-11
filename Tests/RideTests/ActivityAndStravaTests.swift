@@ -1,4 +1,5 @@
 import XCTest
+import MetalKit
 import simd
 @testable import Ride
 
@@ -1025,6 +1026,408 @@ final class ActivityAndStravaTests: XCTestCase {
 
         engine.freeze()
         XCTAssertFalse(engine.isPreventingDisplaySleep, "Frozen desk simulator must release display sleep wake lock")
+
+        engine.unfreeze()
+        XCTAssertTrue(engine.isPreventingDisplaySleep, "Unfreezing an active ride must re-acquire display sleep wake lock")
+    }
+
+    // MARK: - BLE Control Recovery, Stale Telemetry Watchdog, Crash Recovery & 2D Safe Mode
+
+    @MainActor
+    func testFTMSControlPointPayloadEncodingResponseHandlingAndDisconnectZeroing() {
+        // Verify FTMS 0x05 (Target Power) and 0x11 (Simulation Grade) little-endian encodings
+        XCTAssertEqual(
+            [UInt8](DesiredFTMSCommand.targetPower(250).encodedPayload),
+            [0x05, 0xFA, 0x00]
+        )
+        XCTAssertEqual(
+            [UInt8](DesiredFTMSCommand.simulationGrade(350).encodedPayload),
+            [0x11, 0x00, 0x00, 0x5E, 0x01, 40, 51]
+        )
+        // Negative grade (-2.50% = -250 = 0xFF06)
+        XCTAssertEqual(
+            [UInt8](DesiredFTMSCommand.simulationGrade(-250).encodedPayload),
+            [0x11, 0x00, 0x00, 0x06, 0xFF, 40, 51]
+        )
+
+        // Verify FTMS control-point response state machine
+        XCTAssertEqual(
+            BluetoothFTMSTrainer.evaluateControlPointResponse([0x80, 0x00, 0x01]),
+            .controlGrantedSendStart
+        )
+        XCTAssertEqual(
+            BluetoothFTMSTrainer.evaluateControlPointResponse([0x80, 0x07, 0x01]),
+            .startConfirmedReplayDesired
+        )
+        XCTAssertEqual(
+            BluetoothFTMSTrainer.evaluateControlPointResponse([0x80, 0x05, 0x05]),
+            .controlLostReRequest
+        )
+        XCTAssertEqual(
+            BluetoothFTMSTrainer.evaluateControlPointResponse([0x80, 0x11, 0x05]),
+            .controlLostReRequest
+        )
+
+        let trainer = BluetoothFTMSTrainer(persistRememberedDevices: false)
+        trainer.setSimulationGrade(gradePercent: 4.25)
+        XCTAssertEqual(trainer.desiredCommand, .simulationGrade(425))
+
+        let t0 = Date(timeIntervalSince1970: 1_765_450_000)
+        XCTAssertEqual(
+            trainer.applyControlPointResponseForTesting([0x80, 0x00, 0x01], now: t0, simulateRecentControlRequestAt: t0),
+            .controlGrantedSendStart
+        )
+        XCTAssertTrue(trainer.hasControl)
+        XCTAssertFalse(trainer.isControlRetryTimerActive)
+
+        // Control Not Permitted (0x05) arriving < 1.5s after Request Control is debounced,
+        // and MUST still arm the retry timer so FTMS control is never stranded for the rest of the ride.
+        XCTAssertEqual(
+            trainer.applyControlPointResponseForTesting([0x80, 0x11, 0x05], now: t0.addingTimeInterval(0.3)),
+            .controlLostReRequest
+        )
+        XCTAssertFalse(trainer.hasControl, "Control Not Permitted (0x05) must revoke hasControl and trigger re-request")
+        XCTAssertTrue(trainer.isControlRetryTimerActive, "Debounced 0x05 must arm the control retry timer")
+
+        var lastTelemetry: TrainerTelemetry?
+        trainer.onTelemetry = { lastTelemetry = $0 }
+        trainer.simulateTrainerDisconnectForTesting(trainerName: "KICKR CORE", shouldAutoReconnect: true)
+
+        XCTAssertEqual(trainer.connectionState, .reconnecting("KICKR CORE"))
+        XCTAssertFalse(trainer.hasControl)
+        XCTAssertFalse(trainer.isControlRetryTimerActive, "Disconnect must cancel any pending control retry timer")
+        XCTAssertEqual(lastTelemetry?.watts, 0)
+        XCTAssertEqual(lastTelemetry?.cadenceRPM, 0)
+        XCTAssertEqual(lastTelemetry?.isSyntheticReset, true)
+    }
+
+    @MainActor
+    func testStaleBluetoothTelemetryWatchdogIgnoresHROnlyPacketsAndAutoPauses() {
+        let recorder = ActivityRecorder(activitiesDirectory: tempRoot, iCloudMirrorDirectory: nil)
+        let ble = BluetoothFTMSTrainer(persistRememberedDevices: false)
+        let engine = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            activityRecorder: recorder,
+            bluetoothTrainer: ble,
+            startPlaying: false
+        )
+        engine.trainerMode = .bluetooth
+
+        let t0 = Date(timeIntervalSince1970: 1_765_500_000)
+        // Pedal to start on real trainer telemetry
+        engine.injectTelemetryForTesting(TrainerTelemetry(
+            watts: 225,
+            cadenceRPM: 90,
+            heartRateBPM: 142,
+            timestamp: t0,
+            isSyntheticReset: false,
+            isTrainerPowerUpdate: true
+        ))
+        engine.advanceClock(dt: 0.5, now: t0.addingTimeInterval(0.5))
+        XCTAssertTrue(engine.isPlaying)
+        XCTAssertFalse(engine.isAutoPaused)
+        XCTAssertFalse(engine.isBluetoothTelemetryStale)
+        XCTAssertTrue(engine.isPreventingDisplaySleep)
+
+        // Advance past stale threshold (4.5s) while an HR strap keeps sending packets.
+        // HR updates must NOT mask a dead trainer power/cadence stream!
+        let tStale = t0.addingTimeInterval(RideEngine.bluetoothTelemetryStaleSeconds + 0.5)
+        engine.injectTelemetryForTesting(TrainerTelemetry(
+            watts: 225,
+            cadenceRPM: 90,
+            heartRateBPM: 149,
+            timestamp: tStale,
+            isSyntheticReset: false,
+            isTrainerPowerUpdate: false
+        ))
+        engine.advanceClock(dt: 0.25, now: tStale)
+        XCTAssertTrue(engine.isBluetoothTelemetryStale, "Stale trainer stream must be flagged even while HR strap ticks")
+        XCTAssertEqual(engine.currentWatts, 0, "Stale trainer must zero live watts")
+        XCTAssertEqual(engine.cadenceRPM, 0, "Stale trainer must zero live cadence")
+        XCTAssertEqual(engine.heartRateBPM, 149, "HR-only packets should still update live heart rate")
+
+        // Advance past autoPauseDelaySeconds -> must auto-pause and release display wake lock
+        for step in 1...12 {
+            engine.advanceClock(dt: 0.25, now: tStale.addingTimeInterval(Double(step) * 0.25))
+        }
+        XCTAssertTrue(engine.isAutoPaused, "Zeroed stale telemetry must engage auto-pause")
+        XCTAssertFalse(engine.isPreventingDisplaySleep, "Auto-paused ride must release wake lock")
+
+        // When trainer signal returns, staleness clears and ride resumes cleanly
+        let tResume = tStale.addingTimeInterval(4.0)
+        engine.injectTelemetryForTesting(TrainerTelemetry(
+            watts: 215,
+            cadenceRPM: 88,
+            heartRateBPM: 146,
+            timestamp: tResume,
+            isSyntheticReset: false,
+            isTrainerPowerUpdate: true
+        ))
+        engine.advanceClock(dt: 0.25, now: tResume.addingTimeInterval(0.25))
+        XCTAssertFalse(engine.isBluetoothTelemetryStale)
+        XCTAssertFalse(engine.isAutoPaused)
+        XCTAssertTrue(engine.isPreventingDisplaySleep)
+    }
+
+    @MainActor
+    func testCrashRecoveryCheckpointPersistResumeAndContinuousFITSave() throws {
+        let prevFTP = UserDefaults.standard.object(forKey: "ride.userFTP")
+        let prevErg = UserDefaults.standard.object(forKey: "ride.ergControlMode")
+        defer {
+            if let prevFTP {
+                UserDefaults.standard.set(prevFTP, forKey: "ride.userFTP")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "ride.userFTP")
+            }
+            if let prevErg {
+                UserDefaults.standard.set(prevErg, forKey: "ride.ergControlMode")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "ride.ergControlMode")
+            }
+        }
+
+        let customWorkout = Workout(
+            name: "Crash Recovery Climb",
+            subtitle: "Test interval workout",
+            category: "Custom",
+            intervals: [
+                WorkoutInterval(name: "Warmup", duration: 60, startPowerFraction: 0.65),
+                WorkoutInterval(name: "Climb", duration: 120, startPowerFraction: 0.95)
+            ]
+        )
+
+        // Session 1: record 12 seconds of a real BLE ride in Soft-ERG mode, then simulate crash after checkpoint
+        let recorder1 = ActivityRecorder(activitiesDirectory: tempRoot, iCloudMirrorDirectory: nil)
+        let ble1 = BluetoothFTMSTrainer(persistRememberedDevices: false)
+        let engine1 = RideEngine(
+            workout: customWorkout,
+            loadPersistedCustomJersey: false,
+            activityRecorder: recorder1,
+            bluetoothTrainer: ble1,
+            startPlaying: false
+        )
+        engine1.trainerMode = .bluetooth
+        engine1.ftp = 285
+        engine1.intensityBias = 1.05
+        engine1.ergControlMode = .softERG
+
+        let t0 = Date(timeIntervalSince1970: 1_765_600_000)
+        for sec in 0..<12 {
+            let ts = t0.addingTimeInterval(Double(sec))
+            engine1.injectTelemetryForTesting(TrainerTelemetry(watts: 230, cadenceRPM: 90, heartRateBPM: 145, timestamp: ts))
+            engine1.advanceClock(dt: 1.0, now: ts)
+        }
+        let preCrashSamples = recorder1.recordedSampleCount
+        let preCrashElapsed = engine1.elapsed
+        let preCrashDist = engine1.rideDistanceMeters
+        XCTAssertGreaterThanOrEqual(preCrashSamples, 10)
+
+        engine1.flushRecoveryCheckpoint(now: t0.addingTimeInterval(12), sync: true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: recorder1.recoveryCheckpointURL.path))
+
+        // Session 2: fresh launch after simulated crash — RideEngine.init must NOT wipe the pending recovery file!
+        let recorder2 = ActivityRecorder(activitiesDirectory: tempRoot, iCloudMirrorDirectory: nil)
+        let ble2 = BluetoothFTMSTrainer(persistRememberedDevices: false)
+        let engine2 = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            activityRecorder: recorder2,
+            bluetoothTrainer: ble2,
+            startPlaying: false
+        )
+
+        XCTAssertNotNil(recorder2.pendingRecoveryCheckpoint, "Recovery checkpoint must survive app relaunch")
+        XCTAssertEqual(recorder2.pendingRecoveryCheckpoint?.workout.name, "Crash Recovery Climb")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: recorder2.recoveryCheckpointURL.path))
+
+        // Resume recovered ride & continue pedaling into ONE continuous FIT activity
+        XCTAssertTrue(engine2.resumeRecoveredRide())
+        XCTAssertNil(recorder2.pendingRecoveryCheckpoint)
+        XCTAssertEqual(engine2.currentWorkout.name, "Crash Recovery Climb")
+        XCTAssertEqual(engine2.ftp, 285, accuracy: 0.01)
+        XCTAssertEqual(engine2.intensityBias, 1.05, accuracy: 0.001)
+        XCTAssertEqual(engine2.ergControlMode, .softERG)
+        XCTAssertEqual(engine2.elapsed, preCrashElapsed, accuracy: 0.01)
+        XCTAssertEqual(engine2.rideDistanceMeters, preCrashDist, accuracy: 0.01)
+        XCTAssertTrue(engine2.isWaitingToStart, "Resumed ride should wait for pedaling before advancing")
+        XCTAssertEqual(recorder2.recordedSampleCount, preCrashSamples)
+
+        // Pedal 6 more seconds after a 30s crash gap
+        let tResume = t0.addingTimeInterval(42)
+        for sec in 0..<6 {
+            let ts = tResume.addingTimeInterval(Double(sec))
+            engine2.injectTelemetryForTesting(TrainerTelemetry(watts: 250, cadenceRPM: 92, heartRateBPM: 152, timestamp: ts))
+            engine2.advanceClock(dt: 1.0, now: ts)
+        }
+        XCTAssertGreaterThan(recorder2.recordedSampleCount, preCrashSamples + 4)
+
+        let snapshot = try XCTUnwrap(recorder2.makeSnapshot(workoutName: engine2.currentWorkout.name, ftp: engine2.ftp, now: tResume.addingTimeInterval(6)))
+        // Verify crash gap produced a clean stop -> start pair in timerEvents
+        let stopEvents = snapshot.timerEvents.filter { $0.kind == .stop }
+        let startEvents = snapshot.timerEvents.filter { $0.kind == .start }
+        XCTAssertGreaterThanOrEqual(stopEvents.count, 2, "Recovered session should record crash pause + final stop")
+        XCTAssertGreaterThanOrEqual(startEvents.count, 2, "Recovered session should record initial start + resume start")
+
+        _ = try recorder2.saveActivity(snapshot, title: engine2.currentWorkout.name)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: recorder2.recoveryCheckpointURL.path),
+            "Saving the recovered ride must remove in_progress_recovery.json"
+        )
+
+        // Also test: if a prior crash checkpoint is unacknowledged and a brand-new ride checkpoints,
+        // the prior crash checkpoint is auto-saved as a .fit file rather than overwritten.
+        let recorder3 = ActivityRecorder(activitiesDirectory: tempRoot, iCloudMirrorDirectory: nil)
+        let oldCP = ActivityRecoveryCheckpoint(
+            version: 1,
+            savedAt: t0.addingTimeInterval(30),
+            recordingID: UUID(),
+            workout: customWorkout,
+            ftp: 260,
+            intensityBias: 1.0,
+            ergControlModeRaw: ErgControlMode.strictERG.rawValue,
+            workoutElapsedSeconds: 20,
+            rideDistanceMeters: 200,
+            elevationGainedMeters: 5,
+            isSimulated: false,
+            startTime: t0,
+            lastSampleTimestamp: t0.addingTimeInterval(20),
+            lastAltitudeMeters: 25,
+            liveTimerSeconds: 20,
+            liveDistanceMeters: 200,
+            liveAscentMeters: 5,
+            samples: (0..<20).map { i in
+                RecordedSample(
+                    timestamp: t0.addingTimeInterval(Double(i)),
+                    elapsedSeconds: Double(i + 1),
+                    watts: 200,
+                    cadenceRPM: 88,
+                    heartRateBPM: 140,
+                    speedMS: 10,
+                    distanceMeters: Double(i + 1) * 10,
+                    altitudeMeters: 25,
+                    grade: 0.02
+                )
+            },
+            completedLaps: [],
+            timerEvents: [RecordedTimerEvent(timestamp: t0, kind: .start)],
+            currentLapIndex: 0,
+            currentLapName: "Warmup",
+            currentLapStartTime: t0,
+            currentLapStartSampleIndex: 0,
+            currentLapStartDistanceMeters: 0,
+            currentLapStartAscentMeters: 0,
+            currentLapTimerSeconds: 20
+        )
+        recorder3.writeRecoveryCheckpoint(oldCP, sync: true)
+
+        let recorder4 = ActivityRecorder(activitiesDirectory: tempRoot, iCloudMirrorDirectory: nil)
+        XCTAssertEqual(recorder4.pendingRecoveryCheckpoint?.recordingID, oldCP.recordingID)
+        let savedCountBefore = recorder4.savedActivities.count
+        let newCP = ActivityRecoveryCheckpoint(
+            version: 1,
+            savedAt: t0.addingTimeInterval(100),
+            recordingID: UUID(),
+            workout: .sweetSpotClimb,
+            ftp: 260,
+            intensityBias: 1.0,
+            ergControlModeRaw: ErgControlMode.strictERG.rawValue,
+            workoutElapsedSeconds: 10,
+            rideDistanceMeters: 100,
+            elevationGainedMeters: 2,
+            isSimulated: false,
+            startTime: t0.addingTimeInterval(90),
+            lastSampleTimestamp: t0.addingTimeInterval(100),
+            lastAltitudeMeters: 20,
+            liveTimerSeconds: 10,
+            liveDistanceMeters: 100,
+            liveAscentMeters: 2,
+            samples: oldCP.samples,
+            completedLaps: [],
+            timerEvents: [RecordedTimerEvent(timestamp: t0.addingTimeInterval(90), kind: .start)],
+            currentLapIndex: 0,
+            currentLapName: "Warmup",
+            currentLapStartTime: t0.addingTimeInterval(90),
+            currentLapStartSampleIndex: 0,
+            currentLapStartDistanceMeters: 0,
+            currentLapStartAscentMeters: 0,
+            currentLapTimerSeconds: 10
+        )
+        recorder4.writeRecoveryCheckpoint(newCP, sync: true)
+        XCTAssertEqual(recorder4.savedActivities.count, savedCountBefore + 1, "Unacknowledged crash checkpoint must be auto-saved before new ride overwrites recovery file")
+        XCTAssertNil(recorder4.pendingRecoveryCheckpoint)
+
+        // Verify resumeRecoveredRide auto-saves an already-started live real ride rather than silently dropping it,
+        // and that togglePlayPause manual pause + async write-then-clear work cleanly.
+        let recorder5 = ActivityRecorder(activitiesDirectory: tempRoot, iCloudMirrorDirectory: nil)
+        let engine5 = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            activityRecorder: recorder5,
+            bluetoothTrainer: BluetoothFTMSTrainer(persistRememberedDevices: false),
+            startPlaying: false
+        )
+        engine5.trainerMode = .bluetooth
+        XCTAssertNotNil(recorder5.pendingRecoveryCheckpoint)
+        let savedBeforeResume = recorder5.savedActivities.count
+        let tNew = t0.addingTimeInterval(200)
+        for sec in 0..<8 {
+            let ts = tNew.addingTimeInterval(Double(sec))
+            engine5.injectTelemetryForTesting(TrainerTelemetry(watts: 195, cadenceRPM: 86, heartRateBPM: 138, timestamp: ts))
+            engine5.advanceClock(dt: 1.0, now: ts)
+        }
+        XCTAssertTrue(recorder5.canFinishRide)
+        XCTAssertTrue(engine5.resumeRecoveredRide())
+        XCTAssertEqual(recorder5.savedActivities.count, savedBeforeResume + 1, "Resuming a checkpoint while a live real ride is active must auto-save the live ride first")
+
+        // Verify manual pause via togglePlayPause triggers checkpoint write, and discardCurrentRecording clears it cleanly
+        let tPause = tNew.addingTimeInterval(50)
+        for sec in 0..<22 {
+            let ts = tPause.addingTimeInterval(Double(sec))
+            engine5.injectTelemetryForTesting(TrainerTelemetry(watts: 210, cadenceRPM: 90, heartRateBPM: 144, timestamp: ts))
+            engine5.advanceClock(dt: 1.0, now: ts)
+        }
+        engine5.togglePlayPause() // manual pause -> async checkpoint flush
+        XCTAssertFalse(engine5.isPlaying)
+        // Explicit discard synchronously cancels/removes any queued async checkpoint write
+        recorder5.discardCurrentRecording()
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: recorder5.recoveryCheckpointURL.path),
+            "Synchronous discard after async checkpoint flush must leave no recovery file behind"
+        )
+    }
+
+    @MainActor
+    func testSafeMode2DPausesMetalViewWithoutStoppingRideEngineOrWakeLock() {
+        let recorder = ActivityRecorder(activitiesDirectory: tempRoot, iCloudMirrorDirectory: nil)
+        let engine = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            activityRecorder: recorder,
+            bluetoothTrainer: BluetoothFTMSTrainer(persistRememberedDevices: false),
+            startPlaying: true
+        )
+        let mtkView = MTKView()
+        let coordinator = MetalRideView.Coordinator(engine: engine)
+        coordinator.syncRenderPausedState(on: mtkView, isPaused: engine.isFrozen || engine.isSafeMode2D, force: true)
+        XCTAssertFalse(mtkView.isPaused)
+        XCTAssertTrue(engine.isPreventingDisplaySleep)
+
+        engine.toggleSafeMode2D()
+        XCTAssertTrue(engine.isSafeMode2D)
+        coordinator.syncRenderPausedState(on: mtkView, isPaused: engine.isFrozen || engine.isSafeMode2D)
+        XCTAssertTrue(mtkView.isPaused, "2D Safe Mode must pause MTKView rendering")
+        XCTAssertTrue(engine.isPlaying, "2D Safe Mode must keep workout clock running")
+        XCTAssertTrue(engine.isPreventingDisplaySleep, "2D Safe Mode must keep display wake lock held while riding")
+
+        let elapsedBefore = engine.elapsed
+        engine.advanceClock(dt: 1.0)
+        XCTAssertGreaterThan(engine.elapsed, elapsedBefore)
+        XCTAssertGreaterThanOrEqual(recorder.recordedSampleCount, 1)
+
+        engine.toggleSafeMode2D()
+        coordinator.syncRenderPausedState(on: mtkView, isPaused: engine.isFrozen || engine.isSafeMode2D)
+        XCTAssertFalse(mtkView.isPaused, "Exiting 2D Safe Mode must resume MTKView rendering")
     }
 
     // MARK: - Binary Little-Endian Readers & Haversine Helper

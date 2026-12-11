@@ -5,12 +5,25 @@ public struct TrainerTelemetry: Sendable {
     public var cadenceRPM: Double
     public var heartRateBPM: Int?
     public var timestamp: Date
+    /// True for synthetic zero-telemetry packets emitted on BLE disconnect/power-off rather than live sensor notifications.
+    public var isSyntheticReset: Bool
+    /// True when this packet came from the trainer's power/cadence stream (false for HR-strap-only updates).
+    public var isTrainerPowerUpdate: Bool
 
-    public init(watts: Double = 0, cadenceRPM: Double = 0, heartRateBPM: Int? = nil, timestamp: Date = Date()) {
+    public init(
+        watts: Double = 0,
+        cadenceRPM: Double = 0,
+        heartRateBPM: Int? = nil,
+        timestamp: Date = Date(),
+        isSyntheticReset: Bool = false,
+        isTrainerPowerUpdate: Bool = true
+    ) {
         self.watts = watts
         self.cadenceRPM = cadenceRPM
         self.heartRateBPM = heartRateBPM
         self.timestamp = timestamp
+        self.isSyntheticReset = isSyntheticReset
+        self.isTrainerPowerUpdate = isTrainerPowerUpdate
     }
 }
 
@@ -18,6 +31,7 @@ public enum TrainerConnectionState: Equatable, Sendable {
     case disconnected
     case scanning
     case connecting(String)
+    case reconnecting(String)
     case connected(String)
     case simulated
     case error(String)
@@ -27,6 +41,7 @@ public enum TrainerConnectionState: Equatable, Sendable {
         case .disconnected: return "Disconnected"
         case .scanning: return "Scanning BLE…"
         case .connecting(let name): return "Connecting \(name)…"
+        case .reconnecting(let name): return "Reconnecting \(name)…"
         case .connected(let name): return name
         case .simulated: return "Desk Simulator"
         case .error(let msg): return "BLE: \(msg)"
@@ -38,6 +53,11 @@ public enum TrainerConnectionState: Equatable, Sendable {
         case .connected, .simulated: return true
         default: return false
         }
+    }
+
+    public var isReconnecting: Bool {
+        if case .reconnecting = self { return true }
+        return false
     }
 }
 

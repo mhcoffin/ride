@@ -35,6 +35,176 @@ public struct SavedActivityRecord: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+// MARK: - Crash-Recovery Checkpoint
+
+/// Periodic on-disk snapshot of an in-progress ride so a crash, GPU hang, or force-quit
+/// never loses recorded power or workout progress.
+public struct ActivityRecoveryCheckpoint: Codable, Equatable, Sendable {
+    public let version: Int
+    public let savedAt: Date
+    public let recordingID: UUID
+    public let workout: Workout
+    public let ftp: Double
+    public let intensityBias: Double
+    public let ergControlModeRaw: Int
+    public let workoutElapsedSeconds: TimeInterval
+    public let rideDistanceMeters: Double
+    public let elevationGainedMeters: Double
+    public let isSimulated: Bool
+    public let startTime: Date
+    public let lastSampleTimestamp: Date?
+    public let lastAltitudeMeters: Double?
+    public let liveTimerSeconds: TimeInterval
+    public let liveDistanceMeters: Double
+    public let liveAscentMeters: Double
+    public let samples: [RecordedSample]
+    public let completedLaps: [RecordedLap]
+    public let timerEvents: [RecordedTimerEvent]
+    public let currentLapIndex: Int?
+    public let currentLapName: String
+    public let currentLapStartTime: Date?
+    public let currentLapStartSampleIndex: Int
+    public let currentLapStartDistanceMeters: Double
+    public let currentLapStartAscentMeters: Double
+    public let currentLapTimerSeconds: TimeInterval
+
+    public var summary: RecordedActivitySummary {
+        let effectiveEnd = max(savedAt, samples.last?.timestamp ?? startTime)
+        return RecordedActivity.summarize(
+            samples: samples,
+            startTime: startTime,
+            endTime: effectiveEnd,
+            timerSeconds: liveTimerSeconds,
+            ftp: ftp,
+            totalDistanceOverride: liveDistanceMeters,
+            totalAscentOverride: liveAscentMeters
+        )
+    }
+
+    public func asRecordedActivity() -> RecordedActivity? {
+        guard !samples.isEmpty else { return nil }
+        let effectiveEnd = max(savedAt, samples.last?.timestamp ?? startTime)
+        var allLaps = completedLaps
+        if let lapStart = currentLapStartTime, currentLapTimerSeconds > 0 {
+            let slice = currentLapStartSampleIndex < samples.count
+                ? Array(samples[currentLapStartSampleIndex..<samples.count])
+                : []
+            let lapDistance = max(0.0, liveDistanceMeters - currentLapStartDistanceMeters)
+            let lapAscent = max(0.0, liveAscentMeters - currentLapStartAscentMeters)
+            let lapEnd = max(effectiveEnd, slice.last?.timestamp ?? effectiveEnd)
+            let lapSummary = RecordedActivity.summarize(
+                samples: slice,
+                startTime: lapStart,
+                endTime: lapEnd,
+                timerSeconds: currentLapTimerSeconds,
+                ftp: ftp,
+                totalDistanceOverride: lapDistance,
+                totalAscentOverride: lapAscent
+            )
+            allLaps.append(RecordedLap(
+                name: currentLapName.isEmpty ? "Lap \(completedLaps.count + 1)" : currentLapName,
+                startTime: lapStart,
+                endTime: lapEnd,
+                timerSeconds: currentLapTimerSeconds,
+                distanceMeters: lapDistance,
+                ascentMeters: lapAscent,
+                avgWatts: lapSummary.avgWatts,
+                maxWatts: lapSummary.maxWatts,
+                avgCadenceRPM: lapSummary.avgCadenceRPM,
+                maxCadenceRPM: lapSummary.maxCadenceRPM,
+                avgHeartRateBPM: lapSummary.avgHeartRateBPM,
+                maxHeartRateBPM: lapSummary.maxHeartRateBPM,
+                avgSpeedMS: lapSummary.avgSpeedMS,
+                maxSpeedMS: lapSummary.maxSpeedMS
+            ))
+        }
+
+        var events = timerEvents
+        if events.last?.kind != .stop {
+            events.append(RecordedTimerEvent(timestamp: effectiveEnd, kind: .stop))
+        }
+
+        return RecordedActivity(
+            id: recordingID,
+            workoutName: workout.name,
+            ftp: ftp,
+            isSimulated: isSimulated,
+            startTime: startTime,
+            endTime: effectiveEnd,
+            samples: samples,
+            laps: allLaps,
+            timerEvents: events,
+            summary: summary
+        )
+    }
+}
+
+private final class CheckpointFileStore: @unchecked Sendable {
+    let fileURL: URL
+    private let queue = DispatchQueue(label: "com.ride.activity.checkpoint", qos: .utility)
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+
+    init(fileURL: URL) {
+        self.fileURL = fileURL
+    }
+
+    private func nextGeneration() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        generation &+= 1
+        return generation
+    }
+
+    private func isCurrent(_ gen: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation == gen
+    }
+
+    func scheduleWrite(_ checkpoint: ActivityRecoveryCheckpoint) {
+        let gen = nextGeneration()
+        let url = fileURL
+        queue.async { [weak self] in
+            guard let self, self.isCurrent(gen) else { return }
+            let encoder = JSONEncoder()
+            guard let data = try? encoder.encode(checkpoint) else { return }
+            guard self.isCurrent(gen) else { return }
+            let dir = url.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    func writeSync(_ checkpoint: ActivityRecoveryCheckpoint) {
+        let gen = nextGeneration()
+        let url = fileURL
+        queue.sync {
+            guard self.isCurrent(gen) else { return }
+            let encoder = JSONEncoder()
+            guard let data = try? encoder.encode(checkpoint) else { return }
+            let dir = url.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    func clear(sync: Bool) {
+        _ = nextGeneration()
+        let url = fileURL
+        let work = {
+            if FileManager.default.fileExists(atPath: url.path) {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+        if sync {
+            queue.sync(execute: work)
+        } else {
+            queue.async(execute: work)
+        }
+    }
+}
+
 // MARK: - Live 1 Hz Ride Activity Recorder & Local/.fit History Store
 
 @MainActor
@@ -46,9 +216,13 @@ public final class ActivityRecorder: ObservableObject {
     @Published public private(set) var recordedDistanceMeters: Double = 0
     @Published public private(set) var recordedAscentMeters: Double = 0
     @Published public private(set) var savedActivities: [SavedActivityRecord] = []
+    /// Non-nil on launch if a previous ride left an unsaved on-disk recovery checkpoint.
+    @Published public private(set) var pendingRecoveryCheckpoint: ActivityRecoveryCheckpoint? = nil
 
     /// Minimum active recording duration before offering the top-bar "Finish" button.
     public static let minimumFinishableSeconds: TimeInterval = 5.0
+    /// Periodic interval (seconds of active riding) between background crash-recovery checkpoints.
+    public static let checkpointIntervalSeconds: TimeInterval = 20.0
 
     public var canFinishRide: Bool {
         isRecording && liveTimerSeconds >= Self.minimumFinishableSeconds && !samples.isEmpty
@@ -59,8 +233,10 @@ public final class ActivityRecorder: ObservableObject {
     }
 
     public let activitiesDirectory: URL
+    public let recoveryCheckpointURL: URL
     private let iCloudMirrorDirectory: URL?
     private let indexFileURL: URL
+    private let checkpointStore: CheckpointFileStore
 
     // Live in-progress recording buffers (updated at 20 Hz internally, published to UI at 1 Hz)
     private var recordingID: UUID = UUID()
@@ -97,8 +273,11 @@ public final class ActivityRecorder: ObservableObject {
         }
         self.iCloudMirrorDirectory = iCloudMirrorDirectory
         self.indexFileURL = self.activitiesDirectory.appendingPathComponent("activities_index.json", isDirectory: false)
-        // Only load if an index already exists; avoid creating Application Support dirs lazily in tests.
+        self.recoveryCheckpointURL = self.activitiesDirectory.appendingPathComponent("in_progress_recovery.json", isDirectory: false)
+        self.checkpointStore = CheckpointFileStore(fileURL: self.recoveryCheckpointURL)
+        // Only load if an index or recovery checkpoint already exists; avoid creating Application Support dirs lazily in tests.
         loadIndex()
+        loadPendingRecoveryCheckpoint()
     }
 
     nonisolated public static func defaultActivitiesDirectory() -> URL {
@@ -285,7 +464,9 @@ public final class ActivityRecorder: ObservableObject {
     }
 
     /// Discards the active in-progress recording buffers cleanly.
+    /// Does not disturb a `pendingRecoveryCheckpoint` from an earlier crashed session if no live recording was active.
     public func discardCurrentRecording() {
+        let hadActiveRecording = isRecording
         isRecording = false
         isTimerPaused = false
         liveTimerSeconds = 0
@@ -306,6 +487,121 @@ public final class ActivityRecorder: ObservableObject {
         currentLapStartAscentMeters = 0
         currentLapTimerSeconds = 0
         syncPublishedCounters()
+        if hadActiveRecording && pendingRecoveryCheckpoint == nil {
+            checkpointStore.clear(sync: true)
+        }
+    }
+
+    /// Captures the full in-progress recording + workout position as a crash-recovery checkpoint.
+    public func makeRecoveryCheckpoint(
+        workout: Workout,
+        ftp: Double,
+        intensityBias: Double,
+        ergControlModeRaw: Int,
+        workoutElapsedSeconds: TimeInterval,
+        rideDistanceMeters: Double,
+        elevationGainedMeters: Double,
+        now: Date = Date(),
+        allowSimulated: Bool = false
+    ) -> ActivityRecoveryCheckpoint? {
+        guard isRecording,
+              let startTime,
+              liveTimerSeconds >= Self.minimumFinishableSeconds,
+              !samples.isEmpty else {
+            return nil
+        }
+        if isSimulatedSession && !allowSimulated {
+            return nil
+        }
+        return ActivityRecoveryCheckpoint(
+            version: 1,
+            savedAt: now,
+            recordingID: recordingID,
+            workout: workout,
+            ftp: ftp,
+            intensityBias: intensityBias,
+            ergControlModeRaw: ergControlModeRaw,
+            workoutElapsedSeconds: workoutElapsedSeconds,
+            rideDistanceMeters: rideDistanceMeters,
+            elevationGainedMeters: elevationGainedMeters,
+            isSimulated: isSimulatedSession,
+            startTime: startTime,
+            lastSampleTimestamp: lastSampleTimestamp,
+            lastAltitudeMeters: lastAltitudeMeters,
+            liveTimerSeconds: liveTimerSeconds,
+            liveDistanceMeters: liveDistanceMeters,
+            liveAscentMeters: liveAscentMeters,
+            samples: samples,
+            completedLaps: completedLaps,
+            timerEvents: timerEvents,
+            currentLapIndex: currentLapIndex,
+            currentLapName: currentLapName,
+            currentLapStartTime: currentLapStartTime,
+            currentLapStartSampleIndex: currentLapStartSampleIndex,
+            currentLapStartDistanceMeters: currentLapStartDistanceMeters,
+            currentLapStartAscentMeters: currentLapStartAscentMeters,
+            currentLapTimerSeconds: currentLapTimerSeconds
+        )
+    }
+
+    /// Persists an in-progress checkpoint atomically (asynchronously on a background serial queue by default).
+    /// If an unacknowledged crash checkpoint from an earlier session is still pending, auto-saves it to `.fit` first
+    /// so starting a brand-new ride can never overwrite an earlier crashed ride.
+    public func writeRecoveryCheckpoint(_ checkpoint: ActivityRecoveryCheckpoint, sync: Bool = false) {
+        if let prior = pendingRecoveryCheckpoint, prior.recordingID != checkpoint.recordingID {
+            if let priorActivity = prior.asRecordedActivity() {
+                _ = try? saveActivity(priorActivity, title: "\(prior.workout.name) (Recovered)")
+            }
+            pendingRecoveryCheckpoint = nil
+        }
+        if sync {
+            checkpointStore.writeSync(checkpoint)
+        } else {
+            checkpointStore.scheduleWrite(checkpoint)
+        }
+    }
+
+    /// Restores live in-progress recording buffers from a crash-recovery checkpoint so the rider can continue
+    /// pedaling into one seamless `.fit` activity (recording the crash gap cleanly as a timer pause).
+    public func restoreFromCheckpoint(_ checkpoint: ActivityRecoveryCheckpoint) {
+        recordingID = checkpoint.recordingID
+        workoutName = checkpoint.workout.name
+        isSimulatedSession = checkpoint.isSimulated
+        startTime = checkpoint.startTime
+        lastSampleTimestamp = checkpoint.lastSampleTimestamp ?? checkpoint.samples.last?.timestamp
+        lastAltitudeMeters = checkpoint.lastAltitudeMeters ?? checkpoint.samples.last?.altitudeMeters
+        sampleAccumulatedTime = 0
+        liveTimerSeconds = checkpoint.liveTimerSeconds
+        liveDistanceMeters = checkpoint.liveDistanceMeters
+        liveAscentMeters = checkpoint.liveAscentMeters
+        samples = checkpoint.samples
+        completedLaps = checkpoint.completedLaps
+
+        var events = checkpoint.timerEvents
+        if events.last?.kind != .stop {
+            let stopTS = max(checkpoint.savedAt, lastSampleTimestamp ?? checkpoint.startTime)
+            events.append(RecordedTimerEvent(timestamp: stopTS, kind: .stop))
+        }
+        timerEvents = events
+
+        currentLapIndex = checkpoint.currentLapIndex
+        currentLapName = checkpoint.currentLapName
+        currentLapStartTime = checkpoint.currentLapStartTime
+        currentLapStartSampleIndex = min(checkpoint.currentLapStartSampleIndex, samples.count)
+        currentLapStartDistanceMeters = checkpoint.currentLapStartDistanceMeters
+        currentLapStartAscentMeters = checkpoint.currentLapStartAscentMeters
+        currentLapTimerSeconds = checkpoint.currentLapTimerSeconds
+
+        isRecording = true
+        isTimerPaused = true
+        pendingRecoveryCheckpoint = nil
+        syncPublishedCounters()
+    }
+
+    /// Dismisses and removes an unacknowledged recovery checkpoint from disk.
+    public func discardPendingRecoveryCheckpoint() {
+        pendingRecoveryCheckpoint = nil
+        checkpointStore.clear(sync: true)
     }
 
     /// Encodes `activity` to `.fit`, writes it atomically to `activitiesDirectory` (plus mirrors to
@@ -376,6 +672,12 @@ public final class ActivityRecorder: ObservableObject {
             savedActivities = Array(savedActivities.prefix(200))
         }
         persistIndex()
+        if activity.id == recordingID || activity.id == pendingRecoveryCheckpoint?.recordingID {
+            if activity.id == pendingRecoveryCheckpoint?.recordingID {
+                pendingRecoveryCheckpoint = nil
+            }
+            checkpointStore.clear(sync: true)
+        }
         return record
     }
 
@@ -505,6 +807,16 @@ public final class ActivityRecorder: ObservableObject {
             return
         }
         savedActivities = decoded
+    }
+
+    private func loadPendingRecoveryCheckpoint() {
+        guard let data = try? Data(contentsOf: recoveryCheckpointURL),
+              let decoded = try? JSONDecoder().decode(ActivityRecoveryCheckpoint.self, from: data),
+              !decoded.samples.isEmpty,
+              decoded.liveTimerSeconds >= Self.minimumFinishableSeconds else {
+            return
+        }
+        pendingRecoveryCheckpoint = decoded
     }
 
     private func persistIndex() {

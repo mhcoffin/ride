@@ -384,7 +384,36 @@ public struct IntervalBannerHUD: View {
             .background(.black.opacity(0.52), in: Capsule())
             .overlay(Capsule().strokeBorder(engine.currentZone.swiftUIColor.opacity(0.55), lineWidth: 1.2))
 
-            if engine.isWaitingToStart {
+            if engine.trainerMode == .bluetooth
+                && (engine.isPlaying || engine.activityRecorder.isRecording)
+                && (engine.isBluetoothTelemetryStale || engine.trainerState.isReconnecting || {
+                    if case .error = engine.trainerState { return true }
+                    return false
+                }())
+            {
+                let warningText: String = {
+                    if case .error(let msg) = engine.trainerState {
+                        return "\(msg.uppercased()) · CHECK TRAINER"
+                    }
+                    if engine.trainerState.isReconnecting {
+                        return "TRAINER DISCONNECTED · RECONNECTING…"
+                    }
+                    return "TRAINER SIGNAL LOST · WAITING FOR DATA…"
+                }()
+                HStack(spacing: 6) {
+                    Image(systemName: "antenna.radiowaves.left.and.right.slash")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(Color.yellow)
+                    Text(warningText)
+                        .font(.system(size: 11, weight: .heavy, design: .rounded))
+                        .tracking(0.8)
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 5)
+                .background(.black.opacity(0.72), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.yellow.opacity(0.75), lineWidth: 1))
+            } else if engine.isWaitingToStart {
                 Button {
                     engine.togglePlayPause()
                 } label: {
@@ -1027,6 +1056,21 @@ public struct RideSettingsPopover: View {
                                 .buttonStyle(.plain)
                             }
                         }
+
+                        Divider().opacity(0.35)
+
+                        Toggle(isOn: $engine.isSafeMode2D) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("HUD-Only Safe Mode (Pause 3D · Key G)")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("Suspends 3D Metal rendering while keeping trainer ERG control and FIT power recording active.")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
                     }
                     .padding(9)
                     .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))

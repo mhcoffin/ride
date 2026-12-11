@@ -1,6 +1,41 @@
 import Foundation
 import CoreBluetooth
 
+public enum DesiredFTMSCommand: Equatable, Sendable {
+    case targetPower(Int)
+    case simulationGrade(Int) // hundredths of a percent
+
+    public var encodedPayload: Data {
+        switch self {
+        case .targetPower(let watts):
+            // FTMS OpCode 0x05 = Set Target Power (SInt16 little-endian, watts)
+            let clamped = max(30, min(1500, watts))
+            let signed = Int16(clamped)
+            let lo = UInt8(truncatingIfNeeded: signed)
+            let hi = UInt8(truncatingIfNeeded: signed >> 8)
+            return Data([0x05, lo, hi])
+        case .simulationGrade(let gradeHundredths):
+            // FTMS 0x11 payload:
+            // [0] OpCode = 0x11
+            // [1..2] Wind speed (SInt16, 0.001 m/s) = 0
+            // [3..4] Grade (SInt16, 0.01% resolution, little-endian)
+            // [5] Crr rolling resistance (UInt8, 0.0001 resolution) = 40 (0.0040 road tarmac)
+            // [6] Cw wind resistance (UInt8, 0.01 kg/m resolution) = 51 (0.51 kg/m)
+            let signedGrade = Int16(max(-32767, min(32767, gradeHundredths)))
+            let gLo = UInt8(truncatingIfNeeded: signedGrade)
+            let gHi = UInt8(truncatingIfNeeded: signedGrade >> 8)
+            return Data([0x11, 0x00, 0x00, gLo, gHi, 40, 51])
+        }
+    }
+}
+
+public enum FTMSControlAction: Equatable, Sendable {
+    case none
+    case controlGrantedSendStart
+    case startConfirmedReplayDesired
+    case controlLostReRequest
+}
+
 @MainActor
 public final class BluetoothFTMSTrainer: NSObject, TrainerController {
     // Standard Bluetooth SIG Fitness Machine / Cycling / Heart Rate UUIDs
@@ -12,6 +47,11 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
     private nonisolated static let heartRateServiceUUID = CBUUID(string: "180D")
     private nonisolated static let heartRateMeasurementUUID = CBUUID(string: "2A37")
 
+    private static let savedTrainerIDKey = "ride.ble.lastTrainerID"
+    private static let savedTrainerNameKey = "ride.ble.lastTrainerName"
+    private static let savedHRIDKey = "ride.ble.lastHRID"
+    private static let savedHRNameKey = "ride.ble.lastHRName"
+
     public private(set) var connectionState: TrainerConnectionState = .disconnected {
         didSet { onConnectionStateChange?(connectionState) }
     }
@@ -19,10 +59,18 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
         didSet { onDiscoveredDevicesChange?(discoveredDevices) }
     }
     public private(set) var connectedHeartRateName: String?
+    public private(set) var hasControl: Bool = false
+    public private(set) var rememberedTrainerID: UUID?
+    public private(set) var rememberedTrainerName: String?
+    public private(set) var rememberedHRID: UUID?
+    public private(set) var rememberedHRName: String?
 
     public var onTelemetry: ((TrainerTelemetry) -> Void)?
     public var onConnectionStateChange: ((TrainerConnectionState) -> Void)?
     public var onDiscoveredDevicesChange: (([DiscoveredDevice]) -> Void)?
+
+    private let userDefaults: UserDefaults
+    private let persistRememberedDevices: Bool
 
     private var centralManager: CBCentralManager?
     private var peripheralsById: [UUID: CBPeripheral] = [:]
@@ -30,19 +78,41 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
     private var hrPeripheral: CBPeripheral?
     private var controlPointChar: CBCharacteristic?
 
-    private var hasControl = false
-    private var pendingTargetWatts: Double?
+    private var shouldAutoReconnectTrainer = false
+    private var shouldAutoReconnectHR = false
+    private var autoReconnectSavedOnScan = false
+    private var hasConnectedTrainerThisSession = false
+
+    public private(set) var desiredCommand: DesiredFTMSCommand?
+    private var hasSentDesiredAfterControl = false
     private var lastSentWatts: Int?
     private var lastSentGradeHundredths: Int?
     private var lastCommandTime: Date = .distantPast
+    private var lastControlRequestTime: Date = .distantPast
+
+    private var controlRetryTimer: Timer?
+    private var controlRetryAttempts: Int = 0
+    private var reconnectRetryTimer: Timer?
+    private var hrReconnectRetryTimer: Timer?
+    private var startFallbackWorkItem: DispatchWorkItem?
+    /// Exposed for tests to verify that FTMS control recovery retries are armed.
+    public var isControlRetryTimerActive: Bool { controlRetryTimer != nil }
 
     private var latestWatts: Double = 0
     private var latestCadence: Double = 0
     private var latestHR: Int?
     private var lastHRDate: Date = .distantPast
 
-    public override init() {
+    public init(
+        userDefaults: UserDefaults = .standard,
+        persistRememberedDevices: Bool = true
+    ) {
+        self.userDefaults = userDefaults
+        self.persistRememberedDevices = persistRememberedDevices
         super.init()
+        if persistRememberedDevices {
+            loadRememberedDevices()
+        }
     }
 
     public func start() {
@@ -50,6 +120,16 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
     }
 
     public func stop() {
+        shouldAutoReconnectTrainer = false
+        shouldAutoReconnectHR = false
+        autoReconnectSavedOnScan = false
+        hasConnectedTrainerThisSession = false
+        cancelControlRetryTimer()
+        cancelReconnectRetryTimer()
+        cancelHRReconnectRetryTimer()
+        startFallbackWorkItem?.cancel()
+        startFallbackWorkItem = nil
+
         centralManager?.stopScan()
         if let p = trainerPeripheral {
             centralManager?.cancelPeripheralConnection(p)
@@ -61,20 +141,32 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
         hrPeripheral = nil
         controlPointChar = nil
         hasControl = false
+        hasSentDesiredAfterControl = false
+        lastSentWatts = nil
+        lastSentGradeHundredths = nil
         connectedHeartRateName = nil
+        latestWatts = 0
+        latestCadence = 0
         latestHR = nil
         lastHRDate = .distantPast
         connectionState = .disconnected
     }
 
-    public func startScanning() {
+    public func startScanning(autoReconnectRemembered: Bool = true) {
         discoveredDevices = []
         peripheralsById = [:]
+        autoReconnectSavedOnScan = autoReconnectRemembered
         if centralManager == nil {
             centralManager = CBCentralManager(delegate: self, queue: .main)
+            if !connectionState.isReady && !connectionState.isReconnecting {
+                connectionState = .scanning
+            }
         } else if centralManager?.state == .poweredOn {
+            if autoReconnectRemembered {
+                attemptReconnectRememberedDevices()
+            }
             beginBLEScan()
-        } else {
+        } else if !connectionState.isReady && !connectionState.isReconnecting {
             connectionState = .scanning
         }
     }
@@ -86,6 +178,24 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
         }
     }
 
+    public func forgetRememberedDevices() {
+        rememberedTrainerID = nil
+        rememberedTrainerName = nil
+        rememberedHRID = nil
+        rememberedHRName = nil
+        autoReconnectSavedOnScan = false
+        shouldAutoReconnectTrainer = false
+        shouldAutoReconnectHR = false
+        cancelReconnectRetryTimer()
+        cancelHRReconnectRetryTimer()
+        if persistRememberedDevices {
+            userDefaults.removeObject(forKey: Self.savedTrainerIDKey)
+            userDefaults.removeObject(forKey: Self.savedTrainerNameKey)
+            userDefaults.removeObject(forKey: Self.savedHRIDKey)
+            userDefaults.removeObject(forKey: Self.savedHRNameKey)
+        }
+    }
+
     public func connect(deviceID: UUID) {
         guard let peripheral = peripheralsById[deviceID],
               let device = discoveredDevices.first(where: { $0.id == deviceID }) else { return }
@@ -93,20 +203,35 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
 
         switch device.kind {
         case .smartTrainer:
+            if let old = trainerPeripheral, old.identifier != peripheral.identifier {
+                centralManager?.cancelPeripheralConnection(old)
+            }
+            cancelControlRetryTimer()
+            cancelReconnectRetryTimer()
+            startFallbackWorkItem?.cancel()
+            startFallbackWorkItem = nil
             trainerPeripheral = peripheral
+            shouldAutoReconnectTrainer = true
             hasControl = false
+            hasSentDesiredAfterControl = false
             controlPointChar = nil
+            lastSentWatts = nil
+            lastSentGradeHundredths = nil
             connectionState = .connecting(device.name)
             centralManager?.connect(peripheral, options: nil)
         case .heartRate:
+            if let old = hrPeripheral, old.identifier != peripheral.identifier {
+                centralManager?.cancelPeripheralConnection(old)
+            }
             hrPeripheral = peripheral
+            shouldAutoReconnectHR = true
             centralManager?.connect(peripheral, options: nil)
         }
     }
 
     public func setTargetERGPower(watts: Double) {
         let clamped = Int(max(30, min(1500, watts.rounded())))
-        pendingTargetWatts = Double(clamped)
+        desiredCommand = .targetPower(clamped)
 
         guard hasControl, let peripheral = trainerPeripheral, let cp = controlPointChar else { return }
 
@@ -118,14 +243,11 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
             return
         }
 
-        // FTMS OpCode 0x05 = Set Target Power (SInt16 little-endian, watts)
-        let signed = Int16(clamped)
-        let lo = UInt8(truncatingIfNeeded: signed)
-        let hi = UInt8(truncatingIfNeeded: signed >> 8)
-        let payload = Data([0x05, lo, hi])
+        let payload = DesiredFTMSCommand.targetPower(clamped).encodedPayload
         peripheral.writeValue(payload, for: cp, type: .withResponse)
         lastSentWatts = clamped
         lastSentGradeHundredths = nil
+        hasSentDesiredAfterControl = true
         lastCommandTime = now
     }
 
@@ -133,6 +255,7 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
     public func setSimulationGrade(gradePercent: Double) {
         let clampedGrade = max(-10.0, min(20.0, gradePercent))
         let gradeHundredths = Int((clampedGrade * 100.0).rounded())
+        desiredCommand = .simulationGrade(gradeHundredths)
 
         guard hasControl, let peripheral = trainerPeripheral, let cp = controlPointChar else { return }
 
@@ -145,32 +268,332 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
             return
         }
 
-        // FTMS 0x11 payload:
-        // [0] OpCode = 0x11
-        // [1..2] Wind speed (SInt16, 0.001 m/s) = 0
-        // [3..4] Grade (SInt16, 0.01% resolution, little-endian)
-        // [5] Crr rolling resistance (UInt8, 0.0001 resolution) = 40 (0.0040 road tarmac)
-        // [6] Cw wind resistance (UInt8, 0.01 kg/m resolution) = 51 (0.51 kg/m)
-        let signedGrade = Int16(max(-32767, min(32767, gradeHundredths)))
-        let gLo = UInt8(truncatingIfNeeded: signedGrade)
-        let gHi = UInt8(truncatingIfNeeded: signedGrade >> 8)
-        let payload = Data([0x11, 0x00, 0x00, gLo, gHi, 40, 51])
+        let payload = DesiredFTMSCommand.simulationGrade(gradeHundredths).encodedPayload
         peripheral.writeValue(payload, for: cp, type: .withResponse)
         lastSentGradeHundredths = gradeHundredths
         lastSentWatts = nil
+        hasSentDesiredAfterControl = true
         lastCommandTime = now
+    }
+
+    // MARK: - Pure FTMS Response Evaluation (Unit-Testable)
+
+    public nonisolated static func evaluateControlPointResponse(_ bytes: [UInt8]) -> FTMSControlAction {
+        guard bytes.count >= 3, bytes[0] == 0x80 else { return .none }
+        let requestOpCode = bytes[1]
+        let resultCode = bytes[2]
+        if resultCode == 0x05 {
+            // 0x05 = Control Not Permitted (trainer revoked or reset control)
+            return .controlLostReRequest
+        }
+        if resultCode == 0x01 {
+            if requestOpCode == 0x00 {
+                return .controlGrantedSendStart
+            }
+            if requestOpCode == 0x07 {
+                return .startConfirmedReplayDesired
+            }
+        }
+        return .none
+    }
+
+    /// Exposed for deterministic unit tests to verify disconnect telemetry zeroing & reconnect state transitions.
+    public func simulateTrainerDisconnectForTesting(
+        trainerName: String = "KICKR",
+        shouldAutoReconnect: Bool = true
+    ) {
+        shouldAutoReconnectTrainer = shouldAutoReconnect
+        hasControl = true
+        latestWatts = 240
+        latestCadence = 92
+        handleTrainerDisconnectedState(trainerName: trainerName, peripheral: nil)
+    }
+
+    /// Exposed for deterministic unit tests to verify FTMS control state transitions through the exact production handler.
+    @discardableResult
+    public func applyControlPointResponseForTesting(
+        _ bytes: [UInt8],
+        now: Date = Date(),
+        simulateRecentControlRequestAt: Date? = nil
+    ) -> FTMSControlAction {
+        if let simulateRecentControlRequestAt {
+            lastControlRequestTime = simulateRecentControlRequestAt
+        }
+        return handleControlPointResponse(bytes, peripheral: nil, characteristic: nil, now: now, allowHardwareless: true)
+    }
+
+    private func handleControlPointResponse(
+        _ bytes: [UInt8],
+        peripheral: CBPeripheral?,
+        characteristic: CBCharacteristic?,
+        now: Date = Date(),
+        allowHardwareless: Bool = false
+    ) -> FTMSControlAction {
+        let action = Self.evaluateControlPointResponse(bytes)
+        switch action {
+        case .controlGrantedSendStart:
+            hasControl = true
+            hasSentDesiredAfterControl = false
+            lastSentWatts = nil
+            lastSentGradeHundredths = nil
+            cancelControlRetryTimer()
+            if let peripheral, let characteristic {
+                // Send Start/Resume (0x07), then replay the active ERG watts or Soft-ERG grade.
+                peripheral.writeValue(Data([0x07]), for: characteristic, type: .withResponse)
+                startFallbackWorkItem?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.replayDesiredCommandIfNeeded()
+                    }
+                }
+                startFallbackWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+            }
+        case .startConfirmedReplayDesired:
+            startFallbackWorkItem?.cancel()
+            startFallbackWorkItem = nil
+            if peripheral != nil && characteristic != nil {
+                replayDesiredCommandIfNeeded()
+            } else if allowHardwareless && hasControl && desiredCommand != nil {
+                hasSentDesiredAfterControl = true
+            }
+        case .controlLostReRequest:
+            hasControl = false
+            hasSentDesiredAfterControl = false
+            lastSentWatts = nil
+            lastSentGradeHundredths = nil
+            requestFTMSControlIfNeeded(force: false, now: now, allowHardwareless: allowHardwareless)
+        case .none:
+            break
+        }
+        return action
+    }
+
+    // MARK: - Private BLE Helpers
+
+    private func loadRememberedDevices() {
+        if let str = userDefaults.string(forKey: Self.savedTrainerIDKey), let id = UUID(uuidString: str) {
+            rememberedTrainerID = id
+            rememberedTrainerName = userDefaults.string(forKey: Self.savedTrainerNameKey)
+        }
+        if let str = userDefaults.string(forKey: Self.savedHRIDKey), let id = UUID(uuidString: str) {
+            rememberedHRID = id
+            rememberedHRName = userDefaults.string(forKey: Self.savedHRNameKey)
+        }
+    }
+
+    private func rememberTrainer(id: UUID, name: String) {
+        rememberedTrainerID = id
+        rememberedTrainerName = name
+        if persistRememberedDevices {
+            userDefaults.set(id.uuidString, forKey: Self.savedTrainerIDKey)
+            userDefaults.set(name, forKey: Self.savedTrainerNameKey)
+        }
+    }
+
+    private func rememberHR(id: UUID, name: String) {
+        rememberedHRID = id
+        rememberedHRName = name
+        if persistRememberedDevices {
+            userDefaults.set(id.uuidString, forKey: Self.savedHRIDKey)
+            userDefaults.set(name, forKey: Self.savedHRNameKey)
+        }
+    }
+
+    private func attemptReconnectRememberedDevices() {
+        guard let cm = centralManager, cm.state == .poweredOn else { return }
+
+        if trainerPeripheral == nil, let trainerID = rememberedTrainerID {
+            let retrieved = cm.retrievePeripherals(withIdentifiers: [trainerID])
+            if let p = retrieved.first {
+                p.delegate = self
+                trainerPeripheral = p
+                shouldAutoReconnectTrainer = true
+                let name = p.name ?? rememberedTrainerName ?? "Smart Trainer"
+                connectionState = hasConnectedTrainerThisSession ? .reconnecting(name) : .connecting(name)
+                cm.connect(p, options: nil)
+            }
+        } else if let p = trainerPeripheral, shouldAutoReconnectTrainer, p.state != .connected && p.state != .connecting {
+            let name = p.name ?? rememberedTrainerName ?? "Smart Trainer"
+            connectionState = hasConnectedTrainerThisSession ? .reconnecting(name) : .connecting(name)
+            cm.connect(p, options: nil)
+        }
+
+        if hrPeripheral == nil, let hrID = rememberedHRID {
+            let retrieved = cm.retrievePeripherals(withIdentifiers: [hrID])
+            if let p = retrieved.first {
+                p.delegate = self
+                hrPeripheral = p
+                shouldAutoReconnectHR = true
+                cm.connect(p, options: nil)
+            }
+        } else if let p = hrPeripheral, shouldAutoReconnectHR, p.state != .connected && p.state != .connecting {
+            cm.connect(p, options: nil)
+        }
     }
 
     private func beginBLEScan() {
         guard let cm = centralManager, cm.state == .poweredOn else { return }
-        connectionState = .scanning
+        if !connectionState.isReady && !connectionState.isReconnecting {
+            if case .connecting = connectionState {
+                // Keep showing Connecting… while scanning for additional sensors like HR straps.
+            } else {
+                connectionState = .scanning
+            }
+        }
         cm.scanForPeripherals(
             withServices: [Self.ftmsServiceUUID, Self.cyclingPowerServiceUUID, Self.heartRateServiceUUID],
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
         )
     }
 
-    private func emitTelemetry() {
+    private func requestFTMSControlIfNeeded(
+        force: Bool,
+        now: Date = Date(),
+        allowHardwareless: Bool = false
+    ) {
+        guard !hasControl else { return }
+        if !allowHardwareless {
+            guard let peripheral = trainerPeripheral,
+                  peripheral.state == .connected,
+                  controlPointChar != nil else { return }
+        }
+        if !force && now.timeIntervalSince(lastControlRequestTime) < 1.5 {
+            // Even when debounced, always arm the retry timer so control is never permanently stranded.
+            armControlRetryTimerIfNeeded()
+            return
+        }
+        lastControlRequestTime = now
+        if let peripheral = trainerPeripheral, peripheral.state == .connected, let cp = controlPointChar {
+            // FTMS OpCode 0x00 = Request Control
+            peripheral.writeValue(Data([0x00]), for: cp, type: .withResponse)
+        }
+        armControlRetryTimerIfNeeded()
+    }
+
+    private func armControlRetryTimerIfNeeded() {
+        guard controlRetryTimer == nil else { return }
+        controlRetryAttempts = 0
+        controlRetryTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard !self.hasControl,
+                      let peripheral = self.trainerPeripheral,
+                      peripheral.state == .connected,
+                      self.controlPointChar != nil else {
+                    self.cancelControlRetryTimer()
+                    return
+                }
+                self.controlRetryAttempts += 1
+                if self.controlRetryAttempts > 8 {
+                    self.cancelControlRetryTimer()
+                    return
+                }
+                self.requestFTMSControlIfNeeded(force: true)
+            }
+        }
+    }
+
+    private func cancelControlRetryTimer() {
+        controlRetryTimer?.invalidate()
+        controlRetryTimer = nil
+        controlRetryAttempts = 0
+    }
+
+    private func cancelReconnectRetryTimer() {
+        reconnectRetryTimer?.invalidate()
+        reconnectRetryTimer = nil
+    }
+
+    private func cancelHRReconnectRetryTimer() {
+        hrReconnectRetryTimer?.invalidate()
+        hrReconnectRetryTimer = nil
+    }
+
+    private func scheduleReconnectRetry(for peripheral: CBPeripheral) {
+        cancelReconnectRetryTimer()
+        let targetID = peripheral.identifier
+        reconnectRetryTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.reconnectRetryTimer = nil
+                guard self.shouldAutoReconnectTrainer,
+                      let p = self.trainerPeripheral,
+                      p.identifier == targetID,
+                      let cm = self.centralManager,
+                      cm.state == .poweredOn,
+                      p.state != .connected && p.state != .connecting else { return }
+                cm.connect(p, options: nil)
+            }
+        }
+    }
+
+    private func scheduleHRReconnectRetry(for peripheral: CBPeripheral) {
+        cancelHRReconnectRetryTimer()
+        let targetID = peripheral.identifier
+        hrReconnectRetryTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.hrReconnectRetryTimer = nil
+                guard self.shouldAutoReconnectHR,
+                      let p = self.hrPeripheral,
+                      p.identifier == targetID,
+                      let cm = self.centralManager,
+                      cm.state == .poweredOn,
+                      p.state != .connected && p.state != .connecting else { return }
+                cm.connect(p, options: nil)
+            }
+        }
+    }
+
+    private func replayDesiredCommandIfNeeded() {
+        guard hasControl, !hasSentDesiredAfterControl,
+              let cmd = desiredCommand,
+              let peripheral = trainerPeripheral,
+              let cp = controlPointChar else { return }
+        let payload = cmd.encodedPayload
+        peripheral.writeValue(payload, for: cp, type: .withResponse)
+        switch cmd {
+        case .targetPower(let watts):
+            lastSentWatts = watts
+            lastSentGradeHundredths = nil
+        case .simulationGrade(let hundredths):
+            lastSentGradeHundredths = hundredths
+            lastSentWatts = nil
+        }
+        hasSentDesiredAfterControl = true
+        lastCommandTime = Date()
+    }
+
+    private func handleTrainerDisconnectedState(trainerName: String, peripheral: CBPeripheral?) {
+        hasControl = false
+        hasSentDesiredAfterControl = false
+        controlPointChar = nil
+        lastSentWatts = nil
+        lastSentGradeHundredths = nil
+        cancelControlRetryTimer()
+        startFallbackWorkItem?.cancel()
+        startFallbackWorkItem = nil
+
+        // Zero live power & cadence immediately so RideEngine never records phantom watts or stays awake on disconnect.
+        latestWatts = 0
+        latestCadence = 0
+        if shouldAutoReconnectTrainer {
+            connectionState = .reconnecting(trainerName)
+            emitTelemetry(isSyntheticReset: true)
+            if let peripheral, let cm = centralManager, cm.state == .poweredOn {
+                cm.connect(peripheral, options: nil)
+                if !cm.isScanning {
+                    beginBLEScan()
+                }
+            }
+        } else {
+            connectionState = .disconnected
+            emitTelemetry(isSyntheticReset: true)
+        }
+    }
+
+    private func emitTelemetry(isSyntheticReset: Bool = false, isTrainerPowerUpdate: Bool = true) {
         let now = Date()
         if latestHR != nil && now.timeIntervalSince(lastHRDate) > 10.0 {
             latestHR = nil
@@ -179,7 +602,9 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
             watts: latestWatts,
             cadenceRPM: latestCadence,
             heartRateBPM: latestHR,
-            timestamp: now
+            timestamp: now,
+            isSyntheticReset: isSyntheticReset,
+            isTrainerPowerUpdate: isTrainerPowerUpdate
         ))
     }
 
@@ -265,19 +690,38 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
         } else {
             latestHR = nil
         }
-        emitTelemetry()
+        emitTelemetry(isSyntheticReset: false, isTrainerPowerUpdate: false)
     }
 }
 
 extension BluetoothFTMSTrainer: CBCentralManagerDelegate {
     public nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        let state = central.state
         Task { @MainActor [weak self] in
             guard let self else { return }
-            switch central.state {
+            switch state {
             case .poweredOn:
+                if self.autoReconnectSavedOnScan || self.shouldAutoReconnectTrainer || self.shouldAutoReconnectHR {
+                    self.attemptReconnectRememberedDevices()
+                }
                 self.beginBLEScan()
-            case .poweredOff:
-                self.connectionState = .error("Bluetooth Off")
+            case .poweredOff, .resetting:
+                self.hasControl = false
+                self.hasSentDesiredAfterControl = false
+                self.controlPointChar = nil
+                self.lastSentWatts = nil
+                self.lastSentGradeHundredths = nil
+                self.cancelControlRetryTimer()
+                self.cancelReconnectRetryTimer()
+                self.cancelHRReconnectRetryTimer()
+                self.startFallbackWorkItem?.cancel()
+                self.startFallbackWorkItem = nil
+                self.latestWatts = 0
+                self.latestCadence = 0
+                self.latestHR = nil
+                self.lastHRDate = .distantPast
+                self.connectionState = (state == .resetting) ? .error("Bluetooth Resetting") : .error("Bluetooth Off")
+                self.emitTelemetry(isSyntheticReset: true)
             case .unauthorized:
                 self.connectionState = .error("Permission Denied")
             case .unsupported:
@@ -311,6 +755,19 @@ extension BluetoothFTMSTrainer: CBCentralManagerDelegate {
             } else {
                 self.discoveredDevices.append(item)
             }
+
+            // If a remembered trainer or HR strap appears during scan and isn't connected yet, reconnect automatically.
+            if self.autoReconnectSavedOnScan {
+                if kind == .smartTrainer,
+                   peripheral.identifier == self.rememberedTrainerID,
+                   self.trainerPeripheral == nil {
+                    self.connect(deviceID: peripheral.identifier)
+                } else if kind == .heartRate,
+                          peripheral.identifier == self.rememberedHRID,
+                          self.hrPeripheral == nil {
+                    self.connect(deviceID: peripheral.identifier)
+                }
+            }
         }
     }
 
@@ -318,11 +775,51 @@ extension BluetoothFTMSTrainer: CBCentralManagerDelegate {
         Task { @MainActor [weak self] in
             guard let self else { return }
             if peripheral.identifier == self.trainerPeripheral?.identifier {
-                self.connectionState = .connected(peripheral.name ?? "Smart Trainer")
+                self.cancelReconnectRetryTimer()
+                self.cancelControlRetryTimer()
+                self.startFallbackWorkItem?.cancel()
+                self.startFallbackWorkItem = nil
+                // Reset FTMS control state so a missed disconnect / BLE reset never strands stale hasControl = true.
+                self.hasControl = false
+                self.hasSentDesiredAfterControl = false
+                self.controlPointChar = nil
+                self.lastSentWatts = nil
+                self.lastSentGradeHundredths = nil
+                self.hasConnectedTrainerThisSession = true
+                let name = peripheral.name ?? self.rememberedTrainerName ?? "Smart Trainer"
+                self.rememberTrainer(id: peripheral.identifier, name: name)
+                self.connectionState = .connected(name)
                 peripheral.discoverServices([Self.ftmsServiceUUID, Self.cyclingPowerServiceUUID])
             } else if peripheral.identifier == self.hrPeripheral?.identifier {
-                self.connectedHeartRateName = peripheral.name ?? "HR Monitor"
+                self.cancelHRReconnectRetryTimer()
+                let name = peripheral.name ?? self.rememberedHRName ?? "HR Monitor"
+                self.rememberHR(id: peripheral.identifier, name: name)
+                self.connectedHeartRateName = name
                 peripheral.discoverServices([Self.heartRateServiceUUID])
+            }
+        }
+    }
+
+    public nonisolated func centralManager(
+        _ central: CBCentralManager,
+        didFailToConnect peripheral: CBPeripheral,
+        error: Error?
+    ) {
+        let errorDesc = error?.localizedDescription ?? "Connection failed"
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if peripheral.identifier == self.trainerPeripheral?.identifier {
+                if self.shouldAutoReconnectTrainer {
+                    let name = peripheral.name ?? self.rememberedTrainerName ?? "Smart Trainer"
+                    self.connectionState = self.hasConnectedTrainerThisSession ? .reconnecting(name) : .connecting(name)
+                    self.scheduleReconnectRetry(for: peripheral)
+                } else {
+                    self.connectionState = .error(errorDesc)
+                }
+            } else if peripheral.identifier == self.hrPeripheral?.identifier {
+                if self.shouldAutoReconnectHR {
+                    self.scheduleHRReconnectRetry(for: peripheral)
+                }
             }
         }
     }
@@ -335,12 +832,16 @@ extension BluetoothFTMSTrainer: CBCentralManagerDelegate {
         Task { @MainActor [weak self] in
             guard let self else { return }
             if peripheral.identifier == self.trainerPeripheral?.identifier {
-                self.hasControl = false
-                self.controlPointChar = nil
-                self.connectionState = .disconnected
+                let name = peripheral.name ?? self.rememberedTrainerName ?? "Smart Trainer"
+                self.handleTrainerDisconnectedState(trainerName: name, peripheral: peripheral)
             } else if peripheral.identifier == self.hrPeripheral?.identifier {
                 self.connectedHeartRateName = nil
                 self.latestHR = nil
+                self.lastHRDate = .distantPast
+                self.emitTelemetry(isSyntheticReset: false, isTrainerPowerUpdate: false)
+                if self.shouldAutoReconnectHR, let cm = self.centralManager, cm.state == .poweredOn {
+                    cm.connect(peripheral, options: nil)
+                }
             }
         }
     }
@@ -375,12 +876,33 @@ extension BluetoothFTMSTrainer: CBPeripheralDelegate {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.controlPointChar = char
-                    // Request Control (0x00)
-                    peripheral.writeValue(Data([0x00]), for: char, type: .withResponse)
+                    if char.isNotifying {
+                        self.requestFTMSControlIfNeeded(force: true)
+                    } else {
+                        // Arm the retry timer so even if didUpdateNotificationStateFor is delayed, control is requested.
+                        self.armControlRetryTimerIfNeeded()
+                    }
                 }
             default:
                 break
             }
+        }
+    }
+
+    public nonisolated func peripheral(
+        _ peripheral: CBPeripheral,
+        didUpdateNotificationStateFor characteristic: CBCharacteristic,
+        error: Error?
+    ) {
+        guard error == nil,
+              characteristic.uuid == Self.ftmsControlPointUUID,
+              characteristic.isNotifying else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if self.controlPointChar == nil {
+                self.controlPointChar = characteristic
+            }
+            self.requestFTMSControlIfNeeded(force: true)
         }
     }
 
@@ -400,17 +922,7 @@ extension BluetoothFTMSTrainer: CBPeripheralDelegate {
             case Self.heartRateMeasurementUUID:
                 self.parseHeartRateMeasurement(data)
             case Self.ftmsControlPointUUID:
-                // Response Code (0x80), Request OpCode, Result Code (0x01 = Success)
-                let bytes = [UInt8](data)
-                if bytes.count >= 3, bytes[0] == 0x80, bytes[1] == 0x00, bytes[2] == 0x01 {
-                    self.hasControl = true
-                    // Send Start/Resume (0x07)
-                    peripheral.writeValue(Data([0x07]), for: characteristic, type: .withResponse)
-                    if let target = self.pendingTargetWatts {
-                        self.lastSentWatts = nil
-                        self.setTargetERGPower(watts: target)
-                    }
-                }
+                _ = self.handleControlPointResponse([UInt8](data), peripheral: peripheral, characteristic: characteristic)
             default:
                 break
             }

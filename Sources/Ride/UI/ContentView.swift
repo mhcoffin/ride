@@ -37,6 +37,18 @@ public struct ContentView: View {
             MetalRideView(engine: engine)
                 .ignoresSafeArea()
 
+            if engine.isSafeMode2D {
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.06, green: 0.08, blue: 0.12),
+                        Color(red: 0.03, green: 0.04, blue: 0.07)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .ignoresSafeArea()
+            }
+
             // Crisp arcade HUD overlay
             VStack(spacing: 12) {
                 TopControlBar(
@@ -48,12 +60,52 @@ public struct ContentView: View {
                     updater: updater
                 )
 
+                RecoveryCheckpointBanner(
+                    recorder: engine.activityRecorder,
+                    engine: engine
+                ) {
+                    setupInitialTab = .strava
+                    showSetupSheet = true
+                }
+
                 if !engine.showMinimalHUD {
                     IntervalBannerHUD(engine: engine)
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 }
 
                 Spacer()
+
+                if engine.isSafeMode2D {
+                    VStack(spacing: 8) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "shield.checkered")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(.mint)
+                            Text("HUD-ONLY SAFE MODE · 3D PAUSED")
+                                .font(.system(size: 12, weight: .heavy, design: .rounded))
+                                .tracking(0.9)
+                                .foregroundStyle(.white.opacity(0.92))
+                        }
+                        Text("Trainer ERG control & 1 Hz FIT power recording remain active.")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.62))
+                        Button("Resume 3D (G)") {
+                            engine.isSafeMode2D = false
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .tint(.mint)
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 14)
+                    .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(.white.opacity(0.12), lineWidth: 1)
+                    )
+
+                    Spacer()
+                }
 
                 if !engine.showMinimalHUD {
                     VStack(spacing: 10) {
@@ -296,6 +348,10 @@ private struct KeyboardShortcutCatcher: View {
             }.keyboardShortcut("h", modifiers: [])
             Button("") {
                 guard !isSheetPresented, !engine.isFrozen else { return }
+                engine.toggleSafeMode2D()
+            }.keyboardShortcut("g", modifiers: [])
+            Button("") {
+                guard !isSheetPresented, !engine.isFrozen else { return }
                 engine.adjustIntensity(delta: -0.05)
             }.keyboardShortcut("[", modifiers: [])
             Button("") {
@@ -313,5 +369,91 @@ private struct KeyboardShortcutCatcher: View {
         }
         .opacity(0)
         .allowsHitTesting(false)
+    }
+}
+
+/// Non-blocking banner shown on launch if a previous ride left an unsaved on-disk recovery checkpoint.
+private struct RecoveryCheckpointBanner: View {
+    @ObservedObject var recorder: ActivityRecorder
+    let engine: RideEngine
+    let onSaved: () -> Void
+
+    var body: some View {
+        if let cp = recorder.pendingRecoveryCheckpoint {
+            let summary = cp.summary
+            HStack(spacing: 12) {
+                Image(systemName: "arrow.clockwise.circle.fill")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(.mint)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Unsaved Ride Recovered: \(cp.workout.name)")
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundStyle(.white)
+                    HStack(spacing: 6) {
+                        Text(formatTime(cp.liveTimerSeconds))
+                            .monospacedDigit()
+                        if let avgW = summary.avgWatts {
+                            Text("· \(Int(avgW.rounded())) W avg")
+                                .monospacedDigit()
+                        }
+                        Text("· \(String(format: "%.1f km", cp.liveDistanceMeters / 1000.0))")
+                            .monospacedDigit()
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.75))
+                }
+
+                Spacer(minLength: 8)
+
+                Button {
+                    engine.resumeRecoveredRide()
+                } label: {
+                    Text("Resume Ride")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(.black.opacity(0.9))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .background(Color.mint, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("Restore workout position, reconnect trainer, and continue recording into one .fit file")
+
+                Button {
+                    if engine.saveRecoveredRide() != nil {
+                        onSaved()
+                    }
+                } label: {
+                    Text("Save .FIT")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(.white.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("Save the recovered ride as a .fit file and open Strava upload")
+
+                Button {
+                    engine.discardRecoveredRide()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.7))
+                        .frame(width: 24, height: 24)
+                        .background(.white.opacity(0.08), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Discard recovered checkpoint")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.mint.opacity(0.55), lineWidth: 1.2)
+            )
+            .shadow(color: .black.opacity(0.35), radius: 14, y: 5)
+        }
     }
 }

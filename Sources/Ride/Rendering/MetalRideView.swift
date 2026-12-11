@@ -17,19 +17,19 @@ public struct MetalRideView: NSViewRepresentable {
         view.enableSetNeedsDisplay = false
         context.coordinator.renderer?.configure(view: view)
         context.coordinator.syncPerformanceSettings(on: view, settings: engine.renderPerformance, force: true)
-        context.coordinator.syncFreezeState(on: view, isFrozen: engine.isFrozen, force: true)
+        context.coordinator.syncRenderPausedState(on: view, isPaused: engine.isFrozen || engine.isSafeMode2D, force: true)
         return view
     }
 
     public func updateNSView(_ nsView: MTKView, context: Context) {
         context.coordinator.syncPerformanceSettings(on: nsView, settings: engine.renderPerformance)
-        context.coordinator.syncFreezeState(on: nsView, isFrozen: engine.isFrozen)
+        context.coordinator.syncRenderPausedState(on: nsView, isPaused: engine.isFrozen || engine.isSafeMode2D)
     }
 
     @MainActor
     public final class Coordinator {
         let renderer: MetalRideRenderer?
-        private var appliedFrozenState: Bool = false
+        private var appliedRenderPausedState: Bool = false
         private var appliedMaxFPS: Int = RenderFrameRateCap.fps60.rawValue
 
         init(engine: RideEngine) {
@@ -45,13 +45,17 @@ public struct MetalRideView: NSViewRepresentable {
         }
 
         public func syncFreezeState(on view: MTKView, isFrozen: Bool, force: Bool = false) {
-            guard force || appliedFrozenState != isFrozen else { return }
-            let wasFrozen = appliedFrozenState
-            appliedFrozenState = isFrozen
-            if isFrozen {
+            syncRenderPausedState(on: view, isPaused: isFrozen, force: force)
+        }
+
+        public func syncRenderPausedState(on view: MTKView, isPaused: Bool, force: Bool = false) {
+            guard force || appliedRenderPausedState != isPaused else { return }
+            let wasPaused = appliedRenderPausedState
+            appliedRenderPausedState = isPaused
+            if isPaused {
                 view.isPaused = true
             } else {
-                if wasFrozen {
+                if wasPaused {
                     renderer?.prepareForUnfreeze()
                 }
                 view.isPaused = false

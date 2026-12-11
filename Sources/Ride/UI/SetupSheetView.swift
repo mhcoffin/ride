@@ -225,10 +225,21 @@ public struct SetupSheetView: View {
                                 Text(engine.trainerState.displayTitle)
                                     .font(.caption.weight(.semibold))
                                 Spacer()
+                                if engine.bluetoothTrainer.rememberedTrainerName != nil || engine.bluetoothTrainer.rememberedHRName != nil {
+                                    Button("Forget Saved") {
+                                        engine.forgetRememberedBluetoothDevices()
+                                    }
+                                    .controlSize(.small)
+                                }
                                 Button("Scan BLE") {
                                     engine.scanBluetoothDevices()
                                 }
                                 .controlSize(.small)
+                            }
+                            if let savedName = engine.bluetoothTrainer.rememberedTrainerName ?? engine.bluetoothTrainer.rememberedHRName {
+                                Text("Auto-reconnects to \(savedName) on launch or signal drop.")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
                             }
                             if engine.discoveredDevices.isEmpty {
                                 Text("Spin the pedals on your Wahoo KICKR to wake it up, then click Scan BLE.")
