@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import Ride
 
@@ -503,6 +504,38 @@ final class AppUpdaterTests: XCTestCase {
             return XCTFail("Expected .updateAvailable, got \(reloaded.state)")
         }
         XCTAssertEqual(manifest.version, "99.0.0")
+    }
+
+    @MainActor
+    func testSwapScriptIgnoresHUPAndDismissAttachedSheetsClearsModalSheet() throws {
+        let scriptURL = tempRoot.appendingPathComponent("apply-update.sh")
+        try AppUpdaterCore.writeSwapAndRelaunchScript(at: scriptURL)
+        let contents = try String(contentsOf: scriptURL, encoding: .utf8)
+        XCTAssertTrue(contents.contains("trap '' HUP"), "Swap helper must ignore SIGHUP when parent app exits")
+
+        // Verify dismissAttachedSheets ends an attached sheet cleanly so NSApp.terminate isn't blocked.
+        _ = NSApplication.shared
+        let parent = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let sheet = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 120),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        var completionCalled = false
+        parent.beginSheet(sheet) { _ in
+            completionCalled = true
+        }
+        XCTAssertFalse(parent.sheets.isEmpty, "Sheet should be attached to parent window")
+
+        AppUpdater.dismissAttachedSheets(in: [parent])
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertTrue(parent.sheets.isEmpty || completionCalled, "Attached sheet must be ended before terminating for update")
     }
 
     // MARK: - Helpers

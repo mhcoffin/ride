@@ -706,6 +706,7 @@ public enum AppUpdaterCore {
         let script = """
         #!/usr/bin/env bash
         set -euo pipefail
+        trap '' HUP
 
         WAIT_PID="$1"
         TARGET_APP="$2"
@@ -748,6 +749,7 @@ public enum AppUpdaterCore {
                 # App did not quit in time; leave the running bundle untouched.
                 exit 1
             fi
+            sleep 0.2
         fi
 
         if [[ ! -d "$STAGED_APP" ]]; then
@@ -911,13 +913,19 @@ public final class AppUpdater: ObservableObject {
 
     private let bundle: Bundle
     private let userDefaults: UserDefaults
+    private let terminateHandler: @MainActor () -> Void
     private var hasPerformedStartupCheck = false
     private var activeTask: Task<Void, Never>?
     private var activeOperationID: UUID?
 
-    public init(bundle: Bundle = .main, userDefaults: UserDefaults = .standard) {
+    public init(
+        bundle: Bundle = .main,
+        userDefaults: UserDefaults = .standard,
+        terminateHandler: (@MainActor () -> Void)? = nil
+    ) {
         self.bundle = bundle
         self.userDefaults = userDefaults
+        self.terminateHandler = terminateHandler ?? AppUpdater.terminateApplicationForUpdate
         self.currentVersion = AppVersion.current(bundle: bundle)
         self.currentGitCommit = AppVersion.currentGitCommit(bundle: bundle)
 
@@ -1112,8 +1120,9 @@ public final class AppUpdater: ObservableObject {
                     waitForPID: ProcessInfo.processInfo.processIdentifier,
                     relaunch: true
                 )
-                // Terminate cleanly so the detached helper swaps Ride.app and relaunches it.
-                NSApp.terminate(nil)
+                // Dismiss any open sheets (which otherwise cause AppKit to silently ignore NSApp.terminate)
+                // and terminate cleanly so the detached helper swaps Ride.app and relaunches it.
+                self.terminateHandler()
             } catch is CancellationError {
                 if let staged = stagedUpdate {
                     try? FileManager.default.removeItem(at: staged.stagingRootURL)
@@ -1125,6 +1134,45 @@ public final class AppUpdater: ObservableObject {
                 }
                 guard !Task.isCancelled, self.activeOperationID == opID else { return }
                 self.state = .failed(message: error.localizedDescription)
+            }
+        }
+    }
+
+    /// Ends all attached AppKit sheets so `NSApp.terminate(nil)` is never silently vetoed by an open modal sheet.
+    public static func dismissAttachedSheets(in windows: [NSWindow]) {
+        for window in windows {
+            for sheet in window.sheets.reversed() {
+                window.endSheet(sheet)
+                sheet.orderOut(nil)
+            }
+        }
+    }
+
+    /// Reliably terminates Ride for an in-place update handoff:
+    /// 1. Ends all attached sheets (macOS ignores `NSApp.terminate(nil)` while a sheet is presented).
+    /// 2. Calls `NSApp.terminate(nil)` on the next run-loop tick (and retries after ordering out windows if needed).
+    /// 3. Falls back to posting `willTerminateNotification` + `exit(0)` after 1.5 s so the updater can never wedge.
+    public static func terminateApplicationForUpdate() {
+        dismissAttachedSheets(in: NSApp.windows)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            MainActor.assumeIsolated {
+                NSApp.terminate(nil)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            MainActor.assumeIsolated {
+                dismissAttachedSheets(in: NSApp.windows)
+                for window in NSApp.windows {
+                    window.orderOut(nil)
+                }
+                NSApp.terminate(nil)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.50) {
+            MainActor.assumeIsolated {
+                NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: NSApp)
+                Foundation.exit(0)
             }
         }
     }

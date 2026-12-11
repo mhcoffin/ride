@@ -173,6 +173,11 @@ public struct ContentView: View {
         .onChange(of: showUpdateSheet) { _, _ in
             lookKeyMonitor.isDisabled = isAnySheetPresented || engine.isFrozen
         }
+        .onChange(of: updater.state) { _, newState in
+            if case .installing(_, let stage) = newState, stage == AppUpdaterCore.relaunchStageTitle {
+                showUpdateSheet = false
+            }
+        }
         .onChange(of: showFinishSheet) { _, _ in
             lookKeyMonitor.isDisabled = isAnySheetPresented || engine.isFrozen
         }
