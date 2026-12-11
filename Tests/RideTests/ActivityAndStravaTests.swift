@@ -1,0 +1,800 @@
+import XCTest
+@testable import Ride
+
+final class ActivityAndStravaTests: XCTestCase {
+    private var tempRoot: URL!
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ride-activity-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        if let tempRoot {
+            try? FileManager.default.removeItem(at: tempRoot)
+        }
+        MockStravaURLProtocol.handler = nil
+        try super.tearDownWithError()
+    }
+
+    // MARK: - Normalized Power & Summary Metrics
+
+    func testNormalizedPowerAndTSSCalculation() {
+        let start = Date(timeIntervalSince1970: 1_765_400_000)
+
+        let shortSamples: [RecordedSample] = (0..<15).map { (i: Int) -> RecordedSample in
+            RecordedSample(
+                timestamp: start.addingTimeInterval(Double(i)),
+                elapsedSeconds: Double(i + 1),
+                watts: 250,
+                cadenceRPM: 90,
+                heartRateBPM: 145,
+                speedMS: 9.0,
+                distanceMeters: Double(i + 1) * 9.0,
+                altitudeMeters: 100,
+                grade: 0.02
+            )
+        }
+        let shortSummary = RecordedActivity.summarize(
+            samples: shortSamples,
+            startTime: start,
+            endTime: start.addingTimeInterval(15),
+            timerSeconds: 15,
+            ftp: 250
+        )
+        XCTAssertNil(shortSummary.normalizedPower)
+        XCTAssertNil(shortSummary.tss)
+        XCTAssertEqual(shortSummary.avgWatts ?? 0, 250, accuracy: 0.01)
+
+        let steadySamples: [RecordedSample] = (0..<60).map { (i: Int) -> RecordedSample in
+            RecordedSample(
+                timestamp: start.addingTimeInterval(Double(i)),
+                elapsedSeconds: Double(i + 1),
+                watts: 250,
+                cadenceRPM: 90,
+                heartRateBPM: 150,
+                speedMS: 10.0,
+                distanceMeters: Double(i + 1) * 10.0,
+                altitudeMeters: 100 + Double(i) * 0.2,
+                grade: 0.02
+            )
+        }
+        let steadySummary = RecordedActivity.summarize(
+            samples: steadySamples,
+            startTime: start,
+            endTime: start.addingTimeInterval(60),
+            timerSeconds: 60,
+            ftp: 250
+        )
+        XCTAssertEqual(steadySummary.normalizedPower ?? 0, 250.0, accuracy: 0.01)
+        XCTAssertEqual(steadySummary.intensityFactor ?? 0, 1.0, accuracy: 0.001)
+        XCTAssertEqual(steadySummary.tss ?? 0, 100.0 / 60.0, accuracy: 0.05)
+        XCTAssertEqual(steadySummary.ascentMeters, 59 * 0.2, accuracy: 0.01)
+
+        let variableSamples: [RecordedSample] = (0..<60).map { (i: Int) -> RecordedSample in
+            let w: Double = i < 30 ? 150.0 : 350.0
+            return RecordedSample(
+                timestamp: start.addingTimeInterval(Double(i)),
+                elapsedSeconds: Double(i + 1),
+                watts: w,
+                cadenceRPM: 88.0,
+                heartRateBPM: 155,
+                speedMS: 10.0,
+                distanceMeters: Double(i + 1) * 10.0,
+                altitudeMeters: 100.0,
+                grade: 0.0
+            )
+        }
+        let np = RecordedActivity.computeNormalizedPower(from: variableSamples) ?? 0
+        XCTAssertGreaterThan(np, 250.0, "4th-power Normalized Power must exceed average power on variable intervals")
+    }
+
+    // MARK: - FIT Binary Spec Validation (Header, CRCs, Exact Profile Field IDs & Values)
+
+    func testFITBinaryHeaderCRCsAndMessageDecoding() throws {
+        let start = Date(timeIntervalSince1970: 1_765_400_000)
+        var samples: [RecordedSample] = []
+        for i in 0..<90 {
+            let pauseGap: TimeInterval = i >= 45 ? 10.0 : 0.0
+            samples.append(RecordedSample(
+                timestamp: start.addingTimeInterval(Double(i) + pauseGap),
+                elapsedSeconds: Double(i + 1),
+                watts: i < 45 ? 180.0 : 280.0,
+                cadenceRPM: i < 45 ? 85.0 : 95.0,
+                heartRateBPM: i < 45 ? 132 : 164,
+                speedMS: i < 45 ? 9.5 : 8.2,
+                distanceMeters: Double(i + 1) * 9.0,
+                altitudeMeters: 200.0 + Double(i) * 0.5,
+                grade: i < 45 ? 0.01 : 0.055
+            ))
+        }
+
+        let end = start.addingTimeInterval(100)
+        let lap1 = RecordedLap(
+            name: "Warmup",
+            startTime: start,
+            endTime: start.addingTimeInterval(45),
+            timerSeconds: 45,
+            distanceMeters: 405,
+            ascentMeters: 22.5,
+            avgWatts: 180,
+            maxWatts: 180,
+            avgCadenceRPM: 85,
+            maxCadenceRPM: 85,
+            avgHeartRateBPM: 132,
+            maxHeartRateBPM: 132,
+            avgSpeedMS: 9.5,
+            maxSpeedMS: 9.5
+        )
+        let lap2 = RecordedLap(
+            name: "Sweet Spot",
+            startTime: start.addingTimeInterval(55),
+            endTime: end,
+            timerSeconds: 45,
+            distanceMeters: 405,
+            ascentMeters: 22.5,
+            avgWatts: 280,
+            maxWatts: 280,
+            avgCadenceRPM: 95,
+            maxCadenceRPM: 95,
+            avgHeartRateBPM: 164,
+            maxHeartRateBPM: 164,
+            avgSpeedMS: 8.2,
+            maxSpeedMS: 8.2
+        )
+        let events = [
+            RecordedTimerEvent(timestamp: start, kind: .start),
+            RecordedTimerEvent(timestamp: start.addingTimeInterval(45), kind: .stop),
+            RecordedTimerEvent(timestamp: start.addingTimeInterval(55), kind: .start),
+            RecordedTimerEvent(timestamp: end, kind: .stop)
+        ]
+        let summary = RecordedActivity.summarize(
+            samples: samples,
+            startTime: start,
+            endTime: end,
+            timerSeconds: 90,
+            ftp: 260,
+            totalDistanceOverride: 810
+        )
+        let activity = RecordedActivity(
+            workoutName: "Test 2-Lap Ride",
+            ftp: 260,
+            isSimulated: false,
+            startTime: start,
+            endTime: end,
+            samples: samples,
+            laps: [lap1, lap2],
+            timerEvents: events,
+            summary: summary
+        )
+
+        let pacific = TimeZone(secondsFromGMT: -8 * 3600)!
+        let fitData = FITActivityEncoder.encode(activity: activity, timeZone: pacific)
+
+        // 1. Validate 14-byte FIT header
+        XCTAssertGreaterThan(fitData.count, 16)
+        XCTAssertEqual(fitData[0], 14)
+        XCTAssertEqual(fitData[1], 0x20)
+        let dataSize = readUInt32LE(fitData, offset: 4)
+        XCTAssertEqual(Int(dataSize), fitData.count - 14 - 2)
+        XCTAssertEqual(String(data: fitData.subdata(in: 8..<12), encoding: .ascii), ".FIT")
+
+        // 2. Validate Header CRC-16 and trailing File CRC-16
+        let expectedHeaderCRC = FITActivityEncoder.crc16(fitData.subdata(in: 0..<12))
+        let storedHeaderCRC = readUInt16LE(fitData, offset: 12)
+        XCTAssertEqual(storedHeaderCRC, expectedHeaderCRC)
+        XCTAssertEqual(FITActivityEncoder.crc16(fitData.subdata(in: 0..<14)), 0)
+
+        let body = fitData.subdata(in: 14..<(fitData.count - 2))
+        let storedFileCRC = readUInt16LE(fitData, offset: fitData.count - 2)
+        XCTAssertEqual(storedFileCRC, FITActivityEncoder.crc16(body))
+        XCTAssertEqual(storedFileCRC, FITActivityEncoder.crc16(fitData.subdata(in: 0..<(fitData.count - 2))))
+
+        // 3. Walk every definition and data message in body and assert exact FIT profile field IDs & values
+        var localDefs: [UInt8: (global: UInt16, recordSize: Int, fields: [(num: UInt8, offset: Int, size: Int, baseType: UInt8)])] = [:]
+        var globalCounts: [UInt16: Int] = [:]
+        var sessionSport: UInt8?
+        var sessionSubSport: UInt8?
+        var sessionNumLaps: UInt16?
+        var sessionThresholdPower: UInt16?
+        var sessionHasWrongField193 = false
+        var lapTriggers: [UInt8] = []
+        var recordTimestamps: [UInt32] = []
+        var activityLocalTS: UInt32?
+        var activityEndTS: UInt32?
+
+        var cursor = 0
+        while cursor < body.count {
+            let header = body[cursor]
+            cursor += 1
+            let isDefinition = (header & 0x40) != 0
+            let localType = header & 0x0F
+
+            if isDefinition {
+                cursor += 1 // reserved
+                XCTAssertEqual(body[cursor], 0)
+                cursor += 1
+                let globalNum = readUInt16LE(body, offset: cursor)
+                cursor += 2
+                let fieldCount = Int(body[cursor])
+                cursor += 1
+
+                var totalSize = 0
+                var fields: [(num: UInt8, offset: Int, size: Int, baseType: UInt8)] = []
+                for _ in 0..<fieldCount {
+                    let fNum = body[cursor]
+                    let fSize = Int(body[cursor + 1])
+                    let fType = body[cursor + 2]
+                    cursor += 3
+                    fields.append((fNum, totalSize, fSize, fType))
+                    totalSize += fSize
+                }
+                localDefs[localType] = (globalNum, totalSize, fields)
+            } else {
+                guard let def = localDefs[localType] else {
+                    return XCTFail("Data message referenced undefined local type \(localType)")
+                }
+                let payload = body.subdata(in: cursor..<(cursor + def.recordSize))
+                cursor += def.recordSize
+                globalCounts[def.global, default: 0] += 1
+
+                switch def.global {
+                case 20: // record
+                    if let f = def.fields.first(where: { $0.num == 253 }) {
+                        recordTimestamps.append(readUInt32LE(payload, offset: f.offset))
+                    }
+                case 19: // lap
+                    if let f = def.fields.first(where: { $0.num == 24 }) {
+                        lapTriggers.append(payload[f.offset])
+                    }
+                case 18: // session
+                    for f in def.fields {
+                        if f.num == 5 { sessionSport = payload[f.offset] }
+                        if f.num == 6 { sessionSubSport = payload[f.offset] }
+                        if f.num == 26 { sessionNumLaps = readUInt16LE(payload, offset: f.offset) }
+                        if f.num == 45 {
+                            XCTAssertEqual(f.baseType, 0x84, "threshold_power must be uint16")
+                            sessionThresholdPower = readUInt16LE(payload, offset: f.offset)
+                        }
+                        if f.num == 193 { sessionHasWrongField193 = true }
+                    }
+                case 34: // activity
+                    for f in def.fields {
+                        if f.num == 253 { activityEndTS = readUInt32LE(payload, offset: f.offset) }
+                        if f.num == 5 { activityLocalTS = readUInt32LE(payload, offset: f.offset) }
+                    }
+                default:
+                    break
+                }
+            }
+        }
+
+        XCTAssertEqual(cursor, body.count)
+        XCTAssertEqual(globalCounts[0], 1)
+        XCTAssertEqual(globalCounts[49], 1)
+        XCTAssertEqual(globalCounts[23], 1)
+        XCTAssertEqual(globalCounts[21], 4)
+        XCTAssertEqual(globalCounts[20], 90)
+        XCTAssertEqual(globalCounts[19], 2)
+        XCTAssertEqual(globalCounts[18], 1)
+        XCTAssertEqual(globalCounts[34], 1)
+
+        XCTAssertEqual(sessionSport, 2)
+        XCTAssertEqual(sessionSubSport, 6)
+        XCTAssertEqual(sessionNumLaps, 2)
+        XCTAssertEqual(sessionThresholdPower, 260, "FTP must be written to FIT session field 45 (threshold_power)")
+        XCTAssertFalse(sessionHasWrongField193, "Session must not write FTP to field 193 (workout_rpe)")
+        XCTAssertEqual(lapTriggers, [1, 7], "Non-final lap trigger must be 1 (time) and final lap trigger 7 (session_end)")
+
+        for i in 1..<recordTimestamps.count {
+            XCTAssertGreaterThan(recordTimestamps[i], recordTimestamps[i - 1], "FIT record timestamps must strictly increase")
+        }
+
+        if let endTS = activityEndTS, let localTS = activityLocalTS {
+            XCTAssertEqual(Int64(localTS) - Int64(endTS), -8 * 3600)
+        } else {
+            XCTFail("Expected activity timestamps")
+        }
+    }
+
+    // MARK: - ActivityRecorder Lifecycle, Laps, Distance Continuity, Jitter & Persistence
+
+    @MainActor
+    func testActivityRecorderLapsDistanceContinuityAndPersistence() throws {
+        let localDir = tempRoot.appendingPathComponent("LocalActivities", isDirectory: true)
+        let cloudRoot = tempRoot.appendingPathComponent("FakeCloudDocs", isDirectory: true)
+        let cloudActivitiesDir = cloudRoot.appendingPathComponent("RideActivities", isDirectory: true)
+        try FileManager.default.createDirectory(at: cloudRoot, withIntermediateDirectories: true)
+
+        let recorder = ActivityRecorder(
+            activitiesDirectory: localDir,
+            iCloudMirrorDirectory: cloudActivitiesDir
+        )
+        XCTAssertFalse(recorder.canFinishRide)
+
+        let start = Date(timeIntervalSince1970: 1_765_410_000)
+        // 20 Hz ticks for 6 seconds in Interval 0 (with slight timestamp jitter)
+        for tick in 0..<120 {
+            let jitter = (tick % 3 == 0) ? -0.01 : 0.005
+            let t = start.addingTimeInterval(Double(tick) * 0.05 + jitter)
+            recorder.ingestTick(
+                now: t,
+                dt: 0.05,
+                isActive: true,
+                isSimulated: false,
+                workoutName: "Threshold Test",
+                intervalIndex: 0,
+                intervalName: "Warmup",
+                watts: 175,
+                cadenceRPM: 88,
+                heartRateBPM: 130,
+                speedMS: 9.0,
+                altitudeMeters: 50 + Double(tick) * 0.025,
+                grade: 0.02
+            )
+        }
+        XCTAssertTrue(recorder.canFinishRide)
+
+        // Pause
+        recorder.ingestTick(
+            now: start.addingTimeInterval(6.05),
+            dt: 0.05,
+            isActive: false,
+            isSimulated: false,
+            workoutName: "Threshold Test",
+            intervalIndex: 0,
+            intervalName: "Warmup",
+            watts: 0,
+            cadenceRPM: 0,
+            heartRateBPM: nil,
+            speedMS: 0,
+            altitudeMeters: 53,
+            grade: 0.02
+        )
+        XCTAssertTrue(recorder.isTimerPaused)
+
+        // Resume into Interval 1 for 5 seconds at 20 Hz
+        for tick in 0..<100 {
+            let t = start.addingTimeInterval(9.0 + Double(tick) * 0.05)
+            recorder.ingestTick(
+                now: t,
+                dt: 0.05,
+                isActive: true,
+                isSimulated: false,
+                workoutName: "Threshold Test",
+                intervalIndex: 1,
+                intervalName: "Threshold",
+                watts: 270,
+                cadenceRPM: 92,
+                heartRateBPM: 162,
+                speedMS: 8.5,
+                altitudeMeters: 53 + Double(tick) * 0.04,
+                grade: 0.06
+            )
+        }
+
+        // Snapshot without discarding ("Keep Riding") must not mutate live recording
+        let midSnap = try XCTUnwrap(recorder.makeSnapshot(workoutName: "Threshold Test", ftp: 260, now: start.addingTimeInterval(14.5)))
+        XCTAssertEqual(midSnap.laps.count, 2)
+        XCTAssertTrue(recorder.isRecording)
+
+        // Sum of lap distances must equal session distance (no lost boundary distance)
+        let lapDistSum = midSnap.laps.reduce(0.0) { $0 + $1.distanceMeters }
+        XCTAssertEqual(lapDistSum, midSnap.summary.distanceMeters, accuracy: 0.01)
+
+        // Rounded FIT timestamps across all samples must strictly increase
+        let fitTimestamps = midSnap.samples.map { FITActivityEncoder.fitTimestamp(from: $0.timestamp) }
+        for i in 1..<fitTimestamps.count {
+            XCTAssertGreaterThan(fitTimestamps[i], fitTimestamps[i - 1])
+        }
+
+        let saved = try recorder.saveActivity(midSnap, title: "Morning Threshold")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: recorder.fitFileURL(for: saved).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cloudActivitiesDir.appendingPathComponent(saved.fitFileName).path))
+
+        recorder.markUploadedToStrava(activityID: saved.id, stravaActivityID: 123456789)
+        let reloaded = ActivityRecorder(activitiesDirectory: localDir, iCloudMirrorDirectory: cloudActivitiesDir)
+        XCTAssertEqual(reloaded.savedActivities.count, 1)
+        XCTAssertEqual(reloaded.savedActivities[0].stravaActivityID, 123456789)
+    }
+
+    func testFITFileNameSanitization() {
+        let d = Date(timeIntervalSince1970: 1_765_410_000)
+        let unicode = ActivityRecorder.makeFITFileName(date: d, title: "Étape d'Alpe: 3×10 / VO2!")
+        XCTAssertTrue(unicode.hasSuffix(".fit"))
+        XCTAssertFalse(unicode.contains("/"))
+        XCTAssertFalse(unicode.contains(":"))
+        XCTAssertTrue(unicode.contains("Etape-d-Alpe-3-10-VO2"))
+
+        let empty = ActivityRecorder.makeFITFileName(date: d, title: "   !!!   ")
+        XCTAssertTrue(empty.hasSuffix("_Ride.fit"))
+
+        let longTitle = String(repeating: "A", count: 120)
+        let longName = ActivityRecorder.makeFITFileName(date: d, title: longTitle)
+        XCTAssertLessThanOrEqual(longName.count, 20 + 48 + 4)
+    }
+
+    // MARK: - Engine Integration: Auto-Save Real Rides, Bluetooth Nil HR, Freeze Events
+
+    @MainActor
+    func testBluetoothModeClearsSimulatedHRAndAutoSavesRealRideOnWorkoutSwitch() throws {
+        let dir = tempRoot.appendingPathComponent("AutoSave", isDirectory: true)
+        let recorder = ActivityRecorder(activitiesDirectory: dir, iCloudMirrorDirectory: nil)
+        let engine = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            activityRecorder: recorder
+        )
+
+        // Simulator records 6s, then switching to Bluetooth discards fake simulator data & clears fake 122 bpm HR
+        for _ in 0..<6 { engine.advanceClock(dt: 1.0) }
+        XCTAssertTrue(recorder.isRecording)
+        engine.trainerMode = .bluetooth
+        XCTAssertFalse(recorder.isRecording)
+        XCTAssertTrue(recorder.savedActivities.isEmpty, "Simulator ride should not be auto-saved on mode switch")
+        XCTAssertNil(engine.heartRateBPM, "Entering Bluetooth mode must clear simulated 122 bpm HR")
+
+        // Real KICKR ride with NO HR strap (heartRateBPM == nil)
+        for _ in 0..<8 {
+            engine.injectTelemetryForTesting(TrainerTelemetry(watts: 220, cadenceRPM: 90, heartRateBPM: nil))
+            engine.advanceClock(dt: 1.0)
+        }
+        XCTAssertNil(engine.heartRateBPM)
+        XCTAssertTrue(recorder.canFinishRide)
+        let bleSnap = try XCTUnwrap(recorder.makeSnapshot(workoutName: engine.currentWorkout.name, ftp: engine.ftp))
+        XCTAssertNil(bleSnap.summary.avgHeartRateBPM, "KICKR ride without HR strap must not record fake HR")
+
+        // Selecting another workout must auto-save the real BLE ride instead of silently discarding it
+        engine.selectWorkout(Workout.sampleLibrary.last ?? .arcadeShowcase, startPlaying: true)
+        XCTAssertEqual(recorder.savedActivities.count, 1, "Real BLE ride must be auto-saved before workout switch")
+        XCTAssertFalse(recorder.savedActivities[0].isSimulated)
+    }
+
+    @MainActor
+    func testLoadingNewWorkoutStartsPausedPedalToStartAndResumesOnPedaling() {
+        let recorder = ActivityRecorder(
+            activitiesDirectory: tempRoot.appendingPathComponent("PedalToStart", isDirectory: true),
+            iCloudMirrorDirectory: nil
+        )
+        let engine = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            activityRecorder: recorder,
+            startPlaying: false
+        )
+        XCTAssertFalse(engine.isPlaying)
+        XCTAssertTrue(engine.isWaitingToStart)
+        XCTAssertTrue(engine.isEffectivelyPaused)
+        XCTAssertEqual(engine.elapsed, 0, accuracy: 1e-6)
+
+        // Advancing clock while waiting does not move workout timer or start recording
+        engine.advanceClock(dt: 1.0)
+        XCTAssertEqual(engine.elapsed, 0, accuracy: 1e-6)
+        XCTAssertFalse(recorder.isRecording)
+
+        // Switching to Bluetooth and loading a new workout via addAndSelectWorkout stays paused waiting to start
+        engine.trainerMode = .bluetooth
+        let nextWorkout = Workout.sampleLibrary.last ?? .arcadeShowcase
+        engine.addAndSelectWorkout(nextWorkout, persist: false)
+        XCTAssertFalse(engine.isPlaying)
+        XCTAssertTrue(engine.isWaitingToStart)
+        XCTAssertEqual(engine.currentWatts, 0)
+        XCTAssertEqual(engine.cadenceRPM, 0)
+
+        // Zero-cadence BLE packet keeps it paused in "pedal to start"
+        engine.injectTelemetryForTesting(TrainerTelemetry(watts: 0, cadenceRPM: 0, heartRateBPM: 110))
+        engine.advanceClock(dt: 1.0)
+        XCTAssertTrue(engine.isWaitingToStart)
+        XCTAssertFalse(engine.isPlaying)
+        XCTAssertEqual(engine.elapsed, 0, accuracy: 1e-6)
+
+        // First real pedal stroke starts the workout & recording immediately
+        engine.injectTelemetryForTesting(TrainerTelemetry(watts: 165, cadenceRPM: 82, heartRateBPM: 128))
+        XCTAssertFalse(engine.isWaitingToStart)
+        XCTAssertTrue(engine.isPlaying)
+        engine.advanceClock(dt: 1.0)
+        XCTAssertGreaterThan(engine.elapsed, 0.2)
+        XCTAssertTrue(recorder.isRecording)
+    }
+
+    @MainActor
+    func testPauseDuringBluetoothAutoPauseStopsPlaybackWithoutResuming() {
+        let recorder = ActivityRecorder(
+            activitiesDirectory: tempRoot.appendingPathComponent("AutoPauseFinish", isDirectory: true),
+            iCloudMirrorDirectory: nil
+        )
+        let engine = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            activityRecorder: recorder
+        )
+        engine.trainerMode = .bluetooth
+
+        // Pedal actively for 6 seconds so a real ride is recorded
+        for _ in 0..<6 {
+            engine.injectTelemetryForTesting(TrainerTelemetry(watts: 210, cadenceRPM: 88, heartRateBPM: 148))
+            engine.advanceClock(dt: 1.0)
+        }
+        XCTAssertTrue(recorder.canFinishRide)
+        XCTAssertTrue(engine.isPlaying)
+        XCTAssertFalse(engine.isAutoPaused)
+
+        // Stop pedaling for > 2.2s so Bluetooth auto-pause activates (isPlaying stays true, isAutoPaused becomes true)
+        engine.injectTelemetryForTesting(TrainerTelemetry(watts: 0, cadenceRPM: 0, heartRateBPM: 140))
+        for _ in 0..<3 {
+            engine.advanceClock(dt: 1.0)
+        }
+        XCTAssertTrue(engine.isPlaying)
+        XCTAssertTrue(engine.isAutoPaused)
+
+        // Simulating RideFinishSheetView.onAppear calling engine.pause() must pause cleanly, NOT resume!
+        engine.pause()
+        XCTAssertFalse(engine.isPlaying, "pause() during auto-pause must stop playback instead of resuming")
+        XCTAssertFalse(engine.isAutoPaused)
+        XCTAssertTrue(recorder.isTimerPaused)
+    }
+
+    @MainActor
+    func testFreezeEmitsTimerStopEvent() throws {
+        let recorder = ActivityRecorder(
+            activitiesDirectory: tempRoot.appendingPathComponent("FreezeEvents", isDirectory: true),
+            iCloudMirrorDirectory: nil
+        )
+        let engine = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            activityRecorder: recorder
+        )
+        for _ in 0..<6 { engine.advanceClock(dt: 1.0) }
+        XCTAssertFalse(recorder.isTimerPaused)
+
+        engine.freeze()
+        XCTAssertTrue(recorder.isTimerPaused, "Freezing simulator must emit a timer stop event")
+    }
+
+    // MARK: - Strava Multipart, Scope, Duplicate, Refresh, 401 Retry, Error & Loopback Tests
+
+    func testStravaMultipartScopeDuplicateAndCallbackParser() {
+        let fitBytes = Data([0x0E, 0x20, 0x54, 0x08, 0x2E, 0x46, 0x49, 0x54])
+        let body = StravaMultipartBuilder.buildFITUploadBody(
+            boundary: "TESTBOUNDARY",
+            fitData: fitBytes,
+            fileName: "morning.fit",
+            name: "Sweet Spot 3x10",
+            description: "Recorded with Ride",
+            externalID: "abc-123",
+            trainer: true
+        )
+        let bodyText = String(decoding: body, as: UTF8.self)
+        XCTAssertTrue(bodyText.contains("name=\"data_type\"\r\n\r\nfit\r\n"))
+        XCTAssertTrue(bodyText.contains("name=\"trainer\"\r\n\r\n1\r\n"))
+        XCTAssertTrue(bodyText.contains("name=\"name\"\r\n\r\nSweet Spot 3x10\r\n"))
+        XCTAssertTrue(bodyText.contains("filename=\"morning.fit\""))
+        XCTAssertNotNil(body.range(of: fitBytes))
+
+        let req = "GET /callback?code=authcode99&state=nonce42&scope=read,activity:write HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        let parsed = StravaMultipartBuilder.parseCallbackQuery(fromHTTPRequest: req)
+        XCTAssertEqual(parsed?.path, "/callback")
+        XCTAssertEqual(parsed?.query["code"], "authcode99")
+        XCTAssertEqual(parsed?.query["state"], "nonce42")
+        XCTAssertNil(StravaMultipartBuilder.parseCallbackQuery(fromHTTPRequest: "POST /callback HTTP/1.1\r\n\r\n"))
+
+        XCTAssertTrue(StravaMultipartBuilder.hasActivityWriteScope("read,activity:write"))
+        XCTAssertFalse(StravaMultipartBuilder.hasActivityWriteScope("read"))
+        XCTAssertEqual(
+            StravaMultipartBuilder.extractDuplicateActivityID(from: "ride.fit duplicate of activity 987654321"),
+            987654321
+        )
+        XCTAssertEqual(
+            StravaMultipartBuilder.extractDuplicateActivityID(from: "duplicate of <a href='/activities/112233'>ride</a>"),
+            112233
+        )
+        XCTAssertNil(StravaMultipartBuilder.extractDuplicateActivityID(from: "file is empty"))
+    }
+
+    @MainActor
+    func testStravaTokenRefresh401RetryDuplicateAndFailurePaths() async throws {
+        let credsURL = tempRoot.appendingPathComponent("strava_credentials.json")
+        let expiredCreds = StravaCredentials(
+            clientID: "12345",
+            clientSecret: "secret-xyz",
+            accessToken: "old-expired-token",
+            refreshToken: "refresh-token-1",
+            expiresAt: Date().timeIntervalSince1970 - 60,
+            athleteName: "Test Cyclist",
+            athleteID: 42
+        )
+        try JSONEncoder().encode(expiredCreds).write(to: credsURL)
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockStravaURLProtocol.self]
+        let mockSession = URLSession(configuration: config)
+
+        let suiteName = "com.ride.tests.strava.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 1. Expired token -> refresh -> upload -> 2 polls -> success + 0o600 permissions
+        var pollCount = 0
+        var refreshedTokenUsed = false
+        MockStravaURLProtocol.handler = { request in
+            let urlStr = request.url?.absoluteString ?? ""
+            if urlStr == "https://www.strava.com/oauth/token" {
+                let json = """
+                {"access_token":"fresh-access-token","refresh_token":"refresh-token-2","expires_at":\(Int(Date().timeIntervalSince1970 + 21600))}
+                """
+                return (200, Data(json.utf8))
+            }
+            if urlStr == "https://www.strava.com/api/v3/uploads" {
+                refreshedTokenUsed = (request.value(forHTTPHeaderField: "Authorization") == "Bearer fresh-access-token")
+                return (201, Data(#"{"id":777,"status":"processing","activity_id":null,"error":null}"#.utf8))
+            }
+            if urlStr == "https://www.strava.com/api/v3/uploads/777" {
+                pollCount += 1
+                if pollCount == 1 {
+                    return (200, Data(#"{"id":777,"status":"processing","activity_id":null,"error":null}"#.utf8))
+                }
+                return (200, Data(#"{"id":777,"status":"ready","activity_id":987654321,"error":null}"#.utf8))
+            }
+            return (404, Data())
+        }
+
+        let uploader = StravaUploader(credentialsURL: credsURL, urlSession: mockSession, userDefaults: defaults)
+        let activityID = try await uploader.uploadFITData(
+            Data([0x0E, 0x20, 0x00, 0x00]),
+            fileName: "test.fit",
+            title: "Test Spin",
+            description: "Test",
+            externalID: "ride-1",
+            pollIntervalNanoseconds: 2_000_000
+        )
+        XCTAssertTrue(refreshedTokenUsed)
+        XCTAssertEqual(pollCount, 2)
+        XCTAssertEqual(activityID, 987654321)
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: credsURL.path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+
+        // 2. HTTP 401 on upload triggers forced refresh + retry, and duplicate response reconciles activity ID
+        var uploadAttempts = 0
+        MockStravaURLProtocol.handler = { request in
+            let urlStr = request.url?.absoluteString ?? ""
+            if urlStr == "https://www.strava.com/api/v3/uploads" {
+                uploadAttempts += 1
+                if uploadAttempts == 1 {
+                    return (401, Data(#"{"message":"Authorization Error"}"#.utf8))
+                }
+                return (201, Data(#"{"id":888,"error":"duplicate of activity 555666","activity_id":null}"#.utf8))
+            }
+            if urlStr == "https://www.strava.com/oauth/token" {
+                let json = """
+                {"access_token":"retry-token","refresh_token":"refresh-token-3","expires_at":\(Int(Date().timeIntervalSince1970 + 21600))}
+                """
+                return (200, Data(json.utf8))
+            }
+            return (404, Data())
+        }
+        let dupID = try await uploader.uploadFITData(
+            Data([0x0E, 0x20]),
+            fileName: "dup.fit",
+            title: "Dup",
+            description: "",
+            externalID: "ride-1",
+            pollIntervalNanoseconds: 2_000_000
+        )
+        XCTAssertEqual(uploadAttempts, 2)
+        XCTAssertEqual(dupID, 555666)
+
+        // 3. Poll timeout returns .uploadTimedOut
+        MockStravaURLProtocol.handler = { request in
+            let urlStr = request.url?.absoluteString ?? ""
+            if urlStr == "https://www.strava.com/api/v3/uploads" {
+                return (201, Data(#"{"id":999,"status":"processing","activity_id":null,"error":null}"#.utf8))
+            }
+            return (200, Data(#"{"id":999,"status":"processing","activity_id":null,"error":null}"#.utf8))
+        }
+        do {
+            _ = try await uploader.uploadFITData(
+                Data([0x0E, 0x20]),
+                fileName: "slow.fit",
+                title: "Slow",
+                description: "",
+                externalID: "ride-2",
+                pollIntervalNanoseconds: 2_000_000,
+                maxPollAttempts: 2
+            )
+            XCTFail("Expected uploadTimedOut")
+        } catch let err as StravaError {
+            XCTAssertEqual(err, .uploadTimedOut(uploadID: 999))
+        }
+
+        // 4. Revoked refresh token transitions authState to .failed
+        MockStravaURLProtocol.handler = { request in
+            let urlStr = request.url?.absoluteString ?? ""
+            if urlStr == "https://www.strava.com/api/v3/uploads" {
+                return (401, Data(#"{"message":"Unauthorized"}"#.utf8))
+            }
+            if urlStr == "https://www.strava.com/oauth/token" {
+                return (400, Data(#"{"message":"Bad Request","errors":[{"code":"invalid"}]}"#.utf8))
+            }
+            return (404, Data())
+        }
+        do {
+            _ = try await uploader.uploadFITData(
+                Data([0x0E, 0x20]),
+                fileName: "revoked.fit",
+                title: "Revoked",
+                description: "",
+                externalID: "ride-3",
+                pollIntervalNanoseconds: 2_000_000
+            )
+            XCTFail("Expected httpError on revoked refresh")
+        } catch {
+            guard case .failed = uploader.authState else {
+                return XCTFail("Expected authState == .failed after revoked refresh, got \(uploader.authState)")
+            }
+        }
+    }
+
+    func testLoopbackServerStartAndCancelCleanly() async throws {
+        let server = StravaOAuthLoopbackServer(expectedState: "state-123")
+        let port = try await server.start()
+        XCTAssertGreaterThan(port, 0)
+
+        let waitTask = Task {
+            try await server.waitForCallback(timeoutSeconds: 10)
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        server.stop()
+
+        do {
+            _ = try await waitTask.value
+            XCTFail("Expected cancellation when server stops")
+        } catch is CancellationError {
+            // expected
+        }
+    }
+
+    // MARK: - Binary Little-Endian Readers
+
+    private func readUInt16LE(_ data: Data, offset: Int) -> UInt16 {
+        UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+    }
+
+    private func readUInt32LE(_ data: Data, offset: Int) -> UInt32 {
+        UInt32(data[offset])
+            | (UInt32(data[offset + 1]) << 8)
+            | (UInt32(data[offset + 2]) << 16)
+            | (UInt32(data[offset + 3]) << 24)
+    }
+}
+
+// MARK: - Mock URLProtocol for Deterministic Strava HTTP Tests
+
+private final class MockStravaURLProtocol: URLProtocol, @unchecked Sendable {
+    static var handler: ((URLRequest) -> (Int, Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler, let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let (statusCode, data) = handler(request)
+        let response = HTTPURLResponse(
+            url: url,
+            statusCode: statusCode,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}

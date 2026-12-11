@@ -102,6 +102,139 @@ public enum ErgControlMode: Int, CaseIterable, Identifiable, Codable, Sendable {
     }
 }
 
+/// Controls GPU rendering workload (MSAA, shadow map resolution, and screen-space lighting passes).
+public enum GraphicsQualityPreset: Int, CaseIterable, Identifiable, Codable, Sendable {
+    case high = 0
+    case balanced = 1
+    case quiet = 2
+
+    public var id: Int { rawValue }
+
+    public var title: String {
+        switch self {
+        case .high: return "High"
+        case .balanced: return "Balanced"
+        case .quiet: return "Quiet"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .high: return "4× MSAA, 2048px shadows, GTAO & water reflections"
+        case .balanced: return "2× MSAA, 1024px shadows, GTAO & water reflections"
+        case .quiet: return "2× MSAA, 1024px shadows, skips GTAO/SSR for minimal fan noise"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .high: return "sparkles"
+        case .balanced: return "gauge.with.dots.needle.50percent"
+        case .quiet: return "leaf.fill"
+        }
+    }
+
+    /// Preferred MSAA sample count for the linear HDR scene pass (falls back to 4× if hardware lacks 2×).
+    public var preferredSampleCount: Int {
+        switch self {
+        case .high: return 4
+        case .balanced, .quiet: return 2
+        }
+    }
+
+    /// Shadow map edge resolution (px) per CSM cascade.
+    public var shadowMapSize: Int {
+        switch self {
+        case .high: return 2048
+        case .balanced, .quiet: return 1024
+        }
+    }
+
+    /// Whether half-res GTAO, bilateral blur, and screen-space water reflections run each frame.
+    public var enableScreenSpaceLighting: Bool {
+        switch self {
+        case .high, .balanced: return true
+        case .quiet: return false
+        }
+    }
+}
+
+/// Target Metal render frame-rate cap (`MTKView.preferredFramesPerSecond`).
+/// 30, 40, and 60 divide 120Hz cleanly, and 40 divides 160Hz gaming panels cleanly!
+public enum RenderFrameRateCap: Int, CaseIterable, Identifiable, Codable, Sendable {
+    case fps30 = 30
+    case fps40 = 40
+    case fps60 = 60
+
+    public var id: Int { rawValue }
+
+    public var title: String { "\(rawValue) FPS" }
+}
+
+/// User-configurable graphics & power throttling settings for keeping high-DPI 4K/5K displays cool and quiet.
+public struct RenderPerformanceSettings: Equatable, Codable, Sendable {
+    public static let minRenderScale: Double = 0.50
+    public static let maxRenderScale: Double = 1.00
+
+    public var quality: GraphicsQualityPreset
+    /// Internal linear HDR render scale relative to the backing drawable (`0.50` .. `1.00`), upscaled smoothly during tonemapping.
+    public var renderScale: Double
+    /// Target `MTKView.preferredFramesPerSecond` cap.
+    public var maxFPS: RenderFrameRateCap
+
+    public init(
+        quality: GraphicsQualityPreset = .high,
+        renderScale: Double = 1.0,
+        maxFPS: RenderFrameRateCap = .fps60
+    ) {
+        self.quality = quality
+        self.renderScale = renderScale
+        self.maxFPS = maxFPS
+    }
+
+    public static let high = RenderPerformanceSettings(quality: .high, renderScale: 1.00, maxFPS: .fps60)
+    public static let balanced = RenderPerformanceSettings(quality: .balanced, renderScale: 0.70, maxFPS: .fps60)
+    public static let quiet = RenderPerformanceSettings(quality: .quiet, renderScale: 0.55, maxFPS: .fps40)
+
+    /// Returns a validated copy with finite, clamped `renderScale` snapped to 5% increments.
+    public func clamped() -> RenderPerformanceSettings {
+        let raw = renderScale.isFinite ? renderScale : Self.maxRenderScale
+        let clampedScale = max(Self.minRenderScale, min(Self.maxRenderScale, raw))
+        let snapped = (clampedScale * 20.0).rounded() / 20.0
+        return RenderPerformanceSettings(quality: quality, renderScale: snapped, maxFPS: maxFPS)
+    }
+
+    /// Computes internal HDR render target dimensions for a backing drawable of `(drawableWidth, drawableHeight)`.
+    public func scaledDimensions(forDrawableWidth drawableWidth: Int, height drawableHeight: Int) -> (width: Int, height: Int) {
+        guard drawableWidth > 0, drawableHeight > 0 else { return (max(1, drawableWidth), max(1, drawableHeight)) }
+        let s = clamped().renderScale
+        if s >= 0.999 {
+            return (drawableWidth, drawableHeight)
+        }
+        func scaleAxis(_ dim: Int) -> Int {
+            let scaled = Int((Double(dim) * s).rounded())
+            let even = max(2, (scaled / 2) * 2)
+            return min(dim, even)
+        }
+        return (scaleAxis(drawableWidth), scaleAxis(drawableHeight))
+    }
+
+    /// Approximate pixel shading load relative to native 100% (`0.25` .. `1.00`).
+    public var relativePixelLoad: Double {
+        let s = clamped().renderScale
+        return s * s
+    }
+
+    /// Matches one of the three named quick presets, or `nil` if customized.
+    public var matchingQuickPreset: GraphicsQualityPreset? {
+        let c = clamped()
+        if c == .high { return .high }
+        if c == .balanced { return .balanced }
+        if c == .quiet { return .quiet }
+        return nil
+    }
+}
+
 /// Snapshot passed to any renderer every frame (keeps renderer decoupled from SwiftUI/BLE).
 public struct RideRenderSnapshot: Sendable {
     public var elapsed: TimeInterval
@@ -125,6 +258,8 @@ public struct RideRenderSnapshot: Sendable {
     public var lookYaw: Float = 0.0
     /// True when the cyclist's jersey should sample the user's custom photo atlas instead of active zone color.
     public var customJerseyEnabled: Bool = false
+    /// Active graphics quality, internal render scale, and frame-rate cap.
+    public var renderPerformance: RenderPerformanceSettings = .high
 
     public var powerFraction: Double {
         targetWatts / max(1, ftp)

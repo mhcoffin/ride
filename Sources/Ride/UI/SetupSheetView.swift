@@ -7,6 +7,7 @@ public enum SetupTab: String, CaseIterable, Identifiable {
     case trainerRoad = "TrainerRoad"
     case quickEntry = "Quick Entry"
     case trainer = "Trainer & FTP"
+    case strava = "Strava & Rides"
 
     public var id: String { rawValue }
 
@@ -16,17 +17,20 @@ public enum SetupTab: String, CaseIterable, Identifiable {
         case .trainerRoad: return "globe"
         case .quickEntry: return "text.badge.plus"
         case .trainer: return "antenna.radiowaves.left.and.right"
+        case .strava: return "arrow.up.circle"
         }
     }
 }
 
 public struct SetupSheetView: View {
     @ObservedObject var engine: RideEngine
+    var strava: StravaUploader?
     @Environment(\.dismiss) private var dismiss
     @State private var selectedTab: SetupTab = .workouts
 
-    public init(engine: RideEngine, initialTab: SetupTab = .workouts) {
+    public init(engine: RideEngine, strava: StravaUploader? = nil, initialTab: SetupTab = .workouts) {
         self.engine = engine
+        self.strava = strava
         self._selectedTab = State(initialValue: initialTab)
     }
 
@@ -44,7 +48,7 @@ public struct SetupSheetView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(maxWidth: 480)
+                .frame(maxWidth: 590)
 
                 Spacer()
 
@@ -70,9 +74,17 @@ public struct SetupSheetView: View {
                 }
             case .trainer:
                 trainerAndFTPTab
+            case .strava:
+                if let strava {
+                    StravaSetupView(engine: engine, recorder: engine.activityRecorder, strava: strava)
+                } else {
+                    Text("Strava uploader unavailable.")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
         }
-        .frame(width: 820, height: 610)
+        .frame(width: 860, height: 610)
     }
 
     // MARK: - Library Tab
@@ -111,7 +123,7 @@ public struct SetupSheetView: View {
                     ForEach(engine.workouts) { workout in
                         let isSelected = workout.id == engine.currentWorkout.id
                         Button {
-                            engine.selectWorkout(workout, startPlaying: true)
+                            engine.selectWorkout(workout, startPlaying: false)
                             dismiss()
                         } label: {
                             HStack(spacing: 14) {

@@ -4330,4 +4330,148 @@ final class RideTests: XCTestCase {
         let taaMasks = try XCTUnwrap(renderer.inspectLastCompositeMasks())
         XCTAssertEqual(taaMasks.nanOrInfCount, 0, "Multi-frame TAA composite must contain zero NaN/Inf pixels")
     }
+
+    @MainActor
+    func testRenderPerformanceSettingsAndThrottling() throws {
+        // 1. Preset defaults, clamping, scaling math & relative pixel load
+        XCTAssertEqual(RenderPerformanceSettings.high.quality, .high)
+        XCTAssertEqual(RenderPerformanceSettings.high.renderScale, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(RenderPerformanceSettings.high.maxFPS, .fps60)
+        XCTAssertEqual(RenderPerformanceSettings.high.matchingQuickPreset, .high)
+
+        XCTAssertEqual(RenderPerformanceSettings.balanced.quality, .balanced)
+        XCTAssertEqual(RenderPerformanceSettings.balanced.renderScale, 0.70, accuracy: 1e-6)
+        XCTAssertEqual(RenderPerformanceSettings.balanced.maxFPS, .fps60)
+        XCTAssertEqual(RenderPerformanceSettings.balanced.matchingQuickPreset, .balanced)
+
+        XCTAssertEqual(RenderPerformanceSettings.quiet.quality, .quiet)
+        XCTAssertEqual(RenderPerformanceSettings.quiet.renderScale, 0.55, accuracy: 1e-6)
+        XCTAssertEqual(RenderPerformanceSettings.quiet.maxFPS, .fps40)
+        XCTAssertEqual(RenderPerformanceSettings.quiet.matchingQuickPreset, .quiet)
+
+        let custom = RenderPerformanceSettings(quality: .quiet, renderScale: 0.72, maxFPS: .fps30).clamped()
+        XCTAssertEqual(custom.renderScale, 0.70, accuracy: 1e-6, "renderScale should snap to 5% increments")
+        XCTAssertNil(custom.matchingQuickPreset)
+
+        let badNaN = RenderPerformanceSettings(quality: .balanced, renderScale: .nan, maxFPS: .fps40).clamped()
+        XCTAssertEqual(badNaN.renderScale, 1.0, accuracy: 1e-6)
+        let tooLow = RenderPerformanceSettings(quality: .quiet, renderScale: 0.10, maxFPS: .fps30).clamped()
+        XCTAssertEqual(tooLow.renderScale, RenderPerformanceSettings.minRenderScale, accuracy: 1e-6)
+        let tooHigh = RenderPerformanceSettings(quality: .high, renderScale: 2.5, maxFPS: .fps60).clamped()
+        XCTAssertEqual(tooHigh.renderScale, RenderPerformanceSettings.maxRenderScale, accuracy: 1e-6)
+
+        // Exact native dimensions at 100%, even scaled dimensions below 100%
+        let native4K = RenderPerformanceSettings.high.scaledDimensions(forDrawableWidth: 3840, height: 2160)
+        XCTAssertEqual(native4K.width, 3840)
+        XCTAssertEqual(native4K.height, 2160)
+
+        let quiet4K = RenderPerformanceSettings.quiet.scaledDimensions(forDrawableWidth: 3840, height: 2160)
+        XCTAssertEqual(quiet4K.width, 2112)
+        XCTAssertEqual(quiet4K.height, 1188)
+        XCTAssertEqual(quiet4K.width % 2, 0)
+        XCTAssertEqual(quiet4K.height % 2, 0)
+        XCTAssertLessThan(RenderPerformanceSettings.quiet.relativePixelLoad, 0.35)
+
+        // 2. RideEngine persistence & snapshot propagation
+        let key = "ride.renderPerformanceSettings"
+        let savedData = UserDefaults.standard.data(forKey: key)
+        defer {
+            if let savedData {
+                UserDefaults.standard.set(savedData, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
+        UserDefaults.standard.removeObject(forKey: key)
+
+        let engine1 = RideEngine(workout: .arcadeShowcase, loadPersistedCustomJersey: false)
+        XCTAssertEqual(engine1.renderPerformance, .high)
+        engine1.renderPerformance = RenderPerformanceSettings(quality: .quiet, renderScale: 0.61, maxFPS: .fps30)
+        XCTAssertEqual(engine1.renderPerformance.renderScale, 0.60, accuracy: 1e-6)
+        let snapFromEngine = engine1.makeRenderSnapshot(frameDelta: 0.016)
+        XCTAssertEqual(snapFromEngine.renderPerformance, engine1.renderPerformance)
+
+        // Reload in a fresh RideEngine instance to verify UserDefaults persistence
+        let engine2 = RideEngine(workout: .arcadeShowcase, loadPersistedCustomJersey: false)
+        XCTAssertEqual(engine2.renderPerformance, engine1.renderPerformance)
+
+        // 3. MetalRideView.Coordinator syncs preferredFramesPerSecond onto MTKView
+        let mtkView = MTKView()
+        let coordinator = MetalRideView(engine: engine2).makeCoordinator()
+        coordinator.syncPerformanceSettings(on: mtkView, settings: .high, force: true)
+        XCTAssertEqual(mtkView.preferredFramesPerSecond, 60)
+        coordinator.syncPerformanceSettings(on: mtkView, settings: .quiet)
+        XCTAssertEqual(mtkView.preferredFramesPerSecond, 40)
+        coordinator.syncPerformanceSettings(on: mtkView, settings: RenderPerformanceSettings(quality: .quiet, renderScale: 0.50, maxFPS: .fps30))
+        XCTAssertEqual(mtkView.preferredFramesPerSecond, 30)
+
+        // 4. Metal GPU verification across High, Balanced, and Quiet modes
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("No Metal GPU available in this environment")
+        }
+        let expectedLowSampleCount = device.supportsTextureSampleCount(2) ? 2 : 4
+        let renderer = try XCTUnwrap(MetalRideRenderer(loadCustomAssets: false))
+        let course = CourseGenerator.generate(from: .arcadeShowcase)
+        let sample = course.sample(atTime: 180.0)
+        var snap = RideRenderSnapshot(
+            elapsed: sample.time, distance: sample.distance, physicalElevation: sample.physicalElevation,
+            grade: sample.grade, speedMS: sample.speed, targetWatts: 190, actualWatts: 190, ftp: 250,
+            cadenceRPM: 86, zone: .tempo, style: .alpineHigh, isPaused: false, visualTime: 12.0,
+            wildlifeDensities: .uniform(0.4)
+        )
+
+        // High preset: native 320x180, 4x MSAA, 2048px shadows, GTAO/SSR active
+        snap.renderPerformance = .high
+        let highImg = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snap, width: 320, height: 180, enableTAA: true))
+        XCTAssertEqual(Int(highImg.size.width), 320)
+        XCTAssertEqual(Int(highImg.size.height), 180)
+        let highDims = try XCTUnwrap(renderer.currentRenderTargetDimensions)
+        XCTAssertEqual(highDims.width, 320)
+        XCTAssertEqual(highDims.height, 180)
+        let highState = try XCTUnwrap(renderer.currentRenderQualityState)
+        XCTAssertEqual(highState.sampleCount, 4)
+        XCTAssertEqual(highState.shadowMapSize, 2048)
+        XCTAssertTrue(highState.usedScreenSpaceLighting)
+
+        // Balanced preset: 70% internal HDR targets (224x126), full 320x180 output, 2x MSAA, 1024px shadows, GTAO/SSR active
+        snap.renderPerformance = .balanced
+        let balImg = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snap, width: 320, height: 180, enableTAA: true))
+        XCTAssertEqual(Int(balImg.size.width), 320)
+        XCTAssertEqual(Int(balImg.size.height), 180)
+        let balDims = try XCTUnwrap(renderer.currentRenderTargetDimensions)
+        XCTAssertEqual(balDims.width, 224)
+        XCTAssertEqual(balDims.height, 126)
+        let balState = try XCTUnwrap(renderer.currentRenderQualityState)
+        XCTAssertEqual(balState.sampleCount, expectedLowSampleCount)
+        XCTAssertEqual(balState.shadowMapSize, 1024)
+        XCTAssertTrue(balState.usedScreenSpaceLighting)
+        let balMasks = try XCTUnwrap(renderer.inspectLastCompositeMasks())
+        XCTAssertEqual(balMasks.nanOrInfCount, 0)
+
+        // Switch Balanced -> Quiet at the EXACT same renderScale (0.70): verify GTAO/SSR turns off AND TAA resets cleanly!
+        let resetsBeforeLightingToggle = renderer.taaResetCount
+        snap.renderPerformance = RenderPerformanceSettings(quality: .quiet, renderScale: 0.70, maxFPS: .fps40)
+        let quietSameScaleImg = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snap, width: 320, height: 180, enableTAA: true))
+        XCTAssertEqual(Int(quietSameScaleImg.size.width), 320)
+        XCTAssertEqual(Int(quietSameScaleImg.size.height), 180)
+        let quietSameState = try XCTUnwrap(renderer.currentRenderQualityState)
+        XCTAssertFalse(quietSameState.usedScreenSpaceLighting)
+        XCTAssertGreaterThan(renderer.taaResetCount, resetsBeforeLightingToggle, "Toggling screen-space lighting must reset TAA history")
+
+        // Quiet preset (55% scale -> 176x98 internal HDR, 320x180 upscaled output)
+        snap.renderPerformance = .quiet
+        let quietImg = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snap, width: 320, height: 180, enableTAA: true))
+        XCTAssertEqual(Int(quietImg.size.width), 320)
+        XCTAssertEqual(Int(quietImg.size.height), 180)
+        let quietDims = try XCTUnwrap(renderer.currentRenderTargetDimensions)
+        XCTAssertEqual(quietDims.width, 176)
+        XCTAssertEqual(quietDims.height, 98)
+        let quietState = try XCTUnwrap(renderer.currentRenderQualityState)
+        XCTAssertEqual(quietState.sampleCount, expectedLowSampleCount)
+        XCTAssertEqual(quietState.shadowMapSize, 1024)
+        XCTAssertFalse(quietState.usedScreenSpaceLighting)
+        let quietMasks = try XCTUnwrap(renderer.inspectLastCompositeMasks())
+        XCTAssertEqual(quietMasks.nanOrInfCount, 0, "Quiet HDR resolve must contain zero NaN/Inf pixels")
+        XCTAssertGreaterThan(quietMasks.riderCorePixels, 40, "Rider alpha coverage must remain intact when GTAO/SSR is skipped")
+    }
 }

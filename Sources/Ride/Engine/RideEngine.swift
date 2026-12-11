@@ -28,6 +28,7 @@ public final class RideEngine: ObservableObject {
     private static let softErgPreferredCadenceDefaultsKey = "ride.softErgPreferredCadence"
     private static let softErgDrivetrainScaleDefaultsKey = "ride.softErgDrivetrainScale"
     private static let customJerseyDefaultsKey = "ride.customJerseySettings"
+    private static let renderPerformanceDefaultsKey = "ride.renderPerformanceSettings"
 
     @Published public var ftp: Double = 260 {
         didSet {
@@ -65,6 +66,19 @@ public final class RideEngine: ObservableObject {
             }
             if let data = try? JSONEncoder().encode(clamped) {
                 UserDefaults.standard.set(data, forKey: Self.customJerseyDefaultsKey)
+            }
+        }
+    }
+    /// Graphics quality, internal render resolution scale, and FPS cap for thermal/fan throttling.
+    @Published public var renderPerformance: RenderPerformanceSettings = .high {
+        didSet {
+            let clamped = renderPerformance.clamped()
+            if clamped != renderPerformance {
+                renderPerformance = clamped
+                return
+            }
+            if let data = try? JSONEncoder().encode(clamped) {
+                UserDefaults.standard.set(data, forKey: Self.renderPerformanceDefaultsKey)
             }
         }
     }
@@ -180,10 +194,12 @@ public final class RideEngine: ObservableObject {
             lookYawTarget = next
         }
     }
+    /// True when a newly loaded workout is paused at the start line waiting for the rider to pedal (or press Space).
+    @Published public private(set) var isWaitingToStart: Bool = false
     /// True when the workout automatically paused because the rider stopped pedaling on a live trainer.
     @Published public private(set) var isAutoPaused: Bool = false
-    /// Effective pause state (either manually paused or auto-paused due to 0 cadence/power).
-    public var isEffectivelyPaused: Bool { !isPlaying || isAutoPaused }
+    /// Effective pause state (either manually paused, waiting to start, or auto-paused due to 0 cadence/power).
+    public var isEffectivelyPaused: Bool { !isPlaying || isAutoPaused || isWaitingToStart }
     /// True once the structured workout has finished (by time in Strict ERG, or by physical finish location in Soft-ERG).
     public var isExtendedRide: Bool {
         if ergControlMode == .softERG {
@@ -235,11 +251,13 @@ public final class RideEngine: ObservableObject {
 
     public let simulatedTrainer = SimulatedTrainer()
     public let bluetoothTrainer = BluetoothFTMSTrainer()
+    public let activityRecorder: ActivityRecorder
 
     /// Incremented whenever the course changes so the Metal renderer rebuilds course buffers.
     public private(set) var courseVersion: Int = 1
 
     private var timer: Timer?
+    private var willTerminateObserver: NSObjectProtocol?
     private var lastTickDate: Date = Date()
     private var visualClock: Double = 0
     /// Seconds spent at zero pedaling (cadence < 5 RPM & power < 15 W) while in live Bluetooth mode.
@@ -257,7 +275,13 @@ public final class RideEngine: ObservableObject {
     private var softErgFinishElapsed: TimeInterval? = nil
     public static let autoPauseDelaySeconds: TimeInterval = 2.2
 
-    public init(workout: Workout = .arcadeShowcase, loadPersistedCustomJersey: Bool = true) {
+    public init(
+        workout: Workout = .arcadeShowcase,
+        loadPersistedCustomJersey: Bool = true,
+        activityRecorder: ActivityRecorder? = nil,
+        startPlaying: Bool = true
+    ) {
+        self.activityRecorder = activityRecorder ?? ActivityRecorder()
         self.currentWorkout = workout
         self.course = CourseGenerator.generate(from: workout)
         let savedFTP = UserDefaults.standard.double(forKey: Self.ftpDefaultsKey)
@@ -297,13 +321,32 @@ public final class RideEngine: ObservableObject {
             self.lastPersistedDrivetrainScale = savedScale
         }
         self.softErgController.preferredCadenceRPM = self.softErgPreferredCadence
+        if let data = UserDefaults.standard.data(forKey: Self.renderPerformanceDefaultsKey),
+           let decoded = try? JSONDecoder().decode(RenderPerformanceSettings.self, from: data) {
+            self.renderPerformance = decoded.clamped()
+        }
         if loadPersistedCustomJersey {
             loadSavedCustomJersey()
         }
         loadSavedWorkouts()
         setupTrainers()
-        selectWorkout(workout, startPlaying: true)
+        selectWorkout(workout, startPlaying: startPlaying)
         startClock()
+        willTerminateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.autoSaveActiveRealRideIfNeeded()
+            }
+        }
+    }
+
+    deinit {
+        if let obs = willTerminateObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 
     private static var appSupportDirectoryURL: URL? {
@@ -461,7 +504,16 @@ public final class RideEngine: ObservableObject {
         simulatedTrainer.start()
     }
 
+    private func autoSaveActiveRealRideIfNeeded() {
+        guard activityRecorder.canFinishRide, !activityRecorder.isCurrentSessionSimulated else { return }
+        if let snapshot = activityRecorder.makeSnapshot(workoutName: currentWorkout.name, ftp: ftp) {
+            _ = try? activityRecorder.saveActivity(snapshot, title: currentWorkout.name)
+        }
+    }
+
     private func switchTrainerMode() {
+        autoSaveActiveRealRideIfNeeded()
+        activityRecorder.discardCurrentRecording()
         if isFrozen && trainerMode != .simulator {
             isFrozen = false
             lastTickDate = Date()
@@ -477,6 +529,8 @@ public final class RideEngine: ObservableObject {
             pushERGTarget()
         case .bluetooth:
             simulatedTrainer.stop()
+            // Clear simulated HR so rides without an HR strap never record a fake 122 bpm.
+            heartRateBPM = nil
             trainerState = bluetoothTrainer.connectionState
             bluetoothTrainer.startScanning()
         }
@@ -501,7 +555,7 @@ public final class RideEngine: ObservableObject {
         if persist {
             persistCustomWorkouts()
         }
-        selectWorkout(workout, startPlaying: true)
+        selectWorkout(workout, startPlaying: false)
     }
 
     public func handleIncomingURL(_ url: URL) {
@@ -517,7 +571,9 @@ public final class RideEngine: ObservableObject {
         }
     }
 
-    public func selectWorkout(_ workout: Workout, startPlaying: Bool = true) {
+    public func selectWorkout(_ workout: Workout, startPlaying: Bool = false) {
+        autoSaveActiveRealRideIfNeeded()
+        activityRecorder.discardCurrentRecording()
         if isFrozen {
             unfreeze()
         }
@@ -526,13 +582,18 @@ public final class RideEngine: ObservableObject {
         courseVersion += 1
         elapsed = 0
         rideDistanceMeters = 0
-        liveRoadSpeedMS = course.samples.first?.speed ?? 10.0
+        liveRoadSpeedMS = startPlaying ? (course.samples.first?.speed ?? 10.0) : 0.0
         softErgFinishElapsed = nil
         elevationGainedMeters = 0
         isPlaying = startPlaying
+        isWaitingToStart = !startPlaying
         isAutoPaused = false
         zeroPedalDuration = 0
         coastFactor = startPlaying ? 1.0 : 0.0
+        if !startPlaying {
+            currentWatts = 0
+            cadenceRPM = 0
+        }
         lastTickDate = Date()
         updateDerivedState()
         softErgController.resetForSegment(targetWatts: targetWatts)
@@ -552,6 +613,7 @@ public final class RideEngine: ObservableObject {
     /// Completely suspends Metal rendering and simulation timers in Desk Simulator mode to minimize power draw.
     public func freeze() {
         guard trainerMode == .simulator, !isFrozen else { return }
+        recordActivityTick(dt: 0.001, isActive: false)
         isFrozen = true
         stopClock()
         simulatedTrainer.stop()
@@ -577,13 +639,36 @@ public final class RideEngine: ObservableObject {
         }
     }
 
+    /// Explicitly pauses playback regardless of whether the engine is currently playing, waiting to start, or auto-paused.
+    public func pause() {
+        guard !isFrozen else { return }
+        let wasActive = isPlaying || isAutoPaused
+        isPlaying = false
+        isWaitingToStart = false
+        isAutoPaused = false
+        zeroPedalDuration = 0
+        coastFactor = 0.0
+        if trainerMode == .simulator {
+            currentWatts = 0
+            cadenceRPM = 0
+        }
+        if wasActive {
+            recordActivityTick(dt: 0.001, isActive: false)
+        }
+        lastTickDate = Date()
+        updateDerivedState()
+    }
+
     public func togglePlayPause() {
         guard !isFrozen else { return }
-        if isAutoPaused {
-            // Clicking Play while auto-paused clears auto-pause and resumes cleanly
+        if isWaitingToStart || isAutoPaused {
+            // Clicking Play / pressing Space while waiting to start or auto-paused starts cleanly
+            isWaitingToStart = false
             isAutoPaused = false
             isPlaying = true
             zeroPedalDuration = 0
+            coastFactor = trainerMode == .simulator ? 1.0 : max(coastFactor, 0.25)
+            pushTrainerControl()
         } else {
             isPlaying.toggle()
             isAutoPaused = false
@@ -749,7 +834,8 @@ public final class RideEngine: ObservableObject {
             ergControlMode: ergControlMode,
             intensityBias: intensityBias,
             lookYaw: lookYawTarget,
-            customJerseyEnabled: customJersey.isEnabled && customJerseySourceCGImage != nil
+            customJerseyEnabled: customJersey.isEnabled && customJerseySourceCGImage != nil,
+            renderPerformance: renderPerformance
         )
     }
 
@@ -779,8 +865,22 @@ public final class RideEngine: ObservableObject {
     /// Advances workout timeline & auto-pause / coast-to-stop kinematics by `dt` seconds (exposed for unit tests).
     public func advanceClock(dt: TimeInterval) {
         guard !isFrozen else { return }
+        if isWaitingToStart {
+            if trainerMode == .bluetooth && (cadenceRPM >= 5.0 || currentWatts >= 15.0) {
+                isWaitingToStart = false
+                isPlaying = true
+                isAutoPaused = false
+                zeroPedalDuration = 0
+                coastFactor = max(coastFactor, 0.25)
+            } else {
+                coastFactor = 0.0
+                recordActivityTick(dt: dt, isActive: false)
+                return
+            }
+        }
         guard isPlaying else {
             coastFactor = 0.0
+            recordActivityTick(dt: dt, isActive: false)
             return
         }
 
@@ -801,6 +901,7 @@ public final class RideEngine: ObservableObject {
                     isAutoPaused = true
                     coastFactor = 0.0
                     updateDerivedState()
+                    recordActivityTick(dt: dt, isActive: false)
                     return
                 }
             }
@@ -878,7 +979,31 @@ public final class RideEngine: ObservableObject {
         }
 
         updateDerivedState()
+        let isActivelyRecording: Bool
+        if trainerMode == .bluetooth {
+            isActivelyRecording = isPlaying && !isAutoPaused && (cadenceRPM >= 5.0 || currentWatts >= 15.0)
+        } else {
+            isActivelyRecording = isPlaying && !isAutoPaused
+        }
+        recordActivityTick(dt: dt, isActive: isActivelyRecording)
         pushTrainerControl()
+    }
+
+    private func recordActivityTick(dt: TimeInterval, isActive: Bool) {
+        activityRecorder.ingestTick(
+            dt: dt,
+            isActive: isActive,
+            isSimulated: trainerMode == .simulator,
+            workoutName: currentWorkout.name,
+            intervalIndex: currentIntervalIndex,
+            intervalName: currentIntervalName,
+            watts: currentWatts,
+            cadenceRPM: cadenceRPM,
+            heartRateBPM: heartRateBPM,
+            speedMS: currentSpeedKmh / 3.6,
+            altitudeMeters: currentElevationMeters,
+            grade: currentGrade
+        )
     }
 
     public func injectTelemetryForTesting(_ t: TrainerTelemetry) {
@@ -894,7 +1019,19 @@ public final class RideEngine: ObservableObject {
         }
         currentWatts = t.watts
         cadenceRPM = t.cadenceRPM
-        if let hr = t.heartRateBPM {
+        if trainerMode == .bluetooth {
+            heartRateBPM = t.heartRateBPM
+            if isWaitingToStart && (t.cadenceRPM >= 5.0 || t.watts >= 15.0) {
+                isWaitingToStart = false
+                isPlaying = true
+                isAutoPaused = false
+                zeroPedalDuration = 0
+                coastFactor = max(coastFactor, 0.25)
+                lastTickDate = Date()
+                updateDerivedState()
+                pushTrainerControl()
+            }
+        } else if let hr = t.heartRateBPM {
             heartRateBPM = hr
         }
     }

@@ -56,7 +56,11 @@ if let flagIdx = CommandLine.arguments.firstIndex(of: "--snapshot") {
 }
 
 struct RideGUIApp: App {
-    @StateObject private var engine = RideEngine(workout: .arcadeShowcase)
+    @StateObject private var engine = RideEngine(workout: .arcadeShowcase, startPlaying: false)
+    @StateObject private var updater = AppUpdater()
+    @StateObject private var strava = StravaUploader()
+    @State private var showUpdateSheet = false
+    @State private var showFinishSheet = false
 
     init() {
         DispatchQueue.main.async {
@@ -67,13 +71,37 @@ struct RideGUIApp: App {
 
     var body: some Scene {
         WindowGroup("Ride") {
-            ContentView(engine: engine)
-                .onOpenURL { url in
-                    engine.handleIncomingURL(url)
-                }
+            ContentView(
+                engine: engine,
+                updater: updater,
+                strava: strava,
+                showUpdateSheet: $showUpdateSheet,
+                showFinishSheet: $showFinishSheet
+            )
+            .onOpenURL { url in
+                engine.handleIncomingURL(url)
+            }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1280, height: 800)
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") {
+                    guard !engine.isFrozen, !showFinishSheet else { return }
+                    showUpdateSheet = true
+                    updater.checkForUpdates(userInitiated: true)
+                }
+                .disabled(engine.isFrozen || showFinishSheet)
+
+                Divider()
+
+                Button("Finish & Save Ride…") {
+                    guard !engine.isFrozen, !showUpdateSheet else { return }
+                    showFinishSheet = true
+                }
+                .disabled(engine.isFrozen || showUpdateSheet)
+            }
+        }
     }
 }
 

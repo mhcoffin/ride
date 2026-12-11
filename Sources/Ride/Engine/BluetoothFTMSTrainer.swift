@@ -39,6 +39,7 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
     private var latestWatts: Double = 0
     private var latestCadence: Double = 0
     private var latestHR: Int?
+    private var lastHRDate: Date = .distantPast
 
     public override init() {
         super.init()
@@ -61,6 +62,8 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
         controlPointChar = nil
         hasControl = false
         connectedHeartRateName = nil
+        latestHR = nil
+        lastHRDate = .distantPast
         connectionState = .disconnected
     }
 
@@ -168,11 +171,15 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
     }
 
     private func emitTelemetry() {
+        let now = Date()
+        if latestHR != nil && now.timeIntervalSince(lastHRDate) > 10.0 {
+            latestHR = nil
+        }
         onTelemetry?(TrainerTelemetry(
             watts: latestWatts,
             cadenceRPM: latestCadence,
             heartRateBPM: latestHR,
-            timestamp: Date()
+            timestamp: now
         ))
     }
 
@@ -225,7 +232,10 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
         // Bit 9: Heart Rate (UInt8)
         if (flags & 0x0200) != 0, offset + 1 <= bytes.count {
             let hr = Int(bytes[offset])
-            if hr > 0 { latestHR = hr }
+            if hr > 0 {
+                latestHR = hr
+                lastHRDate = Date()
+            }
         }
 
         emitTelemetry()
@@ -243,10 +253,17 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
         let bytes = [UInt8](data)
         guard bytes.count >= 2 else { return }
         let is16Bit = (bytes[0] & 0x01) != 0
+        let hr: Int
         if is16Bit, bytes.count >= 3 {
-            latestHR = Int(UInt16(bytes[1]) | (UInt16(bytes[2]) << 8))
+            hr = Int(UInt16(bytes[1]) | (UInt16(bytes[2]) << 8))
         } else {
-            latestHR = Int(bytes[1])
+            hr = Int(bytes[1])
+        }
+        if hr > 0 {
+            latestHR = hr
+            lastHRDate = Date()
+        } else {
+            latestHR = nil
         }
         emitTelemetry()
     }

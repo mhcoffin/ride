@@ -4,16 +4,25 @@ public struct TopControlBar: View {
     @ObservedObject var engine: RideEngine
     @Binding var showSetupSheet: Bool
     @Binding var showJerseyEditor: Bool
+    @Binding var showUpdateSheet: Bool
+    @Binding var showFinishSheet: Bool
+    var updater: AppUpdater?
     @State private var showSettingsPopover = false
 
     public init(
         engine: RideEngine,
         showSetupSheet: Binding<Bool>,
-        showJerseyEditor: Binding<Bool> = .constant(false)
+        showJerseyEditor: Binding<Bool> = .constant(false),
+        showUpdateSheet: Binding<Bool> = .constant(false),
+        showFinishSheet: Binding<Bool> = .constant(false),
+        updater: AppUpdater? = nil
     ) {
         self.engine = engine
         self._showSetupSheet = showSetupSheet
         self._showJerseyEditor = showJerseyEditor
+        self._showUpdateSheet = showUpdateSheet
+        self._showFinishSheet = showFinishSheet
+        self.updater = updater
     }
 
     public var body: some View {
@@ -139,6 +148,14 @@ public struct TopControlBar: View {
             .background(.black.opacity(0.55), in: Capsule())
             .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 1))
 
+            // Finish & Save/Upload ride button (shown once >= 5s of ride data is recorded)
+            FinishRideTopBarButton(
+                recorder: engine.activityRecorder,
+                isExtendedRide: engine.isExtendedRide
+            ) {
+                showFinishSheet = true
+            }
+
             // Trainer status badge (opens Setup sheet)
             Button {
                 showSetupSheet = true
@@ -156,6 +173,13 @@ public struct TopControlBar: View {
                 .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 1))
             }
             .buttonStyle(.plain)
+
+            // Update-available badge (shown quietly when a newer iCloud Drive release is ready)
+            if let updater {
+                UpdateTopBarBadge(updater: updater) {
+                    showUpdateSheet = true
+                }
+            }
 
             // Settings affordance (section markers, wildlife density & future ride preferences)
             Button {
@@ -178,10 +202,20 @@ public struct TopControlBar: View {
             .popover(isPresented: $showSettingsPopover, arrowEdge: .bottom) {
                 RideSettingsPopover(
                     engine: engine,
+                    updater: updater,
                     onOpenJerseyEditor: {
                         showSettingsPopover = false
                         DispatchQueue.main.async {
                             showJerseyEditor = true
+                        }
+                    },
+                    onOpenUpdates: {
+                        showSettingsPopover = false
+                        DispatchQueue.main.async {
+                            showUpdateSheet = true
+                            if updater?.availableRelease == nil {
+                                updater?.checkForUpdates(userInitiated: true)
+                            }
                         }
                     }
                 )
@@ -350,7 +384,31 @@ public struct IntervalBannerHUD: View {
             .background(.black.opacity(0.52), in: Capsule())
             .overlay(Capsule().strokeBorder(engine.currentZone.swiftUIColor.opacity(0.55), lineWidth: 1.2))
 
-            if engine.isAutoPaused {
+            if engine.isWaitingToStart {
+                Button {
+                    engine.togglePlayPause()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "figure.indoor.cycle")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(Color.green)
+                        Text(
+                            engine.trainerMode == .bluetooth
+                                ? "PAUSED · PEDAL TO START"
+                                : "PAUSED · PEDAL TO START (SPACE)"
+                        )
+                        .font(.system(size: 11, weight: .heavy, design: .rounded))
+                        .tracking(0.8)
+                        .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 5)
+                    .background(.black.opacity(0.66), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.green.opacity(0.70), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .help("Start pedaling on your trainer (or press Space) to begin the workout")
+            } else if engine.isAutoPaused {
                 HStack(spacing: 6) {
                     Image(systemName: "pause.circle.fill")
                         .font(.system(size: 12, weight: .bold))
@@ -779,7 +837,9 @@ private struct EffortSliderTrack: View {
 
 public struct RideSettingsPopover: View {
     @ObservedObject var engine: RideEngine
+    var updater: AppUpdater? = nil
     var onOpenJerseyEditor: () -> Void = {}
+    var onOpenUpdates: () -> Void = {}
     @State private var cachedJerseyPreview: NSImage? = nil
 
     private let wildlifePresets: [(label: String, value: Double)] = [
@@ -869,6 +929,107 @@ public struct RideSettingsPopover: View {
                         .padding(9)
                         .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
+                }
+
+                Divider()
+
+                // Section 0b: Graphics & Power (Render Scale, FPS Cap & Quality Presets for 4K/5K quiet riding)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Label("Graphics & Power", systemImage: "fan.fill")
+                            .font(.system(size: 12, weight: .bold))
+                        Spacer()
+                        Text(graphicsSummaryText)
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+
+                    HStack(spacing: 6) {
+                        ForEach(GraphicsQualityPreset.allCases) { preset in
+                            let selected = engine.renderPerformance.matchingQuickPreset == preset
+                            Button {
+                                switch preset {
+                                case .high: engine.renderPerformance = .high
+                                case .balanced: engine.renderPerformance = .balanced
+                                case .quiet: engine.renderPerformance = .quiet
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: preset.iconName)
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text(preset.title)
+                                        .font(.system(size: 11, weight: selected ? .bold : .medium))
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(
+                                    selected ? Color.accentColor.opacity(0.24) : Color.primary.opacity(0.06),
+                                    in: RoundedRectangle(cornerRadius: 8)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .strokeBorder(selected ? Color.accentColor.opacity(0.70) : Color.clear, lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    Text(engine.renderPerformance.quality.subtitle)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Render Scale")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Spacer()
+                                Text(renderScaleDetailText)
+                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            Slider(
+                                value: $engine.renderPerformance.renderScale,
+                                in: RenderPerformanceSettings.minRenderScale...RenderPerformanceSettings.maxRenderScale,
+                                step: 0.05
+                            )
+                            .controlSize(.small)
+                        }
+
+                        HStack(spacing: 6) {
+                            Text("Frame Cap")
+                                .font(.system(size: 11, weight: .semibold))
+                            Spacer()
+                            ForEach(RenderFrameRateCap.allCases) { cap in
+                                let selected = engine.renderPerformance.maxFPS == cap
+                                Button {
+                                    engine.renderPerformance.maxFPS = cap
+                                } label: {
+                                    Text(cap.title)
+                                        .font(.system(size: 10.5, weight: selected ? .bold : .medium, design: .monospaced))
+                                        .monospacedDigit()
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(
+                                            selected ? Color.accentColor.opacity(0.24) : Color.primary.opacity(0.06),
+                                            in: RoundedRectangle(cornerRadius: 6)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 6)
+                                                .strokeBorder(selected ? Color.accentColor.opacity(0.70) : Color.clear, lineWidth: 1)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .padding(9)
+                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 }
 
                 Divider()
@@ -1144,11 +1305,34 @@ public struct RideSettingsPopover: View {
                         .controlSize(.small)
                     }
                 }
+
+                if let updater {
+                    Divider()
+                    UpdateSettingsSection(updater: updater, onOpenUpdates: onOpenUpdates)
+                }
             }
             .padding(16)
         }
         .frame(width: 344)
         .frame(maxHeight: 560)
+    }
+
+    private var graphicsSummaryText: String {
+        let pct = Int((engine.renderPerformance.renderScale * 100.0).rounded())
+        let fps = engine.renderPerformance.maxFPS.rawValue
+        if engine.renderPerformance.matchingQuickPreset == nil {
+            return "Custom · \(pct)% · \(fps) FPS"
+        }
+        return "\(pct)% · \(fps) FPS"
+    }
+
+    private var renderScaleDetailText: String {
+        let pct = Int((engine.renderPerformance.renderScale * 100.0).rounded())
+        if pct >= 100 {
+            return "100% (Native)"
+        }
+        let pxPct = Int((engine.renderPerformance.relativePixelLoad * 100.0).rounded())
+        return "\(pct)% (\(pxPct)% px)"
     }
 
     private var wildlifeSummaryText: String {
@@ -1227,4 +1411,139 @@ public func formatSegmentDistance(_ meters: Double) -> String {
         return "\(rounded) m"
     }
     return "\(Int(clamped.rounded())) m"
+}
+
+private struct FinishRideTopBarButton: View {
+    @ObservedObject var recorder: ActivityRecorder
+    let isExtendedRide: Bool
+    var onTap: () -> Void
+
+    var body: some View {
+        if recorder.canFinishRide {
+            Button(action: onTap) {
+                HStack(spacing: 5) {
+                    Image(systemName: "flag.checkered")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(isExtendedRide ? Color.green : Color.white.opacity(0.9))
+                    Text(isExtendedRide ? "Finish & Save" : "Finish")
+                        .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    isExtendedRide ? Color.green.opacity(0.24) : Color.black.opacity(0.55),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule().strokeBorder(
+                        isExtendedRide ? Color.green.opacity(0.65) : Color.white.opacity(0.16),
+                        lineWidth: 1
+                    )
+                )
+            }
+            .buttonStyle(.plain)
+            .help("Finish Ride, Save .fit & Upload to Strava")
+        }
+    }
+}
+
+private struct UpdateTopBarBadge: View {
+    @ObservedObject var updater: AppUpdater
+    var onTap: () -> Void
+
+    var body: some View {
+        if let manifest = updater.availableRelease {
+            Button(action: onTap) {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(Color.green)
+                    Text("Update v\(manifest.version)")
+                        .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Color.green.opacity(0.22), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.green.opacity(0.6), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .help("Ride v\(manifest.version) (build \(manifest.build)) is ready to install")
+        }
+    }
+}
+
+private struct UpdateSettingsSection: View {
+    @ObservedObject var updater: AppUpdater
+    var onOpenUpdates: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label("Software Updates", systemImage: "icloud.and.arrow.down")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Text(updater.currentVersion.description)
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+
+            Text(statusSubtitle)
+                .font(.system(size: 10))
+                .foregroundStyle(statusColor)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                Button(action: onOpenUpdates) {
+                    Label(
+                        updater.availableRelease != nil ? "Install Update…" : "Check for Updates…",
+                        systemImage: updater.availableRelease != nil ? "arrow.down.circle.fill" : "arrow.triangle.2.circlepath"
+                    )
+                    .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Spacer()
+
+                Toggle("Auto-check", isOn: $updater.autoCheckOnLaunch)
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .font(.system(size: 10.5))
+            }
+        }
+    }
+
+    private var statusSubtitle: String {
+        switch updater.state {
+        case .idle:
+            return "Checks \(updater.displayReleasesPath) for published builds."
+        case .checking:
+            return "Checking \(updater.displayReleasesPath)…"
+        case .upToDate(let checkedAt):
+            return "Up to date (checked \(checkedAt.formatted(date: .omitted, time: .shortened)))."
+        case .updateAvailable(let manifest):
+            return "Update ready: v\(manifest.version) (build \(manifest.build))."
+        case .downloadingFromICloud(let manifest):
+            return "Downloading v\(manifest.version) from iCloud Drive…"
+        case .installing(_, let stage):
+            return stage
+        case .folderUnavailable:
+            return "Releases folder not found yet (\(updater.displayReleasesPath))."
+        case .failed(let message):
+            return message
+        }
+    }
+
+    private var statusColor: Color {
+        switch updater.state {
+        case .updateAvailable:
+            return .green
+        case .folderUnavailable:
+            return .orange
+        case .failed:
+            return .red
+        default:
+            return .secondary
+        }
+    }
 }

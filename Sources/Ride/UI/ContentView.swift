@@ -3,16 +3,32 @@ import SwiftUI
 
 public struct ContentView: View {
     @ObservedObject var engine: RideEngine
+    @ObservedObject var updater: AppUpdater
+    @ObservedObject var strava: StravaUploader
+    @Binding var showUpdateSheet: Bool
+    @Binding var showFinishSheet: Bool
     @State private var showSetupSheet = false
+    @State private var setupInitialTab: SetupTab = .workouts
+    @State private var pendingOpenStravaSetup = false
     @State private var showJerseyEditor = false
     @StateObject private var lookKeyMonitor = HoldToLookKeyMonitor()
 
-    public init(engine: RideEngine) {
+    public init(
+        engine: RideEngine,
+        updater: AppUpdater,
+        strava: StravaUploader,
+        showUpdateSheet: Binding<Bool> = .constant(false),
+        showFinishSheet: Binding<Bool> = .constant(false)
+    ) {
         self.engine = engine
+        self.updater = updater
+        self.strava = strava
+        self._showUpdateSheet = showUpdateSheet
+        self._showFinishSheet = showFinishSheet
     }
 
     private var isAnySheetPresented: Bool {
-        showSetupSheet || showJerseyEditor
+        showSetupSheet || showJerseyEditor || showUpdateSheet || showFinishSheet
     }
 
     public var body: some View {
@@ -26,7 +42,10 @@ public struct ContentView: View {
                 TopControlBar(
                     engine: engine,
                     showSetupSheet: $showSetupSheet,
-                    showJerseyEditor: $showJerseyEditor
+                    showJerseyEditor: $showJerseyEditor,
+                    showUpdateSheet: $showUpdateSheet,
+                    showFinishSheet: $showFinishSheet,
+                    updater: updater
                 )
 
                 if !engine.showMinimalHUD {
@@ -71,11 +90,27 @@ public struct ContentView: View {
             }
         }
         .frame(minWidth: 960, minHeight: 620)
-        .sheet(isPresented: $showSetupSheet) {
-            SetupSheetView(engine: engine)
+        .sheet(isPresented: $showSetupSheet, onDismiss: {
+            setupInitialTab = .workouts
+        }) {
+            SetupSheetView(engine: engine, strava: strava, initialTab: setupInitialTab)
         }
         .sheet(isPresented: $showJerseyEditor) {
             CustomJerseyEditorView(engine: engine)
+        }
+        .sheet(isPresented: $showUpdateSheet) {
+            UpdateSheetView(updater: updater, engine: engine)
+        }
+        .sheet(isPresented: $showFinishSheet, onDismiss: {
+            if pendingOpenStravaSetup {
+                pendingOpenStravaSetup = false
+                setupInitialTab = .strava
+                showSetupSheet = true
+            }
+        }) {
+            RideFinishSheetView(engine: engine, strava: strava) {
+                pendingOpenStravaSetup = true
+            }
         }
         .onChange(of: showSetupSheet) { _, _ in
             lookKeyMonitor.isDisabled = isAnySheetPresented || engine.isFrozen
@@ -83,16 +118,25 @@ public struct ContentView: View {
         .onChange(of: showJerseyEditor) { _, _ in
             lookKeyMonitor.isDisabled = isAnySheetPresented || engine.isFrozen
         }
+        .onChange(of: showUpdateSheet) { _, _ in
+            lookKeyMonitor.isDisabled = isAnySheetPresented || engine.isFrozen
+        }
+        .onChange(of: showFinishSheet) { _, _ in
+            lookKeyMonitor.isDisabled = isAnySheetPresented || engine.isFrozen
+        }
         .onChange(of: engine.isFrozen) { _, isFrozen in
             if isFrozen {
                 showSetupSheet = false
                 showJerseyEditor = false
+                showUpdateSheet = false
+                showFinishSheet = false
             }
             lookKeyMonitor.isDisabled = isAnySheetPresented || isFrozen
         }
         .onAppear {
             lookKeyMonitor.attach(to: engine)
             lookKeyMonitor.isDisabled = isAnySheetPresented || engine.isFrozen
+            updater.performStartupCheckIfEnabled()
         }
         .onDisappear {
             lookKeyMonitor.detach()

@@ -1722,8 +1722,14 @@ public enum RideShaders {
             compare_func::less_equal
         );
 
+        float mapWidth = max(1.0, float(shadowMap.get_width()));
+        float mapHeight = max(1.0, float(shadowMap.get_height()));
+        // Scale receiver normal & depth bias proportionally when rendering lower-resolution shadow maps (e.g. 1024px in Balanced/Quiet)
+        // so sloped terrain and foliage stay acne-free while keeping 2048px High mode bit-for-bit unchanged (texelScale == 1.0).
+        float texelScale = 2048.0 / mapWidth;
+
         float ndl = max(0.0, dot(worldNormal, sunD));
-        float3 biasedPos = worldPos + worldNormal * (normalOffset * (1.0 - 0.55 * ndl));
+        float3 biasedPos = worldPos + worldNormal * (normalOffset * texelScale * (1.0 - 0.55 * ndl));
         float4 lightClip = lightVP * float4(biasedPos, 1.0);
         float3 ndc = lightClip.xyz / max(lightClip.w, 1e-5);
 
@@ -1736,8 +1742,9 @@ public enum RideShaders {
 
         outCoverage = smoothstep(0.004, 0.14, edgeDist);
 
-        float2 texel = float2(1.0 / float(shadowMap.get_width()), 1.0 / float(shadowMap.get_height()));
-        float depthRef = ndc.z - (depthBiasBase + depthBiasBase * 2.8 * (1.0 - ndl));
+        float2 texel = float2(1.0 / mapWidth, 1.0 / mapHeight);
+        float scaledBias = depthBiasBase * texelScale;
+        float depthRef = ndc.z - (scaledBias + scaledBias * 2.8 * (1.0 - ndl));
 
         const float2 poisson[9] = {
             float2( 0.000,  0.000),
