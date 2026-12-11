@@ -2,6 +2,7 @@ import Foundation
 import Metal
 import MetalKit
 import AppKit
+import QuartzCore
 import simd
 
 struct RideUniforms {
@@ -445,6 +446,90 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private var lastFrameDate: Date = Date()
     private let sampleCount = 4
     internal var lastSnapshotGPUTimeMS: Double = 0
+
+    /// Deadline-based software frame pacer used when the requested FPS cap isn't an exact divisor of
+    /// the display's hardware refresh rate (e.g., 40 FPS on 60 Hz, or 60 FPS on 144/160 Hz).
+    /// Keeps `MTKView` on a clean hardware vsync divisor while matching the average target FPS accurately.
+    public struct SoftwareFramePacer: Sendable, Equatable {
+        public var targetInterval: CFTimeInterval
+        public var displayTickInterval: CFTimeInterval
+        private var nextRenderDeadline: CFTimeInterval = 0
+
+        public init(targetInterval: CFTimeInterval = 0, displayTickInterval: CFTimeInterval = 1.0 / 60.0) {
+            self.targetInterval = targetInterval
+            self.displayTickInterval = displayTickInterval
+        }
+
+        public mutating func reset() {
+            nextRenderDeadline = 0
+        }
+
+        public mutating func shouldRender(at now: CFTimeInterval) -> Bool {
+            guard targetInterval > 0 else { return true }
+            if nextRenderDeadline <= 0 {
+                nextRenderDeadline = now + targetInterval
+                return true
+            }
+            let tolerance = min(displayTickInterval * 0.5 + 1e-4, targetInterval * 0.48)
+            if now + tolerance < nextRenderDeadline {
+                return false
+            }
+            nextRenderDeadline += targetInterval
+            if nextRenderDeadline < now - targetInterval {
+                nextRenderDeadline = now + targetInterval
+            }
+            return true
+        }
+    }
+
+    // Triple-buffered in-flight frame throttle + software frame-pacing gate (for non-divisor caps like 40 FPS on 60 Hz)
+    private static let maxInFlightFrames = 3
+    private let inFlightSemaphore = DispatchSemaphore(value: MetalRideRenderer.maxInFlightFrames)
+    public var framePacer = SoftwareFramePacer()
+    public var softwareTargetFrameInterval: CFTimeInterval {
+        get { framePacer.targetInterval }
+        set {
+            if abs(framePacer.targetInterval - newValue) > 1e-9 {
+                framePacer.targetInterval = newValue
+                framePacer.reset()
+            }
+        }
+    }
+    public private(set) var lastDrawCallbackMediaTime: CFTimeInterval = 0
+    public private(set) var consecutiveDroppedInFlightFrames: Int = 0
+    public private(set) var consecutiveNilDrawables: Int = 0
+
+    public func configureFramePacing(mtkViewFPS: Int, softwareInterval: CFTimeInterval) {
+        let tickInterval = 1.0 / Double(max(1, mtkViewFPS))
+        if abs(framePacer.targetInterval - softwareInterval) > 1e-9 ||
+           abs(framePacer.displayTickInterval - tickInterval) > 1e-9 {
+            framePacer = SoftwareFramePacer(targetInterval: softwareInterval, displayTickInterval: tickInterval)
+        }
+    }
+
+    /// Resolves `MTKView.preferredFramesPerSecond` to a clean hardware divisor of `screenMaxFPS` so
+    /// macOS Full-Screen Direct-to-Display never desyncs on non-divisor caps (e.g., 40 FPS on a 60 Hz panel).
+    public nonisolated static func resolveFramePacing(
+        targetFPS: Int,
+        screenMaxFPS: Int
+    ) -> (mtkViewFPS: Int, softwareInterval: CFTimeInterval) {
+        let clampedTarget = max(1, targetFPS)
+        let refresh = screenMaxFPS >= 24 ? screenMaxFPS : 60
+        if clampedTarget >= refresh {
+            return (refresh, 0.0)
+        }
+        if refresh % clampedTarget == 0 {
+            return (clampedTarget, 0.0)
+        }
+        var best = refresh
+        for div in 1...refresh where refresh % div == 0 {
+            let candidate = refresh / div
+            if candidate >= clampedTarget && candidate < best {
+                best = candidate
+            }
+        }
+        return (best, 1.0 / Double(clampedTarget))
+    }
 
     public init?(engine: RideEngine? = nil, loadCustomAssets: Bool = true) {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -1186,17 +1271,32 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         view.colorPixelFormat = .bgra8Unorm
         view.depthStencilPixelFormat = .invalid
         view.sampleCount = 1
+        view.framebufferOnly = true
         view.preferredFramesPerSecond = 60
         view.clearColor = MTLClearColor(red: 0.03, green: 0.02, blue: 0.08, alpha: 1.0)
+        if let metalLayer = view.layer as? CAMetalLayer {
+            metalLayer.isOpaque = true
+            metalLayer.maximumDrawableCount = Self.maxInFlightFrames
+            metalLayer.displaySyncEnabled = true
+            metalLayer.allowsNextDrawableTimeout = true
+        }
+        lastDrawCallbackMediaTime = CACurrentMediaTime()
         view.delegate = self
     }
 
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
-    /// Resets frame timing and TAA history when waking from Freeze mode so the first frame has no time-delta jump.
+    /// Resets frame timing and TAA history when waking from Freeze, Safe Mode, or a full-screen transition.
     public func prepareForUnfreeze() {
         lastFrameDate = Date()
+        framePacer.reset()
+        lastDrawCallbackMediaTime = CACurrentMediaTime()
         taaHistoryValid = false
+    }
+
+    /// Exposed for deterministic unit tests to simulate a stalled MTKView display link.
+    public func setLastDrawCallbackMediaTimeForTesting(_ mediaTime: CFTimeInterval) {
+        lastDrawCallbackMediaTime = mediaTime
     }
 
     /// Uploads (or clears) a baked custom jersey photo atlas directly (used by headless rendering and unit tests).
@@ -1397,7 +1497,36 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     }
 
     public func draw(in view: MTKView) {
-        guard let engine, !engine.isFrozen else { return }
+        let mediaNow = CACurrentMediaTime()
+        lastDrawCallbackMediaTime = mediaNow
+
+        guard let engine, !engine.isFrozen, !engine.isSafeMode2D else { return }
+
+        // Stamp again when returning so a heavy first-frame course upload never triggers a spurious watchdog restart.
+        defer { lastDrawCallbackMediaTime = CACurrentMediaTime() }
+
+        // Deadline-based software frame-pacing gate when the requested FPS cap isn't a clean display divisor.
+        if !framePacer.shouldRender(at: mediaNow) {
+            return
+        }
+
+        // Non-blocking triple-buffered frame cap: never block AppKit's main thread or overrun CAMetalLayer's
+        // 3-drawable pool in Direct-to-Display full-screen mode if a heavy frame takes longer than one vsync.
+        guard inFlightSemaphore.wait(timeout: .now()) == .success else {
+            consecutiveDroppedInFlightFrames += 1
+            if consecutiveDroppedInFlightFrames == 60 || (consecutiveDroppedInFlightFrames > 60 && consecutiveDroppedInFlightFrames % 300 == 0) {
+                NSLog("[Ride] Metal GPU saturated: %d consecutive frames dropped waiting for in-flight completion", consecutiveDroppedInFlightFrames)
+            }
+            return
+        }
+        consecutiveDroppedInFlightFrames = 0
+        var semaphoreHandedToGPU = false
+        defer {
+            if !semaphoreHandedToGPU {
+                inFlightSemaphore.signal()
+            }
+        }
+
         if engine.visualStyle == .forestValley && forestValleyBuffers.uploadedCourseVersion != engine.courseVersion {
             uploadNatureCourse(engine.course, version: engine.courseVersion)
         }
@@ -1415,7 +1544,14 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
 
         guard let passDesc = view.currentRenderPassDescriptor,
               let drawable = view.currentDrawable,
-              let cmdBuf = commandQueue.makeCommandBuffer() else { return }
+              let cmdBuf = commandQueue.makeCommandBuffer() else {
+            consecutiveNilDrawables += 1
+            if consecutiveNilDrawables == 30 || (consecutiveNilDrawables > 30 && consecutiveNilDrawables % 180 == 0) {
+                NSLog("[Ride] CAMetalLayer returned nil drawable %d times in a row", consecutiveNilDrawables)
+            }
+            return
+        }
+        consecutiveNilDrawables = 0
 
         let drawableW = drawable.texture.width
         let drawableH = drawable.texture.height
@@ -1438,6 +1574,14 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             return
         }
 
+        let sem = inFlightSemaphore
+        cmdBuf.addCompletedHandler { buf in
+            if buf.status == .error, let err = buf.error {
+                NSLog("[Ride] Metal command buffer error: %@", err.localizedDescription)
+            }
+            sem.signal()
+        }
+        semaphoreHandedToGPU = true
         cmdBuf.present(drawable)
         cmdBuf.commit()
     }

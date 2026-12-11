@@ -1428,6 +1428,124 @@ final class ActivityAndStravaTests: XCTestCase {
         engine.toggleSafeMode2D()
         coordinator.syncRenderPausedState(on: mtkView, isPaused: engine.isFrozen || engine.isSafeMode2D)
         XCTAssertFalse(mtkView.isPaused, "Exiting 2D Safe Mode must resume MTKView rendering")
+        coordinator.teardown()
+    }
+
+    @MainActor
+    func testFullScreenPacingDivisorsTransitionPauseAndDisplayLinkStallWatchdog() {
+        // 1. Frame-pacing divisor resolution across common displays (60Hz HDMI TV, 120Hz ProMotion, 160Hz/144Hz gaming)
+        let quietOn60 = MetalRideRenderer.resolveFramePacing(targetFPS: 40, screenMaxFPS: 60)
+        XCTAssertEqual(quietOn60.mtkViewFPS, 60, "40 FPS on a 60 Hz panel must keep MTKView on native 60 Hz vsync")
+        XCTAssertEqual(quietOn60.softwareInterval, 1.0 / 40.0, accuracy: 0.0001)
+
+        let fps30On60 = MetalRideRenderer.resolveFramePacing(targetFPS: 30, screenMaxFPS: 60)
+        XCTAssertEqual(fps30On60.mtkViewFPS, 30)
+        XCTAssertEqual(fps30On60.softwareInterval, 0.0)
+
+        let quietOn120 = MetalRideRenderer.resolveFramePacing(targetFPS: 40, screenMaxFPS: 120)
+        XCTAssertEqual(quietOn120.mtkViewFPS, 40, "40 FPS divides 120 Hz cleanly so hardware pacing needs no software gate")
+        XCTAssertEqual(quietOn120.softwareInterval, 0.0)
+
+        let highOn160 = MetalRideRenderer.resolveFramePacing(targetFPS: 60, screenMaxFPS: 160)
+        XCTAssertEqual(highOn160.mtkViewFPS, 80)
+        XCTAssertEqual(highOn160.softwareInterval, 1.0 / 60.0, accuracy: 0.0001)
+
+        // 1b. Verify SoftwareFramePacer achieves the true target FPS across non-divisor displays (within 2%)
+        let pacerCases: [(screenHz: Int, targetFPS: Int)] = [
+            (60, 40),   // Quiet on 60 Hz HDMI TV -> must deliver 40 FPS, not 30 FPS!
+            (160, 60),  // High on 160 Hz gaming panel -> 60 FPS
+            (144, 60),  // High on 144 Hz panel -> 60 FPS
+            (144, 40),  // Quiet on 144 Hz panel -> 40 FPS
+            (144, 30),  // 30 FPS on 144 Hz panel -> 30 FPS
+            (75, 60),   // High on 75 Hz panel -> 60 FPS
+            (120, 40)   // Quiet on 120 Hz ProMotion -> 40 FPS (no software gate)
+        ]
+        for testCase in pacerCases {
+            let pacing = MetalRideRenderer.resolveFramePacing(targetFPS: testCase.targetFPS, screenMaxFPS: testCase.screenHz)
+            var pacer = MetalRideRenderer.SoftwareFramePacer(
+                targetInterval: pacing.softwareInterval,
+                displayTickInterval: 1.0 / Double(pacing.mtkViewFPS)
+            )
+            let durationSec = 5.0
+            let totalTicks = Int(durationSec * Double(pacing.mtkViewFPS))
+            var rendered = 0
+            for tick in 0..<totalTicks {
+                let now = 100.0 + Double(tick) / Double(pacing.mtkViewFPS)
+                if pacer.shouldRender(at: now) {
+                    rendered += 1
+                }
+            }
+            let achievedFPS = Double(rendered) / durationSec
+            XCTAssertEqual(
+                achievedFPS,
+                Double(testCase.targetFPS),
+                accuracy: Double(testCase.targetFPS) * 0.02,
+                "Expected ~\(testCase.targetFPS) FPS on \(testCase.screenHz) Hz (mtk=\(pacing.mtkViewFPS)), got \(achievedFPS)"
+            )
+        }
+
+        // 2. Coordinator full-screen pause/resume & software pacing sync
+        let recorder = ActivityRecorder(activitiesDirectory: tempRoot, iCloudMirrorDirectory: nil)
+        let engine = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            activityRecorder: recorder,
+            bluetoothTrainer: BluetoothFTMSTrainer(persistRememberedDevices: false),
+            startPlaying: true
+        )
+        let mtkView = MTKView()
+        let coordinator = MetalRideView(engine: engine).makeCoordinator()
+        defer { coordinator.teardown() }
+
+        coordinator.renderer?.configure(view: mtkView)
+        coordinator.attach(to: mtkView)
+        coordinator.syncPerformanceSettings(on: mtkView, settings: .quiet, force: true, screenMaxFPSOverride: 60)
+        XCTAssertEqual(mtkView.preferredFramesPerSecond, 60)
+        XCTAssertEqual(coordinator.renderer?.softwareTargetFrameInterval ?? 0, 1.0 / 40.0, accuracy: 0.0001)
+
+        coordinator.syncRenderPausedState(on: mtkView, isPaused: false, force: true)
+        XCTAssertFalse(mtkView.isPaused)
+
+        // Entering full-screen pauses MTKView during the transition animation, then resumes and restarts CVDisplayLink
+        coordinator.handleFullScreenTransitionStarted()
+        XCTAssertTrue(mtkView.isPaused, "MTKView must pause during full-screen transition animation")
+        XCTAssertFalse(
+            coordinator.checkDisplayLinkHealth(now: CACurrentMediaTime() + 10.0, assumeVisibleForTesting: true),
+            "Watchdog must not fire during transition"
+        )
+
+        coordinator.handleFullScreenTransitionFinished()
+        XCTAssertFalse(mtkView.isPaused, "MTKView must resume after full-screen transition completes")
+        XCTAssertEqual(coordinator.displayLinkRestartCount, 1)
+
+        // 3. Watchdog ignores detached (windowless) views, and restarts visible stalled views cleanly
+        let baseNow = CACurrentMediaTime()
+        coordinator.renderer?.setLastDrawCallbackMediaTimeForTesting(baseNow)
+        XCTAssertFalse(
+            coordinator.checkDisplayLinkHealth(now: baseNow + 2.5, assumeVisibleForTesting: false),
+            "Detached MTKView with no window must never trigger spurious watchdog restarts"
+        )
+        XCTAssertFalse(
+            coordinator.checkDisplayLinkHealth(now: baseNow + 0.8, assumeVisibleForTesting: true),
+            "Healthy render loop must not trigger restart"
+        )
+
+        XCTAssertTrue(
+            coordinator.checkDisplayLinkHealth(now: baseNow + 2.0, assumeVisibleForTesting: true),
+            "Stalled visible render loop must trigger restart"
+        )
+        XCTAssertEqual(coordinator.displayLinkRestartCount, 2)
+        XCTAssertFalse(mtkView.isPaused)
+        XCTAssertFalse(
+            coordinator.checkDisplayLinkHealth(now: CACurrentMediaTime() + 0.1, assumeVisibleForTesting: true),
+            "Freshly restarted loop must not re-trigger immediately"
+        )
+
+        // If engine paused rendering (Safe Mode / Freeze), completing a full-screen transition keeps MTKView paused
+        coordinator.syncRenderPausedState(on: mtkView, isPaused: true)
+        coordinator.handleFullScreenTransitionStarted()
+        coordinator.handleFullScreenTransitionFinished()
+        XCTAssertTrue(mtkView.isPaused, "Safe Mode / Freeze pause must stay respected across full-screen transitions")
     }
 
     // MARK: - Binary Little-Endian Readers & Haversine Helper
