@@ -212,6 +212,16 @@ public struct StravaSetupView: View {
             .controlSize(.small)
             .help("Reveal \(record.fitFileName) in Finder")
 
+            if let photoURL = recorder.photoFileURL(for: record) {
+                Button {
+                    NSWorkspace.shared.activateFileViewerSelecting([photoURL])
+                } label: {
+                    Image(systemName: "photo")
+                }
+                .controlSize(.small)
+                .help("Reveal wildlife photo in Finder")
+            }
+
             if let stravaURL = record.stravaURL {
                 Button {
                     NSWorkspace.shared.open(stravaURL)
@@ -261,12 +271,13 @@ public struct StravaSetupView: View {
         Task {
             defer { uploadingRecordID = nil }
             do {
+                let isLegacyIndoorOnly = !(record.hasVirtualGPS ?? false)
                 let stravaID = try await strava.uploadFITFile(
                     at: fileURL,
                     title: record.title,
-                    description: "Recorded with Ride",
+                    description: isLegacyIndoorOnly ? "Recorded with Ride" : "\(VirtualIslandRoute.islandName) · Recorded with Ride",
                     externalID: record.id.uuidString,
-                    trainer: true
+                    trainer: isLegacyIndoorOnly
                 )
                 recorder.markUploadedToStrava(activityID: record.id, stravaActivityID: stravaID)
             } catch {

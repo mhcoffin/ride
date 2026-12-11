@@ -235,6 +235,19 @@ public struct RenderPerformanceSettings: Equatable, Codable, Sendable {
     }
 }
 
+/// Optional camera override for rider-free scenic / wildlife postcard captures.
+public struct PostcardCameraOverride: Equatable, Sendable {
+    public var eye: SIMD3<Float>
+    public var target: SIMD3<Float>
+    public var fovDegrees: Float
+
+    public init(eye: SIMD3<Float>, target: SIMD3<Float>, fovDegrees: Float = 54.0) {
+        self.eye = eye
+        self.target = target
+        self.fovDegrees = fovDegrees
+    }
+}
+
 /// Snapshot passed to any renderer every frame (keeps renderer decoupled from SwiftUI/BLE).
 public struct RideRenderSnapshot: Sendable {
     public var elapsed: TimeInterval
@@ -260,6 +273,10 @@ public struct RideRenderSnapshot: Sendable {
     public var customJerseyEnabled: Bool = false
     /// Active graphics quality, internal render scale, and frame-rate cap.
     public var renderPerformance: RenderPerformanceSettings = .high
+    /// When `true`, omits the cyclist, bicycle, shadow, and tire contact occlusion (for rider-free postcards).
+    public var hideRider: Bool = false
+    /// Optional explicit camera framing for wildlife/scenic postcard captures.
+    public var postcardCameraOverride: PostcardCameraOverride? = nil
 
     public var powerFraction: Double {
         targetWatts / max(1, ftp)

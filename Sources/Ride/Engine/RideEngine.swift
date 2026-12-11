@@ -252,12 +252,18 @@ public final class RideEngine: ObservableObject {
     public let simulatedTrainer = SimulatedTrainer()
     public let bluetoothTrainer = BluetoothFTMSTrainer()
     public let activityRecorder: ActivityRecorder
+    /// Weak handle to the live Metal viewport renderer so rider-free wildlife postcards reuse its
+    /// already-compiled shaders, uploaded course buffers, and loaded custom PBR assets instantaneously.
+    public weak var activeRenderer: MetalRideRenderer?
 
     /// Incremented whenever the course changes so the Metal renderer rebuilds course buffers.
     public private(set) var courseVersion: Int = 1
 
     private var timer: Timer?
     private var willTerminateObserver: NSObjectProtocol?
+    private var displaySleepActivityToken: NSObjectProtocol?
+    /// True while Ride holds a macOS display-sleep / App Nap wake assertion during active riding.
+    public var isPreventingDisplaySleep: Bool { displaySleepActivityToken != nil }
     private var lastTickDate: Date = Date()
     private var visualClock: Double = 0
     /// Seconds spent at zero pedaling (cadence < 5 RPM & power < 15 W) while in live Bluetooth mode.
@@ -346,6 +352,24 @@ public final class RideEngine: ObservableObject {
     deinit {
         if let obs = willTerminateObserver {
             NotificationCenter.default.removeObserver(obs)
+        }
+        if let token = displaySleepActivityToken {
+            ProcessInfo.processInfo.endActivity(token)
+        }
+    }
+
+    private func syncDisplaySleepPrevention() {
+        let shouldKeepAwake = !isFrozen && !isEffectivelyPaused
+        if shouldKeepAwake {
+            if displaySleepActivityToken == nil {
+                displaySleepActivityToken = ProcessInfo.processInfo.beginActivity(
+                    options: [.idleDisplaySleepDisabled, .userInitiated],
+                    reason: "Active Ride indoor cycling workout"
+                )
+            }
+        } else if let token = displaySleepActivityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            displaySleepActivityToken = nil
         }
     }
 
@@ -615,6 +639,7 @@ public final class RideEngine: ObservableObject {
         guard trainerMode == .simulator, !isFrozen else { return }
         recordActivityTick(dt: 0.001, isActive: false)
         isFrozen = true
+        syncDisplaySleepPrevention()
         stopClock()
         simulatedTrainer.stop()
         resetLook()
@@ -624,6 +649,7 @@ public final class RideEngine: ObservableObject {
     public func unfreeze() {
         guard isFrozen else { return }
         isFrozen = false
+        syncDisplaySleepPrevention()
         lastTickDate = Date()
         if trainerMode == .simulator {
             simulatedTrainer.start()
@@ -1094,6 +1120,7 @@ public final class RideEngine: ObservableObject {
     }
 
     private func updateDerivedState() {
+        syncDisplaySleepPrevention()
         let sample: CourseSample
         if ergControlMode == .softERG {
             sample = course.sampleForRide(atDistance: rideDistanceMeters)

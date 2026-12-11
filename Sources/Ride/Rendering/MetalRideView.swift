@@ -34,6 +34,7 @@ public struct MetalRideView: NSViewRepresentable {
 
         init(engine: RideEngine) {
             self.renderer = MetalRideRenderer(engine: engine)
+            engine.activeRenderer = self.renderer
         }
 
         public func syncPerformanceSettings(on view: MTKView, settings: RenderPerformanceSettings, force: Bool = false) {

@@ -433,6 +433,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         var flockPlans: [WildlifeSpecies: [FlockBirdFlightPlan]] = [:]
         var walkerPlans: [WildlifeSpecies: [GroundWalkPlan]] = [:]
         var wildlifeTerrainQuery: WildlifeTerrainQuery? = nil
+        var wildlifeCourseData: WildlifeCourseData? = nil
         var uploadedCourseVersion: Int = -1
     }
 
@@ -1075,9 +1076,17 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         out.flockPlans = data.wildlife.flockPlans
         out.walkerPlans = data.wildlife.walkerPlans
         out.wildlifeTerrainQuery = data.wildlife.terrainQuery
+        out.wildlifeCourseData = data.wildlife
 
         out.uploadedCourseVersion = version
         return out
+    }
+
+    /// Returns cached wildlife placement data if the given style & course version are already uploaded on GPU.
+    public func cachedWildlifeData(for style: VisualStyle, courseVersion: Int) -> WildlifeCourseData? {
+        let buffers = (style == .alpineHigh) ? alpineHighBuffers : forestValleyBuffers
+        guard buffers.uploadedCourseVersion == courseVersion else { return nil }
+        return buffers.wildlifeCourseData
     }
 
     private func uploadNatureCourse(_ course: Course, version: Int) {
@@ -1434,17 +1443,25 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     }
 
     /// Renders an offscreen PNG-ready NSImage using the exact live HDR + Bloom + ACES Metal pipeline.
-    /// Note: `enableTAA: true` exercises the renderer's shared ping-pong TAA history (intended for multi-frame tests).
-    public func renderSnapshot(course: Course, snapshot: RideRenderSnapshot, width: Int = 1440, height: Int = 860, enableTAA: Bool = false) -> NSImage? {
+    /// Pass `courseVersion` matching the live engine's `courseVersion` to reuse already-uploaded GPU buffers
+    /// and loaded custom PBR assets without recompiling shaders or rebuilding terrain meshes.
+    public func renderSnapshot(
+        course: Course,
+        snapshot: RideRenderSnapshot,
+        width: Int = 1440,
+        height: Int = 860,
+        enableTAA: Bool = false,
+        courseVersion: Int = -999
+    ) -> NSImage? {
         guard width > 0, height > 0 else { return nil }
-        if snapshot.style == .forestValley && forestValleyBuffers.uploadedCourseVersion != -999 {
-            uploadNatureCourse(course, version: -999)
+        if snapshot.style == .forestValley && forestValleyBuffers.uploadedCourseVersion != courseVersion {
+            uploadNatureCourse(course, version: courseVersion)
         }
-        if snapshot.style == .alpineHigh && alpineHighBuffers.uploadedCourseVersion != -999 {
-            uploadAlpineHighCourse(course, version: -999)
+        if snapshot.style == .alpineHigh && alpineHighBuffers.uploadedCourseVersion != courseVersion {
+            uploadAlpineHighCourse(course, version: courseVersion)
         }
         if snapshot.sectionMarkerStyle == .roadSign {
-            ensureSectionSigns(course: course, version: -999, ftp: snapshot.ftp, intensityBias: snapshot.intensityBias, ergMode: snapshot.ergControlMode)
+            ensureSectionSigns(course: course, version: courseVersion, ftp: snapshot.ftp, intensityBias: snapshot.intensityBias, ergMode: snapshot.ergControlMode)
         }
 
         let outputDesc = MTLTextureDescriptor.texture2DDescriptor(
@@ -1654,21 +1671,39 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             )
         }
 
-        let cam = Self.computeChaseCamera(
-            riderPosition: riderSample.position,
-            riderTangent: riderSample.tangent,
-            lookPosition: lookSample.position,
-            lookYaw: pose.lookYaw
-        )
-        let camPos = cam.camPos
-        let lookTarget = cam.lookTarget
-        let forward = cam.forward
-        let camYaw = cam.camYaw
+        let camPos: SIMD3<Float>
+        let lookTarget: SIMD3<Float>
+        let forward: SIMD3<Float>
+        let gazeHorizFwd: SIMD3<Float>
+        let camYaw: Float
+        let fovDeg: Float
 
-        // Dynamic FOV widens slightly on fast descents for exhilarating speed sense;
+        if let override = snapshot.postcardCameraOverride {
+            camPos = override.eye
+            lookTarget = override.target
+            let rawDir = lookTarget - camPos
+            forward = simd_length_squared(rawDir) > 1e-6 ? simd_normalize(rawDir) : SIMD3<Float>(0, 0, -1)
+            let rawHoriz = SIMD3<Float>(forward.x, 0, forward.z)
+            gazeHorizFwd = simd_length_squared(rawHoriz) > 1e-6 ? simd_normalize(rawHoriz) : SIMD3<Float>(0, 0, -1)
+            camYaw = 0.0
+            fovDeg = max(25.0, min(85.0, override.fovDegrees))
+        } else {
+            let cam = Self.computeChaseCamera(
+                riderPosition: riderSample.position,
+                riderTangent: riderSample.tangent,
+                lookPosition: lookSample.position,
+                lookYaw: pose.lookYaw
+            )
+            camPos = cam.camPos
+            lookTarget = cam.lookTarget
+            forward = cam.forward
+            gazeHorizFwd = cam.gazeHorizFwd
+            camYaw = cam.camYaw
+            let speedBoost = Float(max(0, min(1, (snapshot.speedMS - 7.5) / 10.0)))
+            fovDeg = 62.0 + speedBoost * 9.0
+        }
+
         // Reversed-Z (near = 1.0, far = 0.0) gives far superior float32 depth precision all the way to 1150m!
-        let speedBoost = Float(max(0, min(1, (snapshot.speedMS - 7.5) / 10.0)))
-        let fovDeg: Float = 62.0 + speedBoost * 9.0
         let unjitteredProj = Self.perspectiveRightHandedReversedZ(
             fovYRadians: fovDeg * .pi / 180.0, aspect: aspect, nearZ: 0.4, farZ: 1150.0
         )
@@ -1694,12 +1729,13 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         }
 
         // Build 3 texel-snapped orthographic directional shadow cascades (Near 2.15cm/tx, Mid 7.8cm/tx, Far 24.4cm/tx)
+        let shadowAnchorPos = snapshot.postcardCameraOverride?.eye ?? riderSample.position
         let cascadeSpecs = ShadowCascadeBuilder.specs
         let cascadeVPs = cascadeSpecs.map { spec in
             ShadowCascadeBuilder.buildLightVP(
                 spec: spec,
-                riderPosition: riderSample.position,
-                horizForward: cam.gazeHorizFwd,
+                riderPosition: shadowAnchorPos,
+                horizForward: gazeHorizFwd,
                 sunDir: sunDir,
                 shadowMapSize: shadowMapSize
             )
@@ -1745,41 +1781,47 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             wildlifeGaitParams: .zero
         )
 
-        // Build articulated cyclist + bicycle geometry using the synchronized frame pose so it casts real shadows AND renders cleanly.
-        RiderMeshBuilder.build(pose: pose, into: &riderScratchVerts)
-        // Forward rider unclip & lean into wildlifeParams.zw so the road shader adds crisp ground contact occlusion under tires & planted shoe!
-        uniforms.wildlifeParams.z = pose.unclipAmount * pose.unclipAmount * (3.0 - 2.0 * pose.unclipAmount)
-        uniforms.wildlifeParams.w = pose.totalBikeLean
-
+        // Build articulated cyclist + bicycle geometry unless `hideRider` is requested (rider-free postcards).
         var riderBufForFrame: MTLBuffer? = nil
         var riderUniforms = uniforms
-        if !riderScratchVerts.isEmpty, let riderBuf = ensureRiderRingBuffers(vertexCount: riderScratchVerts.count) {
-            riderScratchVerts.withUnsafeBytes { raw in
-                if let src = raw.baseAddress {
-                    memcpy(riderBuf.contents(), src, raw.count)
+        if snapshot.hideRider {
+            // Negative unclip sentinel suppresses road tire contact occlusion in `bikeContactAO`.
+            uniforms.wildlifeParams.z = -1.0
+            uniforms.wildlifeParams.w = 0.0
+        } else {
+            RiderMeshBuilder.build(pose: pose, into: &riderScratchVerts)
+            // Forward rider unclip & lean into wildlifeParams.zw so the road shader adds crisp ground contact occlusion under tires & planted shoe!
+            uniforms.wildlifeParams.z = pose.unclipAmount * pose.unclipAmount * (3.0 - 2.0 * pose.unclipAmount)
+            uniforms.wildlifeParams.w = pose.totalBikeLean
+
+            if !riderScratchVerts.isEmpty, let riderBuf = ensureRiderRingBuffers(vertexCount: riderScratchVerts.count) {
+                riderScratchVerts.withUnsafeBytes { raw in
+                    if let src = raw.baseAddress {
+                        memcpy(riderBuf.contents(), src, raw.count)
+                    }
                 }
+                let fwd = riderSample.tangent
+                let worldUp = SIMD3<Float>(0, 1, 0)
+                let rightBase = simd_normalize(simd_cross(fwd, worldUp))
+                let upBase = simd_normalize(simd_cross(rightBase, fwd))
+
+                // Positive leanAngle tilts top of bike (+up) toward +rightBase (leaning INTO a right curve!)
+                let lean = pose.totalBikeLean
+                let up = simd_normalize(upBase * cos(lean) + rightBase * sin(lean))
+                let right = simd_normalize(simd_cross(fwd, up))
+
+                // Rider local space faces -Z, so local +Z maps to -fwd; tires sit flush on road deck (y = 0)
+                riderUniforms.modelMatrix = simd_float4x4(columns: (
+                    SIMD4<Float>(right, 0),
+                    SIMD4<Float>(up, 0),
+                    SIMD4<Float>(-fwd, 0),
+                    SIMD4<Float>(riderSample.position, 1)
+                ))
+                // Tag rider/bike pixels in HDR alpha (0.0 vs. 1.0 static world) for exact TAA rider motion reprojection
+                riderUniforms.markerParams.z = 1.0
+                riderUniforms.markerParams.w = (snapshot.customJerseyEnabled && customJerseyTexture != nil) ? 1.0 : 0.0
+                riderBufForFrame = riderBuf
             }
-            let fwd = riderSample.tangent
-            let worldUp = SIMD3<Float>(0, 1, 0)
-            let rightBase = simd_normalize(simd_cross(fwd, worldUp))
-            let upBase = simd_normalize(simd_cross(rightBase, fwd))
-
-            // Positive leanAngle tilts top of bike (+up) toward +rightBase (leaning INTO a right curve!)
-            let lean = pose.totalBikeLean
-            let up = simd_normalize(upBase * cos(lean) + rightBase * sin(lean))
-            let right = simd_normalize(simd_cross(fwd, up))
-
-            // Rider local space faces -Z, so local +Z maps to -fwd; tires sit flush on road deck (y = 0)
-            riderUniforms.modelMatrix = simd_float4x4(columns: (
-                SIMD4<Float>(right, 0),
-                SIMD4<Float>(up, 0),
-                SIMD4<Float>(-fwd, 0),
-                SIMD4<Float>(riderSample.position, 1)
-            ))
-            // Tag rider/bike pixels in HDR alpha (0.0 vs. 1.0 static world) for exact TAA rider motion reprojection
-            riderUniforms.markerParams.z = 1.0
-            riderUniforms.markerParams.w = (snapshot.customJerseyEnabled && customJerseyTexture != nil) ? 1.0 : 0.0
-            riderBufForFrame = riderBuf
         }
 
         let riderDist = Float(riderSample.distance)
@@ -1805,9 +1847,11 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                         into: &dynamicFlockScratch
                     )
                 } else {
+                    // In rider-free postcards (`hideRider == true`), place the virtual alarm source far behind
+                    // so perched flocks remain calm in-frame rather than flushing off empty perches.
                     WildlifeFlockSimulator.evaluateSnapshot(
                         plans: plans,
-                        riderDist: riderDist,
+                        riderDist: snapshot.hideRider ? -100_000.0 : riderDist,
                         minDist: flockMinDist,
                         maxDist: flockMaxDist,
                         into: &dynamicFlockScratch
@@ -1863,8 +1907,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                         plans: plans,
                         course: course,
                         terrainQuery: buffers.wildlifeTerrainQuery,
-                        riderPos: riderWorldPos,
-                        riderSpeed: riderSpeedF,
+                        riderPos: snapshot.hideRider ? camPos : riderWorldPos,
+                        riderSpeed: snapshot.hideRider ? 0.0 : riderSpeedF,
                         worldTime: snapshot.visualTime,
                         minDist: flockMinDist,
                         maxDist: flockMaxDist,
@@ -1872,7 +1916,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                         into: &dynamicFlockScratch,
                         outRigBones: &dynamicRigBoneScratch,
                         emitRigBones: !hasPBROverride,
-                        applyRigidSideSlopeSink: hasPBROverride
+                        applyRigidSideSlopeSink: hasPBROverride,
+                        suppressFlee: snapshot.hideRider
                     )
                 }
                 if !dynamicFlockScratch.isEmpty,

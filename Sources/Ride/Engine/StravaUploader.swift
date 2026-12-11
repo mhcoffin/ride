@@ -156,7 +156,7 @@ public enum StravaMultipartBuilder {
         name: String,
         description: String,
         externalID: String,
-        trainer: Bool = true
+        trainer: Bool = false
     ) -> Data {
         var body = Data()
         let crlf = "\r\n"
@@ -605,7 +605,7 @@ public final class StravaUploader: ObservableObject {
         title: String,
         description: String,
         externalID: String,
-        trainer: Bool = true
+        trainer: Bool = false
     ) async throws -> Int64 {
         guard !uploadState.isBusy else {
             throw StravaError.uploadAlreadyInProgress
@@ -638,7 +638,7 @@ public final class StravaUploader: ObservableObject {
         title: String,
         description: String,
         externalID: String,
-        trainer: Bool = true,
+        trainer: Bool = false,
         pollIntervalNanoseconds: UInt64 = 1_500_000_000,
         maxPollAttempts: Int = 30
     ) async throws -> Int64 {

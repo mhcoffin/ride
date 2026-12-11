@@ -288,6 +288,114 @@ public struct RecordedActivity: Codable, Equatable, Sendable {
     }
 }
 
+// MARK: - Virtual Island GPS Route ("The Land That Time Forgot", Gulf of Maine)
+
+/// Projects Ride's cumulative road distance 1:1 onto a smooth, closed virtual island road circuit
+/// off the coast of Maine ("The Land That Time Forgot", ~43.35° N, -68.25° W) so Strava displays
+/// a scenic Virtual Ride GPS map with exact route length and zero real-world KOM collisions.
+public enum VirtualIslandRoute {
+    public static let islandName = "The Land That Time Forgot"
+    /// Gulf of Maine offshore anchor (~110 km south of Mount Desert Island, well clear of mainland roads).
+    public static let originLatitudeDegrees: Double = 43.3500
+    public static let originLongitudeDegrees: Double = -68.2500
+
+    private static let metersPerDegreeLat: Double = 111_132.92
+    private static let metersPerDegreeLon: Double = 111_412.84 * cos(originLatitudeDegrees * .pi / 180.0)
+    private static let tableSegments: Int = 2048
+
+    private struct ArcSample {
+        let arcLength: Double
+        let xMeters: Double
+        let zMeters: Double
+    }
+
+    private static let loopTable: (samples: [ArcSample], perimeter: Double) = {
+        var pts: [(x: Double, z: Double)] = []
+        pts.reserveCapacity(tableSegments + 1)
+        for i in 0...tableSegments {
+            let t = (Double(i) / Double(tableSegments)) * 2.0 * .pi
+            // Smooth, non-self-intersecting organic coastal island loop (~17 km perimeter)
+            let r = 2450.0
+                + 520.0 * cos(2.0 * t - 0.4)
+                + 340.0 * sin(3.0 * t + 0.8)
+                - 210.0 * cos(5.0 * t - 0.2)
+                + 140.0 * sin(7.0 * t + 0.5)
+            let x = r * cos(t) * 1.12
+            let z = r * sin(t) * 0.88
+            pts.append((x, z))
+        }
+
+        var table: [ArcSample] = []
+        table.reserveCapacity(tableSegments + 1)
+        var s = 0.0
+        table.append(ArcSample(arcLength: 0.0, xMeters: pts[0].x, zMeters: pts[0].z))
+        for i in 1...tableSegments {
+            let dx = pts[i].x - pts[i - 1].x
+            let dz = pts[i].z - pts[i - 1].z
+            s += hypot(dx, dz)
+            table.append(ArcSample(arcLength: s, xMeters: pts[i].x, zMeters: pts[i].z))
+        }
+        return (table, max(1.0, s))
+    }()
+
+    public static var loopPerimeterMeters: Double {
+        loopTable.perimeter
+    }
+
+    /// Returns a deterministic starting distance offset around the island for a given workout name.
+    public static func startOffsetMeters(forWorkoutName name: String) -> Double {
+        var hash: UInt64 = 14695981039346656037
+        for byte in name.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        let frac = Double(hash % 10_000) / 10_000.0
+        return frac * loopPerimeterMeters
+    }
+
+    /// Maps cumulative ride distance (meters) to exact WGS84 `(latitude, longitude)` degrees
+    /// along the island loop, preserving 1:1 Haversine distance.
+    public static func coordinate(
+        atDistanceMeters distance: Double,
+        startOffsetMeters: Double = 0.0
+    ) -> (latitude: Double, longitude: Double) {
+        let table = loopTable.samples
+        let perimeter = loopTable.perimeter
+        let raw = (max(0.0, distance) + max(0.0, startOffsetMeters)).truncatingRemainder(dividingBy: perimeter)
+        let targetS = raw < 0 ? (raw + perimeter) : raw
+
+        // Binary search in monotonic arc-length table
+        var lo = 0
+        var hi = table.count - 1
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2
+            if table[mid].arcLength <= targetS {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+
+        let a = table[lo]
+        let b = table[hi]
+        let span = max(1e-9, b.arcLength - a.arcLength)
+        let f = max(0.0, min(1.0, (targetS - a.arcLength) / span))
+        let x = a.xMeters + (b.xMeters - a.xMeters) * f
+        let z = a.zMeters + (b.zMeters - a.zMeters) * f
+
+        let lat = originLatitudeDegrees + (z / metersPerDegreeLat)
+        let lon = originLongitudeDegrees + (x / metersPerDegreeLon)
+        return (lat, lon)
+    }
+
+    /// Converts WGS84 degrees to Garmin FIT `sint32` semicircles (`deg * 2^31 / 180`).
+    public static func fitSemicircles(degrees: Double) -> Int32 {
+        let clamped = max(-180.0, min(180.0, degrees))
+        let scaled = (clamped * 2_147_483_648.0 / 180.0).rounded()
+        return Int32(max(Double(Int32.min + 1), min(Double(Int32.max - 1), scaled)))
+    }
+}
+
 // MARK: - Zero-Dependency Garmin FIT Binary Encoder (Protocol 2.0)
 
 /// Encodes a `RecordedActivity` into a spec-compliant Garmin `.fit` binary file
@@ -305,6 +413,7 @@ public enum FITActivityEncoder {
         case uint8 = 0x02
         case sint16 = 0x83
         case uint16 = 0x84
+        case sint32 = 0x85
         case uint32 = 0x86
         case uint32z = 0x8C
     }
@@ -440,13 +549,15 @@ public enum FITActivityEncoder {
             ]
         )
 
-        // 5. record (mesg 20) definition
+        // 5. record (mesg 20) definition (includes GPS position_lat/position_long for Virtual Ride map)
         writeDefinition(
             to: &body,
             local: .record,
             global: .record,
             fields: [
                 FieldDef(number: 253, size: 4, baseType: .uint32), // timestamp
+                FieldDef(number: 0, size: 4, baseType: .sint32),   // position_lat (semicircles)
+                FieldDef(number: 1, size: 4, baseType: .sint32),   // position_long (semicircles)
                 FieldDef(number: 2, size: 2, baseType: .uint16),   // altitude (legacy)
                 FieldDef(number: 3, size: 1, baseType: .uint8),    // heart_rate (bpm)
                 FieldDef(number: 4, size: 1, baseType: .uint8),    // cadence (rpm)
@@ -470,6 +581,12 @@ public enum FITActivityEncoder {
         }
 
         let sortedSamples = activity.samples.sorted { $0.timestamp < $1.timestamp }
+        let routeStartOffset = VirtualIslandRoute.startOffsetMeters(forWorkoutName: activity.workoutName)
+
+        var minLat = Double.greatestFiniteMagnitude
+        var maxLat = -Double.greatestFiniteMagnitude
+        var minLon = Double.greatestFiniteMagnitude
+        var maxLon = -Double.greatestFiniteMagnitude
 
         var eventIdx = 0
         for sample in sortedSamples {
@@ -477,11 +594,30 @@ public enum FITActivityEncoder {
                 writeTimerEvent(events[eventIdx], to: &body)
                 eventIdx += 1
             }
-            writeRecord(sample, to: &body)
+            let coord = VirtualIslandRoute.coordinate(
+                atDistanceMeters: sample.distanceMeters,
+                startOffsetMeters: routeStartOffset
+            )
+            minLat = min(minLat, coord.latitude)
+            maxLat = max(maxLat, coord.latitude)
+            minLon = min(minLon, coord.longitude)
+            maxLon = max(maxLon, coord.longitude)
+            writeRecord(sample, coordinate: coord, to: &body)
         }
         while eventIdx < events.count {
             writeTimerEvent(events[eventIdx], to: &body)
             eventIdx += 1
+        }
+
+        let startCoord = VirtualIslandRoute.coordinate(
+            atDistanceMeters: sortedSamples.first?.distanceMeters ?? 0.0,
+            startOffsetMeters: routeStartOffset
+        )
+        if minLat > maxLat {
+            minLat = startCoord.latitude
+            maxLat = startCoord.latitude
+            minLon = startCoord.longitude
+            maxLon = startCoord.longitude
         }
 
         // 6. lap (mesg 19)
@@ -517,6 +653,10 @@ public enum FITActivityEncoder {
                 FieldDef(number: 254, size: 2, baseType: .uint16),   // message_index
                 FieldDef(number: 253, size: 4, baseType: .uint32),   // timestamp
                 FieldDef(number: 2, size: 4, baseType: .uint32),     // start_time
+                FieldDef(number: 3, size: 4, baseType: .sint32),     // start_position_lat
+                FieldDef(number: 4, size: 4, baseType: .sint32),     // start_position_long
+                FieldDef(number: 5, size: 4, baseType: .sint32),     // end_position_lat
+                FieldDef(number: 6, size: 4, baseType: .sint32),     // end_position_long
                 FieldDef(number: 7, size: 4, baseType: .uint32),     // total_elapsed_time (ms)
                 FieldDef(number: 8, size: 4, baseType: .uint32),     // total_timer_time (ms)
                 FieldDef(number: 9, size: 4, baseType: .uint32),     // total_distance (cm)
@@ -534,16 +674,30 @@ public enum FITActivityEncoder {
             ]
         )
 
+        var lapDistCursor = sortedSamples.first?.distanceMeters ?? 0.0
         for (idx, lap) in lapsToWrite.enumerated() {
             let lapStartTS = fitTimestamp(from: lap.startTime)
             let lapEndTS = max(lapStartTS, fitTimestamp(from: lap.endTime))
             let lapElapsed = max(lap.timerSeconds, lap.endTime.timeIntervalSince(lap.startTime))
             let isLast = (idx == lapsToWrite.count - 1)
+            let lapStartCoord = VirtualIslandRoute.coordinate(
+                atDistanceMeters: lapDistCursor,
+                startOffsetMeters: routeStartOffset
+            )
+            lapDistCursor += max(0.0, lap.distanceMeters)
+            let lapEndCoord = VirtualIslandRoute.coordinate(
+                atDistanceMeters: lapDistCursor,
+                startOffsetMeters: routeStartOffset
+            )
 
             body.append(LocalMessage.lap.rawValue)
             appendUInt16(&body, UInt16(min(idx, Int(UInt16.max - 1))))
             appendUInt32(&body, lapEndTS)
             appendUInt32(&body, lapStartTS)
+            appendSInt32(&body, VirtualIslandRoute.fitSemicircles(degrees: lapStartCoord.latitude))
+            appendSInt32(&body, VirtualIslandRoute.fitSemicircles(degrees: lapStartCoord.longitude))
+            appendSInt32(&body, VirtualIslandRoute.fitSemicircles(degrees: lapEndCoord.latitude))
+            appendSInt32(&body, VirtualIslandRoute.fitSemicircles(degrees: lapEndCoord.longitude))
             appendUInt32(&body, encodeMilliseconds(lapElapsed))
             appendUInt32(&body, encodeMilliseconds(lap.timerSeconds))
             appendUInt32(&body, encodeCentimeters(lap.distanceMeters))
@@ -560,7 +714,7 @@ public enum FITActivityEncoder {
             appendUInt8(&body, 2)              // 2 = cycling
         }
 
-        // 7. session (mesg 18)
+        // 7. session (mesg 18) — sub_sport = 58 (virtual_activity) + GPS bounds so Strava renders Virtual Ride map
         writeDefinition(
             to: &body,
             local: .session,
@@ -568,8 +722,10 @@ public enum FITActivityEncoder {
             fields: [
                 FieldDef(number: 253, size: 4, baseType: .uint32),   // timestamp
                 FieldDef(number: 2, size: 4, baseType: .uint32),     // start_time
+                FieldDef(number: 3, size: 4, baseType: .sint32),     // start_position_lat
+                FieldDef(number: 4, size: 4, baseType: .sint32),     // start_position_long
                 FieldDef(number: 5, size: 1, baseType: .enumType),   // sport (2 = cycling)
-                FieldDef(number: 6, size: 1, baseType: .enumType),   // sub_sport (6 = indoor_cycling)
+                FieldDef(number: 6, size: 1, baseType: .enumType),   // sub_sport (58 = virtual_activity)
                 FieldDef(number: 7, size: 4, baseType: .uint32),     // total_elapsed_time (ms)
                 FieldDef(number: 8, size: 4, baseType: .uint32),     // total_timer_time (ms)
                 FieldDef(number: 9, size: 4, baseType: .uint32),     // total_distance (cm)
@@ -585,6 +741,10 @@ public enum FITActivityEncoder {
                 FieldDef(number: 22, size: 2, baseType: .uint16),    // total_ascent (m)
                 FieldDef(number: 25, size: 2, baseType: .uint16),    // first_lap_index
                 FieldDef(number: 26, size: 2, baseType: .uint16),    // num_laps
+                FieldDef(number: 29, size: 4, baseType: .sint32),    // nec_lat
+                FieldDef(number: 30, size: 4, baseType: .sint32),    // nec_long
+                FieldDef(number: 31, size: 4, baseType: .sint32),    // swc_lat
+                FieldDef(number: 32, size: 4, baseType: .sint32),    // swc_long
                 FieldDef(number: 34, size: 2, baseType: .uint16),    // normalized_power
                 FieldDef(number: 35, size: 2, baseType: .uint16),    // training_stress_score (scale 10)
                 FieldDef(number: 36, size: 2, baseType: .uint16),    // intensity_factor (scale 1000)
@@ -599,8 +759,10 @@ public enum FITActivityEncoder {
         body.append(LocalMessage.session.rawValue)
         appendUInt32(&body, endTS)
         appendUInt32(&body, startTS)
-        appendUInt8(&body, 2) // cycling
-        appendUInt8(&body, 6) // indoor_cycling
+        appendSInt32(&body, VirtualIslandRoute.fitSemicircles(degrees: startCoord.latitude))
+        appendSInt32(&body, VirtualIslandRoute.fitSemicircles(degrees: startCoord.longitude))
+        appendUInt8(&body, 2)  // cycling
+        appendUInt8(&body, 58) // virtual_activity (VirtualRide on Strava with GPS map)
         appendUInt32(&body, encodeMilliseconds(summary.elapsedSeconds))
         appendUInt32(&body, encodeMilliseconds(summary.timerSeconds))
         appendUInt32(&body, encodeCentimeters(summary.distanceMeters))
@@ -616,6 +778,10 @@ public enum FITActivityEncoder {
         appendUInt16(&body, encodeUInt16Meters(summary.ascentMeters))
         appendUInt16(&body, 0) // first_lap_index
         appendUInt16(&body, UInt16(min(lapsToWrite.count, Int(UInt16.max - 1))))
+        appendSInt32(&body, VirtualIslandRoute.fitSemicircles(degrees: maxLat))
+        appendSInt32(&body, VirtualIslandRoute.fitSemicircles(degrees: maxLon))
+        appendSInt32(&body, VirtualIslandRoute.fitSemicircles(degrees: minLat))
+        appendSInt32(&body, VirtualIslandRoute.fitSemicircles(degrees: minLon))
         appendUInt16(&body, encodeOptionalUInt16(summary.normalizedPower))
         appendUInt16(&body, summary.tss.map { UInt16(max(0, min(Double(UInt16.max - 1), ($0 * 10.0).rounded()))) } ?? UInt16.max)
         appendUInt16(&body, summary.intensityFactor.map { UInt16(max(0, min(Double(UInt16.max - 1), ($0 * 1000.0).rounded()))) } ?? UInt16.max)
@@ -702,13 +868,19 @@ public enum FITActivityEncoder {
         appendUInt8(&data, 0) // event_group
     }
 
-    private static func writeRecord(_ sample: RecordedSample, to data: inout Data) {
+    private static func writeRecord(
+        _ sample: RecordedSample,
+        coordinate: (latitude: Double, longitude: Double),
+        to data: inout Data
+    ) {
         let relDist = max(0.0, sample.distanceMeters)
         let gradePercent = sample.grade * 100.0
         let gradeRaw = Int16(max(-32767.0, min(32767.0, (gradePercent * 100.0).rounded())))
 
         data.append(LocalMessage.record.rawValue)
         appendUInt32(&data, fitTimestamp(from: sample.timestamp))
+        appendSInt32(&data, VirtualIslandRoute.fitSemicircles(degrees: coordinate.latitude))
+        appendSInt32(&data, VirtualIslandRoute.fitSemicircles(degrees: coordinate.longitude))
         appendUInt16(&data, encodeLegacyAltitude(sample.altitudeMeters))
         appendUInt8(&data, encodeOptionalUInt8(sample.heartRateBPM.map(Double.init)))
         appendUInt8(&data, encodeOptionalUInt8(sample.cadenceRPM > 0 ? sample.cadenceRPM : nil))
@@ -774,6 +946,11 @@ public enum FITActivityEncoder {
     }
 
     private static func appendSInt16(_ data: inout Data, _ v: Int16) {
+        var le = v.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    private static func appendSInt32(_ data: inout Data, _ v: Int32) {
         var le = v.littleEndian
         withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
     }

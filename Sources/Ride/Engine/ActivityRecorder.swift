@@ -17,12 +17,21 @@ public struct SavedActivityRecord: Codable, Identifiable, Equatable, Sendable {
     public let avgHeartRateBPM: Double?
     public let isSimulated: Bool
     public let fitFileName: String
+    public var photoFileName: String?
+    /// True for `.fit` files encoded with `VirtualIslandRoute` GPS coordinates and `sub_sport = 58`.
+    /// Legacy records decoded as `nil` upload with `trainer = true` so Strava classifies them as indoor rides.
+    public var hasVirtualGPS: Bool?
     public var stravaActivityID: Int64?
     public var stravaUploadedAt: Date?
 
     public var stravaURL: URL? {
         guard let stravaActivityID else { return nil }
         return URL(string: "https://www.strava.com/activities/\(stravaActivityID)")
+    }
+
+    public var stravaEditURL: URL? {
+        guard let stravaActivityID else { return nil }
+        return URL(string: "https://www.strava.com/activities/\(stravaActivityID)/edit")
     }
 }
 
@@ -112,6 +121,11 @@ public final class ActivityRecorder: ObservableObject {
 
     public func fitFileURL(for record: SavedActivityRecord) -> URL {
         activitiesDirectory.appendingPathComponent(record.fitFileName, isDirectory: false)
+    }
+
+    public func photoFileURL(for record: SavedActivityRecord) -> URL? {
+        guard let name = record.photoFileName, !name.isEmpty else { return nil }
+        return activitiesDirectory.appendingPathComponent(name, isDirectory: false)
     }
 
     /// Feeds live telemetry from `RideEngine` at 20 Hz (or test steps).
@@ -295,8 +309,13 @@ public final class ActivityRecorder: ObservableObject {
     }
 
     /// Encodes `activity` to `.fit`, writes it atomically to `activitiesDirectory` (plus mirrors to
-    /// iCloud Drive/RideActivities if iCloud Drive is enabled), and records it in `savedActivities`.
-    public func saveActivity(_ activity: RecordedActivity, title: String) throws -> SavedActivityRecord {
+    /// iCloud Drive/RideActivities if iCloud Drive is enabled), optionally saves a rider-free wildlife
+    /// postcard `.jpg` alongside it, and records it in `savedActivities`.
+    public func saveActivity(
+        _ activity: RecordedActivity,
+        title: String,
+        postcardJPEGData: Data? = nil
+    ) throws -> SavedActivityRecord {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalTitle = cleanTitle.isEmpty ? activity.workoutName : cleanTitle
 
@@ -307,6 +326,15 @@ public final class ActivityRecorder: ObservableObject {
         let destURL = activitiesDirectory.appendingPathComponent(fileName, isDirectory: false)
         try fitData.write(to: destURL, options: .atomic)
 
+        var photoFileName: String? = nil
+        if let postcardJPEGData, !postcardJPEGData.isEmpty {
+            let jpgName = (fileName as NSString).deletingPathExtension + ".jpg"
+            let jpgURL = activitiesDirectory.appendingPathComponent(jpgName, isDirectory: false)
+            if (try? postcardJPEGData.write(to: jpgURL, options: .atomic)) != nil {
+                photoFileName = jpgName
+            }
+        }
+
         // Best-effort mirror to iCloud Drive/RideActivities if iCloud Drive is active on this Mac.
         if let mirrorDir = iCloudMirrorDirectory {
             let iCloudParent = mirrorDir.deletingLastPathComponent()
@@ -314,6 +342,10 @@ public final class ActivityRecorder: ObservableObject {
                 try? FileManager.default.createDirectory(at: mirrorDir, withIntermediateDirectories: true)
                 let mirrorURL = mirrorDir.appendingPathComponent(fileName, isDirectory: false)
                 try? fitData.write(to: mirrorURL, options: .atomic)
+                if let photoFileName, let postcardJPEGData {
+                    let mirrorPhotoURL = mirrorDir.appendingPathComponent(photoFileName, isDirectory: false)
+                    try? postcardJPEGData.write(to: mirrorPhotoURL, options: .atomic)
+                }
             }
         }
 
@@ -332,6 +364,8 @@ public final class ActivityRecorder: ObservableObject {
             avgHeartRateBPM: activity.summary.avgHeartRateBPM,
             isSimulated: activity.isSimulated,
             fitFileName: fileName,
+            photoFileName: photoFileName,
+            hasVirtualGPS: true,
             stravaActivityID: nil,
             stravaUploadedAt: nil
         )
@@ -343,6 +377,32 @@ public final class ActivityRecorder: ObservableObject {
         }
         persistIndex()
         return record
+    }
+
+    /// Saves or replaces the wildlife postcard `.jpg` for an already-saved activity record.
+    @discardableResult
+    public func savePostcardJPEGData(_ jpegData: Data, for activityID: UUID) -> URL? {
+        guard !jpegData.isEmpty,
+              let idx = savedActivities.firstIndex(where: { $0.id == activityID }) else {
+            return nil
+        }
+        let record = savedActivities[idx]
+        let jpgName = (record.fitFileName as NSString).deletingPathExtension + ".jpg"
+        try? FileManager.default.createDirectory(at: activitiesDirectory, withIntermediateDirectories: true)
+        let jpgURL = activitiesDirectory.appendingPathComponent(jpgName, isDirectory: false)
+        guard (try? jpegData.write(to: jpgURL, options: .atomic)) != nil else {
+            return nil
+        }
+        if let mirrorDir = iCloudMirrorDirectory {
+            let iCloudParent = mirrorDir.deletingLastPathComponent()
+            if FileManager.default.fileExists(atPath: iCloudParent.path) {
+                try? FileManager.default.createDirectory(at: mirrorDir, withIntermediateDirectories: true)
+                try? jpegData.write(to: mirrorDir.appendingPathComponent(jpgName, isDirectory: false), options: .atomic)
+            }
+        }
+        savedActivities[idx].photoFileName = jpgName
+        persistIndex()
+        return jpgURL
     }
 
     public func markUploadedToStrava(activityID: UUID, stravaActivityID: Int64) {
