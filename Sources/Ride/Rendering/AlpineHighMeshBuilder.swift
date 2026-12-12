@@ -1233,6 +1233,36 @@ public struct AlpineHighTerrain {
 
         boulders.sort { $0.params.w < $1.params.w }
     }
+
+    /// Exports glacial meltwater stream chains (strictly downhill) for water-centric wildlife placement.
+    public func extractWildlifeWaterChannels(course: Course) -> [WildlifeWaterChannel] {
+        let totalDist = Float(course.totalDistance)
+        guard totalDist > 10 else { return [] }
+        var channels: [WildlifeWaterChannel] = []
+        channels.reserveCapacity(streamChains.count)
+
+        for (cIdx, chain) in streamChains.enumerated() where chain.count >= 3 {
+            guard cIdx < bridgeCrossings.count else { continue }
+            let crossing = bridgeCrossings[cIdx]
+            let s0 = course.sample(atDistance: Double(crossing.courseDist))
+            let roadCenter2 = SIMD2<Float>(s0.position.x, s0.position.z)
+            let fwd2 = simd_normalize(SIMD2<Float>(s0.tangent.x, s0.tangent.z))
+
+            let nodes = chain.map { n -> WildlifeWaterNode in
+                let projD = clamp(crossing.courseDist + simd_dot(n.pos - roadCenter2, fwd2), 0, totalDist)
+                return WildlifeWaterNode(
+                    position: n.pos,
+                    waterY: n.waterY,
+                    bedY: n.waterY - 1.35,
+                    halfWidth: n.halfW,
+                    slope: n.slope,
+                    courseDistance: projD
+                )
+            }
+            channels.append(WildlifeWaterChannel(nodes: nodes, isMainRiver: false))
+        }
+        return channels
+    }
 }
 
 // MARK: - Alpine High World Mesh & Foliage Builder
@@ -1333,6 +1363,7 @@ public enum AlpineHighMeshBuilder {
             birches: birches,
             shrubs: shrubs
         )
+        let obstacleFootprints = WildlifeSystem.extractObstacleFootprints(boulders: boulders)
         let wildlifeQuery = WildlifeTerrainQuery(
             evaluate: { s, side, lat in
                 let dir = alpineTerrainLateralDir(sampleRight: s.right, lat: lat)
@@ -1341,12 +1372,29 @@ public enum AlpineHighMeshBuilder {
                 let slope = abs(ptUp.position.y - pt.position.y) / 2.5
                 return (pt.position, pt.relH, pt.isUnderwater || pt.wetness > 0.34, slope)
             },
+            evaluateWorldPoint: { s, worldXZ in
+                let delta = SIMD3<Float>(worldXZ.x - s.position.x, 0, worldXZ.y - s.position.z)
+                let dist = simd_length(delta)
+                let side: Float = simd_dot(delta, s.right) >= 0 ? 1.0 : -1.0
+                let unitOut = dist > 1e-4 ? (delta / dist) : (s.right * side)
+                let latDir = unitOut * side
+                let pt = terrain.evaluate(sample: s, side: side, lateralDist: dist, lateralDir: latDir)
+                let ptOut = terrain.evaluate(sample: s, side: side, lateralDist: dist + 2.0, lateralDir: latDir)
+                let perpDelta = delta + SIMD3<Float>(-unitOut.z, 0, unitOut.x) * 2.0
+                let perpDist = simd_length(perpDelta)
+                let perpDir = (perpDist > 1e-4 ? (perpDelta / perpDist) : unitOut) * side
+                let ptPerp = terrain.evaluate(sample: s, side: side, lateralDist: perpDist, lateralDir: perpDir)
+                let slope = hypot(ptOut.position.y - pt.position.y, ptPerp.position.y - pt.position.y) / 2.0
+                return (pt.position, pt.relH, pt.isUnderwater || pt.wetness > 0.34, slope)
+            },
             bridgeCrossings: terrain.bridgeCrossings,
             tarns: terrain.tarns,
             hasRoadsidePosts: false,
-            perchSites: perchSites
+            perchSites: perchSites,
+            waterChannels: terrain.extractWildlifeWaterChannels(course: course),
+            obstacleFootprints: obstacleFootprints
         )
-        let wildlife = WildlifeSystem.populate(course: course, query: wildlifeQuery)
+        let wildlife = WildlifeSystem.populate(course: course, query: wildlifeQuery, terrainMesh: terrainMesh)
 
         return NatureCourseData(
             worldVertices: worldVerts,

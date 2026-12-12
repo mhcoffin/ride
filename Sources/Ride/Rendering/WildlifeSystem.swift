@@ -5,6 +5,7 @@ import simd
 public enum WildlifeCategory: String, CaseIterable, Identifiable, Codable, Sendable {
     case mammals
     case birds
+    case water
     case prehistoric
 
     public var id: String { rawValue }
@@ -13,6 +14,7 @@ public enum WildlifeCategory: String, CaseIterable, Identifiable, Codable, Senda
         switch self {
         case .mammals: return "Animals"
         case .birds: return "Birds"
+        case .water: return "Water & Shore"
         case .prehistoric: return "Prehistoric"
         }
     }
@@ -21,6 +23,7 @@ public enum WildlifeCategory: String, CaseIterable, Identifiable, Codable, Senda
         switch self {
         case .mammals: return "pawprint.fill"
         case .birds: return "bird.fill"
+        case .water: return "water.waves"
         case .prehistoric: return "lizard.fill"
         }
     }
@@ -46,6 +49,12 @@ public enum WildlifeSpecies: Int, CaseIterable, Identifiable, Codable, Hashable,
     case bluebird = 11
     case wren = 12
     case vulture = 13
+    case heron = 14
+    case ibis = 15
+    case goose = 16
+    case otter = 17
+    case beaver = 18
+    case muskrat = 19
 
     public var id: Int { rawValue }
 
@@ -66,6 +75,12 @@ public enum WildlifeSpecies: Int, CaseIterable, Identifiable, Codable, Hashable,
         case .bluebird: return "bluebird"
         case .wren: return "wren"
         case .vulture: return "vulture"
+        case .heron: return "heron"
+        case .ibis: return "ibis"
+        case .goose: return "goose"
+        case .otter: return "otter"
+        case .beaver: return "beaver"
+        case .muskrat: return "muskrat"
         }
     }
 
@@ -85,6 +100,12 @@ public enum WildlifeSpecies: Int, CaseIterable, Identifiable, Codable, Hashable,
         case .bluebird: return "Bluebirds"
         case .wren: return "Alpine Wrens"
         case .vulture: return "Vultures"
+        case .heron: return "Herons"
+        case .ibis: return "Ibis"
+        case .goose: return "Geese"
+        case .otter: return "River Otters"
+        case .beaver: return "Beavers"
+        case .muskrat: return "Muskrats"
         }
     }
 
@@ -92,6 +113,7 @@ public enum WildlifeSpecies: Int, CaseIterable, Identifiable, Codable, Hashable,
         switch self {
         case .stag, .ibex, .bear: return .mammals
         case .eagle, .roostedBird, .walkingBird, .crow, .jay, .bluebird, .wren, .vulture: return .birds
+        case .heron, .ibis, .goose, .otter, .beaver, .muskrat: return .water
         case .brachiosaurus, .triceratops, .pterodactyl: return .prehistoric
         }
     }
@@ -100,6 +122,18 @@ public enum WildlifeSpecies: Int, CaseIterable, Identifiable, Codable, Hashable,
 
     public var isPrehistoric: Bool {
         category == .prehistoric
+    }
+
+    public var isWaterWildlife: Bool {
+        category == .water
+    }
+
+    public var isWader: Bool {
+        self == .heron || self == .ibis
+    }
+
+    public var isSwimmer: Bool {
+        self == .goose || self == .otter || self == .beaver || self == .muskrat
     }
 
     public var isFlying: Bool {
@@ -499,26 +533,74 @@ public struct WildlifeCourseData {
     }
 }
 
+/// A single node along a flowing river, tributary creek, or alpine meltwater stream for water-wildlife placement.
+public struct WildlifeWaterNode: Sendable {
+    public let position: SIMD2<Float>
+    public let waterY: Float
+    public let bedY: Float
+    public let halfWidth: Float
+    public let slope: Float
+    public let courseDistance: Float
+
+    public init(
+        position: SIMD2<Float>,
+        waterY: Float,
+        bedY: Float,
+        halfWidth: Float,
+        slope: Float,
+        courseDistance: Float
+    ) {
+        self.position = position
+        self.waterY = waterY
+        self.bedY = bedY
+        self.halfWidth = halfWidth
+        self.slope = slope
+        self.courseDistance = courseDistance
+    }
+}
+
+/// Ordered strictly-downhill water channel (main valley river, tributary creek, or glacial stream).
+public struct WildlifeWaterChannel: Sendable {
+    public let nodes: [WildlifeWaterNode]
+    public let isMainRiver: Bool
+
+    public init(nodes: [WildlifeWaterNode], isMainRiver: Bool) {
+        self.nodes = nodes
+        self.isMainRiver = isMainRiver
+    }
+}
+
 /// Evaluates terrain height & suitability at a point off-road for terrain-agnostic wildlife placement.
 public struct WildlifeTerrainQuery {
     public let evaluate: (_ sample: CourseSample, _ side: Float, _ lat: Float) -> (position: SIMD3<Float>, relH: Float, isWetOrWater: Bool, slope: Float)
+    /// Optional exact world-XZ terrain evaluator (bypasses lateral-direction bending so bank & shallow-water queries land at exact `worldXZ`).
+    public let evaluateWorldPoint: ((_ sample: CourseSample, _ worldXZ: SIMD2<Float>) -> (position: SIMD3<Float>, relH: Float, isWetOrWater: Bool, slope: Float))?
     public let bridgeCrossings: [AlpineBridgeCrossing]
     public let tarns: [AlpineTarn]
     public let hasRoadsidePosts: Bool
     public let perchSites: [WildlifePerchSite]
+    public let waterChannels: [WildlifeWaterChannel]
+    /// Sorted-by-courseDistance obstacle footprints `(x, z, radius, courseDistance)` (e.g. river/tarn boulders) to avoid intersecting.
+    public let obstacleFootprints: [SIMD4<Float>]
 
     public init(
         evaluate: @escaping (_ sample: CourseSample, _ side: Float, _ lat: Float) -> (position: SIMD3<Float>, relH: Float, isWetOrWater: Bool, slope: Float),
+        evaluateWorldPoint: ((_ sample: CourseSample, _ worldXZ: SIMD2<Float>) -> (position: SIMD3<Float>, relH: Float, isWetOrWater: Bool, slope: Float))? = nil,
         bridgeCrossings: [AlpineBridgeCrossing],
         tarns: [AlpineTarn],
         hasRoadsidePosts: Bool,
-        perchSites: [WildlifePerchSite] = []
+        perchSites: [WildlifePerchSite] = [],
+        waterChannels: [WildlifeWaterChannel] = [],
+        obstacleFootprints: [SIMD4<Float>] = []
     ) {
         self.evaluate = evaluate
+        self.evaluateWorldPoint = evaluateWorldPoint
         self.bridgeCrossings = bridgeCrossings
         self.tarns = tarns
         self.hasRoadsidePosts = hasRoadsidePosts
         self.perchSites = perchSites
+        self.waterChannels = waterChannels
+        self.obstacleFootprints = obstacleFootprints
     }
 }
 
@@ -528,6 +610,7 @@ public enum WildlifeSystem {
     // Surface finish hints in `extra.y`
     private static let finFur: Float       = 0.0
     private static let finFurShaggy: Float = 0.08
+    private static let finFurWet: Float    = 0.16
     private static let finReptile: Float   = 0.35
     private static let finFeather: Float   = 0.70
     private static let finHorn: Float      = 1.00
@@ -541,8 +624,10 @@ public enum WildlifeSystem {
     private static let animFlockBird: Float  = 5.0
     private static let animSongbird: Float   = 6.0
     private static let animVulture: Float    = 7.0
+    private static let animWader: Float      = 8.0
+    private static let animSwimmer: Float    = 9.0
 
-    // MARK: - Build All 14 Anatomically Sculpted Archetype Meshes (Once at Startup)
+    // MARK: - Build All 20 Anatomically Sculpted Archetype Meshes (Once at Startup)
 
     public static func buildArchetypes() -> WildlifeArchetypeMeshes {
         var map: [WildlifeSpecies: [RideVertex]] = [:]
@@ -560,6 +645,12 @@ public enum WildlifeSystem {
         map[.bluebird]      = buildBluebirdMesh()
         map[.wren]          = buildWrenMesh()
         map[.vulture]       = buildVultureMesh()
+        map[.heron]         = buildHeronMesh()
+        map[.ibis]          = buildIbisMesh()
+        map[.goose]         = buildGooseMesh()
+        map[.otter]         = buildOtterMesh()
+        map[.beaver]        = buildBeaverMesh()
+        map[.muskrat]       = buildMuskratMesh()
         return WildlifeArchetypeMeshes(meshes: map)
     }
 
@@ -610,9 +701,29 @@ public enum WildlifeSystem {
         return combined
     }
 
+    /// Extracts sorted obstacle footprints `(worldX, worldZ, radius, courseDistance)` from placed river/tarn boulders
+    /// so swimming loops and shoreline wildlife never clip into rocks.
+    public static func extractObstacleFootprints(boulders: [NatureInstance]) -> [SIMD4<Float>] {
+        guard !boulders.isEmpty else { return [] }
+        var out: [SIMD4<Float>] = []
+        out.reserveCapacity(boulders.count)
+        for b in boulders {
+            let scale = max(0.25, b.positionAndScale.w)
+            let hueShift = b.params.y
+            let r = 1.21 * scale * (1.0 + abs(hueShift) * 0.24)
+            out.append(SIMD4<Float>(b.positionAndScale.x, b.positionAndScale.z, r, b.params.w))
+        }
+        out.sort { $0.w < $1.w }
+        return out
+    }
+
     // MARK: - Terrain-Aware Wildlife & Prehistoric Encounter Placement
 
-    public static func populate(course: Course, query: WildlifeTerrainQuery) -> WildlifeCourseData {
+    public static func populate(
+        course: Course,
+        query: WildlifeTerrainQuery,
+        terrainMesh: IndexedTerrainMesh? = nil
+    ) -> WildlifeCourseData {
         let totalDist = course.totalDistance
         guard totalDist > 30 else { return WildlifeCourseData(instances: [:]) }
 
@@ -2268,6 +2379,1042 @@ public enum WildlifeSystem {
             vultSeed += 1.0
         }
 
+        // 9. Water-Centric Wildlife: Shore & Wading Birds (Herons, Ibis, Geese) + Semi-Aquatic Mammals (River Otters, Beavers, Muskrats)
+        func isWaterRoadClear(_ p2: SIMD2<Float>, courseD: Float, minClearance: Float = 8.0) -> Bool {
+            guard courseD >= 14.0 && courseD <= Float(totalDist) - 14.0 else { return false }
+            for off: Double in [-12.0, 0.0, 12.0] {
+                let dk = max(4.0, min(totalDist - 4.0, Double(courseD) + off))
+                let s = course.sample(atDistance: dk)
+                if simd_distance(p2, SIMD2<Float>(s.position.x, s.position.z)) < minClearance {
+                    return false
+                }
+            }
+            return true
+        }
+
+        let obstacles = query.obstacleFootprints
+        func isClearOfObstacles(_ p2: SIMD2<Float>, clearanceRadius: Float, courseD: Float) -> Bool {
+            guard !obstacles.isEmpty else { return true }
+            let loD = courseD - 26.0
+            let hiD = courseD + 26.0
+            var lo = 0, hi = obstacles.count
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if obstacles[mid].w < loD { lo = mid + 1 } else { hi = mid }
+            }
+            var idx = lo
+            while idx < obstacles.count && obstacles[idx].w <= hiD {
+                let obs = obstacles[idx]
+                let minDist = obs.z + clearanceRadius
+                let dx = p2.x - obs.x
+                let dz = p2.y - obs.y
+                if dx * dx + dz * dz < minDist * minDist {
+                    return false
+                }
+                idx += 1
+            }
+            return true
+        }
+
+        func evalExactTerrain(at p2: SIMD2<Float>, courseD: Float) -> (position: SIMD3<Float>, relH: Float, isWetOrWater: Bool, slope: Float)? {
+            guard courseD >= 14.0 && courseD <= Float(totalDist) - 14.0 else { return nil }
+            let s = course.sample(atDistance: Double(courseD))
+            // Prefer exact barycentric sampling of the rendered terrain mesh triangles so grounded wildlife
+            // sits flush on the actual GPU surface (0 cm float/clip even across coarse bank/ravine triangles!).
+            if let mesh = terrainMesh {
+                guard let hit = mesh.sampleSurface(at: p2, nearCourseDist: courseD) else { return nil }
+                return (SIMD3<Float>(p2.x, hit.y, p2.y), hit.y - s.position.y, false, hit.slope)
+            }
+            if let evalWorld = query.evaluateWorldPoint {
+                return evalWorld(s, p2)
+            }
+            let rel = p2 - SIMD2<Float>(s.position.x, s.position.z)
+            let right2 = SIMD2<Float>(s.right.x, s.right.z)
+            let signedLat = simd_dot(rel, right2)
+            let side: Float = signedLat >= 0 ? 1.0 : -1.0
+            let lat = abs(signedLat)
+            guard lat >= 7.5 && lat <= 86.0 else { return nil }
+            let ev = query.evaluate(s, side, lat)
+            guard simd_distance(SIMD2<Float>(ev.position.x, ev.position.z), p2) <= 2.5 else { return nil }
+            return ev
+        }
+
+        func appendWaterWildlife(
+            species: WildlifeSpecies,
+            position: SIMD3<Float>,
+            scale: Float,
+            yaw: Float,
+            loopMajorR: Float,
+            phase: Float,
+            courseDistance: Float,
+            densityThreshold: Float,
+            hueShift: Float,
+            animSpeed: Float,
+            waterSlope: Float = 0.0,
+            poseParams: SIMD4<Float>
+        ) {
+            var inst = WildlifeInstance(
+                position: position,
+                scale: scale,
+                yaw: yaw,
+                orbitOrWalk: max(0.0, loopMajorR),
+                phase: phase,
+                courseDistance: max(0.0, min(Float(totalDist), courseDistance)),
+                densityThreshold: densityThreshold,
+                hueShift: hueShift,
+                animSpeed: animSpeed,
+                isPrehistoric: false,
+                poseParams: poseParams
+            )
+            // Mode 8/9 encode downhill water slope (rad/m, 0 on flat tarns) in behaviorParams.w
+            inst.behaviorParams.w = max(0.0, min(0.12, waterSlope))
+            buckets[species]?.append(inst)
+        }
+
+        func projectCourseDistance(baseD: Float, from baseP2: SIMD2<Float>, to targetP2: SIMD2<Float>) -> Float {
+            let clamped = max(4.0, min(Float(totalDist) - 4.0, baseD))
+            let s = course.sample(atDistance: Double(clamped))
+            let fwd2 = simd_normalize(SIMD2<Float>(s.tangent.x, s.tangent.z))
+            return max(14.0, min(Float(totalDist) - 14.0, baseD + simd_dot(targetP2 - baseP2, fwd2)))
+        }
+
+        func sampleBankPlacement(
+            near p2: SIMD2<Float>,
+            outwardDir: SIMD2<Float>,
+            courseD: Float,
+            waterY: Float,
+            clearanceRadius: Float = 0.55,
+            maxSlope: Float = 0.18
+        ) -> (pos: SIMD3<Float>, courseD: Float)? {
+            let tangBank = SIMD2<Float>(-outwardDir.y, outwardDir.x)
+            for step: Float in [0.0, 0.70, 1.45, 2.20] {
+                let cand = p2 + outwardDir * step
+                let candD = projectCourseDistance(baseD: courseD, from: p2, to: cand)
+                guard isWaterRoadClear(cand, courseD: candD, minClearance: 8.0),
+                      isClearOfObstacles(cand, clearanceRadius: clearanceRadius, courseD: candD),
+                      let ev = evalExactTerrain(at: cand, courseD: candD) else {
+                    continue
+                }
+                guard ev.slope <= maxSlope && ev.position.y >= waterY - 0.02 && ev.position.y <= waterY + 2.0 else {
+                    continue
+                }
+                // Verify the local paw footprint (±0.30 m along & across) stays flat so level bank animals never float or clip paws!
+                let fpChecks = [
+                    cand + outwardDir * 0.30,
+                    cand - outwardDir * 0.30,
+                    cand + tangBank * 0.30,
+                    cand - tangBank * 0.30
+                ]
+                var flatFootprint = true
+                for fp in fpChecks {
+                    let fpD = projectCourseDistance(baseD: candD, from: cand, to: fp)
+                    guard let fpEv = evalExactTerrain(at: fp, courseD: fpD),
+                          abs(fpEv.position.y - ev.position.y) <= 0.055 else {
+                        flatFootprint = false
+                        break
+                    }
+                }
+                if flatFootprint {
+                    return (ev.position, candD)
+                }
+            }
+            return nil
+        }
+
+        /// Finds a genuine shallow-water bed or wet shoreline bar where a wader's feet rest solidly on real terrain
+        /// (never floating above deep channels or buried inside steep banks!).
+        func sampleWaterEdgePlacement(
+            at p2: SIMD2<Float>,
+            outwardDir: SIMD2<Float>,
+            courseD: Float,
+            waterY: Float,
+            maxWadeDepth: Float,
+            clearanceRadius: Float = 0.45
+        ) -> (pos: SIMD3<Float>, courseD: Float)? {
+            var dryFallback: (pos: SIMD3<Float>, courseD: Float)? = nil
+            for step: Float in [0.0, 0.55, 1.15, 1.85, -0.45] {
+                let cand = p2 + outwardDir * step
+                let candD = projectCourseDistance(baseD: courseD, from: p2, to: cand)
+                guard isWaterRoadClear(cand, courseD: candD, minClearance: 8.0),
+                      isClearOfObstacles(cand, clearanceRadius: clearanceRadius, courseD: candD),
+                      let ev = evalExactTerrain(at: cand, courseD: candD) else {
+                    continue
+                }
+                guard ev.slope <= 0.36 else { continue }
+                let depthBelowWater = waterY - ev.position.y
+                if depthBelowWater >= -0.06 && depthBelowWater <= maxWadeDepth {
+                    return (SIMD3<Float>(ev.position.x, ev.position.y - 0.01, ev.position.z), candD)
+                }
+                if dryFallback == nil && ev.position.y > waterY && ev.position.y <= waterY + 0.72 {
+                    dryFallback = (SIMD3<Float>(ev.position.x, ev.position.y - 0.01, ev.position.z), candD)
+                }
+            }
+            return dryFallback
+        }
+
+        func maxNonOverlappingSwimmers(a: Float, b: Float, desiredCount: Int, minSeparation: Float) -> (count: Int, deltaPhase: Float) {
+            let minR = max(0.01, min(a, b))
+            let ratio = minSeparation / (2.0 * minR)
+            if ratio >= 1.0 {
+                return (1, 0.0)
+            }
+            let minDelta = 2.0 * asin(ratio)
+            let maxFit = max(1, Int(floor((.pi * 2.0) / max(1e-4, minDelta))))
+            let count = min(desiredCount, maxFit)
+            let delta = count > 1 ? min((.pi * 2.0) / Float(count), max(minDelta * 1.08, 0.60)) : 0.0
+            return (count, delta)
+        }
+
+        // 9A. Glacial Alpine Tarns (Shallow-Cove Herons & Ibis + Open-Water Goose Gaggles, Otters, Beavers & Muskrats!)
+        func tarnPoint(_ tarn: AlpineTarn, angle: Float, rFrac: Float) -> (pos2: SIMD2<Float>, courseD: Float) {
+            let shoreScale = AlpineHighTerrain.tarnShoreScale(tarn: tarn, angle: angle)
+            let rAlong = tarn.radiusAlong * rFrac * shoreScale
+            let rAcross = tarn.radiusAcross * rFrac * shoreScale
+            let p2 = tarn.center + tarn.forward * (cos(angle) * rAlong) + tarn.right * (sin(angle) * rAcross)
+            let projD = max(14.0, min(Float(totalDist) - 14.0, tarn.courseDist + cos(angle) * rAlong))
+            return (p2, projD)
+        }
+
+        func isInsideTarn(_ tarn: AlpineTarn, _ p2: SIMD2<Float>, maxRFrac: Float) -> Bool {
+            let rel = p2 - tarn.center
+            let u = simd_dot(rel, tarn.forward) / max(1.0, tarn.radiusAlong)
+            let v = simd_dot(rel, tarn.right) / max(1.0, tarn.radiusAcross)
+            let ang = atan2(v, u)
+            let shoreScale = AlpineHighTerrain.tarnShoreScale(tarn: tarn, angle: ang)
+            return hypot(u, v) <= maxRFrac * shoreScale
+        }
+
+        func findClearTarnSwimLoop(
+            tarn: AlpineTarn,
+            center: SIMD2<Float>,
+            courseD: Float,
+            maxA: Float,
+            maxB: Float,
+            clearanceRadius: Float,
+            reservedLoops: [(center: SIMD2<Float>, a: Float, b: Float, clearance: Float)]
+        ) -> (a: Float, b: Float)? {
+            for shrink: Float in [1.0, 0.74, 0.52] {
+                let a = maxA * shrink
+                let b = maxB * shrink
+                guard a >= 1.3 && b >= 0.75 else { continue }
+                // All tarn swim ellipses align to (tarn.forward, tarn.right), so disjoint tarn-aligned
+                // bounding boxes with padding >= (clearanceRadius + prev.clearance) mathematically guarantee
+                // zero cross-species collisions across all visual times!
+                var overlapsReserved = false
+                for prev in reservedLoops {
+                    let diff = center - prev.center
+                    let du = abs(simd_dot(diff, tarn.forward))
+                    let dv = abs(simd_dot(diff, tarn.right))
+                    let pad = clearanceRadius + prev.clearance + 0.35
+                    if du < (a + prev.a + pad) && dv < (b + prev.b + pad) {
+                        overlapsReserved = true
+                        break
+                    }
+                }
+                if overlapsReserved { continue }
+                var ok = true
+                for sIdx in 0..<8 {
+                    let th = Float(sIdx) * (.pi * 0.25)
+                    let pt = center + tarn.forward * (cos(th) * a) + tarn.right * (sin(th) * b)
+                    let ptD = projectCourseDistance(baseD: courseD, from: center, to: pt)
+                    if !isInsideTarn(tarn, pt, maxRFrac: 0.80)
+                        || !isWaterRoadClear(pt, courseD: ptD, minClearance: 8.5)
+                        || !isClearOfObstacles(pt, clearanceRadius: clearanceRadius, courseD: ptD) {
+                        ok = false
+                        break
+                    }
+                    if let mesh = terrainMesh,
+                       let hit = mesh.sampleSurface(at: pt, nearCourseDist: ptD),
+                       hit.y >= tarn.waterY - 0.16 {
+                        ok = false
+                        break
+                    }
+                }
+                if ok { return (a, b) }
+            }
+            return nil
+        }
+
+        for (tIdx, tarn) in query.tarns.enumerated() {
+            let tSeed = 2100.0 + Float(tIdx) * 19.3
+            // Road-facing shoreline half has sin(ang) * tarn.side < 0 so near-side coves are prominently visible to the cyclist!
+            let nearSign: Float = -tarn.side
+            let nearBaseAng: Float = nearSign > 0 ? (.pi * 0.5) : (-.pi * 0.5)
+            var reservedTarnLoops: [(center: SIMD2<Float>, a: Float, b: Float, clearance: Float)] = []
+
+            // 1. Great Blue Herons (1–2 solitary sentinels wading on verified shallow tarn bed!)
+            let heronCount = hash21(tSeed, 3.7) > 0.42 ? 2 : 1
+            for hIdx in 0..<heronCount {
+                let fh = Float(hIdx)
+                let angOff = (hIdx == 0 ? -0.55 : 0.72) + (hash21(tSeed + fh * 7.1, 11.3) - 0.5) * 0.38
+                let ang = nearBaseAng + angOff
+                let pt = tarnPoint(tarn, angle: ang, rFrac: 0.96)
+                let outDir = simd_normalize(pt.pos2 - tarn.center)
+                let scale: Float = 1.08 + hash21(tSeed + fh * 4.3, 41.7) * 0.18
+                if let placed = sampleWaterEdgePlacement(at: pt.pos2, outwardDir: outDir, courseD: pt.courseD, waterY: tarn.waterY, maxWadeDepth: 0.32 * scale, clearanceRadius: 0.48) {
+                    let toCenter = simd_normalize(tarn.center - SIMD2<Float>(placed.pos.x, placed.pos.z))
+                    let faceWaterYaw = atan2(toCenter.x, -toCenter.y) + (hash21(tSeed + fh * 5.9, 29.1) - 0.5) * 0.65
+                    appendWaterWildlife(
+                        species: .heron,
+                        position: placed.pos,
+                        scale: scale,
+                        yaw: faceWaterYaw,
+                        loopMajorR: 0.0,
+                        phase: tSeed * 1.13 + fh * 2.4,
+                        courseDistance: placed.courseD,
+                        densityThreshold: nextThreshold(for: .heron, seed: tSeed + fh * 9.7, priorityBoost: 0.22),
+                        hueShift: (hash21(tSeed + fh * 2.1, 53.3) - 0.5) * 0.65,
+                        animSpeed: 0.92 + hash21(tSeed + fh * 6.7, 61.1) * 0.22,
+                        poseParams: SIMD4<Float>(0.0, 0.0, 0.14, 0.0)
+                    )
+                }
+            }
+
+            // 2. White Ibis (social foraging cluster of 2–4 probing verified shallow tarn cove / wet shore!)
+            let ibisClusterSize = 2 + Int(hash21(tSeed * 1.7, 13.1) * 2.6)
+            let ibisBaseAng = nearBaseAng + (hash21(tSeed * 2.3, 23.7) - 0.5) * 1.15
+            let ibisBaseThresh = nextThreshold(for: .ibis, seed: tSeed * 3.1, priorityBoost: 0.22)
+            for k in 0..<ibisClusterSize {
+                let fk = Float(k)
+                let ang = ibisBaseAng + (fk - Float(ibisClusterSize - 1) * 0.5) * 0.14 + (hash21(tSeed + fk * 4.7, 7.3) - 0.5) * 0.05
+                let pt = tarnPoint(tarn, angle: ang, rFrac: 0.98)
+                let outDir = simd_normalize(pt.pos2 - tarn.center)
+                let scale: Float = 1.10 + hash21(tSeed + fk * 8.3, 31.7) * 0.18
+                guard let placed = sampleWaterEdgePlacement(at: pt.pos2, outwardDir: outDir, courseD: pt.courseD, waterY: tarn.waterY, maxWadeDepth: 0.18 * scale, clearanceRadius: 0.36) else {
+                    continue
+                }
+                let toCenter = simd_normalize(tarn.center - SIMD2<Float>(placed.pos.x, placed.pos.z))
+                let yaw = atan2(toCenter.x, -toCenter.y) + (hash21(tSeed + fk * 9.1, 47.9) - 0.5) * 1.3
+                appendWaterWildlife(
+                    species: .ibis,
+                    position: placed.pos,
+                    scale: scale,
+                    yaw: yaw,
+                    loopMajorR: 0.0,
+                    phase: tSeed * 1.37 + fk * 1.63,
+                    courseDistance: placed.courseD,
+                    densityThreshold: min(0.99, ibisBaseThresh + fk * 0.06),
+                    hueShift: (hash21(tSeed + fk * 3.7, 59.1) - 0.5) * 0.45,
+                    animSpeed: 0.90 + hash21(tSeed + fk * 5.3, 71.3) * 0.25,
+                    poseParams: SIMD4<Float>(1.0, 0.0, 0.07, 0.0)
+                )
+            }
+
+            // 3. Canada Geese (swimming gaggle of 3–5 in the upstream-near tarn sector + grazing shore pair!)
+            let gaggleCount = 3 + Int(hash21(tSeed * 2.9, 37.1) * 2.6)
+            let gaggleBaseThresh = nextThreshold(for: .goose, seed: tSeed * 4.1, priorityBoost: 0.24)
+            let gaggleCenter2 = tarn.center - tarn.forward * (tarn.radiusAlong * 0.22) + tarn.right * (nearSign * tarn.radiusAcross * 0.24)
+            let gaggleCenterD = max(14.0, min(Float(totalDist) - 14.0, tarn.courseDist - tarn.radiusAlong * 0.22))
+            let gaggleBaseYaw = atan2(tarn.forward.x, -tarn.forward.y)
+            let gagglePhase = tSeed * 0.91
+            let gaggleSpeed: Float = 0.96 + hash21(tSeed, 29.3) * 0.12
+            if let gLoop = findClearTarnSwimLoop(
+                tarn: tarn,
+                center: gaggleCenter2,
+                courseD: gaggleCenterD,
+                maxA: min(tarn.radiusAlong * 0.24, 5.8),
+                maxB: min(tarn.radiusAcross * 0.24, 3.2),
+                clearanceRadius: 0.55,
+                reservedLoops: reservedTarnLoops
+            ) {
+                reservedTarnLoops.append((gaggleCenter2, gLoop.a, gLoop.b, 0.55))
+                let layout = maxNonOverlappingSwimmers(a: gLoop.a, b: gLoop.b, desiredCount: gaggleCount, minSeparation: 1.15)
+                for k in 0..<layout.count {
+                    let fk = Float(k)
+                    let h1 = hash21(tSeed + fk * 5.3, 17.7)
+                    let scale: Float = 1.10 + h1 * 0.16
+                    appendWaterWildlife(
+                        species: .goose,
+                        position: SIMD3<Float>(gaggleCenter2.x, tarn.waterY - 0.22 * scale, gaggleCenter2.y),
+                        scale: scale,
+                        yaw: gaggleBaseYaw,
+                        loopMajorR: gLoop.a,
+                        phase: gagglePhase + fk * layout.deltaPhase,
+                        courseDistance: gaggleCenterD,
+                        densityThreshold: min(0.99, gaggleBaseThresh + fk * 0.055),
+                        hueShift: (h1 - 0.5) * 0.65,
+                        animSpeed: gaggleSpeed,
+                        poseParams: SIMD4<Float>(0.0, 1.0, 0.0, gLoop.b)
+                    )
+                }
+            }
+            // Grazing goose pair on the grassy tarn shoreline
+            if hash21(tSeed * 3.7, 67.3) > 0.32 {
+                let bankAng = nearBaseAng + (hash21(tSeed * 4.3, 19.7) > 0.5 ? 0.42 : -0.42)
+                let bankPt = tarnPoint(tarn, angle: bankAng, rFrac: 1.08)
+                let outDir = simd_normalize(bankPt.pos2 - tarn.center)
+                if let bank0 = sampleBankPlacement(near: bankPt.pos2, outwardDir: outDir, courseD: bankPt.courseD, waterY: tarn.waterY, clearanceRadius: 0.50) {
+                    let shoreThresh = nextThreshold(for: .goose, seed: tSeed * 5.9, priorityBoost: 0.12)
+                    let tangBank = SIMD2<Float>(-outDir.y, outDir.x)
+                    for m in 0..<2 {
+                        let fm = Float(m)
+                        let candP2 = SIMD2<Float>(bank0.pos.x, bank0.pos.z) + tangBank * (fm * 1.15)
+                        let placed = (m == 0)
+                            ? bank0
+                            : sampleBankPlacement(near: candP2, outwardDir: outDir, courseD: bank0.courseD, waterY: tarn.waterY, clearanceRadius: 0.50)
+                        guard let p = placed else { continue }
+                        if m == 1 && simd_distance(p.pos, bank0.pos) < 0.70 { continue }
+                        appendWaterWildlife(
+                            species: .goose,
+                            position: SIMD3<Float>(p.pos.x, p.pos.y - 0.01, p.pos.z),
+                            scale: 1.08 + hash21(tSeed + fm * 3.1, 83.1) * 0.16,
+                            yaw: gaggleBaseYaw + (hash21(tSeed + fm * 7.3, 11.7) - 0.5) * 2.4,
+                            loopMajorR: 0.0,
+                            phase: tSeed * 1.7 + fm * 2.1,
+                            courseDistance: p.courseD,
+                            densityThreshold: min(0.99, shoreThresh + fm * 0.07),
+                            hueShift: (fm - 0.5) * 0.4,
+                            animSpeed: 0.92 + fm * 0.10,
+                            poseParams: SIMD4<Float>(0.0, 0.0, 0.0, 0.0)
+                        )
+                    }
+                }
+            }
+
+            // 4. River Otters (playful swimming pair in the downstream-near tarn sector + basking shoreline otter on ~80% of tarns!)
+            if hash21(tSeed * 5.1, 29.7) > 0.20 {
+                let otterThresh = nextThreshold(for: .otter, seed: tSeed * 6.3, priorityBoost: 0.22)
+                let otterCenter2 = tarn.center + tarn.forward * (tarn.radiusAlong * 0.34) + tarn.right * (nearSign * tarn.radiusAcross * 0.22)
+                let otterCenterD = max(14.0, min(Float(totalDist) - 14.0, tarn.courseDist + tarn.radiusAlong * 0.34))
+                let otterYaw = atan2(tarn.forward.x, -tarn.forward.y)
+                let otterSpeed: Float = 0.98 + hash21(tSeed, 23.3) * 0.18
+                if let oLoop = findClearTarnSwimLoop(
+                    tarn: tarn,
+                    center: otterCenter2,
+                    courseD: otterCenterD,
+                    maxA: min(tarn.radiusAlong * 0.22, 5.0),
+                    maxB: min(tarn.radiusAcross * 0.20, 2.6),
+                    clearanceRadius: 0.65,
+                    reservedLoops: reservedTarnLoops
+                ) {
+                    reservedTarnLoops.append((otterCenter2, oLoop.a, oLoop.b, 0.65))
+                    let oScale0: Float = 1.18 + hash21(tSeed, 89.3) * 0.18
+                    appendWaterWildlife(
+                        species: .otter,
+                        position: SIMD3<Float>(otterCenter2.x, tarn.waterY - 0.20 * oScale0, otterCenter2.y),
+                        scale: oScale0,
+                        yaw: otterYaw,
+                        loopMajorR: oLoop.a,
+                        phase: tSeed * 1.41,
+                        courseDistance: otterCenterD,
+                        densityThreshold: otterThresh,
+                        hueShift: (hash21(tSeed, 13.7) - 0.5) * 0.6,
+                        animSpeed: otterSpeed,
+                        poseParams: SIMD4<Float>(1.0, 1.0, 1.0, oLoop.b)
+                    )
+                    // Playful partner otter either chasing in water (exact same loop & speed, well-separated phase) or basking on shore!
+                    let otterLayout = maxNonOverlappingSwimmers(a: oLoop.a, b: oLoop.b, desiredCount: 2, minSeparation: 1.45)
+                    if otterLayout.count >= 2 && hash21(tSeed * 2.7, 91.1) > 0.48 {
+                        let oScale1: Float = 1.10 + hash21(tSeed + 1.0, 89.3) * 0.16
+                        appendWaterWildlife(
+                            species: .otter,
+                            position: SIMD3<Float>(otterCenter2.x, tarn.waterY - 0.20 * oScale1, otterCenter2.y),
+                            scale: oScale1,
+                            yaw: otterYaw,
+                            loopMajorR: oLoop.a,
+                            phase: tSeed * 1.41 - otterLayout.deltaPhase,
+                            courseDistance: otterCenterD,
+                            densityThreshold: min(0.99, otterThresh + 0.08),
+                            hueShift: (hash21(tSeed + 2.0, 13.7) - 0.5) * 0.6,
+                            animSpeed: otterSpeed,
+                            poseParams: SIMD4<Float>(1.0, 1.0, 1.0, oLoop.b)
+                        )
+                    } else {
+                        let baskPt = tarnPoint(tarn, angle: nearBaseAng + 0.18, rFrac: 1.06)
+                        let outDir = simd_normalize(baskPt.pos2 - tarn.center)
+                        if let bank = sampleBankPlacement(near: baskPt.pos2, outwardDir: outDir, courseD: baskPt.courseD, waterY: tarn.waterY, clearanceRadius: 0.55) {
+                            let toLake = simd_normalize(tarn.center - SIMD2<Float>(bank.pos.x, bank.pos.z))
+                            appendWaterWildlife(
+                                species: .otter,
+                                position: SIMD3<Float>(bank.pos.x, bank.pos.y - 0.01, bank.pos.z),
+                                scale: 1.16 + hash21(tSeed, 97.1) * 0.18,
+                                yaw: atan2(toLake.x, -toLake.y) + 0.55,
+                                loopMajorR: 0.0,
+                                phase: tSeed * 2.13,
+                                courseDistance: bank.courseD,
+                                densityThreshold: min(0.99, otterThresh + 0.09),
+                                hueShift: (hash21(tSeed + 3.0, 13.7) - 0.5) * 0.6,
+                                animSpeed: 1.0,
+                                poseParams: SIMD4<Float>(1.0, 0.0, 0.0, 0.0)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 5. Beavers (calm far-upstream cove swimmer + shore-gnawing beaver on ~70% of tarns!)
+            if hash21(tSeed * 6.7, 41.9) > 0.30 {
+                let beavThresh = nextThreshold(for: .beaver, seed: tSeed * 7.1, priorityBoost: 0.20)
+                let beavCenter2 = tarn.center - tarn.forward * (tarn.radiusAlong * 0.36) - tarn.right * (nearSign * tarn.radiusAcross * 0.28)
+                let beavCenterD = max(14.0, min(Float(totalDist) - 14.0, tarn.courseDist - tarn.radiusAlong * 0.36))
+                if let bLoop = findClearTarnSwimLoop(
+                    tarn: tarn,
+                    center: beavCenter2,
+                    courseD: beavCenterD,
+                    maxA: min(tarn.radiusAlong * 0.16, 3.8),
+                    maxB: min(tarn.radiusAcross * 0.16, 2.2),
+                    clearanceRadius: 0.60,
+                    reservedLoops: reservedTarnLoops
+                ) {
+                    reservedTarnLoops.append((beavCenter2, bLoop.a, bLoop.b, 0.60))
+                    let bScale: Float = 1.16 + hash21(tSeed, 63.7) * 0.18
+                    appendWaterWildlife(
+                        species: .beaver,
+                        position: SIMD3<Float>(beavCenter2.x, tarn.waterY - 0.19 * bScale, beavCenter2.y),
+                        scale: bScale,
+                        yaw: atan2(tarn.forward.x, -tarn.forward.y),
+                        loopMajorR: bLoop.a,
+                        phase: tSeed * 1.87,
+                        courseDistance: beavCenterD,
+                        densityThreshold: beavThresh,
+                        hueShift: (hash21(tSeed, 77.3) - 0.5) * 0.55,
+                        animSpeed: 0.92 + hash21(tSeed, 81.9) * 0.18,
+                        poseParams: SIMD4<Float>(2.0, 1.0, 0.0, bLoop.b)
+                    )
+                }
+                if hash21(tSeed * 3.1, 88.7) > 0.42 {
+                    let beavAng = nearBaseAng - 0.68 + (hash21(tSeed, 51.3) - 0.5) * 0.45
+                    let shorePt = tarnPoint(tarn, angle: beavAng, rFrac: 1.07)
+                    let outDir = simd_normalize(shorePt.pos2 - tarn.center)
+                    if let bank = sampleBankPlacement(near: shorePt.pos2, outwardDir: outDir, courseD: shorePt.courseD, waterY: tarn.waterY, clearanceRadius: 0.55) {
+                        let toLake = simd_normalize(tarn.center - SIMD2<Float>(bank.pos.x, bank.pos.z))
+                        appendWaterWildlife(
+                            species: .beaver,
+                            position: SIMD3<Float>(bank.pos.x, bank.pos.y - 0.01, bank.pos.z),
+                            scale: 1.14 + hash21(tSeed + 4.0, 63.7) * 0.18,
+                            yaw: atan2(toLake.x, -toLake.y) - 0.45,
+                            loopMajorR: 0.0,
+                            phase: tSeed * 2.41,
+                            courseDistance: bank.courseD,
+                            densityThreshold: min(0.99, beavThresh + 0.11),
+                            hueShift: (hash21(tSeed + 4.0, 77.3) - 0.5) * 0.55,
+                            animSpeed: 1.0,
+                            poseParams: SIMD4<Float>(2.0, 0.0, 0.0, 0.0)
+                        )
+                    }
+                }
+            }
+
+            // 6. Muskrats (compact far-downstream cove swimmer + occasional shoreline muskrat on ~75% of tarns!)
+            if hash21(tSeed * 7.9, 53.7) > 0.25 {
+                let muskThresh = nextThreshold(for: .muskrat, seed: tSeed * 8.3, priorityBoost: 0.20)
+                let muskCenter2 = tarn.center + tarn.forward * (tarn.radiusAlong * 0.34) - tarn.right * (nearSign * tarn.radiusAcross * 0.30)
+                let muskCenterD = max(14.0, min(Float(totalDist) - 14.0, tarn.courseDist + tarn.radiusAlong * 0.34))
+                if let mLoop = findClearTarnSwimLoop(
+                    tarn: tarn,
+                    center: muskCenter2,
+                    courseD: muskCenterD,
+                    maxA: min(tarn.radiusAlong * 0.12, 2.8),
+                    maxB: min(tarn.radiusAcross * 0.12, 1.5),
+                    clearanceRadius: 0.42,
+                    reservedLoops: reservedTarnLoops
+                ) {
+                    reservedTarnLoops.append((muskCenter2, mLoop.a, mLoop.b, 0.42))
+                    let mScale: Float = 1.22 + hash21(tSeed, 47.3) * 0.20
+                    appendWaterWildlife(
+                        species: .muskrat,
+                        position: SIMD3<Float>(muskCenter2.x, tarn.waterY - 0.115 * mScale, muskCenter2.y),
+                        scale: mScale,
+                        yaw: atan2(tarn.forward.x, -tarn.forward.y),
+                        loopMajorR: mLoop.a,
+                        phase: tSeed * 2.63,
+                        courseDistance: muskCenterD,
+                        densityThreshold: muskThresh,
+                        hueShift: (hash21(tSeed, 69.1) - 0.5) * 0.55,
+                        animSpeed: 0.95 + hash21(tSeed, 73.9) * 0.24,
+                        poseParams: SIMD4<Float>(3.0, 1.0, 0.0, mLoop.b)
+                    )
+                }
+                if hash21(tSeed * 4.3, 61.7) > 0.50 {
+                    let muskAng = nearBaseAng + 0.58 + (hash21(tSeed, 39.1) - 0.5) * 0.40
+                    let mBankPt = tarnPoint(tarn, angle: muskAng + 0.14, rFrac: 1.06)
+                    let outDir = simd_normalize(mBankPt.pos2 - tarn.center)
+                    if let bank = sampleBankPlacement(near: mBankPt.pos2, outwardDir: outDir, courseD: mBankPt.courseD, waterY: tarn.waterY, clearanceRadius: 0.40) {
+                        let toLake = simd_normalize(tarn.center - SIMD2<Float>(bank.pos.x, bank.pos.z))
+                        appendWaterWildlife(
+                            species: .muskrat,
+                            position: SIMD3<Float>(bank.pos.x, bank.pos.y - 0.008, bank.pos.z),
+                            scale: 1.20 + hash21(tSeed + 5.0, 47.3) * 0.18,
+                            yaw: atan2(toLake.x, -toLake.y) + 0.35,
+                            loopMajorR: 0.0,
+                            phase: tSeed * 2.91,
+                            courseDistance: bank.courseD,
+                            densityThreshold: min(0.99, muskThresh + 0.12),
+                            hueShift: (hash21(tSeed + 5.0, 69.1) - 0.5) * 0.55,
+                            animSpeed: 1.0,
+                            poseParams: SIMD4<Float>(3.0, 0.0, 0.0, 0.0)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Helper: shortest distance from point p to segment (a, b) with interpolated half-width
+        func distanceToWaterSegment(
+            _ p: SIMD2<Float>,
+            a: SIMD2<Float>,
+            b: SIMD2<Float>,
+            hwA: Float,
+            hwB: Float
+        ) -> (dist: Float, halfWidth: Float) {
+            let ab = b - a
+            let lenSq = simd_length_squared(ab)
+            let t = lenSq > 1e-6 ? max(0.0, min(1.0, simd_dot(p - a, ab) / lenSq)) : 0.0
+            let closest = a + ab * t
+            return (simd_length(p - closest), hwA + (hwB - hwA) * t)
+        }
+
+        // 9B. Flowing Rivers, Wet Tributary Creeks & Alpine Meltwater Streams (Forest Valley & Alpine High!)
+        var chanSeed: Float = 3100.0
+        for channel in query.waterChannels {
+            let nodes = channel.nodes
+            guard nodes.count >= 4 else { continue }
+            let stepIdx = channel.isMainRiver ? 3 : 4
+            var i = 2
+            while i < nodes.count - 2 {
+                let prev = nodes[i - 1]
+                let curr = nodes[i]
+                let next = nodes[i + 1]
+                chanSeed += 1.0
+
+                let cD = curr.courseDistance
+                if cD < 18.0 || cD > Float(totalDist) - 18.0 || curr.halfWidth < 0.85 {
+                    i += stepIdx
+                    continue
+                }
+                if !isWaterRoadClear(curr.position, courseD: cD, minClearance: 9.0) {
+                    i += stepIdx
+                    continue
+                }
+                // Keep bridge spans clear of floating mid-arch spawns while allowing downstream stream pools!
+                if !channel.isMainRiver && isNearBridge(cD, margin: 7.0) {
+                    let bs = course.sample(atDistance: Double(cD))
+                    if simd_distance(curr.position, SIMD2<Float>(bs.position.x, bs.position.z)) < 11.5 {
+                        i += stepIdx
+                        continue
+                    }
+                }
+
+                let vIn = curr.position - prev.position
+                let vOut = next.position - curr.position
+                let lenIn = simd_length(vIn)
+                let lenOut = simd_length(vOut)
+                guard lenIn > 1.0 && lenOut > 1.0 else {
+                    i += stepIdx
+                    continue
+                }
+                let tIn = vIn / lenIn
+                let tOut = vOut / lenOut
+                let straightness = simd_dot(tIn, tOut)
+                let tang = simd_normalize(tIn + tOut) // strictly DOWNSTREAM tangent
+                let across = SIMD2<Float>(-tang.y, tang.x)
+                let spanLen = lenIn + lenOut
+                let slopeIn = max(0.0, (prev.waterY - curr.waterY) / lenIn)
+                let slopeOut = max(0.0, (curr.waterY - next.waterY) / lenOut)
+                let localSlope = max(0.0, (prev.waterY - next.waterY) / max(1.0, spanLen))
+
+                // Determine which bank faces the road (so shore waders & basking animals are extra visible!)
+                let s = course.sample(atDistance: Double(cD))
+                let toRoad2 = SIMD2<Float>(s.position.x, s.position.z) - curr.position
+                let nearBankSign: Float = simd_dot(across, toRoad2) >= 0 ? 1.0 : -1.0
+
+                let hRole = hash21(chanSeed * 2.9, cD * 0.017)
+                let hSide = hash21(chanSeed * 4.7, 19.3)
+                let hVar  = hash21(chanSeed * 6.1, 37.9)
+                let hHue  = hash21(chanSeed * 8.3, 53.1)
+                let bankSign: Float = (hSide < 0.68) ? nearBankSign : -nearBankSign
+
+                // Verified river-reach swimming ellipse:
+                // - Rejects waterfall/step-pool segments individually (`slopeIn` and `slopeOut`)
+                // - Bounds slope-break vertical error `<= 0.06m` along the entire excursion
+                // - Checks ALL 8 ellipse points against exact 2-segment channel polyline width, road clearance & boulder obstacles!
+                func riverSwimBounds(
+                    center: SIMD2<Float>,
+                    maxMajor: Float,
+                    maxMinor: Float,
+                    maxAllowedSlope: Float,
+                    clearanceRadius: Float
+                ) -> (a: Float, b: Float)? {
+                    guard straightness > 0.78 else { return nil }
+                    let waterfallCap: Float = channel.isMainRiver ? 0.095 : 0.060
+                    guard slopeIn < waterfallCap, slopeOut < waterfallCap,
+                          max(slopeIn, slopeOut) <= maxAllowedSlope else {
+                        return nil
+                    }
+                    let minHW = min(prev.halfWidth, min(curr.halfWidth, next.halfWidth))
+                    guard minHW >= 1.35 else { return nil }
+                    // Exact worst-case upstream/downstream vertical deviation from length-weighted `localSlope`
+                    let maxSlopeDev = max(abs(slopeIn - localSlope), abs(slopeOut - localSlope))
+                    let slopeSafeA: Float = maxSlopeDev > 1e-4 ? (0.06 / maxSlopeDev) : maxMajor
+                    let baseA = min(min(spanLen * 0.28, maxMajor), slopeSafeA)
+                    let baseB = min(minHW * 0.32, maxMinor)
+                    guard baseA >= 1.35 && baseB >= 0.40 else { return nil }
+
+                    for shrink: Float in [1.0, 0.74, 0.52] {
+                        let a = baseA * shrink
+                        let b = baseB * shrink
+                        guard a >= 1.25 && b >= 0.36 else { continue }
+                        var ok = true
+                        for sIdx in 0..<8 {
+                            let th = Float(sIdx) * (.pi * 0.25)
+                            let pt = center + tang * (cos(th) * a) + across * (sin(th) * b)
+                            let d0 = distanceToWaterSegment(pt, a: prev.position, b: curr.position, hwA: prev.halfWidth, hwB: curr.halfWidth)
+                            let d1 = distanceToWaterSegment(pt, a: curr.position, b: next.position, hwA: curr.halfWidth, hwB: next.halfWidth)
+                            let best = d0.dist <= d1.dist ? d0 : d1
+                            if best.dist > best.halfWidth * 0.76 {
+                                ok = false
+                                break
+                            }
+                            let ptD = projectCourseDistance(baseD: cD, from: curr.position, to: pt)
+                            if !isWaterRoadClear(pt, courseD: ptD, minClearance: 8.5)
+                                || !isClearOfObstacles(pt, clearanceRadius: clearanceRadius, courseD: ptD) {
+                                ok = false
+                                break
+                            }
+                            if let mesh = terrainMesh {
+                                let ptWaterY = curr.waterY - (cos(th) * a) * localSlope
+                                guard let hit = mesh.sampleSurface(at: pt, nearCourseDist: ptD),
+                                      hit.y < ptWaterY - 0.16 else {
+                                    ok = false
+                                    break
+                                }
+                            }
+                        }
+                        if ok { return (a, b) }
+                    }
+                    return nil
+                }
+
+                if channel.isMainRiver {
+                    // Main Valley River (Forest Valley): rich alternating ecosystem of all 6 water species!
+                    if hRole < 0.18 {
+                        // Great Blue Heron stalking in verified shallow river margin / gravel bar!
+                        let offset = curr.halfWidth * (0.86 + hVar * 0.14)
+                        let outDir = across * bankSign
+                        let p2 = curr.position + outDir * offset
+                        let scale: Float = 1.08 + hVar * 0.18
+                        if let placed = sampleWaterEdgePlacement(at: p2, outwardDir: outDir, courseD: cD, waterY: curr.waterY, maxWadeDepth: 0.32 * scale, clearanceRadius: 0.48) {
+                            let inward = -outDir
+                            let yaw = atan2(inward.x, -inward.y) + (hHue - 0.5) * 0.75
+                            appendWaterWildlife(
+                                species: .heron,
+                                position: placed.pos,
+                                scale: scale,
+                                yaw: yaw,
+                                loopMajorR: 0.0,
+                                phase: chanSeed * 1.23,
+                                courseDistance: placed.courseD,
+                                densityThreshold: nextThreshold(for: .heron, seed: chanSeed * 3.1, priorityBoost: 0.18),
+                                hueShift: (hHue - 0.5) * 0.6,
+                                animSpeed: 0.92 + hVar * 0.20,
+                                poseParams: SIMD4<Float>(0.0, 0.0, 0.14, 0.0)
+                            )
+                        }
+                    } else if hRole < 0.35 {
+                        // White Ibis foraging pair/trio on verified shallow cobble bar (preserving exact longitudinal separation!)
+                        let count = 2 + (hVar > 0.58 ? 1 : 0)
+                        let baseThresh = nextThreshold(for: .ibis, seed: chanSeed * 3.7, priorityBoost: 0.18)
+                        let outDir = across * bankSign
+                        for k in 0..<count {
+                            let fk = Float(k)
+                            let alongOff = (fk - Float(count - 1) * 0.5) * 1.55
+                            let offset = curr.halfWidth * (0.90 + hash21(chanSeed + fk * 3.1, 11.7) * 0.12)
+                            let p2 = curr.position + tang * alongOff + outDir * offset
+                            let ptD = projectCourseDistance(baseD: cD, from: curr.position, to: p2)
+                            let scale: Float = 1.10 + hash21(chanSeed + fk * 5.3, 29.1) * 0.18
+                            let localWaterY = curr.waterY - alongOff * localSlope
+                            guard let placed = sampleWaterEdgePlacement(at: p2, outwardDir: outDir, courseD: ptD, waterY: localWaterY, maxWadeDepth: 0.18 * scale, clearanceRadius: 0.36) else { continue }
+                            let inward = -outDir
+                            let yaw = atan2(inward.x, -inward.y) + (hash21(chanSeed + fk * 7.1, 41.3) - 0.5) * 1.4
+                            appendWaterWildlife(
+                                species: .ibis,
+                                position: placed.pos,
+                                scale: scale,
+                                yaw: yaw,
+                                loopMajorR: 0.0,
+                                phase: chanSeed * 1.47 + fk * 1.55,
+                                courseDistance: placed.courseD,
+                                densityThreshold: min(0.99, baseThresh + fk * 0.065),
+                                hueShift: (hHue - 0.5) * 0.45,
+                                animSpeed: 0.92 + fk * 0.08,
+                                poseParams: SIMD4<Float>(1.0, 0.0, 0.07, 0.0)
+                            )
+                        }
+                    } else if hRole < 0.54 {
+                        // Canada Geese: swimming gaggle on calm reaches (shared omega + phase gap!) OR grazing on riverbank!
+                        if hVar < 0.72, let bounds = riverSwimBounds(center: curr.position, maxMajor: 6.2, maxMinor: 2.2, maxAllowedSlope: 0.050, clearanceRadius: 0.55) {
+                            let desiredCount = 2 + Int(hHue * 2.4)
+                            let layout = maxNonOverlappingSwimmers(a: bounds.a, b: bounds.b, desiredCount: desiredCount, minSeparation: 1.15)
+                            let baseThresh = nextThreshold(for: .goose, seed: chanSeed * 4.3, priorityBoost: 0.20)
+                            let downYaw = atan2(tang.x, -tang.y)
+                            let sharedSpd: Float = 0.94 + hVar * 0.14
+                            for k in 0..<layout.count {
+                                let fk = Float(k)
+                                let hk = hash21(chanSeed + fk * 4.1, 17.3)
+                                let scale: Float = 1.10 + hk * 0.16
+                                appendWaterWildlife(
+                                    species: .goose,
+                                    position: SIMD3<Float>(curr.position.x, curr.waterY - 0.22 * scale, curr.position.y),
+                                    scale: scale,
+                                    yaw: downYaw,
+                                    loopMajorR: bounds.a,
+                                    phase: chanSeed * 1.11 + fk * layout.deltaPhase,
+                                    courseDistance: cD,
+                                    densityThreshold: min(0.99, baseThresh + fk * 0.06),
+                                    hueShift: (hk - 0.5) * 0.6,
+                                    animSpeed: sharedSpd,
+                                    waterSlope: localSlope,
+                                    poseParams: SIMD4<Float>(0.0, 1.0, 0.0, bounds.b)
+                                )
+                            }
+                        } else {
+                            let outDir = across * bankSign
+                            let bankCand = curr.position + outDir * (curr.halfWidth + 1.4)
+                            if let bank = sampleBankPlacement(near: bankCand, outwardDir: outDir, courseD: cD, waterY: curr.waterY, clearanceRadius: 0.50) {
+                                let baseThresh = nextThreshold(for: .goose, seed: chanSeed * 4.3, priorityBoost: 0.14)
+                                let downYaw = atan2(tang.x, -tang.y)
+                                appendWaterWildlife(
+                                    species: .goose,
+                                    position: SIMD3<Float>(bank.pos.x, bank.pos.y - 0.01, bank.pos.z),
+                                    scale: 1.08 + hVar * 0.16,
+                                    yaw: downYaw + (hHue - 0.5) * 1.8,
+                                    loopMajorR: 0.0,
+                                    phase: chanSeed * 1.73,
+                                    courseDistance: bank.courseD,
+                                    densityThreshold: baseThresh,
+                                    hueShift: (hHue - 0.5) * 0.55,
+                                    animSpeed: 0.95,
+                                    poseParams: SIMD4<Float>(0.0, 0.0, 0.0, 0.0)
+                                )
+                            }
+                        }
+                    } else if hRole < 0.72 {
+                        // River Otters: lively sinuous swimmers (shared omega + wide phase gap!) or basking on sunlit gravel bars!
+                        let otterThresh = nextThreshold(for: .otter, seed: chanSeed * 5.1, priorityBoost: 0.20)
+                        if hVar < 0.68, let bounds = riverSwimBounds(center: curr.position, maxMajor: 6.8, maxMinor: 2.0, maxAllowedSlope: 0.075, clearanceRadius: 0.65) {
+                            let desiredPair = hHue > 0.42 ? 2 : 1
+                            let layout = maxNonOverlappingSwimmers(a: bounds.a, b: bounds.b, desiredCount: desiredPair, minSeparation: 1.45)
+                            let downYaw = atan2(tang.x, -tang.y)
+                            let sharedSpd: Float = 0.96 + hVar * 0.22
+                            for k in 0..<layout.count {
+                                let fk = Float(k)
+                                let scale: Float = (1.18 - fk * 0.08) + hVar * 0.16
+                                appendWaterWildlife(
+                                    species: .otter,
+                                    position: SIMD3<Float>(curr.position.x, curr.waterY - 0.20 * scale, curr.position.y),
+                                    scale: scale,
+                                    yaw: downYaw,
+                                    loopMajorR: bounds.a,
+                                    phase: chanSeed * 1.57 - fk * layout.deltaPhase,
+                                    courseDistance: cD,
+                                    densityThreshold: min(0.99, otterThresh + fk * 0.08),
+                                    hueShift: (hHue - 0.5) * 0.55,
+                                    animSpeed: sharedSpd,
+                                    waterSlope: localSlope,
+                                    poseParams: SIMD4<Float>(1.0, 1.0, 1.0, bounds.b)
+                                )
+                            }
+                        } else {
+                            let outDir = across * bankSign
+                            let bankCand = curr.position + outDir * (curr.halfWidth + 1.1)
+                            if let bank = sampleBankPlacement(near: bankCand, outwardDir: outDir, courseD: cD, waterY: curr.waterY, clearanceRadius: 0.55) {
+                                let inward = -outDir
+                                appendWaterWildlife(
+                                    species: .otter,
+                                    position: SIMD3<Float>(bank.pos.x, bank.pos.y - 0.01, bank.pos.z),
+                                    scale: 1.18 + hVar * 0.16,
+                                    yaw: atan2(inward.x, -inward.y) + (hHue - 0.5) * 1.2,
+                                    loopMajorR: 0.0,
+                                    phase: chanSeed * 1.91,
+                                    courseDistance: bank.courseD,
+                                    densityThreshold: otterThresh,
+                                    hueShift: (hHue - 0.5) * 0.55,
+                                    animSpeed: 1.0,
+                                    poseParams: SIMD4<Float>(1.0, 0.0, 0.0, 0.0)
+                                )
+                            }
+                        }
+                    } else if hRole < 0.87 {
+                        // Beavers: calm-reach swimmers with broad flat paddle tail OR riverbank gnawers!
+                        let beavThresh = nextThreshold(for: .beaver, seed: chanSeed * 5.9, priorityBoost: 0.18)
+                        if hVar < 0.62, let bounds = riverSwimBounds(center: curr.position, maxMajor: 5.0, maxMinor: 1.8, maxAllowedSlope: 0.045, clearanceRadius: 0.60) {
+                            let scale: Float = 1.16 + hVar * 0.18
+                            appendWaterWildlife(
+                                species: .beaver,
+                                position: SIMD3<Float>(curr.position.x, curr.waterY - 0.19 * scale, curr.position.y),
+                                scale: scale,
+                                yaw: atan2(tang.x, -tang.y),
+                                loopMajorR: bounds.a,
+                                phase: chanSeed * 1.79,
+                                courseDistance: cD,
+                                densityThreshold: beavThresh,
+                                hueShift: (hHue - 0.5) * 0.55,
+                                animSpeed: 0.90 + hVar * 0.18,
+                                waterSlope: localSlope,
+                                poseParams: SIMD4<Float>(2.0, 1.0, 0.0, bounds.b)
+                            )
+                        } else {
+                            let outDir = across * bankSign
+                            let bankCand = curr.position + outDir * (curr.halfWidth + 1.2)
+                            if let bank = sampleBankPlacement(near: bankCand, outwardDir: outDir, courseD: cD, waterY: curr.waterY, clearanceRadius: 0.55) {
+                                let inward = -outDir
+                                appendWaterWildlife(
+                                    species: .beaver,
+                                    position: SIMD3<Float>(bank.pos.x, bank.pos.y - 0.01, bank.pos.z),
+                                    scale: 1.16 + hVar * 0.18,
+                                    yaw: atan2(inward.x, -inward.y) + (hHue - 0.5) * 1.0,
+                                    loopMajorR: 0.0,
+                                    phase: chanSeed * 2.09,
+                                    courseDistance: bank.courseD,
+                                    densityThreshold: beavThresh,
+                                    hueShift: (hHue - 0.5) * 0.55,
+                                    animSpeed: 1.0,
+                                    poseParams: SIMD4<Float>(2.0, 0.0, 0.0, 0.0)
+                                )
+                            }
+                        }
+                    } else {
+                        // Muskrats: compact bank-hugging river swimmers & water-edge foragers!
+                        let muskThresh = nextThreshold(for: .muskrat, seed: chanSeed * 6.7, priorityBoost: 0.18)
+                        let outDir = across * bankSign
+                        let marginCenter = curr.position + outDir * max(0.0, curr.halfWidth * 0.30)
+                        if hVar < 0.65, let bounds = riverSwimBounds(center: marginCenter, maxMajor: 3.8, maxMinor: 1.0, maxAllowedSlope: 0.055, clearanceRadius: 0.42) {
+                            let scale: Float = 1.22 + hVar * 0.20
+                            appendWaterWildlife(
+                                species: .muskrat,
+                                position: SIMD3<Float>(marginCenter.x, curr.waterY - 0.115 * scale, marginCenter.y),
+                                scale: scale,
+                                yaw: atan2(tang.x, -tang.y),
+                                loopMajorR: bounds.a,
+                                phase: chanSeed * 2.33,
+                                courseDistance: cD,
+                                densityThreshold: muskThresh,
+                                hueShift: (hHue - 0.5) * 0.55,
+                                animSpeed: 0.96 + hVar * 0.24,
+                                waterSlope: localSlope,
+                                poseParams: SIMD4<Float>(3.0, 1.0, 0.0, bounds.b)
+                            )
+                        } else {
+                            let bankCand = curr.position + outDir * (curr.halfWidth + 0.85)
+                            if let bank = sampleBankPlacement(near: bankCand, outwardDir: outDir, courseD: cD, waterY: curr.waterY, clearanceRadius: 0.40) {
+                                let inward = -outDir
+                                appendWaterWildlife(
+                                    species: .muskrat,
+                                    position: SIMD3<Float>(bank.pos.x, bank.pos.y - 0.008, bank.pos.z),
+                                    scale: 1.22 + hVar * 0.20,
+                                    yaw: atan2(inward.x, -inward.y) + (hHue - 0.5) * 1.2,
+                                    loopMajorR: 0.0,
+                                    phase: chanSeed * 2.51,
+                                    courseDistance: bank.courseD,
+                                    densityThreshold: muskThresh,
+                                    hueShift: (hHue - 0.5) * 0.55,
+                                    animSpeed: 1.0,
+                                    poseParams: SIMD4<Float>(3.0, 0.0, 0.0, 0.0)
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    // Perennial Tributary Creeks (Forest Valley) & Meltwater Streams (Alpine High)!
+                    // Keep placement to calmer reaches within scenic road-viewing distance (lat <= 68m)
+                    let latToRoad = simd_distance(curr.position, SIMD2<Float>(s.position.x, s.position.z))
+                    guard latToRoad <= 68.0 && localSlope <= 0.11 else {
+                        i += stepIdx
+                        continue
+                    }
+                    let outDir = across * bankSign
+                    if hRole < 0.30 {
+                        // Creek-side Great Blue Heron stalking a verified shallow edge
+                        let offset = curr.halfWidth * (0.90 + hVar * 0.15)
+                        let p2 = curr.position + outDir * offset
+                        let scale: Float = 1.08 + hVar * 0.16
+                        if let placed = sampleWaterEdgePlacement(at: p2, outwardDir: outDir, courseD: cD, waterY: curr.waterY, maxWadeDepth: 0.30 * scale, clearanceRadius: 0.48) {
+                            let inward = -outDir
+                            appendWaterWildlife(
+                                species: .heron,
+                                position: placed.pos,
+                                scale: scale,
+                                yaw: atan2(inward.x, -inward.y) + (hHue - 0.5) * 0.65,
+                                loopMajorR: 0.0,
+                                phase: chanSeed * 1.31,
+                                courseDistance: placed.courseD,
+                                densityThreshold: nextThreshold(for: .heron, seed: chanSeed * 2.7, priorityBoost: 0.14),
+                                hueShift: (hHue - 0.5) * 0.55,
+                                animSpeed: 0.94 + hVar * 0.18,
+                                poseParams: SIMD4<Float>(0.0, 0.0, 0.13, 0.0)
+                            )
+                        }
+                    } else if hRole < 0.58 {
+                        // White Ibis pair probing gravelly creek edges (preserving exact longitudinal separation!)
+                        let baseThresh = nextThreshold(for: .ibis, seed: chanSeed * 3.3, priorityBoost: 0.14)
+                        for k in 0..<2 {
+                            let fk = Float(k)
+                            let alongOff = (fk - 0.5) * 1.55
+                            let p2 = curr.position + tang * alongOff + outDir * (curr.halfWidth * 0.95)
+                            let ptD = projectCourseDistance(baseD: cD, from: curr.position, to: p2)
+                            let scale: Float = 1.10 + hVar * 0.16
+                            let localWaterY = curr.waterY - alongOff * localSlope
+                            guard let placed = sampleWaterEdgePlacement(at: p2, outwardDir: outDir, courseD: ptD, waterY: localWaterY, maxWadeDepth: 0.17 * scale, clearanceRadius: 0.36) else { continue }
+                            let inward = -outDir
+                            appendWaterWildlife(
+                                species: .ibis,
+                                position: placed.pos,
+                                scale: scale,
+                                yaw: atan2(inward.x, -inward.y) + (fk - 0.5) * 0.8,
+                                loopMajorR: 0.0,
+                                phase: chanSeed * 1.61 + fk * 1.4,
+                                courseDistance: placed.courseD,
+                                densityThreshold: min(0.99, baseThresh + fk * 0.08),
+                                hueShift: (hHue - 0.5) * 0.45,
+                                animSpeed: 0.95 + fk * 0.10,
+                                poseParams: SIMD4<Float>(1.0, 0.0, 0.06, 0.0)
+                            )
+                        }
+                    } else if hRole < 0.80, let bounds = riverSwimBounds(center: curr.position, maxMajor: 3.4, maxMinor: 0.95, maxAllowedSlope: 0.058, clearanceRadius: 0.60) {
+                        // Playful stream-swimming River Otter on verified non-waterfall pool reaches!
+                        let scale: Float = 1.18 + hVar * 0.16
+                        appendWaterWildlife(
+                            species: .otter,
+                            position: SIMD3<Float>(curr.position.x, curr.waterY - 0.20 * scale, curr.position.y),
+                            scale: scale,
+                            yaw: atan2(tang.x, -tang.y),
+                            loopMajorR: bounds.a,
+                            phase: chanSeed * 1.93,
+                            courseDistance: cD,
+                            densityThreshold: nextThreshold(for: .otter, seed: chanSeed * 4.9, priorityBoost: 0.14),
+                            hueShift: (hHue - 0.5) * 0.55,
+                            animSpeed: 1.0 + hVar * 0.18,
+                            waterSlope: localSlope,
+                            poseParams: SIMD4<Float>(1.0, 1.0, 1.0, bounds.b)
+                        )
+                    } else if localSlope <= 0.065 {
+                        // Creek-mouth Muskrat or Beaver on verified shoreline bank!
+                        let isBeaver = (curr.halfWidth >= 2.1 && hVar > 0.52)
+                        let sp: WildlifeSpecies = isBeaver ? .beaver : .muskrat
+                        let bankCand = curr.position + outDir * (curr.halfWidth + 0.9)
+                        if let bank = sampleBankPlacement(near: bankCand, outwardDir: outDir, courseD: cD, waterY: curr.waterY, clearanceRadius: isBeaver ? 0.55 : 0.40) {
+                            let inward = -outDir
+                            appendWaterWildlife(
+                                species: sp,
+                                position: SIMD3<Float>(bank.pos.x, bank.pos.y - 0.01, bank.pos.z),
+                                scale: isBeaver ? (1.16 + hVar * 0.18) : (1.22 + hVar * 0.18),
+                                yaw: atan2(inward.x, -inward.y) + (hHue - 0.5) * 0.9,
+                                loopMajorR: 0.0,
+                                phase: chanSeed * 2.17,
+                                courseDistance: bank.courseD,
+                                densityThreshold: nextThreshold(for: sp, seed: chanSeed * 5.7, priorityBoost: 0.12),
+                                hueShift: (hHue - 0.5) * 0.55,
+                                animSpeed: 1.0,
+                                poseParams: SIMD4<Float>(isBeaver ? 2.0 : 3.0, 0.0, 0.0, 0.0)
+                            )
+                        }
+                    }
+                }
+
+                i += stepIdx
+            }
+        }
+
         // Ensure every species bucket, flock plan list & ground walker plan list is strictly sorted by courseDistance!
         for sp in WildlifeSpecies.allCases {
             buckets[sp]?.sort { $0.motionParams.w < $1.motionParams.w }
@@ -3478,6 +4625,513 @@ public enum WildlifeSystem {
                     (x: side * 1.54, y: 0.54, zLead: -0.14, zTrail: 0.24, thick: 0.020, w: 1.00, col: silverRemig)
                 ],
                 channel: chan, finish: finFeather, animMode: animVulture, trailColor: silverRemig, into: &out
+            )
+        }
+        return out
+    }
+
+    // MARK: - 15. Great Blue Heron (1.18m Tall Slate-Blue Wading Bird, S-Neck, White Plumed Crown & Dagger Bill!)
+
+    private static func buildHeronMesh() -> [RideVertex] {
+        var out: [RideVertex] = []
+        let slateBlue   = SIMD4<Float>(0.38, 0.45, 0.54, 1.0)
+        let slateDark   = SIMD4<Float>(0.24, 0.29, 0.37, 1.0)
+        let breastPale  = SIMD4<Float>(0.76, 0.78, 0.81, 1.0)
+        let blackAccent = SIMD4<Float>(0.11, 0.12, 0.15, 1.0)
+        let crownWhite  = SIMD4<Float>(0.94, 0.95, 0.96, 1.0)
+        let neckGrey    = SIMD4<Float>(0.58, 0.62, 0.68, 1.0)
+        let billOchre   = SIMD4<Float>(0.86, 0.66, 0.22, 1.0)
+        let legOlive    = SIMD4<Float>(0.34, 0.36, 0.26, 1.0)
+
+        // Graceful tilted teardrop heron body (chan 0)
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.50,  0.27), 0.055, 0.052, slateDark,  finFeather, 0.88, 0, 0.00),
+                (SIMD3<Float>(0, 0.55,  0.14), 0.112, 0.118, slateBlue,  finFeather, 0.95, 0, 0.25),
+                (SIMD3<Float>(0, 0.59,  0.00), 0.122, 0.132, slateBlue,  finFeather, 0.99, 0, 0.55),
+                (SIMD3<Float>(0, 0.63, -0.12), 0.106, 0.118, breastPale, finFeather, 1.01, 0, 0.85),
+                (SIMD3<Float>(0, 0.66, -0.20), 0.068, 0.075, breastPale, finFeather, 0.98, 0, 1.00)
+            ],
+            sides: 10, animMode: animWader, capStart: true, capEnd: true, into: &out
+        )
+        // Black shoulder/alula patches & folded slate wings draped along flanks (chan +3 / -3)
+        for side: Float in [-1, 1] {
+            let wChan: Float = side < 0 ? 3 : -3
+            addOrganicLoft(
+                stations: [
+                    (SIMD3<Float>(side * 0.095, 0.63, -0.12), 0.028, 0.058, blackAccent, finFeather, 0.96, wChan, 0.15),
+                    (SIMD3<Float>(side * 0.116, 0.59,  0.02), 0.030, 0.088, slateBlue,   finFeather, 1.00, wChan, 0.48),
+                    (SIMD3<Float>(side * 0.092, 0.54,  0.18), 0.024, 0.068, slateBlue,   finFeather, 0.96, wChan, 0.78),
+                    (SIMD3<Float>(side * 0.052, 0.48,  0.32), 0.015, 0.036, slateDark,   finFeather, 0.92, wChan, 1.00)
+                ],
+                sides: 7, animMode: animWader, capStart: true, capEnd: true, into: &out
+            )
+        }
+        // Compact slate tail (chan -2)
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.50, 0.25), 0.052, 0.032, slateDark, finFeather, 0.90, -2, 0.00),
+                (SIMD3<Float>(0, 0.46, 0.36), 0.044, 0.020, slateDark, finFeather, 0.94, -2, 0.60),
+                (SIMD3<Float>(0, 0.43, 0.43), 0.026, 0.012, slateDark, finFeather, 0.96, -2, 1.00)
+            ],
+            sides: 7, animMode: animWader, capStart: false, capEnd: true, into: &out
+        )
+        // Iconic S-curved heron neck, white-crowned head & long golden-ochre dagger bill (chan +2)
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.65, -0.18), 0.052, 0.056, breastPale, finFeather, 0.98, 2, 0.00),
+                (SIMD3<Float>(0, 0.70, -0.25), 0.040, 0.044, neckGrey,   finFeather, 1.00, 2, 0.24),
+                (SIMD3<Float>(0, 0.81, -0.22), 0.034, 0.036, neckGrey,   finFeather, 1.01, 2, 0.50),
+                (SIMD3<Float>(0, 0.97, -0.21), 0.031, 0.033, neckGrey,   finFeather, 1.02, 2, 0.74),
+                (SIMD3<Float>(0, 1.11, -0.26), 0.042, 0.046, crownWhite, finFeather, 1.04, 2, 0.90),
+                (SIMD3<Float>(0, 1.13, -0.32), 0.032, 0.034, crownWhite, finFeather, 1.04, 2, 0.95),
+                (SIMD3<Float>(0, 1.11, -0.42), 0.018, 0.022, billOchre,  finHorn,    1.02, 2, 0.98),
+                (SIMD3<Float>(0, 1.09, -0.55), 0.005, 0.006, billOchre,  finHorn,    1.00, 2, 1.00)
+            ],
+            sides: 9, animMode: animWader, capStart: false, capEnd: true, into: &out
+        )
+        // Signature black supercilium eyebrow stripe sweeping back into dual occipital plumes!
+        for side: Float in [-1, 1] {
+            addOrganicLoft(
+                stations: [
+                    (SIMD3<Float>(side * 0.030, 1.14, -0.30), 0.010, 0.012, blackAccent, finFeather, 1.02, 2, 0.92),
+                    (SIMD3<Float>(side * 0.024, 1.15, -0.21), 0.010, 0.011, blackAccent, finFeather, 1.03, 2, 0.94),
+                    (SIMD3<Float>(side * 0.016, 1.12, -0.10), 0.006, 0.007, blackAccent, finFeather, 1.04, 2, 0.96)
+                ],
+                sides: 6, animMode: animWader, capStart: true, capEnd: true, into: &out
+            )
+        }
+        addEyePair(
+            xOffset: 0.034, y: 1.125, z: -0.30, radius: 0.0095,
+            chan: 2, w: 0.93, animMode: animWader, into: &out
+        )
+        // Tall slender wading legs with backward intertarsal ankle & spreading wading toes (chan +1 / -1)
+        for side: Float in [-1, 1] {
+            let lChan: Float = side < 0 ? 1 : -1
+            addOrganicLoft(
+                stations: [
+                    (SIMD3<Float>(side * 0.055, 0.54,  0.02), 0.030, 0.034, slateBlue, finFeather, 0.88, lChan, 0.00),
+                    (SIMD3<Float>(side * 0.055, 0.44,  0.00), 0.016, 0.018, slateDark, finFeather, 0.90, lChan, 0.20),
+                    (SIMD3<Float>(side * 0.055, 0.30,  0.045), 0.013, 0.014, legOlive, finHorn,    0.92, lChan, 0.50),
+                    (SIMD3<Float>(side * 0.055, 0.15,  0.020), 0.011, 0.011, legOlive, finHorn,    0.90, lChan, 0.78),
+                    (SIMD3<Float>(side * 0.055, 0.014, 0.000), 0.012, 0.010, legOlive, finHorn,    0.86, lChan, 0.98)
+                ],
+                sides: 7, animMode: animWader, capStart: true, capEnd: true, into: &out
+            )
+            let toeBase = SIMD3<Float>(side * 0.055, 0.008, 0.00)
+            for tAng: Float in [-0.46, 0.0, 0.46] {
+                let tip = SIMD3<Float>(side * 0.055 + sin(tAng) * 0.088, 0.002, -cos(tAng) * 0.095)
+                addSimpleLimb(from: toeBase, to: tip, r0: 0.006, r1: 0.003, sides: 5, color: legOlive, finish: finHorn, chan: lChan, w0: 0.96, w1: 1.00, animMode: animWader, into: &out)
+            }
+            addSimpleLimb(from: toeBase, to: SIMD3<Float>(side * 0.055, 0.004, 0.052), r0: 0.006, r1: 0.003, sides: 5, color: legOlive, finish: finHorn, chan: lChan, w0: 0.96, w1: 1.00, animMode: animWader, into: &out)
+        }
+        return out
+    }
+
+    // MARK: - 16. White Ibis (Snowy-White Wader with Black Wingtips & Vivid Coral Curved Sickle Bill!)
+
+    private static func buildIbisMesh() -> [RideVertex] {
+        var out: [RideVertex] = []
+        let snowWhite  = SIMD4<Float>(0.95, 0.95, 0.94, 1.0)
+        let ivoryShade = SIMD4<Float>(0.88, 0.87, 0.84, 1.0)
+        let blackTip   = SIMD4<Float>(0.10, 0.11, 0.14, 1.0)
+        let coralBill  = SIMD4<Float>(0.88, 0.34, 0.23, 1.0)
+        let coralLeg   = SIMD4<Float>(0.84, 0.32, 0.24, 1.0)
+        let duskyTip   = SIMD4<Float>(0.24, 0.16, 0.15, 1.0)
+
+        // Plump snowy-white ibis body (chan 0)
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.34,  0.20), 0.048, 0.044, ivoryShade, finFeather, 0.88, 0, 0.00),
+                (SIMD3<Float>(0, 0.38,  0.09), 0.098, 0.095, snowWhite,  finFeather, 0.96, 0, 0.30),
+                (SIMD3<Float>(0, 0.40, -0.04), 0.102, 0.098, snowWhite,  finFeather, 1.00, 0, 0.65),
+                (SIMD3<Float>(0, 0.42, -0.14), 0.072, 0.074, snowWhite,  finFeather, 1.01, 0, 1.00)
+            ],
+            sides: 10, animMode: animWader, capStart: true, capEnd: true, into: &out
+        )
+        // Folded white wings ending in crisp jet-black primary tips (chan +3 / -3)
+        for side: Float in [-1, 1] {
+            let wChan: Float = side < 0 ? 3 : -3
+            addOrganicLoft(
+                stations: [
+                    (SIMD3<Float>(side * 0.088, 0.41, -0.07), 0.024, 0.056, snowWhite, finFeather, 0.98, wChan, 0.15),
+                    (SIMD3<Float>(side * 0.098, 0.39,  0.05), 0.024, 0.068, snowWhite, finFeather, 1.00, wChan, 0.50),
+                    (SIMD3<Float>(side * 0.072, 0.36,  0.17), 0.018, 0.044, blackTip,  finFeather, 0.96, wChan, 0.82),
+                    (SIMD3<Float>(side * 0.036, 0.34,  0.25), 0.011, 0.022, blackTip,  finFeather, 0.92, wChan, 1.00)
+                ],
+                sides: 7, animMode: animWader, capStart: true, capEnd: true, into: &out
+            )
+        }
+        // Short white tail tucked beneath black wingtips (chan -2)
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.34, 0.18), 0.042, 0.024, ivoryShade, finFeather, 0.90, -2, 0.00),
+                (SIMD3<Float>(0, 0.31, 0.28), 0.032, 0.014, ivoryShade, finFeather, 0.94, -2, 1.00)
+            ],
+            sides: 7, animMode: animWader, capStart: false, capEnd: true, into: &out
+        )
+        // Graceful snowy neck, coral face & iconic long downward-curving sickle bill! (chan +2)
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.42, -0.14), 0.048, 0.050, snowWhite, finFeather, 0.99, 2, 0.00),
+                (SIMD3<Float>(0, 0.50, -0.19), 0.034, 0.036, snowWhite, finFeather, 1.01, 2, 0.34),
+                (SIMD3<Float>(0, 0.58, -0.23), 0.030, 0.032, snowWhite, finFeather, 1.02, 2, 0.66),
+                (SIMD3<Float>(0, 0.63, -0.27), 0.038, 0.040, snowWhite, finFeather, 1.04, 2, 0.85),
+                (SIMD3<Float>(0, 0.62, -0.32), 0.028, 0.028, coralBill, finHorn,    1.03, 2, 0.92),
+                (SIMD3<Float>(0, 0.59, -0.40), 0.015, 0.017, coralBill, finHorn,    1.02, 2, 0.95),
+                (SIMD3<Float>(0, 0.53, -0.47), 0.011, 0.012, coralBill, finHorn,    1.01, 2, 0.98),
+                (SIMD3<Float>(0, 0.44, -0.52), 0.005, 0.006, duskyTip,  finHorn,    1.00, 2, 1.00)
+            ],
+            sides: 9, animMode: animWader, capStart: false, capEnd: true, into: &out
+        )
+        addEyePair(
+            xOffset: 0.031, y: 0.632, z: -0.295, radius: 0.0085,
+            chan: 2, w: 0.89, animMode: animWader, into: &out
+        )
+        // Vivid coral wading legs with backward ankle & toes (chan +1 / -1)
+        for side: Float in [-1, 1] {
+            let lChan: Float = side < 0 ? 1 : -1
+            addOrganicLoft(
+                stations: [
+                    (SIMD3<Float>(side * 0.044, 0.33,  0.01), 0.024, 0.026, snowWhite, finFeather, 0.88, lChan, 0.00),
+                    (SIMD3<Float>(side * 0.044, 0.25,  0.00), 0.013, 0.014, coralLeg,  finHorn,    0.92, lChan, 0.28),
+                    (SIMD3<Float>(side * 0.044, 0.17,  0.032), 0.011, 0.012, coralLeg, finHorn,    0.92, lChan, 0.55),
+                    (SIMD3<Float>(side * 0.044, 0.08,  0.014), 0.009, 0.010, coralLeg, finHorn,    0.90, lChan, 0.82),
+                    (SIMD3<Float>(side * 0.044, 0.010, 0.000), 0.010, 0.008, coralLeg, finHorn,    0.86, lChan, 0.98)
+                ],
+                sides: 7, animMode: animWader, capStart: true, capEnd: true, into: &out
+            )
+            let toeBase = SIMD3<Float>(side * 0.044, 0.007, 0.00)
+            for tAng: Float in [-0.46, 0.0, 0.46] {
+                let tip = SIMD3<Float>(side * 0.044 + sin(tAng) * 0.062, 0.002, -cos(tAng) * 0.066)
+                addSimpleLimb(from: toeBase, to: tip, r0: 0.005, r1: 0.0025, sides: 5, color: coralLeg, finish: finHorn, chan: lChan, w0: 0.96, w1: 1.00, animMode: animWader, into: &out)
+            }
+            addSimpleLimb(from: toeBase, to: SIMD3<Float>(side * 0.044, 0.004, 0.036), r0: 0.005, r1: 0.0025, sides: 5, color: coralLeg, finish: finHorn, chan: lChan, w0: 0.96, w1: 1.00, animMode: animWader, into: &out)
+        }
+        return out
+    }
+
+    // MARK: - 17. Canada Goose (Buoyant Waterfowl Hull, Black Stocking Neck, White Chinstrap & Webbed Feet!)
+
+    private static func buildGooseMesh() -> [RideVertex] {
+        var out: [RideVertex] = []
+        let bodyTaupe   = SIMD4<Float>(0.42, 0.35, 0.28, 1.0)
+        let wingBrown   = SIMD4<Float>(0.33, 0.27, 0.21, 1.0)
+        let chestCream  = SIMD4<Float>(0.76, 0.72, 0.64, 1.0)
+        let rumpWhite   = SIMD4<Float>(0.94, 0.94, 0.93, 1.0)
+        let neckBlack   = SIMD4<Float>(0.10, 0.10, 0.11, 1.0)
+        let footDark    = SIMD4<Float>(0.14, 0.14, 0.15, 1.0)
+
+        // Buoyant boat-shaped goose torso (waterline sits at y ~ 0.22 when swimming!)
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.29,  0.34), 0.072, 0.058, rumpWhite,  finFeather, 0.92, 0, 0.00),
+                (SIMD3<Float>(0, 0.28,  0.22), 0.148, 0.122, bodyTaupe,  finFeather, 0.96, 0, 0.22),
+                (SIMD3<Float>(0, 0.28,  0.04), 0.175, 0.145, bodyTaupe,  finFeather, 1.00, 0, 0.50),
+                (SIMD3<Float>(0, 0.29, -0.14), 0.162, 0.140, chestCream, finFeather, 1.01, 0, 0.78),
+                (SIMD3<Float>(0, 0.32, -0.26), 0.105, 0.098, chestCream, finFeather, 1.00, 0, 1.00)
+            ],
+            sides: 10, animMode: animSwimmer, capStart: true, capEnd: true, into: &out
+        )
+        // Folded brown wings riding proudly above the waterline (chan +3 / -3)
+        for side: Float in [-1, 1] {
+            let wChan: Float = side < 0 ? 3 : -3
+            addOrganicLoft(
+                stations: [
+                    (SIMD3<Float>(side * 0.145, 0.33, -0.12), 0.034, 0.068, bodyTaupe, finFeather, 0.98, wChan, 0.15),
+                    (SIMD3<Float>(side * 0.165, 0.32,  0.06), 0.036, 0.078, wingBrown, finFeather, 1.00, wChan, 0.50),
+                    (SIMD3<Float>(side * 0.115, 0.31,  0.24), 0.026, 0.052, wingBrown, finFeather, 0.96, wChan, 0.82),
+                    (SIMD3<Float>(side * 0.055, 0.31,  0.36), 0.016, 0.024, neckBlack, finFeather, 0.92, wChan, 1.00)
+                ],
+                sides: 7, animMode: animSwimmer, capStart: true, capEnd: true, into: &out
+            )
+        }
+        // Crisp upturned black goose tail behind the white rump band (chan -2)
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.30, 0.32), 0.062, 0.034, neckBlack, finFeather, 0.92, -2, 0.00),
+                (SIMD3<Float>(0, 0.34, 0.42), 0.048, 0.020, neckBlack, finFeather, 0.96, -2, 0.65),
+                (SIMD3<Float>(0, 0.37, 0.48), 0.028, 0.012, neckBlack, finFeather, 0.98, -2, 1.00)
+            ],
+            sides: 7, animMode: animSwimmer, capStart: false, capEnd: true, into: &out
+        )
+        // Signature long black stocking neck, rounded head & flat black waterfowl bill (chan +2)
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.33, -0.22), 0.064, 0.066, neckBlack, finFeather, 0.96, 2, 0.00),
+                (SIMD3<Float>(0, 0.43, -0.27), 0.044, 0.046, neckBlack, finFeather, 0.99, 2, 0.36),
+                (SIMD3<Float>(0, 0.55, -0.31), 0.039, 0.041, neckBlack, finFeather, 1.01, 2, 0.70),
+                (SIMD3<Float>(0, 0.63, -0.33), 0.048, 0.050, neckBlack, finFeather, 1.03, 2, 0.88),
+                (SIMD3<Float>(0, 0.62, -0.39), 0.034, 0.024, neckBlack, finHorn,    1.01, 2, 0.95),
+                (SIMD3<Float>(0, 0.61, -0.47), 0.024, 0.013, neckBlack, finHorn,    1.00, 2, 1.00)
+            ],
+            sides: 9, animMode: animSwimmer, capStart: false, capEnd: true, into: &out
+        )
+        // Iconic bright white Canada Goose cheek chinstrap wrapping from left cheek under throat to right cheek!
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(-0.046, 0.630, -0.320), 0.014, 0.018, rumpWhite, finFeather, 1.04, 2, 0.88),
+                (SIMD3<Float>(-0.032, 0.594, -0.336), 0.018, 0.022, rumpWhite, finFeather, 1.04, 2, 0.88),
+                (SIMD3<Float>( 0.000, 0.584, -0.342), 0.020, 0.022, rumpWhite, finFeather, 1.04, 2, 0.88),
+                (SIMD3<Float>( 0.032, 0.594, -0.336), 0.018, 0.022, rumpWhite, finFeather, 1.04, 2, 0.88),
+                (SIMD3<Float>( 0.046, 0.630, -0.320), 0.014, 0.018, rumpWhite, finFeather, 1.04, 2, 0.88)
+            ],
+            sides: 6, animMode: animSwimmer, capStart: true, capEnd: true, into: &out
+        )
+        addEyePair(
+            xOffset: 0.040, y: 0.642, z: -0.355, radius: 0.009,
+            chan: 2, w: 0.90, animMode: animSwimmer, into: &out
+        )
+        // Sturdy dark waterfowl legs & webbed feet (chan +1 / -1; cleanly submerged when swimming, grounded on banks!)
+        for side: Float in [-1, 1] {
+            let lChan: Float = side < 0 ? 1 : -1
+            addSimpleLimb(
+                from: SIMD3<Float>(side * 0.068, 0.18, 0.02),
+                to:   SIMD3<Float>(side * 0.068, 0.012, 0.00),
+                r0: 0.018, r1: 0.013, sides: 6, color: footDark, finish: finHorn, chan: lChan, w0: 0.0, w1: 0.90, animMode: animSwimmer, into: &out
+            )
+            addOrganicLoft(
+                stations: [
+                    (SIMD3<Float>(side * 0.068, 0.010,  0.02), 0.016, 0.008, footDark, finHorn, 0.86, lChan, 0.92),
+                    (SIMD3<Float>(side * 0.068, 0.006, -0.05), 0.042, 0.007, footDark, finHorn, 0.84, lChan, 1.00)
+                ],
+                sides: 6, animMode: animSwimmer, capStart: true, capEnd: true, into: &out
+            )
+        }
+        return out
+    }
+
+    // MARK: - 18. River Otter (Sleek Glossy Dark-Brown Mustelid with Whiskered Head & Long Muscular Tail!)
+
+    private static func buildOtterMesh() -> [RideVertex] {
+        var out: [RideVertex] = []
+        let coatDark    = SIMD4<Float>(0.21, 0.13, 0.08, 1.0)
+        let coatMid     = SIMD4<Float>(0.29, 0.19, 0.12, 1.0)
+        let throatPale  = SIMD4<Float>(0.56, 0.48, 0.39, 1.0)
+        let noseBlack   = SIMD4<Float>(0.08, 0.08, 0.09, 1.0)
+
+        // Streamlined elongated mustelid body (chan 0, w = 0.0 rump -> 1.0 chest; finFurWet for glossy wet sheen!)
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.19,  0.34), 0.082, 0.076, coatDark,   finFurWet, 0.90, 0, 0.00),
+                (SIMD3<Float>(0, 0.22,  0.16), 0.118, 0.106, coatDark,   finFurWet, 0.96, 0, 0.28),
+                (SIMD3<Float>(0, 0.23, -0.04), 0.115, 0.104, coatMid,    finFurWet, 1.00, 0, 0.56),
+                (SIMD3<Float>(0, 0.21, -0.22), 0.102, 0.094, coatMid,    finFurWet, 1.00, 0, 0.82),
+                (SIMD3<Float>(0, 0.22, -0.35), 0.084, 0.080, throatPale, finFurWet, 0.98, 0, 1.00)
+            ],
+            sides: 10, animMode: animSwimmer, capStart: true, capEnd: true, into: &out
+        )
+        // Thick muscular tapering river-otter rudder tail (chan -2, w = 0 -> 1)
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.18, 0.32), 0.074, 0.068, coatDark, finFurWet, 0.90, -2, 0.00),
+                (SIMD3<Float>(0, 0.17, 0.48), 0.054, 0.048, coatDark, finFurWet, 0.94, -2, 0.32),
+                (SIMD3<Float>(0, 0.16, 0.66), 0.034, 0.030, coatDark, finFurWet, 0.96, -2, 0.68),
+                (SIMD3<Float>(0, 0.15, 0.86), 0.014, 0.013, coatDark, finFurWet, 0.96, -2, 1.00)
+            ],
+            sides: 8, animMode: animSwimmer, capStart: false, capEnd: true, into: &out
+        )
+        // Sleek neck, broad flattened otter skull, pale cheeks & blunt dark wet nose (chan +2)
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.22, -0.33), 0.078, 0.074, coatMid,    finFurWet, 0.98, 2, 0.00),
+                (SIMD3<Float>(0, 0.24, -0.43), 0.074, 0.068, coatMid,    finFurWet, 1.01, 2, 0.45),
+                (SIMD3<Float>(0, 0.25, -0.51), 0.078, 0.062, coatDark,   finFurWet, 1.03, 2, 0.78),
+                (SIMD3<Float>(0, 0.23, -0.58), 0.056, 0.042, throatPale, finFurWet, 1.02, 2, 0.92),
+                (SIMD3<Float>(0, 0.22, -0.62), 0.026, 0.020, noseBlack,  finHorn,   1.00, 2, 1.00)
+            ],
+            sides: 9, animMode: animSwimmer, capStart: false, capEnd: true, into: &out
+        )
+        // Small low-set rounded otter ears
+        for side: Float in [-1, 1] {
+            addSimpleLimb(
+                from: SIMD3<Float>(side * 0.062, 0.275, -0.47),
+                to:   SIMD3<Float>(side * 0.082, 0.300, -0.46),
+                r0: 0.020, r1: 0.013, sides: 6, color: coatDark, finish: finFurWet, chan: 2, w0: 0.74, w1: 0.82, animMode: animSwimmer, into: &out
+            )
+        }
+        addEyePair(
+            xOffset: 0.052, y: 0.268, z: -0.545, radius: 0.011,
+            chan: 2, w: 0.84, animMode: animSwimmer, into: &out
+        )
+        // Short athletic webbed otter legs (front chan ±1, rear chan ±3)
+        for side: Float in [-1, 1] {
+            let fChan: Float = side < 0 ? 1 : -1
+            let rChan: Float = side < 0 ? 3 : -3
+            addSimpleLimb(
+                from: SIMD3<Float>(side * 0.090, 0.16, -0.22),
+                to:   SIMD3<Float>(side * 0.095, 0.018, -0.25),
+                r0: 0.036, r1: 0.026, sides: 7, color: coatDark, finish: finFurWet, chan: fChan, w0: 0.0, w1: 0.92, animMode: animSwimmer, into: &out
+            )
+            addOrganicLoft(
+                stations: [
+                    (SIMD3<Float>(side * 0.095, 0.014, -0.23), 0.028, 0.012, coatDark, finFurWet, 0.84, fChan, 0.94),
+                    (SIMD3<Float>(side * 0.095, 0.010, -0.30), 0.034, 0.010, coatDark, finFurWet, 0.82, fChan, 1.00)
+                ],
+                sides: 6, animMode: animSwimmer, capStart: true, capEnd: true, into: &out
+            )
+            addSimpleLimb(
+                from: SIMD3<Float>(side * 0.096, 0.17, 0.22),
+                to:   SIMD3<Float>(side * 0.102, 0.018, 0.20),
+                r0: 0.042, r1: 0.028, sides: 7, color: coatDark, finish: finFurWet, chan: rChan, w0: 0.0, w1: 0.92, animMode: animSwimmer, into: &out
+            )
+            addOrganicLoft(
+                stations: [
+                    (SIMD3<Float>(side * 0.102, 0.014, 0.22), 0.030, 0.012, coatDark, finFurWet, 0.84, rChan, 0.94),
+                    (SIMD3<Float>(side * 0.102, 0.010, 0.13), 0.040, 0.010, coatDark, finFurWet, 0.82, rChan, 1.00)
+                ],
+                sides: 6, animMode: animSwimmer, capStart: true, capEnd: true, into: &out
+            )
+        }
+        return out
+    }
+
+    // MARK: - 19. North American Beaver (Plump Chestnut Coat, Orange Incisors & Iconic Broad Flat Scaly Paddle Tail!)
+
+    private static func buildBeaverMesh() -> [RideVertex] {
+        var out: [RideVertex] = []
+        let coatChestnut = SIMD4<Float>(0.32, 0.19, 0.10, 1.0)
+        let coatDark     = SIMD4<Float>(0.21, 0.12, 0.07, 1.0)
+        let tailBlack    = SIMD4<Float>(0.13, 0.12, 0.12, 1.0)
+        let incisorAmber = SIMD4<Float>(0.90, 0.50, 0.12, 1.0)
+
+        // Stocky pear-shaped arched beaver body (chan 0, finFurWet)
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.18,  0.32), 0.120, 0.105, coatDark,     finFurWet, 0.88, 0, 0.00),
+                (SIMD3<Float>(0, 0.22,  0.14), 0.192, 0.172, coatChestnut, finFurWet, 0.96, 0, 0.30),
+                (SIMD3<Float>(0, 0.23, -0.04), 0.182, 0.165, coatChestnut, finFurWet, 1.00, 0, 0.62),
+                (SIMD3<Float>(0, 0.22, -0.20), 0.138, 0.132, coatDark,     finFurWet, 1.00, 0, 0.88),
+                (SIMD3<Float>(0, 0.23, -0.28), 0.105, 0.102, coatDark,     finFurWet, 0.98, 0, 1.00)
+            ],
+            sides: 10, animMode: animSwimmer, capStart: true, capEnd: true, into: &out
+        )
+        // ICONIC broad, flat, leathery scaly black beaver paddle tail! (chan -2, finReptile for pebbled scale texture!)
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.195, 0.30), 0.056, 0.032, tailBlack, finReptile, 0.90, -2, 0.00),
+                (SIMD3<Float>(0, 0.195, 0.42), 0.105, 0.022, tailBlack, finReptile, 0.94, -2, 0.30),
+                (SIMD3<Float>(0, 0.192, 0.56), 0.118, 0.019, tailBlack, finReptile, 0.96, -2, 0.65),
+                (SIMD3<Float>(0, 0.190, 0.68), 0.088, 0.015, tailBlack, finReptile, 0.96, -2, 0.90),
+                (SIMD3<Float>(0, 0.188, 0.74), 0.036, 0.010, tailBlack, finReptile, 0.95, -2, 1.00)
+            ],
+            sides: 10, animMode: animSwimmer, capStart: false, capEnd: true, into: &out
+        )
+        // Compact rounded beaver head, small ears & blunt muzzle (chan +2)
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.23, -0.26), 0.102, 0.098, coatChestnut, finFurWet, 0.98, 2, 0.00),
+                (SIMD3<Float>(0, 0.25, -0.35), 0.098, 0.092, coatChestnut, finFurWet, 1.02, 2, 0.50),
+                (SIMD3<Float>(0, 0.23, -0.43), 0.072, 0.068, coatDark,     finFurWet, 1.02, 2, 0.85),
+                (SIMD3<Float>(0, 0.22, -0.47), 0.036, 0.030, tailBlack,    finHorn,   1.00, 2, 1.00)
+            ],
+            sides: 9, animMode: animSwimmer, capStart: false, capEnd: true, into: &out
+        )
+        // Small rounded ears
+        for side: Float in [-1, 1] {
+            addSimpleLimb(
+                from: SIMD3<Float>(side * 0.070, 0.295, -0.33),
+                to:   SIMD3<Float>(side * 0.086, 0.325, -0.32),
+                r0: 0.020, r1: 0.014, sides: 6, color: coatDark, finish: finFurWet, chan: 2, w0: 0.55, w1: 0.65, animMode: animSwimmer, into: &out
+            )
+            // Prominent bright orange beaver chisel incisors!
+            addSimpleLimb(
+                from: SIMD3<Float>(side * 0.014, 0.195, -0.442),
+                to:   SIMD3<Float>(side * 0.013, 0.168, -0.446),
+                r0: 0.0085, r1: 0.007, sides: 5, color: incisorAmber, finish: finHorn, chan: 2, w0: 0.88, w1: 0.96, animMode: animSwimmer, into: &out
+            )
+        }
+        addEyePair(
+            xOffset: 0.072, y: 0.270, z: -0.395, radius: 0.011,
+            chan: 2, w: 0.72, animMode: animSwimmer, into: &out
+        )
+        // Short sturdy paws & large dark webbed hind feet
+        for side: Float in [-1, 1] {
+            let fChan: Float = side < 0 ? 1 : -1
+            let rChan: Float = side < 0 ? 3 : -3
+            addSimpleLimb(
+                from: SIMD3<Float>(side * 0.115, 0.16, -0.18),
+                to:   SIMD3<Float>(side * 0.115, 0.012, -0.20),
+                r0: 0.042, r1: 0.026, sides: 7, color: tailBlack, finish: finFurWet, chan: fChan, w0: 0.0, w1: 0.96, animMode: animSwimmer, into: &out
+            )
+            addSimpleLimb(
+                from: SIMD3<Float>(side * 0.135, 0.17, 0.15),
+                to:   SIMD3<Float>(side * 0.140, 0.015, 0.13),
+                r0: 0.052, r1: 0.032, sides: 7, color: tailBlack, finish: finFurWet, chan: rChan, w0: 0.0, w1: 0.90, animMode: animSwimmer, into: &out
+            )
+            addOrganicLoft(
+                stations: [
+                    (SIMD3<Float>(side * 0.140, 0.014, 0.16), 0.036, 0.012, tailBlack, finHorn, 0.84, rChan, 0.92),
+                    (SIMD3<Float>(side * 0.140, 0.010, 0.06), 0.048, 0.010, tailBlack, finHorn, 0.82, rChan, 1.00)
+                ],
+                sides: 6, animMode: animSwimmer, capStart: true, capEnd: true, into: &out
+            )
+        }
+        return out
+    }
+
+    // MARK: - 20. Muskrat (Compact Velvety Russet Semi-Aquatic Rodent with Slender Rudder Tail!)
+
+    private static func buildMuskratMesh() -> [RideVertex] {
+        var out: [RideVertex] = []
+        let coatRusset = SIMD4<Float>(0.30, 0.16, 0.09, 1.0)
+        let coatAuburn = SIMD4<Float>(0.38, 0.22, 0.12, 1.0)
+        let tailDark   = SIMD4<Float>(0.14, 0.13, 0.13, 1.0)
+
+        // Compact rounded velvety body (chan 0, finFurWet)
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.10,  0.17), 0.065, 0.058, coatRusset, finFurWet, 0.90, 0, 0.00),
+                (SIMD3<Float>(0, 0.12,  0.06), 0.108, 0.098, coatAuburn, finFurWet, 0.97, 0, 0.35),
+                (SIMD3<Float>(0, 0.12, -0.06), 0.100, 0.092, coatAuburn, finFurWet, 1.00, 0, 0.70),
+                (SIMD3<Float>(0, 0.12, -0.15), 0.072, 0.068, coatRusset, finFurWet, 0.99, 0, 1.00)
+            ],
+            sides: 9, animMode: animSwimmer, capStart: true, capEnd: true, into: &out
+        )
+        // Signature long slender laterally-compressed rudder tail (taller than wide: rx < ry!) (chan -2)
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.118, 0.15), 0.015, 0.022, tailDark, finReptile, 0.90, -2, 0.00),
+                (SIMD3<Float>(0, 0.116, 0.26), 0.011, 0.020, tailDark, finReptile, 0.94, -2, 0.35),
+                (SIMD3<Float>(0, 0.114, 0.37), 0.008, 0.016, tailDark, finReptile, 0.96, -2, 0.70),
+                (SIMD3<Float>(0, 0.112, 0.47), 0.004, 0.008, tailDark, finReptile, 0.96, -2, 1.00)
+            ],
+            sides: 7, animMode: animSwimmer, capStart: false, capEnd: true, into: &out
+        )
+        // Compact rounded head, tiny ears & blunt dark nose (chan +2)
+        addOrganicLoft(
+            stations: [
+                (SIMD3<Float>(0, 0.12, -0.14), 0.068, 0.064, coatRusset, finFurWet, 0.99, 2, 0.00),
+                (SIMD3<Float>(0, 0.13, -0.20), 0.060, 0.056, coatRusset, finFurWet, 1.02, 2, 0.55),
+                (SIMD3<Float>(0, 0.115, -0.25), 0.036, 0.032, coatRusset, finFurWet, 1.01, 2, 0.88),
+                (SIMD3<Float>(0, 0.112, -0.27), 0.018, 0.015, tailDark,   finHorn,   1.00, 2, 1.00)
+            ],
+            sides: 8, animMode: animSwimmer, capStart: false, capEnd: true, into: &out
+        )
+        for side: Float in [-1, 1] {
+            addSimpleLimb(
+                from: SIMD3<Float>(side * 0.044, 0.160, -0.18),
+                to:   SIMD3<Float>(side * 0.054, 0.175, -0.175),
+                r0: 0.011, r1: 0.008, sides: 5, color: coatRusset, finish: finFurWet, chan: 2, w0: 0.55, w1: 0.65, animMode: animSwimmer, into: &out
+            )
+        }
+        addEyePair(
+            xOffset: 0.044, y: 0.142, z: -0.222, radius: 0.0075,
+            chan: 2, w: 0.72, animMode: animSwimmer, into: &out
+        )
+        // Small dark paws reaching y = 0
+        for side: Float in [-1, 1] {
+            let fChan: Float = side < 0 ? 1 : -1
+            let rChan: Float = side < 0 ? 3 : -3
+            addSimpleLimb(
+                from: SIMD3<Float>(side * 0.068, 0.08, -0.09),
+                to:   SIMD3<Float>(side * 0.068, 0.008, -0.10),
+                r0: 0.022, r1: 0.014, sides: 6, color: tailDark, finish: finFurWet, chan: fChan, w0: 0.0, w1: 1.0, animMode: animSwimmer, into: &out
+            )
+            addSimpleLimb(
+                from: SIMD3<Float>(side * 0.076, 0.09, 0.08),
+                to:   SIMD3<Float>(side * 0.078, 0.008, 0.07),
+                r0: 0.026, r1: 0.016, sides: 6, color: tailDark, finish: finFurWet, chan: rChan, w0: 0.0, w1: 1.0, animMode: animSwimmer, into: &out
             )
         }
         return out

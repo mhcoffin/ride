@@ -4474,4 +4474,388 @@ final class RideTests: XCTestCase {
         XCTAssertEqual(quietMasks.nanOrInfCount, 0, "Quiet HDR resolve must contain zero NaN/Inf pixels")
         XCTAssertGreaterThan(quietMasks.riderCorePixels, 40, "Rider alpha coverage must remain intact when GTAO/SSR is skipped")
     }
+
+    @MainActor
+    func testWaterCentricWildlifeSpeciesPlacementAndRendering() throws {
+        let waterSpecies: [WildlifeSpecies] = [.heron, .ibis, .goose, .otter, .beaver, .muskrat]
+
+        // 1. Category, PBR AssetSlot mapping, and backward-compatible density persistence
+        XCTAssertEqual(WildlifeCategory.water.species, waterSpecies)
+        for sp in waterSpecies {
+            XCTAssertEqual(sp.category, .water)
+            XCTAssertTrue(sp.isWaterWildlife)
+            XCTAssertNotNil(AssetSlot(wildlifeSpecies: sp), "Water species \(sp) must map to a PBR AssetSlot")
+        }
+        XCTAssertTrue(WildlifeSpecies.heron.isWader && WildlifeSpecies.ibis.isWader)
+        XCTAssertTrue(WildlifeSpecies.goose.isSwimmer && WildlifeSpecies.otter.isSwimmer && WildlifeSpecies.beaver.isSwimmer && WildlifeSpecies.muskrat.isSwimmer)
+
+        // Legacy saved settings JSON lacking the 6 new species must still default them cleanly to defaultDensity
+        let legacyJSON = #"{"values":{"stag":0.8,"eagle":0.4}}"#.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(WildlifeDensitySettings.self, from: legacyJSON)
+        XCTAssertEqual(decodedLegacy[.stag], 0.8, accuracy: 1e-6)
+        for sp in waterSpecies {
+            XCTAssertEqual(decodedLegacy[sp], sp.defaultDensity, accuracy: 1e-6)
+        }
+        var toggled = WildlifeDensitySettings.default
+        toggled.setCategory(.water, to: 0.0)
+        XCTAssertFalse(toggled.isCategoryEnabled(.water))
+        XCTAssertTrue(toggled.isCategoryEnabled(.mammals))
+        XCTAssertTrue(toggled.isCategoryEnabled(.birds))
+
+        // 2. Sculpted archetype meshes: valid finite geometry, proper animMode (8/9), and distinct wet-fur/feather/scale finishes
+        let archetypes = WildlifeSystem.buildArchetypes()
+        for sp in waterSpecies {
+            let verts = try XCTUnwrap(archetypes.meshes[sp], "Missing archetype mesh for \(sp)")
+            XCTAssertGreaterThan(verts.count, 350, "\(sp) should have rich sculpted 3D geometry")
+            XCTAssertEqual(verts.count % 3, 0)
+            let expectedMode: Float = sp.isWader ? 8.0 : 9.0
+            var hasHeadChan = false
+            var hasTailChan = false
+            var hasWetFur = false
+            var hasFeather = false
+            for v in verts {
+                XCTAssertTrue(v.position.x.isFinite && v.position.y.isFinite && v.position.z.isFinite)
+                XCTAssertTrue(v.normal.x.isFinite && v.normal.y.isFinite && v.normal.z.isFinite)
+                XCTAssertEqual(v.extra.x, RideMaterialID.wildlife.rawValue, accuracy: 0.01)
+                XCTAssertEqual(v.extra.w, expectedMode, accuracy: 0.01, "\(sp) must use animMode \(expectedMode)")
+                if v.uv.x > 1.5 && v.uv.x < 2.5 { hasHeadChan = true }
+                if v.uv.x < -1.5 && v.uv.x > -2.5 { hasTailChan = true }
+                if v.extra.y > 0.12 && v.extra.y <= 0.20 { hasWetFur = true }
+                if v.extra.y > 0.55 && v.extra.y <= 0.85 { hasFeather = true }
+            }
+            XCTAssertTrue(hasHeadChan, "\(sp) must rig neck/head on channel +2")
+            XCTAssertTrue(hasTailChan, "\(sp) must rig tail on channel -2")
+            if sp == .otter || sp == .beaver || sp == .muskrat {
+                XCTAssertTrue(hasWetFur, "\(sp) must use wet semi-aquatic fur finish")
+            } else {
+                XCTAssertTrue(hasFeather, "\(sp) must use avian feather finish")
+            }
+        }
+
+        // 2b. Standalone verification of IndexedTerrainMesh.sampleSurface barycentric height & slope on a known plane y = 2.0 + 0.25*x - 0.15*z
+        let planeVerts: [RideVertex] = [
+            RideVertex(position: SIMD3<Float>(0, 2.00, 0), normal: SIMD3<Float>(0, 1, 0), color: .one, uv: .zero, extra: .zero),
+            RideVertex(position: SIMD3<Float>(4, 3.00, 0), normal: SIMD3<Float>(0, 1, 0), color: .one, uv: .zero, extra: .zero),
+            RideVertex(position: SIMD3<Float>(4, 2.40, 4), normal: SIMD3<Float>(0, 1, 0), color: .one, uv: .zero, extra: .zero),
+            RideVertex(position: SIMD3<Float>(0, 1.40, 4), normal: SIMD3<Float>(0, 1, 0), color: .one, uv: .zero, extra: .zero)
+        ]
+        let planeMesh = IndexedTerrainMesh(
+            vertices: planeVerts,
+            indices: [0, 1, 2, 0, 2, 3],
+            ringDistances: [0.0, 4.0],
+            indicesPerRingStrip: 6,
+            bandCount: 1
+        )
+        let planeHit = try XCTUnwrap(planeMesh.sampleSurface(at: SIMD2<Float>(1.5, 2.5), nearCourseDist: 2.0))
+        XCTAssertEqual(planeHit.y, 2.0 + 0.25 * 1.5 - 0.15 * 2.5, accuracy: 1e-4)
+        XCTAssertEqual(planeHit.slope, hypot(0.25, 0.15), accuracy: 1e-4)
+        XCTAssertNil(planeMesh.sampleSurface(at: SIMD2<Float>(9.0, 9.0), nearCourseDist: 2.0))
+
+        // 3. Water-feature placement in BOTH Alpine High (tarns + meltwater streams) AND Forest Valley (main river + wet creeks)
+        let course = CourseGenerator.generate(from: Workout.arcadeShowcase)
+        let alpineData = AlpineHighMeshBuilder.buildCourseData(course: course)
+        let forestData = NatureMeshBuilder.buildCourseData(course: course)
+
+        func minDistanceToChannels(_ p2: SIMD2<Float>, channels: [WildlifeWaterChannel]) -> (dist: Float, halfWidth: Float) {
+            var bestDist = Float.greatestFiniteMagnitude
+            var bestHW: Float = 0.0
+            for ch in channels {
+                for k in 0..<(ch.nodes.count - 1) {
+                    let a = ch.nodes[k]
+                    let b = ch.nodes[k + 1]
+                    let ab = b.position - a.position
+                    let lenSq = simd_length_squared(ab)
+                    let t = lenSq > 1e-6 ? max(0.0, min(1.0, simd_dot(p2 - a.position, ab) / lenSq)) : 0.0
+                    let closest = a.position + ab * t
+                    let d = simd_length(p2 - closest)
+                    if d < bestDist {
+                        bestDist = d
+                        bestHW = a.halfWidth + (b.halfWidth - a.halfWidth) * t
+                    }
+                }
+            }
+            return (bestDist, bestHW)
+        }
+
+        func isInsideAnyTarn(_ p2: SIMD2<Float>, tarns: [AlpineTarn]) -> Bool {
+            for tarn in tarns {
+                let rel = p2 - tarn.center
+                let u = simd_dot(rel, tarn.forward) / max(1.0, tarn.radiusAlong)
+                let v = simd_dot(rel, tarn.right) / max(1.0, tarn.radiusAcross)
+                let ang = atan2(v, u)
+                let shoreScale = AlpineHighTerrain.tarnShoreScale(tarn: tarn, angle: ang)
+                if hypot(u, v) <= 0.96 * shoreScale { return true }
+            }
+            return false
+        }
+
+        for (label, data) in [("Alpine High", alpineData), ("Forest Valley", forestData)] {
+            let query = try XCTUnwrap(data.wildlife.terrainQuery)
+            _ = try XCTUnwrap(query.evaluateWorldPoint, "\(label) must provide exact world-XZ terrain evaluation")
+            let boulders = query.obstacleFootprints
+
+            for sp in waterSpecies {
+                let list = data.wildlife.instances[sp] ?? []
+                XCTAssertGreaterThan(list.count, 3, "\(label) should populate multiple \(sp) encounters near water")
+                var prevD: Float = -Float.greatestFiniteMagnitude
+                for inst in list {
+                    let d = inst.motionParams.w
+                    XCTAssertGreaterThanOrEqual(d, prevD, "\(label) \(sp) must be sorted by courseDistance")
+                    prevD = d
+                    XCTAssertGreaterThanOrEqual(inst.motionParams.y, 0.0)
+                    XCTAssertGreaterThan(inst.behaviorParams.x, 0.0)
+                    XCTAssertLessThanOrEqual(inst.behaviorParams.x, 1.0)
+                    XCTAssertGreaterThanOrEqual(inst.behaviorParams.w, 0.0, "Water slope must be non-negative")
+                    XCTAssertLessThanOrEqual(inst.behaviorParams.w, 0.12, "Water slope must stay calm/bounded")
+
+                    // Verify strict road clearance
+                    let s = course.sample(atDistance: Double(d))
+                    let p2 = SIMD2<Float>(inst.positionAndScale.x, inst.positionAndScale.z)
+                    let distToRoad = simd_distance(p2, SIMD2<Float>(s.position.x, s.position.z))
+                    XCTAssertGreaterThanOrEqual(distToRoad, 7.2, "\(label) \(sp) must remain clear of asphalt")
+
+                    // Verify waders & bank-resting animals stand solidly on ACTUAL rendered terrain mesh triangles!
+                    let isGrounded = sp.isWader || (sp.isSwimmer && inst.poseParams.y < 0.5)
+                    if isGrounded {
+                        let meshHit = try XCTUnwrap(
+                            data.terrainMesh.sampleSurface(at: p2, nearCourseDist: d),
+                            "\(label) grounded \(sp) must sit on a rendered terrain mesh triangle"
+                        )
+                        XCTAssertLessThanOrEqual(abs(inst.positionAndScale.y - (meshHit.y - 0.01)), 0.025,
+                            "\(label) grounded \(sp) must seat flush on actual rendered terrain triangle (zero float/clip!)")
+                        if sp.isSwimmer && inst.poseParams.y < 0.5 {
+                            // Bank-resting mammals & shore geese must sit on gentle flat terraces so paws never float or clip
+                            XCTAssertLessThanOrEqual(meshHit.slope, 0.19, "\(label) bank-resting \(sp) must sit on gentle slope")
+                            let yaw = inst.motionParams.x
+                            let fwd = SIMD2<Float>(sin(yaw), -cos(yaw))
+                            let fpHalfLen: Float = (sp == .otter) ? 0.24 : ((sp == .beaver) ? 0.20 : 0.12)
+                            for sign: Float in [-1.0, 1.0] {
+                                let pawPt = p2 + fwd * (sign * fpHalfLen)
+                                if let pawHit = data.terrainMesh.sampleSurface(at: pawPt, nearCourseDist: d) {
+                                    XCTAssertLessThanOrEqual(abs(pawHit.y - meshHit.y), 0.06,
+                                        "\(label) bank-resting \(sp) paws must stay flush with terrain")
+                                }
+                            }
+                        }
+                        // Verify boulder clearance
+                        for obs in boulders where abs(obs.w - d) <= 22.0 {
+                            let distObs = hypot(p2.x - obs.x, p2.y - obs.y)
+                            XCTAssertGreaterThanOrEqual(distObs, obs.z + 0.25, "\(label) grounded \(sp) must not clip a boulder")
+                        }
+                    }
+
+                    // Verify swimming ellipses stay inside water (tarn or channel halfWidth), above rendered terrain bed, and clear of boulders
+                    if sp.isSwimmer && inst.poseParams.y > 0.5 && inst.motionParams.y > 0.15 {
+                        let a = inst.motionParams.y
+                        let b = inst.poseParams.w > 0.1 ? inst.poseParams.w : (a * 0.42)
+                        let yaw = inst.motionParams.x
+                        let fwd2 = SIMD2<Float>(sin(yaw), -cos(yaw))
+                        let right2 = SIMD2<Float>(cos(yaw), sin(yaw))
+                        let submerge: Float = (sp == .goose) ? 0.22 : ((sp == .otter) ? 0.20 : ((sp == .beaver) ? 0.19 : 0.115))
+                        let centerWaterY = inst.positionAndScale.y + submerge * inst.positionAndScale.w
+                        for k in 0..<8 {
+                            let th = Float(k) * (.pi * 0.25)
+                            let pt = p2 + fwd2 * (cos(th) * a) + right2 * (sin(th) * b)
+                            let inTarn = isInsideAnyTarn(pt, tarns: query.tarns)
+                            if !inTarn {
+                                let chD = minDistanceToChannels(pt, channels: query.waterChannels)
+                                XCTAssertLessThanOrEqual(chD.dist, chD.halfWidth * 0.88,
+                                    "\(label) swimming \(sp) ellipse must stay strictly inside water channel")
+                            }
+                            let ptWaterY = centerWaterY - (cos(th) * a) * inst.behaviorParams.w
+                            if let bedHit = data.terrainMesh.sampleSurface(at: pt, nearCourseDist: d) {
+                                XCTAssertLessThan(bedHit.y, ptWaterY - 0.10,
+                                    "\(label) swimming \(sp) must never pass beneath rendered terrain mesh")
+                            }
+                            for obs in boulders where abs(obs.w - d) <= 24.0 {
+                                let distObs = hypot(pt.x - obs.x, pt.y - obs.y)
+                                XCTAssertGreaterThanOrEqual(distObs, obs.z + 0.30,
+                                    "\(label) swimming \(sp) loop must stay clear of boulders")
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Verify BOTH active swimmers AND bank-resting instances exist for all 4 semi-aquatic/waterfowl species!
+            for sp in [WildlifeSpecies.goose, .otter, .beaver, .muskrat] {
+                let all = data.wildlife.instances[sp] ?? []
+                let inWater = all.filter { $0.poseParams.y > 0.5 }
+                let onBank = all.filter { $0.poseParams.y < 0.5 }
+                XCTAssertGreaterThan(inWater.count, 0, "\(label) should include swimming \(sp)")
+                XCTAssertGreaterThan(onBank.count, 0, "\(label) should include bank-resting \(sp)")
+            }
+
+            // Verify swimming gaggle/pair members sharing a loop center never interpenetrate across time
+            for (sp, minRequiredChord) in [(WildlifeSpecies.goose, Float(1.10)), (WildlifeSpecies.otter, Float(1.35))] {
+                let swimmers = (data.wildlife.instances[sp] ?? []).filter { $0.poseParams.y > 0.5 && $0.motionParams.y > 0.15 }
+                for i in 0..<swimmers.count {
+                    for j in (i + 1)..<swimmers.count {
+                        let a = swimmers[i]
+                        let b = swimmers[j]
+                        let cDist = hypot(a.positionAndScale.x - b.positionAndScale.x, a.positionAndScale.z - b.positionAndScale.z)
+                        if cDist < 0.05 {
+                            XCTAssertEqual(a.motionParams.y, b.motionParams.y, accuracy: 1e-4, "\(label) \(sp) group must share loop major radius")
+                            XCTAssertEqual(a.poseParams.w, b.poseParams.w, accuracy: 1e-4, "\(label) \(sp) group must share loop minor radius")
+                            XCTAssertEqual(a.behaviorParams.z, b.behaviorParams.z, accuracy: 1e-4, "\(label) \(sp) group must share angular speed")
+                            let dPhi = abs(atan2(sin(a.motionParams.z - b.motionParams.z), cos(a.motionParams.z - b.motionParams.z)))
+                            let minChord = 2.0 * min(a.motionParams.y, a.poseParams.w) * sin(dPhi * 0.5)
+                            XCTAssertGreaterThanOrEqual(minChord, minRequiredChord, "\(label) \(sp) swimming group members must never interpenetrate")
+                        }
+                    }
+                }
+            }
+
+            // Verify cross-species swimmers on the same tarn never collide when replaying shader motion over 120s
+            if !query.tarns.isEmpty {
+                let allSwimmers: [(sp: WildlifeSpecies, inst: WildlifeInstance)] = [WildlifeSpecies.goose, .otter, .beaver, .muskrat].flatMap { sp in
+                    (data.wildlife.instances[sp] ?? []).filter { $0.poseParams.y > 0.5 && $0.motionParams.y > 0.15 }.map { (sp, $0) }
+                }
+                func evalSwimPos(_ inst: WildlifeInstance, at t: Float) -> SIMD2<Float> {
+                    let sKind = Int(inst.poseParams.x.rounded())
+                    let spd = max(0.45, inst.behaviorParams.z)
+                    let a = inst.motionParams.y
+                    let b = max(0.35, inst.poseParams.w > 0.10 ? inst.poseParams.w : (a * 0.42))
+                    let baseSpd: Float = (sKind == 1) ? 1.30 : ((sKind == 0) ? 0.50 : ((sKind == 2) ? 0.60 : 0.56))
+                    let perim = max(2.0, Float.pi * (a + b))
+                    let ang = (t * (baseSpd * spd * Float.pi * 2.0 / perim) + inst.motionParams.z).truncatingRemainder(dividingBy: Float.pi * 2.0)
+                    let yaw = inst.motionParams.x
+                    let fwd = SIMD2<Float>(sin(yaw), -cos(yaw))
+                    let right = SIMD2<Float>(cos(yaw), sin(yaw))
+                    return SIMD2<Float>(inst.positionAndScale.x, inst.positionAndScale.z) + fwd * (cos(ang) * a) + right * (sin(ang) * b)
+                }
+                for i in 0..<allSwimmers.count {
+                    for j in (i + 1)..<allSwimmers.count {
+                        let a = allSwimmers[i].inst
+                        let b = allSwimmers[j].inst
+                        guard abs(a.motionParams.w - b.motionParams.w) < 60.0 else { continue }
+                        let cDist = hypot(a.positionAndScale.x - b.positionAndScale.x, a.positionAndScale.z - b.positionAndScale.z)
+                        if cDist < 0.05 { continue } // already checked by shared-center group test
+                        var minDist = Float.greatestFiniteMagnitude
+                        for step in 0...240 {
+                            let t = Float(step) * 0.5
+                            let d = simd_distance(evalSwimPos(a, at: t), evalSwimPos(b, at: t))
+                            if d < minDist { minDist = d }
+                        }
+                        XCTAssertGreaterThanOrEqual(minDist, 0.85,
+                            "\(label) independent swimmers \(allSwimmers[i].sp) and \(allSwimmers[j].sp) must not collide on tarn")
+                    }
+                }
+            }
+        }
+
+        // 4. Deterministic unequal-segment slope-break test: 8m upstream (slope 0.005) -> 16m downstream (slope 0.045)
+        //    Both slopes are eligible for swimmers; exact upstream deviation from length-weighted localSlope (0.03167) is 0.02667,
+        //    so excursion `a` MUST be capped so `max(|slopeIn - localSlope|, |slopeOut - localSlope|) * a <= 0.06`.
+        var kinkNodes: [WildlifeWaterNode] = []
+        var curS: Float = 60.0
+        var curY: Float = Float(course.sample(atDistance: 60.0).position.y) - 2.0
+        for segIdx in 0..<30 {
+            let isShortFlat = (segIdx % 2 == 0)
+            let segLen: Float = isShortFlat ? 8.0 : 16.0
+            let segSlope: Float = isShortFlat ? 0.005 : 0.045
+            let s = course.sample(atDistance: Double(curS))
+            let p2 = SIMD2<Float>(s.position.x, s.position.z) + SIMD2<Float>(s.right.x, s.right.z) * 26.0
+            kinkNodes.append(WildlifeWaterNode(
+                position: p2, waterY: curY, bedY: curY - 1.3, halfWidth: 6.5, slope: segSlope, courseDistance: curS
+            ))
+            curS += segLen
+            curY -= segLen * segSlope
+        }
+        let kinkQuery = WildlifeTerrainQuery(
+            evaluate: { s, side, lat in (s.position + s.right * (side * lat) + SIMD3<Float>(0, -2.0, 0), -2.0, false, 0.05) },
+            evaluateWorldPoint: { s, p2 in (SIMD3<Float>(p2.x, s.position.y - 2.0, p2.y), -2.0, false, 0.05) },
+            bridgeCrossings: [],
+            tarns: [],
+            hasRoadsidePosts: false,
+            waterChannels: [WildlifeWaterChannel(nodes: kinkNodes, isMainRiver: true)]
+        )
+        let kinkData = WildlifeSystem.populate(course: course, query: kinkQuery)
+        let kinkSwimmers = [WildlifeSpecies.goose, .otter, .beaver, .muskrat].flatMap { kinkData.instances[$0] ?? [] }.filter { $0.poseParams.y > 0.5 }
+        XCTAssertFalse(kinkSwimmers.isEmpty, "Unequal-segment slope-break fixture must actually place swimmers so the regression check is non-vacuous")
+        for sw in kinkSwimmers {
+            // Length-weighted localSlope across (8m @ 0.005) and (16m @ 0.045) is (0.04 + 0.72)/24 = 0.031667; max dev = 0.026667
+            let localSlope = sw.behaviorParams.w
+            let maxDev = max(abs(0.005 - localSlope), abs(0.045 - localSlope))
+            XCTAssertLessThanOrEqual(maxDev * sw.motionParams.y, 0.062, "Unequal-segment slope-break vertical error must stay <= 6 cm")
+        }
+
+        // 5. Headless Metal render verification: verify BOTH zero NaN/Inf AND visible rendered pixels when water wildlife is toggled ON vs OFF!
+        if MTLCreateSystemDefaultDevice() != nil {
+            let renderer = try XCTUnwrap(MetalRideRenderer(engine: nil))
+            let alpineTerrain = AlpineHighTerrain.generate(for: course)
+            let tarn = try XCTUnwrap(alpineTerrain.tarns.first)
+            let tarnTime = course.samples.first(where: { $0.distance >= max(20.0, Double(tarn.courseDist) - 22.0) })?.time ?? 24.0
+
+            var waterOnly = WildlifeDensitySettings.uniform(0.0)
+            waterOnly.setCategory(.water, to: 1.0)
+            let allOff = WildlifeDensitySettings.uniform(0.0)
+
+            func renderRGBA(style: VisualStyle, elapsed: TimeInterval, lookYaw: Float, densities: WildlifeDensitySettings) throws -> [UInt8] {
+                let s = course.sample(atTime: elapsed)
+                let snap = RideRenderSnapshot(
+                    elapsed: elapsed,
+                    distance: s.distance,
+                    physicalElevation: Double(s.position.y),
+                    grade: s.grade,
+                    speedMS: 8.5,
+                    targetWatts: 220,
+                    actualWatts: 220,
+                    ftp: 260,
+                    cadenceRPM: 88,
+                    zone: .tempo,
+                    style: style,
+                    isPaused: false,
+                    visualTime: 18.0,
+                    wildlifeDensities: densities,
+                    lookYaw: lookYaw
+                )
+                let img = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snap, width: 320, height: 180, enableTAA: false))
+                let masks = try XCTUnwrap(renderer.inspectLastCompositeMasks())
+                XCTAssertEqual(masks.nanOrInfCount, 0, "\(style) water-wildlife render must produce zero NaN/Inf pixels")
+                let cg = try XCTUnwrap(img.cgImage(forProposedRect: nil, context: nil, hints: nil))
+                var bytes = [UInt8](repeating: 0, count: 320 * 180 * 4)
+                let ctx = try XCTUnwrap(CGContext(
+                    data: &bytes, width: 320, height: 180, bitsPerComponent: 8, bytesPerRow: 320 * 4,
+                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ))
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 320, height: 180))
+                return bytes
+            }
+
+            // Glance slightly toward the tarn's side so shore waders & swimming geese fill the frame!
+            let tarnLookYaw: Float = tarn.side > 0 ? 0.55 : -0.55
+            let onBytes = try renderRGBA(style: .alpineHigh, elapsed: tarnTime, lookYaw: tarnLookYaw, densities: waterOnly)
+            let offBytes = try renderRGBA(style: .alpineHigh, elapsed: tarnTime, lookYaw: tarnLookYaw, densities: allOff)
+            var changedPixels = 0
+            for p in stride(from: 0, to: onBytes.count, by: 4) {
+                let diff = abs(Int(onBytes[p]) - Int(offBytes[p]))
+                    + abs(Int(onBytes[p + 1]) - Int(offBytes[p + 1]))
+                    + abs(Int(onBytes[p + 2]) - Int(offBytes[p + 2]))
+                if diff > 12 { changedPixels += 1 }
+            }
+            XCTAssertGreaterThan(changedPixels, 15, "Enabling water wildlife must visibly render water species in the tarn view")
+
+            // Also verify Forest Valley river view renders cleanly with zero NaN/Inf and visible river wildlife!
+            let fTarget = (forestData.wildlife.instances[.goose] ?? forestData.wildlife.instances[.heron] ?? []).first
+            let fDist = Double(fTarget?.motionParams.w ?? 200.0)
+            let fTime = course.samples.first(where: { $0.distance >= max(20.0, fDist - 20.0) })?.time ?? 65.0
+            let fSample = course.sample(atTime: fTime)
+            let fLookYaw: Float = {
+                guard let target = fTarget else { return -0.55 }
+                let rel = SIMD3<Float>(target.positionAndScale.x, target.positionAndScale.y, target.positionAndScale.z) - fSample.position
+                return simd_dot(rel, fSample.right) >= 0 ? 0.55 : -0.55
+            }()
+            let fOn = try renderRGBA(style: .forestValley, elapsed: fTime, lookYaw: fLookYaw, densities: waterOnly)
+            let fOff = try renderRGBA(style: .forestValley, elapsed: fTime, lookYaw: fLookYaw, densities: allOff)
+            var fChanged = 0
+            for p in stride(from: 0, to: fOn.count, by: 4) {
+                let diff = abs(Int(fOn[p]) - Int(fOff[p]))
+                    + abs(Int(fOn[p + 1]) - Int(fOff[p + 1]))
+                    + abs(Int(fOn[p + 2]) - Int(fOff[p + 2]))
+                if diff > 12 { fChanged += 1 }
+            }
+            XCTAssertGreaterThan(fChanged, 10, "Enabling water wildlife must visibly render river species in Forest Valley")
+        }
+    }
 }

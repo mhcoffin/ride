@@ -4889,6 +4889,187 @@ public enum RideShaders {
                 p.x -= wingSign * abs(flapWave) * w * 0.07;
                 n = normalize(n + float3(-wingSign * flapWave * 0.28 * w, 0.0, 0.0));
             }
+        } else if (mode == 8) {
+            // SHORE & WADING BIRDS (Great Blue Heron & White Ibis):
+            // Patient stalking with sudden dart-strike (Heron) or rhythmic curved-bill probing/sweeping (Ibis)!
+            bool isIbis = (inst.poseParams.x > 0.5);
+            float spd = max(0.45, speed);
+
+            // Subtle breathing poise while standing in shallow water or on shoreline bars
+            float breath = sin(fmod(t * 1.15 * spd + phase, TWO_PI)) * 0.007;
+            if (abs(chan) < 0.5 || abs(chan) > 2.5) {
+                p.y += breath;
+            }
+
+            if (chan > 1.5 && chan < 2.5) {
+                if (!isIbis) {
+                    // Great Blue Heron: poised stealth scanning + sudden downward fishing dart-strike!
+                    float3 pivot = float3(0.0, 0.64, -0.18);
+                    float scanYaw = sin(fmod(t * 0.48 * spd + phase, TWO_PI)) * 0.36
+                                  + sin(fmod(t * 1.12 * spd + phase * 1.7, TWO_PI)) * 0.12;
+                    float strikeCycle = fract(t * 0.095 * spd + phase * 0.159155);
+                    float strikeDown = smoothstep(0.76, 0.81, strikeCycle) * (1.0 - smoothstep(0.84, 0.94, strikeCycle));
+                    float neckYaw = scanYaw * (1.0 - strikeDown) * w;
+                    float neckPitch = (-0.98 * strikeDown + sin(fmod(t * 0.85 * spd + phase, TWO_PI)) * 0.06 * (1.0 - strikeDown)) * w;
+                    applyNeckHeadLook(p, n, pivot, neckYaw, neckPitch);
+                    p.z -= 0.13 * strikeDown * w;
+                } else {
+                    // White Ibis: rhythmic curved-bill shallow probing & tactile side-to-side sweeping!
+                    float3 pivot = float3(0.0, 0.42, -0.14);
+                    float probeWave = smoothstep(-0.12, 0.58, sin(fmod(t * 0.56 * spd + phase, TWO_PI)));
+                    float sweepYaw = sin(fmod(t * 3.5 * spd + phase * 2.1, TWO_PI)) * 0.28 * probeWave;
+                    float scanYaw = sin(fmod(t * 1.15 * spd + phase, TWO_PI)) * 0.38 * (1.0 - probeWave);
+                    float peckBob = sin(fmod(t * 6.4 * spd + phase, TWO_PI)) * 0.08 * probeWave;
+                    float neckYaw = (sweepYaw + scanYaw) * w;
+                    float neckPitch = (-0.78 * probeWave + peckBob) * w;
+                    applyNeckHeadLook(p, n, pivot, neckYaw, neckPitch);
+                    p.z -= 0.06 * probeWave * w;
+                }
+            } else if (chan < -1.5 && chan > -2.5) {
+                p.y += sin(fmod(t * 1.9 * spd + phase, TWO_PI)) * 0.010 * w;
+            }
+        } else if (mode == 9) {
+            // SWIMMING & BANK-RESTING WATER WILDLIFE (Canada Goose, River Otter, Beaver, Muskrat):
+            // Supports both buoyant open-water / river-slope swimming AND shoreline basking / grazing!
+            int sKind = int(round(inst.poseParams.x));
+            bool inWater = (inst.poseParams.y > 0.5);
+            float spd = max(0.45, speed);
+            float waterSlope = inst.behaviorParams.w;
+
+            if (inWater) {
+                if (orbitOrWalk > 0.15) {
+                    float a = orbitOrWalk;
+                    float b = max(0.35, (inst.poseParams.w > 0.10) ? inst.poseParams.w : (a * 0.42));
+                    float swimSpd = (sKind == 1) ? 1.30 : ((sKind == 0) ? 0.50 : ((sKind == 2) ? 0.60 : 0.56));
+                    swimSpd *= spd;
+                    float perim = max(2.0, 3.14159265 * (a + b));
+                    float ang = fmod(t * (swimSpd * TWO_PI / perim) + phase, TWO_PI);
+                    float2 fwdBase = float2(sin(baseYaw), -cos(baseYaw));
+                    float2 rightBase = float2(cos(baseYaw), sin(baseYaw));
+                    float fwdOff = cos(ang) * a;
+                    float sideOff = sin(ang) * b;
+                    worldCenter.xz += fwdBase * fwdOff + rightBase * sideOff;
+                    worldCenter.y -= fwdOff * waterSlope;
+
+                    float dfwd = -sin(ang) * a;
+                    float dside = cos(ang) * b;
+                    float2 velXZ = fwdBase * dfwd + rightBase * dside;
+                    float horizLen = max(0.05, length(velXZ));
+                    yaw = atan2(velXZ.x, -velXZ.y);
+                    float dy = -dfwd * waterSlope;
+                    pitch = clamp(atan2(dy, horizLen), -0.22, 0.22);
+                    if (sKind == 1) {
+                        bankRoll = -0.14 * cos(ang);
+                    }
+                }
+
+                // Gentle buoyant water-ripple bob
+                worldCenter.y += sin(fmod(t * 2.3 * spd + phase, TWO_PI)) * ((sKind == 0) ? 0.015 : 0.011);
+
+                if (sKind == 0) {
+                    // Canada Goose: proud gliding paddle, calm head scanning & occasional drinking/dabbling dip!
+                    bankRoll += sin(fmod(t * 3.4 * spd + phase, TWO_PI)) * 0.028;
+                    if (chan > 1.5 && chan < 2.5) {
+                        float3 pivot = float3(0.0, 0.33, -0.22);
+                        float dabble = pow(max(0.0, sin(fmod(t * 0.42 * spd + phase * 1.7, TWO_PI))), 10.0);
+                        float lookY = sin(fmod(t * 0.95 * spd + phase, TWO_PI)) * 0.36 * (1.0 - dabble);
+                        applyNeckHeadLook(p, n, pivot, lookY * w, -0.62 * dabble * w);
+                    } else if (chan < -1.5 && chan > -2.5) {
+                        p.y += sin(fmod(t * 2.6 * spd + phase, TWO_PI)) * 0.014 * w;
+                    }
+                } else if (sKind == 1) {
+                    // River Otter: sinuous aquatic undulation, sweeping rudder tail & C1-smooth playful porpoising arch!
+                    float swimWave = fmod(t * 5.6 * spd + phase, TWO_PI);
+                    float halfWave = fmod(t * 2.8 * spd + phase * 0.5, TWO_PI);
+                    float porpCycle = fract(t * 0.14 * spd + phase * 0.159155);
+                    if (porpCycle > 0.65) {
+                        float uP = (porpCycle - 0.65) / 0.35;
+                        float sP = sin(uP * 3.14159265);
+                        worldCenter.y += (sP * sP) * 0.065;
+                        // Exact derivative of sin^2(pi*u) is proportional to sin(2*pi*u) -> C1-smooth 0 at both boundaries!
+                        pitch += sin(uP * TWO_PI) * 0.18;
+                    }
+                    if (abs(chan) < 0.5) {
+                        p.x += sin(swimWave + w * 1.4) * 0.028;
+                        p.y += sin(halfWave + w * 1.8) * 0.016;
+                    } else if (chan < -1.5 && chan > -2.5) {
+                        p.x += sin(swimWave - w * 2.6) * 0.11 * w;
+                        p.y += cos(swimWave - w * 2.2) * 0.048 * w;
+                    } else if (chan > 1.5 && chan < 2.5) {
+                        float3 pivot = float3(0.0, 0.22, -0.33);
+                        float lookY = sin(fmod(t * 1.35 * spd + phase, TWO_PI)) * 0.34;
+                        applyNeckHeadLook(p, n, pivot, lookY * w, 0.08 * w);
+                    }
+                } else if (sKind == 2) {
+                    // Beaver: steady purposeful swim with subtle broad flat-paddle tail scull!
+                    if (chan < -1.5 && chan > -2.5) {
+                        float scull = fmod(t * 3.4 * spd + phase, TWO_PI);
+                        p.x += sin(scull - w * 1.4) * 0.055 * w;
+                        p.y += sin(scull * 2.0) * 0.016 * w;
+                    } else if (chan > 1.5 && chan < 2.5) {
+                        float3 pivot = float3(0.0, 0.23, -0.26);
+                        float lookY = sin(fmod(t * 0.85 * spd + phase, TWO_PI)) * 0.28;
+                        applyNeckHeadLook(p, n, pivot, lookY * w, 0.05 * w);
+                    }
+                } else {
+                    // Muskrat: brisk waterline swim with signature rapid side-to-side slender rudder-tail whip!
+                    float whip = fmod(t * 8.4 * spd + phase, TWO_PI);
+                    if (abs(chan) < 0.5) {
+                        p.x += sin(whip) * 0.010;
+                    } else if (chan < -1.5 && chan > -2.5) {
+                        p.x += sin(whip - w * 2.4) * 0.072 * w;
+                    } else if (chan > 1.5 && chan < 2.5) {
+                        float3 pivot = float3(0.0, 0.12, -0.14);
+                        float lookY = sin(fmod(t * 1.9 * spd + phase, TWO_PI)) * 0.32;
+                        applyNeckHeadLook(p, n, pivot, lookY * w, 0.04 * w);
+                    }
+                }
+            } else {
+                // Shoreline bank resting / grazing / basking / gnawing (feet planted cleanly!)
+                if (sKind == 0) {
+                    // Shore Canada Goose: peaceful meadow grazing dips & upright sentinel scans
+                    if (chan > 1.5 && chan < 2.5) {
+                        float3 pivot = float3(0.0, 0.33, -0.22);
+                        float graze = smoothstep(0.15, 0.72, sin(fmod(t * 0.45 * spd + phase, TWO_PI)));
+                        float nibble = sin(fmod(t * 4.8 * spd + phase, TWO_PI)) * 0.07 * graze;
+                        float scanY = sin(fmod(t * 1.05 * spd + phase * 1.4, TWO_PI)) * 0.42 * (1.0 - graze);
+                        applyNeckHeadLook(p, n, pivot, scanY * w, (-0.92 * graze + nibble) * w);
+                    } else if (chan < -1.5 && chan > -2.5) {
+                        p.y += sin(fmod(t * 1.8 * spd + phase, TWO_PI)) * 0.012 * w;
+                    }
+                } else if (sKind == 1) {
+                    // Bank-basking River Otter: curious alert scanning & playful tail sway
+                    if (chan > 1.5 && chan < 2.5) {
+                        float3 pivot = float3(0.0, 0.22, -0.33);
+                        float lookY = sin(fmod(t * 1.25 * spd + phase, TWO_PI)) * 0.46;
+                        float liftP = (0.14 + 0.10 * sin(fmod(t * 0.75 * spd + phase * 1.5, TWO_PI)));
+                        applyNeckHeadLook(p, n, pivot, lookY * w, liftP * w);
+                    } else if (chan < -1.5 && chan > -2.5) {
+                        p.x += sin(fmod(t * 2.1 * spd + phase, TWO_PI) - w * 1.3) * 0.065 * w;
+                    }
+                } else if (sKind == 2) {
+                    // Bank-foraging Beaver: rhythmic gnawing/nibbling dips punctuated by alert pauses
+                    if (chan > 1.5 && chan < 2.5) {
+                        float3 pivot = float3(0.0, 0.23, -0.26);
+                        float gnawBout = smoothstep(0.05, 0.60, sin(fmod(t * 0.52 * spd + phase, TWO_PI)));
+                        float gnawBob = sin(fmod(t * 5.2 * spd + phase, TWO_PI)) * 0.12 * gnawBout;
+                        float scanY = sin(fmod(t * 1.1 * spd + phase, TWO_PI)) * 0.34 * (1.0 - gnawBout);
+                        applyNeckHeadLook(p, n, pivot, scanY * w, (-0.28 * gnawBout + gnawBob) * w);
+                    } else if (chan < -1.5 && chan > -2.5) {
+                        p.y += sin(fmod(t * 1.4 * spd + phase, TWO_PI)) * 0.008 * w;
+                    }
+                } else {
+                    // Bank-edge Muskrat: quick alert twitches & rapid nibbles
+                    if (chan > 1.5 && chan < 2.5) {
+                        float3 pivot = float3(0.0, 0.12, -0.14);
+                        float lookY = sin(fmod(t * 2.2 * spd + phase, TWO_PI)) * 0.44;
+                        float nibP = -0.18 * smoothstep(0.2, 0.8, sin(fmod(t * 0.85 * spd + phase, TWO_PI)));
+                        applyNeckHeadLook(p, n, pivot, lookY * w, nibP * w);
+                    } else if (chan < -1.5 && chan > -2.5) {
+                        p.x += sin(fmod(t * 3.1 * spd + phase, TWO_PI)) * 0.025 * w;
+                    }
+                }
+            }
         }
 
         // Apply banking roll & pitch (primarily for soaring eagles, vultures, flocking birds & pterodactyls)
@@ -4928,9 +5109,9 @@ public enum RideShaders {
         int animModeInt = int(round(in.extra.w));
         float density = u.wildlifeParams.x;
         bool allowPrehistoric = (u.wildlifeParams.y > 0.5);
-        bool isSkinnedRig = (u.wildlifeParams.z > 3.5);
-        bool isDynamicGround = (u.wildlifeParams.z > 2.5);
-        bool isPrehistoricGated = (animModeInt != 5) && !isDynamicGround && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
+        bool isSkinnedRig = (abs(u.wildlifeParams.z - 4.0) < 0.25);
+        bool isDynamicGround = (u.wildlifeParams.z > 2.5 && u.wildlifeParams.z < 4.5);
+        bool isPrehistoricGated = (animModeInt != 5 && animModeInt < 8) && !isDynamicGround && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
         if (inst.behaviorParams.x > density || isPrehistoricGated) {
             out.clipPos = float4(2.0, 2.0, 2.0, 1.0);
             out.worldPos = float3(0);
@@ -5179,8 +5360,10 @@ public enum RideShaders {
         } else {
             // MAMMALIAN FUR / COAT:
             // - Sleek short coat (`finish <= 0.04`: Red Deer Stag, Alpine Ibex): directional hair tufts + dorsal countershading.
-            // - Shaggy grizzly coat (`finish > 0.04`: Brown Bear): adds fast 2-octave shaggy lock clumps & sunlit silver-tip highlights!
-            bool isShaggyBear = (finish > 0.04);
+            // - Shaggy grizzly coat (`0.04 < finish <= 0.12`: Brown Bear): adds fast 2-octave shaggy lock clumps & sunlit silver-tip highlights!
+            // - Wet semi-aquatic coat (`finish > 0.12`: River Otter, Beaver, Muskrat): glossy water-sheen specular + cool sky Fresnel!
+            bool isWetFur = (finish > 0.12);
+            bool isShaggyBear = (finish > 0.04 && !isWetFur);
             float shagFade = isShaggyBear ? (1.0 - smoothstep(0.020, 0.075, fwL)) : 0.0;
             float furFade  = 1.0 - smoothstep(0.008, 0.032, fwL);
             float3 furP  = float3(lp.x * 18.0, lp.y * 8.5 + lp.z * 3.5, lp.z * 16.0);
@@ -5202,7 +5385,7 @@ public enum RideShaders {
                 float tx = vnoise3(furP + float3(e * 18.0, 0.0, 0.0));
                 float ty = vnoise3(furP + float3(0.0, e * 8.5, 0.0));
                 float tz = vnoise3(furP + float3(0.0, e * 3.5, e * 16.0));
-                gL += float3(tx - tuft, ty - tuft, tz - tuft) / e * (0.048 * furFade);
+                gL += float3(tx - tuft, ty - tuft, tz - tuft) / e * ((isWetFur ? 0.024 : 0.048) * furFade);
             }
             if (shagFade > 0.02 || furFade > 0.02) {
                 float3 gW = float3(gL.x * cyYaw - gL.z * syYaw, gL.y, gL.x * syYaw + gL.z * cyYaw);
@@ -5216,23 +5399,37 @@ public enum RideShaders {
                 float silverTip = smoothstep(0.54, 0.78, shagClump) * dorsalMask * shagFade;
                 furCol = mix(furCol, furCol * 1.22 + float3(0.05, 0.04, 0.025), silverTip * 0.42);
                 furCol *= mix(1.0, 0.84 + 0.32 * shagClump, shagFade * 0.65);
+            } else if (isWetFur) {
+                // Sleek damp semi-aquatic guard hairs darken slightly along the wet dorsal back
+                furCol *= mix(1.0, 0.82, dorsalMask * 0.40);
             } else {
                 // Sleek cervids & alpine ungulates keep darker dorsal countershading
                 furCol *= mix(1.0, 0.84, dorsalMask * 0.45);
             }
             furCol = mix(furCol, furCol * 1.20 + float3(0.04, 0.03, 0.02), bellyMask * 0.32);
-            furCol *= mix(1.0, 0.84 + 0.32 * tuft, furFade * 0.75);
+            furCol *= mix(1.0, 0.84 + 0.32 * tuft, furFade * (isWetFur ? 0.45 : 0.75));
 
-            // Dusty lower legs / paws
-            float pawDust = smoothstep(0.32, 0.02, lp.y) * (0.4 + 0.6 * macroCoat);
-            furCol = mix(furCol, float3(0.32, 0.27, 0.22), pawDust * 0.28);
+            // Dusty lower legs / paws (skipped for wet semi-aquatic mammals!)
+            if (!isWetFur) {
+                float pawDust = smoothstep(0.32, 0.02, lp.y) * (0.4 + 0.6 * macroCoat);
+                furCol = mix(furCol, float3(0.32, 0.27, 0.22), pawDust * 0.28);
+            }
 
             float rim = pow(1.0 - max(0.0, dot(n, viewDir)), 2.5);
             float3 skyAmb = evalDiffuseIBL(n, isAlpine);
             float wrapNdl = clamp((dot(n, sunD) + 0.42) / 1.42, 0.0, 1.0) * riderShadow;
-            float rimGain = isShaggyBear ? 0.34 : 0.28;
+            float rimGain = isShaggyBear ? 0.34 : (isWetFur ? 0.22 : 0.28);
             float3 furRim = mix(skyAmb, sunLight * 0.38, isShaggyBear ? 0.60 : 0.50) * rim * rimGain * (0.50 + 0.50 * shadow);
-            col = srgbToLinear(furCol) * (skyAmb * (isShaggyBear ? 1.28 : 1.18) + sunLight * wrapNdl * 0.98) * ao + furRim;
+            float3 wetSheen = float3(0.0);
+            if (isWetFur) {
+                float3 halfVec = normalize(sunD + viewDir);
+                float ndv = clamp(dot(n, viewDir), 0.02, 1.0);
+                float wetSpec = pow(max(0.0, dot(n, halfVec)), 46.0) * 0.38 * shadow;
+                float wetFres = (0.04 + 0.26 * pow(1.0 - ndv, 3.8)) * (0.45 + 0.55 * dorsalMask);
+                float3 envRefl = evalSpecularIBL(reflect(-viewDir, n), 0.24, sunD, isAlpine);
+                wetSheen = sunLight * wetSpec + envRefl * wetFres;
+            }
+            col = srgbToLinear(furCol) * (skyAmb * (isShaggyBear ? 1.28 : 1.18) + sunLight * wrapNdl * 0.98) * ao + furRim + wetSheen;
         }
 
         if (isAlpine) {
@@ -5258,9 +5455,9 @@ public enum RideShaders {
         int animModeInt = int(round(in.extra.w));
         float density = u.wildlifeParams.x;
         bool allowPrehistoric = (u.wildlifeParams.y > 0.5);
-        bool isSkinnedRig = (u.wildlifeParams.z > 3.5);
-        bool isDynamicGround = (u.wildlifeParams.z > 2.5);
-        bool isPrehistoricGated = (animModeInt != 5) && !isDynamicGround && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
+        bool isSkinnedRig = (abs(u.wildlifeParams.z - 4.0) < 0.25);
+        bool isDynamicGround = (u.wildlifeParams.z > 2.5 && u.wildlifeParams.z < 4.5);
+        bool isPrehistoricGated = (animModeInt != 5 && animModeInt < 8) && !isDynamicGround && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
         if (inst.behaviorParams.x > density || isPrehistoricGated) {
             out.clipPos = float4(2.0, 2.0, 2.0, 1.0);
             return out;
@@ -6126,6 +6323,33 @@ public enum RideShaders {
             } else {
                 outCenter.y += pow(max(0.0, sin(fmod(t * 2.1 * max(0.3, speed) + phase, TWO_PI))), 10.0) * 0.042;
             }
+        } else if (pbrAnimKind == 5) {
+            // Shore & wading birds (Heron / Ibis): stationary stalking/probing at verified shallow water edge
+        } else if (pbrAnimKind == 6) {
+            // Water swimmers & bank-resting wildlife (Goose / Otter / Beaver / Muskrat)
+            bool inWater = (inst.poseParams.y > 0.5);
+            if (inWater) {
+                int sKind = int(round(inst.poseParams.x));
+                float spd = max(0.45, speed);
+                if (orbitOrWalk > 0.15) {
+                    float a = orbitOrWalk;
+                    float b = max(0.35, (inst.poseParams.w > 0.10) ? inst.poseParams.w : (a * 0.42));
+                    float swimSpd = ((sKind == 1) ? 1.30 : ((sKind == 0) ? 0.50 : ((sKind == 2) ? 0.60 : 0.56))) * spd;
+                    float perim = max(2.0, 3.14159265 * (a + b));
+                    float ang = fmod(t * (swimSpd * TWO_PI / perim) + phase, TWO_PI);
+                    float2 fwdBase = float2(sin(baseYaw), -cos(baseYaw));
+                    float2 rightBase = float2(cos(baseYaw), sin(baseYaw));
+                    float fwdOff = cos(ang) * a;
+                    outCenter.xz += fwdBase * fwdOff + rightBase * (sin(ang) * b);
+                    outCenter.y -= fwdOff * inst.behaviorParams.w;
+                    float dfwd = -sin(ang) * a;
+                    float2 velXZ = fwdBase * dfwd + rightBase * (cos(ang) * b);
+                    float horizLen = max(0.05, length(velXZ));
+                    outYaw = atan2(velXZ.x, -velXZ.y);
+                    outPitch = clamp(atan2(-dfwd * inst.behaviorParams.w, horizLen), -0.22, 0.22);
+                }
+                outCenter.y += sin(fmod(t * 2.3 * spd + phase, TWO_PI)) * ((sKind == 0) ? 0.015 : 0.011);
+            }
         } else if (orbitOrWalk > 12.0) {
             // Soaring thermal flyer (eagle / pterodactyl / vulture)
             float ang = fmod(t * 0.34 * speed + phase, TWO_PI);
@@ -6263,7 +6487,7 @@ public enum RideShaders {
         float density = u.wildlifeParams.x;
         bool allowPrehistoric = (u.wildlifeParams.y > 0.5);
         int pbrAnimKind = int(round(u.wildlifeParams.z));
-        bool isPrehistoricGated = (pbrAnimKind != 1) && (pbrAnimKind != 3) && (pbrAnimKind != 4) && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
+        bool isPrehistoricGated = (pbrAnimKind != 1) && (pbrAnimKind != 3) && (pbrAnimKind != 4) && (pbrAnimKind != 5) && (pbrAnimKind != 6) && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
         if (inst.behaviorParams.x > density || isPrehistoricGated) {
             out.clipPos = float4(2.0, 2.0, 2.0, 1.0);
             out.worldPos = float3(0);
@@ -6330,7 +6554,7 @@ public enum RideShaders {
         float density = u.wildlifeParams.x;
         bool allowPrehistoric = (u.wildlifeParams.y > 0.5);
         int pbrAnimKind = int(round(u.wildlifeParams.z));
-        bool isPrehistoricGated = (pbrAnimKind != 1) && (pbrAnimKind != 3) && (pbrAnimKind != 4) && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
+        bool isPrehistoricGated = (pbrAnimKind != 1) && (pbrAnimKind != 3) && (pbrAnimKind != 4) && (pbrAnimKind != 5) && (pbrAnimKind != 6) && (inst.behaviorParams.w > 0.5 && !allowPrehistoric);
         if (inst.behaviorParams.x > density || isPrehistoricGated) {
             out.clipPos = float4(2.0, 2.0, 2.0, 1.0);
             out.uv = float2(0);

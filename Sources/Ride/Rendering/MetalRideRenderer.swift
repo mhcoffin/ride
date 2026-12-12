@@ -3159,7 +3159,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             spUniforms.wildlifeParams.y = 1.0
             // Explicit animation/PBR mode hint in wildlifeParams.z:
             // 1 = dynamic CPU flock (crow/jay), 2 = songbird flit (bluebird/wren),
-            // 3 = dynamic CPU terrain-walking fallback, 4 = 25-bone biomechanical skeletal rig, 0 = default
+            // 3 = dynamic CPU terrain-walking fallback, 4 = 25-bone biomechanical skeletal rig,
+            // 5 = shore/wading birds (heron/ibis), 6 = swimming/bank water wildlife (goose/otter/beaver/muskrat), 0 = default
             if species.isDynamicFlock {
                 spUniforms.wildlifeParams.z = 1.0
                 spUniforms.wildlifeParams.w = 0.0
@@ -3175,6 +3176,16 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 spUniforms.wildlifeParams.w = spec.swingAmp
                 spUniforms.wildlifeLegIK = spec.legIKParams
                 spUniforms.wildlifeGaitParams = SIMD4<Float>(spec.duty, spec.runDuty, spec.runStrideBoost, spec.swingAmp)
+            } else if species.isWader {
+                spUniforms.wildlifeParams.z = 5.0
+                spUniforms.wildlifeParams.w = 0.0
+                spUniforms.wildlifeLegIK = .zero
+                spUniforms.wildlifeGaitParams = .zero
+            } else if species.isSwimmer {
+                spUniforms.wildlifeParams.z = 6.0
+                spUniforms.wildlifeParams.w = 0.0
+                spUniforms.wildlifeLegIK = .zero
+                spUniforms.wildlifeGaitParams = .zero
             } else {
                 spUniforms.wildlifeParams.z = 0.0
                 spUniforms.wildlifeParams.w = 0.0

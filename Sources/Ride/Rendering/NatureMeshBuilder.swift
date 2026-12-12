@@ -205,6 +205,7 @@ public enum NatureMeshBuilder {
             birches: birches,
             shrubs: shrubs
         )
+        let obstacleFootprints = WildlifeSystem.extractObstacleFootprints(boulders: boulders)
         let wildlifeQuery = WildlifeTerrainQuery(
             evaluate: { s, side, lat in
                 let dir = terrainLateralDir(sampleRight: s.right, lat: lat)
@@ -213,12 +214,29 @@ public enum NatureMeshBuilder {
                 let slope = abs(ptUp.position.y - pt.position.y) / 2.5
                 return (pt.position, pt.relH, pt.isUnderwater || pt.wetness > 0.36, slope)
             },
+            evaluateWorldPoint: { s, worldXZ in
+                let delta = SIMD3<Float>(worldXZ.x - s.position.x, 0, worldXZ.y - s.position.z)
+                let dist = simd_length(delta)
+                let side: Float = simd_dot(delta, s.right) >= 0 ? 1.0 : -1.0
+                let unitOut = dist > 1e-4 ? (delta / dist) : (s.right * side)
+                let latDir = unitOut * side
+                let pt = hydrology.evaluate(sample: s, side: side, lateralDist: dist, lateralDir: latDir)
+                let ptOut = hydrology.evaluate(sample: s, side: side, lateralDist: dist + 2.0, lateralDir: latDir)
+                let perpDelta = delta + SIMD3<Float>(-unitOut.z, 0, unitOut.x) * 2.0
+                let perpDist = simd_length(perpDelta)
+                let perpDir = (perpDist > 1e-4 ? (perpDelta / perpDist) : unitOut) * side
+                let ptPerp = hydrology.evaluate(sample: s, side: side, lateralDist: perpDist, lateralDir: perpDir)
+                let slope = hypot(ptOut.position.y - pt.position.y, ptPerp.position.y - pt.position.y) / 2.0
+                return (pt.position, pt.relH, pt.isUnderwater || pt.wetness > 0.36, slope)
+            },
             bridgeCrossings: [],
             tarns: [],
             hasRoadsidePosts: true,
-            perchSites: perchSites
+            perchSites: perchSites,
+            waterChannels: hydrology.extractWildlifeWaterChannels(),
+            obstacleFootprints: obstacleFootprints
         )
-        let wildlife = WildlifeSystem.populate(course: course, query: wildlifeQuery)
+        let wildlife = WildlifeSystem.populate(course: course, query: wildlifeQuery, terrainMesh: terrainMesh)
 
         return NatureCourseData(
             worldVertices: worldVerts,

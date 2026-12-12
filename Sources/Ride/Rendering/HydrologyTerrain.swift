@@ -1504,6 +1504,42 @@ public final class HydrologyTerrain: @unchecked Sendable {
         boulders.sort { $0.params.w < $1.params.w }
     }
 
+    /// Exports the meandering valley river and perennial wet tributary channels for water-centric wildlife placement.
+    public func extractWildlifeWaterChannels() -> [WildlifeWaterChannel] {
+        var channels: [WildlifeWaterChannel] = []
+        channels.reserveCapacity(mainRiverChains.count + wetTributaryChains.count)
+
+        for chain in mainRiverChains where chain.count >= 3 {
+            let nodes = chain.map {
+                WildlifeWaterNode(
+                    position: $0.pos,
+                    waterY: $0.waterY,
+                    bedY: $0.bedY,
+                    halfWidth: $0.halfW,
+                    slope: $0.slope,
+                    courseDistance: $0.courseD
+                )
+            }
+            channels.append(WildlifeWaterChannel(nodes: nodes, isMainRiver: true))
+        }
+
+        for chain in wetTributaryChains where chain.count >= 3 {
+            let nodes = chain.map {
+                WildlifeWaterNode(
+                    position: $0.pos,
+                    waterY: $0.waterY,
+                    bedY: $0.bedY,
+                    halfWidth: $0.halfW,
+                    slope: $0.slope,
+                    courseDistance: $0.courseD
+                )
+            }
+            channels.append(WildlifeWaterChannel(nodes: nodes, isMainRiver: false))
+        }
+
+        return channels
+    }
+
 }
 
 // MARK: - File-Private Math & Noise Helpers

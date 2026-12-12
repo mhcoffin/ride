@@ -43,6 +43,65 @@ public struct IndexedTerrainMesh {
         Self.stripRange(ringDistances: ringDistances, minDist: minDist, maxDist: maxDist)
     }
 
+    /// Samples exact rendered terrain triangle height and face slope at `worldXZ` via 2D barycentric interpolation
+    /// over the local ring strips around `nearCourseDist`.
+    public func sampleSurface(
+        at worldXZ: SIMD2<Float>,
+        nearCourseDist: Float,
+        searchMargin: Float = 44.0
+    ) -> (y: Float, slope: Float)? {
+        guard !vertices.isEmpty, !indices.isEmpty, indicesPerRingStrip >= 3 else { return nil }
+        let strips = stripRange(minDist: nearCourseDist - searchMargin, maxDist: nearCourseDist + searchMargin)
+        guard !strips.isEmpty else { return nil }
+        let idxStart = strips.lowerBound * indicesPerRingStrip
+        let idxEnd = min(indices.count, strips.upperBound * indicesPerRingStrip)
+        guard idxStart + 2 < idxEnd else { return nil }
+
+        let px = worldXZ.x
+        let pz = worldXZ.y
+        var bestY: Float = -Float.greatestFiniteMagnitude
+        var bestSlope: Float = 0.0
+        var found = false
+
+        var k = idxStart
+        while k + 2 < idxEnd {
+            let p0 = vertices[Int(indices[k])].position
+            let p1 = vertices[Int(indices[k + 1])].position
+            let p2 = vertices[Int(indices[k + 2])].position
+            k += 3
+
+            let minX = min(p0.x, min(p1.x, p2.x))
+            let maxX = max(p0.x, max(p1.x, p2.x))
+            if px < minX - 1e-4 || px > maxX + 1e-4 { continue }
+            let minZ = min(p0.z, min(p1.z, p2.z))
+            let maxZ = max(p0.z, max(p1.z, p2.z))
+            if pz < minZ - 1e-4 || pz > maxZ + 1e-4 { continue }
+
+            let v0x = p1.x - p0.x, v0z = p1.z - p0.z
+            let v1x = p2.x - p0.x, v1z = p2.z - p0.z
+            let det = v0x * v1z - v1x * v0z
+            if abs(det) < 1e-6 { continue }
+            let invDet = 1.0 / det
+            let dx = px - p0.x, dz = pz - p0.z
+            let v = (dx * v1z - v1x * dz) * invDet
+            if v < -1e-4 || v > 1.0001 { continue }
+            let w = (v0x * dz - dx * v0z) * invDet
+            if w < -1e-4 || v + w > 1.0001 { continue }
+            let u = 1.0 - v - w
+            if u < -1e-4 { continue }
+
+            let y = u * p0.y + v * p1.y + w * p2.y
+            if !found || y > bestY {
+                let n = simd_cross(p1 - p0, p2 - p0)
+                let slope = hypot(n.x, n.z) / max(1e-4, abs(n.y))
+                bestY = y
+                bestSlope = slope
+                found = true
+            }
+        }
+        return found ? (bestY, bestSlope) : nil
+    }
+
     /// Pure binary-search window query over monotonically increasing `ringDistances`.
     public static func stripRange(ringDistances: [Float], minDist: Float, maxDist: Float) -> Range<Int> {
         guard ringDistances.count >= 2, maxDist >= minDist else { return 0..<0 }
