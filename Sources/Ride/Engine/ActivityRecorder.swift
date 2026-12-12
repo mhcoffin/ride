@@ -677,11 +677,13 @@ public final class ActivityRecorder: ObservableObject {
 
     /// Encodes `activity` to `.fit`, writes it atomically to `activitiesDirectory` (plus mirrors to
     /// iCloud Drive/RideActivities if iCloud Drive is enabled), and records it in `savedActivities`.
-    public func saveActivity(_ activity: RecordedActivity, title: String) throws -> SavedActivityRecord {
+    public func saveActivity(
+        _ activity: RecordedActivity, title: String, perceivedExertion: Int? = nil
+    ) throws -> SavedActivityRecord {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalTitle = cleanTitle.isEmpty ? activity.workoutName : cleanTitle
 
-        let fitData = FITActivityEncoder.encode(activity: activity)
+        let fitData = FITActivityEncoder.encode(activity: activity, perceivedExertion: perceivedExertion)
         let fileName = Self.makeFITFileName(date: activity.startTime, title: finalTitle)
 
         try FileManager.default.createDirectory(at: activitiesDirectory, withIntermediateDirectories: true)

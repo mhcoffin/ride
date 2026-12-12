@@ -11,6 +11,7 @@ public struct RideFinishSheetView: View {
     @State private var activity: RecordedActivity?
     @State private var rideTitle: String = ""
     @State private var rideDescription: String = ""
+    @State private var perceivedExertion: Int?
     @State private var savedRecord: SavedActivityRecord?
     @State private var saveError: String?
     @State private var showDiscardConfirm = false
@@ -81,6 +82,8 @@ public struct RideFinishSheetView: View {
                                 .disabled(strava.uploadState.isBusy)
                         }
 
+                        effortRating
+
                         // Key metrics grid
                         let s = activity.summary
                         LazyVGrid(columns: [
@@ -117,6 +120,7 @@ public struct RideFinishSheetView: View {
                     }
                     .padding(20)
                 }
+                .frame(height: 360)
             } else {
                 VStack(spacing: 10) {
                     Image(systemName: "bicycle")
@@ -253,6 +257,38 @@ public struct RideFinishSheetView: View {
     }
 
     @ViewBuilder
+    private var effortRating: some View {
+        if savedRecord == nil {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("How hard was the whole ride?").font(.headline)
+                    Spacer()
+                    Text("RPE · Optional").font(.caption).foregroundStyle(.secondary)
+                }
+                Picker("Perceived exertion", selection: $perceivedExertion) {
+                    Text("Skip").tag(nil as Int?)
+                    ForEach(1...10, id: \.self) { score in
+                        Text("\(score)").tag(Optional(score))
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .disabled(strava.uploadState.isBusy)
+                HStack {
+                    Text("1 · Easy")
+                    Spacer()
+                    Text("10 · Maximum effort")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+        } else if let perceivedExertion {
+            Text("Perceived effort saved in .fit · \(perceivedExertion)/10")
+                .font(.subheadline.weight(.medium))
+        }
+    }
+
+    @ViewBuilder
     private var statusBanner: some View {
         if let saveError {
             HStack(spacing: 8) {
@@ -307,7 +343,9 @@ public struct RideFinishSheetView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Uploaded to Strava!")
                         .font(.caption.bold())
-                    Text("TrainerRoad will import it automatically via Activity Sync.")
+                    Text(perceivedExertion == nil
+                         ? "TrainerRoad imports rides when Activity Sync is enabled."
+                         : "If TrainerRoad asks, enter your effort rating there too.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -363,7 +401,9 @@ public struct RideFinishSheetView: View {
         guard let activity else { return nil }
         saveError = nil
         do {
-            let record = try engine.activityRecorder.saveActivity(activity, title: rideTitle)
+            let record = try engine.activityRecorder.saveActivity(
+                activity, title: rideTitle, perceivedExertion: perceivedExertion
+            )
             savedRecord = record
             engine.activityRecorder.discardCurrentRecording()
             return record
