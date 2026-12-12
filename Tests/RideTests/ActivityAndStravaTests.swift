@@ -201,19 +201,10 @@ final class ActivityAndStravaTests: XCTestCase {
         var sessionSubSport: UInt8?
         var sessionNumLaps: UInt16?
         var sessionThresholdPower: UInt16?
-        var sessionStartLat: Int32?
-        var sessionStartLon: Int32?
-        var sessionNecLat: Int32?
-        var sessionNecLon: Int32?
-        var sessionSwcLat: Int32?
-        var sessionSwcLon: Int32?
         var sessionHasWrongField193 = false
         var lapTriggers: [UInt8] = []
-        var lapStartLats: [Int32] = []
-        var lapEndLats: [Int32] = []
         var recordTimestamps: [UInt32] = []
-        var recordLats: [Double] = []
-        var recordLons: [Double] = []
+        var recordHasGPSField = false
         var activityLocalTS: UInt32?
         var activityEndTS: UInt32?
 
@@ -257,33 +248,19 @@ final class ActivityAndStravaTests: XCTestCase {
                     for f in def.fields {
                         if f.num == 253 {
                             recordTimestamps.append(readUInt32LE(payload, offset: f.offset))
-                        } else if f.num == 0 {
-                            XCTAssertEqual(f.baseType, 0x85, "position_lat must be sint32")
-                            let semi = readSInt32LE(payload, offset: f.offset)
-                            recordLats.append(Double(semi) * 180.0 / 2_147_483_648.0)
-                        } else if f.num == 1 {
-                            XCTAssertEqual(f.baseType, 0x85, "position_long must be sint32")
-                            let semi = readSInt32LE(payload, offset: f.offset)
-                            recordLons.append(Double(semi) * 180.0 / 2_147_483_648.0)
+                        } else if f.num == 0 || f.num == 1 {
+                            recordHasGPSField = true
                         }
                     }
                 case 19: // lap
                     for f in def.fields {
-                        if f.num == 3 { lapStartLats.append(readSInt32LE(payload, offset: f.offset)) }
-                        if f.num == 5 { lapEndLats.append(readSInt32LE(payload, offset: f.offset)) }
                         if f.num == 24 { lapTriggers.append(payload[f.offset]) }
                     }
                 case 18: // session
                     for f in def.fields {
-                        if f.num == 3 { sessionStartLat = readSInt32LE(payload, offset: f.offset) }
-                        if f.num == 4 { sessionStartLon = readSInt32LE(payload, offset: f.offset) }
                         if f.num == 5 { sessionSport = payload[f.offset] }
                         if f.num == 6 { sessionSubSport = payload[f.offset] }
                         if f.num == 26 { sessionNumLaps = readUInt16LE(payload, offset: f.offset) }
-                        if f.num == 29 { sessionNecLat = readSInt32LE(payload, offset: f.offset) }
-                        if f.num == 30 { sessionNecLon = readSInt32LE(payload, offset: f.offset) }
-                        if f.num == 31 { sessionSwcLat = readSInt32LE(payload, offset: f.offset) }
-                        if f.num == 32 { sessionSwcLon = readSInt32LE(payload, offset: f.offset) }
                         if f.num == 45 {
                             XCTAssertEqual(f.baseType, 0x84, "threshold_power must be uint16")
                             sessionThresholdPower = readUInt16LE(payload, offset: f.offset)
@@ -312,26 +289,8 @@ final class ActivityAndStravaTests: XCTestCase {
         XCTAssertEqual(globalCounts[34], 1)
 
         XCTAssertEqual(sessionSport, 2)
-        XCTAssertEqual(sessionSubSport, 58, "Virtual Ride FIT must set sub_sport = 58 (virtual_activity)")
-        XCTAssertNotNil(sessionStartLat)
-        XCTAssertNotNil(sessionStartLon)
-        XCTAssertEqual(lapStartLats.count, 2)
-        XCTAssertEqual(lapEndLats.count, 2)
-        XCTAssertEqual(lapStartLats.first, sessionStartLat, "Lap 0 start position must match session start")
-        if let necLat = sessionNecLat, let swcLat = sessionSwcLat, let necLon = sessionNecLon, let swcLon = sessionSwcLon {
-            XCTAssertGreaterThanOrEqual(necLat, swcLat)
-            XCTAssertGreaterThanOrEqual(necLon, swcLon)
-        } else {
-            XCTFail("Expected session bounding box (nec/swc) coordinates")
-        }
-        XCTAssertEqual(recordLats.count, 90)
-        XCTAssertEqual(recordLons.count, 90)
-        for (lat, lon) in zip(recordLats, recordLons) {
-            XCTAssertGreaterThan(lat, 43.25)
-            XCTAssertLessThan(lat, 43.45)
-            XCTAssertGreaterThan(lon, -68.40)
-            XCTAssertLessThan(lon, -68.10)
-        }
+        XCTAssertEqual(sessionSubSport, 6, "Indoor cycling FIT must set sub_sport = 6 (indoor_cycling)")
+        XCTAssertFalse(recordHasGPSField, "Indoor cycling FIT must not emit synthetic GPS coordinates")
         XCTAssertEqual(sessionNumLaps, 2)
         XCTAssertEqual(sessionThresholdPower, 260, "FTP must be written to FIT session field 45 (threshold_power)")
         XCTAssertFalse(sessionHasWrongField193, "Session must not write FTP to field 193 (workout_rpe)")
@@ -607,17 +566,17 @@ final class ActivityAndStravaTests: XCTestCase {
 
     func testStravaMultipartScopeDuplicateAndCallbackParser() {
         let fitBytes = Data([0x0E, 0x20, 0x54, 0x08, 0x2E, 0x46, 0x49, 0x54])
-        // Default trainer must be false ("0") so Strava keeps Virtual Ride GPS maps
+        // Default trainer must be true ("1") so Strava records clean indoor rides with no synthetic GPS map
         let defaultBody = StravaMultipartBuilder.buildFITUploadBody(
             boundary: "TESTBOUNDARY",
             fitData: fitBytes,
             fileName: "morning.fit",
             name: "Sweet Spot 3x10",
-            description: "The Land That Time Forgot",
+            description: "Recorded with Ride",
             externalID: "abc-123"
         )
         let defaultText = String(decoding: defaultBody, as: UTF8.self)
-        XCTAssertTrue(defaultText.contains("name=\"trainer\"\r\n\r\n0\r\n"))
+        XCTAssertTrue(defaultText.contains("name=\"trainer\"\r\n\r\n1\r\n"))
 
         let body = StravaMultipartBuilder.buildFITUploadBody(
             boundary: "TESTBOUNDARY",
@@ -818,187 +777,226 @@ final class ActivityAndStravaTests: XCTestCase {
         }
     }
 
-    // MARK: - Virtual Island GPS Map & Rider-Free Wildlife Postcard Tests
+    // MARK: - BLE Sensor Status, Unified Settings Tabs & Live Power Trace Overlay Tests
 
-    func testVirtualIslandRouteHaversineLengthAndGulfOfMaineBounds() {
-        let step = 50.0
-        let totalRequested = 10_000.0
-        let steps = Int(totalRequested / step)
-        var prev = VirtualIslandRoute.coordinate(atDistanceMeters: 0)
-        var haversineTotal = 0.0
+    @MainActor
+    func testBluetoothSensorStatusRowStatesAndDisconnectCallbacks() {
+        let trainerID = UUID()
+        let hrID = UUID()
+        let otherID = UUID()
 
-        for i in 1...steps {
-            let cur = VirtualIslandRoute.coordinate(atDistanceMeters: Double(i) * step)
-            XCTAssertGreaterThan(cur.latitude, 43.25)
-            XCTAssertLessThan(cur.latitude, 43.45)
-            XCTAssertGreaterThan(cur.longitude, -68.40)
-            XCTAssertLessThan(cur.longitude, -68.10)
+        var status = BluetoothSensorStatus.empty
+        XCTAssertEqual(status.rowState(for: trainerID), .disconnected)
 
-            let segDist = haversineMeters(lat1: prev.latitude, lon1: prev.longitude, lat2: cur.latitude, lon2: cur.longitude)
-            XCTAssertEqual(segDist, step, accuracy: 1.5, "Each 50m route step must match ~50m real Earth distance")
-            haversineTotal += segDist
-            prev = cur
-        }
-        XCTAssertEqual(haversineTotal, totalRequested, accuracy: totalRequested * 0.015)
+        status.connectingTrainerID = trainerID
+        status.connectingHeartRateID = hrID
+        XCTAssertEqual(status.rowState(for: trainerID), .connecting)
+        XCTAssertEqual(status.rowState(for: hrID), .connecting)
+        XCTAssertEqual(status.rowState(for: otherID), .disconnected)
 
-        // Verify continuous seam when wrapping past full island perimeter (zero GPS teleport jump)
-        let p = VirtualIslandRoute.loopPerimeterMeters
-        let beforeWrap = VirtualIslandRoute.coordinate(atDistanceMeters: p - 10.0)
-        let afterWrap = VirtualIslandRoute.coordinate(atDistanceMeters: p + 10.0)
-        let wrapGap = haversineMeters(lat1: beforeWrap.latitude, lon1: beforeWrap.longitude, lat2: afterWrap.latitude, lon2: afterWrap.longitude)
-        XCTAssertEqual(wrapGap, 20.0, accuracy: 1.5)
+        status.connectingTrainerID = nil
+        status.connectedTrainerID = trainerID
+        status.connectingHeartRateID = nil
+        status.connectedHeartRateID = hrID
+        XCTAssertEqual(status.rowState(for: trainerID), .connected)
+        XCTAssertEqual(status.rowState(for: hrID), .connected)
+
+        let trainer = BluetoothFTMSTrainer(persistRememberedDevices: false)
+        var statusUpdates: [BluetoothSensorStatus] = []
+        trainer.onSensorStatusChange = { statusUpdates.append($0) }
+
+        trainer.simulateTrainerDisconnectForTesting(trainerName: "KICKR", shouldAutoReconnect: true)
+        XCTAssertEqual(statusUpdates.last?.connectingTrainerName, "KICKR")
+        XCTAssertNil(statusUpdates.last?.connectedTrainerID)
+
+        trainer.disconnectTrainer()
+        XCTAssertNil(statusUpdates.last?.connectingTrainerID)
+        XCTAssertNil(statusUpdates.last?.connectedTrainerID)
+        XCTAssertEqual(trainer.connectionState, .disconnected)
+
+        trainer.disconnectHeartRate()
+        XCTAssertNil(statusUpdates.last?.connectedHeartRateID)
+        XCTAssertNil(statusUpdates.last?.connectingHeartRateID)
+
+        // Verify unified 4-tab Settings layout
+        XCTAssertEqual(SetupTab.allCases, [.workouts, .trainer, .world, .strava])
     }
 
     @MainActor
-    func testWildlifePostcardDiscoveryRiderFreeRenderAndSave() throws {
-        let course = CourseGenerator.generate(from: .arcadeShowcase)
-        let shots = RidePostcardRenderer.findCandidateShots(
-            course: course,
-            style: .alpineHigh,
-            wildlifeDensities: .default,
-            maxDistanceRidden: 4000.0
+    func testManualDisconnectSuppressesRememberedAutoReconnectOnRescan() {
+        let suiteName = "ride.test.ble.disconnect.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let savedTrainerID = UUID()
+        let savedHRID = UUID()
+        defaults.set(savedTrainerID.uuidString, forKey: "ride.ble.lastTrainerID")
+        defaults.set("KICKR CORE", forKey: "ride.ble.lastTrainerName")
+        defaults.set(savedHRID.uuidString, forKey: "ride.ble.lastHRID")
+        defaults.set("Polar H10", forKey: "ride.ble.lastHRName")
+
+        let ble = BluetoothFTMSTrainer(userDefaults: defaults, persistRememberedDevices: true)
+        XCTAssertEqual(ble.rememberedTrainerID, savedTrainerID)
+        XCTAssertEqual(ble.rememberedHRID, savedHRID)
+
+        // Initial scan allows auto-reconnecting remembered devices.
+        ble.startScanning(autoReconnectRemembered: true)
+        XCTAssertTrue(ble.canAutoReconnectRememberedTrainer())
+        XCTAssertTrue(ble.canAutoReconnectRememberedTrainer(discoveredID: savedTrainerID))
+        XCTAssertFalse(ble.canAutoReconnectRememberedTrainer(discoveredID: UUID()))
+        XCTAssertTrue(ble.canAutoReconnectRememberedHeartRate(discoveredID: savedHRID))
+
+        // Manual trainer disconnect must stick across subsequent "Scan BLE" presses,
+        // without suppressing the HR strap.
+        ble.disconnectTrainer()
+        ble.startScanning(autoReconnectRemembered: true)
+        XCTAssertNil(ble.connectingTrainerID)
+        XCTAssertFalse(ble.canAutoReconnectRememberedTrainer())
+        XCTAssertFalse(ble.canAutoReconnectRememberedTrainer(discoveredID: savedTrainerID))
+        XCTAssertTrue(ble.canAutoReconnectRememberedHeartRate())
+        XCTAssertTrue(ble.canAutoReconnectRememberedHeartRate(discoveredID: savedHRID))
+
+        // Manual HR disconnect must likewise stick across rescans.
+        ble.disconnectHeartRate()
+        ble.startScanning(autoReconnectRemembered: true)
+        XCTAssertNil(ble.connectingHeartRateID)
+        XCTAssertFalse(ble.canAutoReconnectRememberedHeartRate())
+        XCTAssertFalse(ble.canAutoReconnectRememberedHeartRate(discoveredID: savedHRID))
+
+        // Stopping BLE mode and re-entering it starts a fresh session so saved devices reconnect again.
+        ble.stop()
+        ble.startScanning(autoReconnectRemembered: true)
+        XCTAssertTrue(ble.canAutoReconnectRememberedTrainer(discoveredID: savedTrainerID))
+        XCTAssertTrue(ble.canAutoReconnectRememberedHeartRate(discoveredID: savedHRID))
+    }
+
+    @MainActor
+    func testLivePowerTraceTracksTimelineAndRestoresAcrossRecovery() throws {
+        let dir = tempRoot.appendingPathComponent("PowerTrace", isDirectory: true)
+        let recorder = ActivityRecorder(activitiesDirectory: dir, iCloudMirrorDirectory: nil)
+        let ble = BluetoothFTMSTrainer(persistRememberedDevices: false)
+        let engine = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            activityRecorder: recorder,
+            bluetoothTrainer: ble,
+            startPlaying: false
         )
-        XCTAssertFalse(shots.isEmpty, "Default wildlife ride should yield postcard candidates")
-        XCTAssertNotNil(shots[0].species, "Top postcard shot should feature wildlife when wildlife is enabled")
-        XCTAssertTrue(shots[0].caption.contains(VirtualIslandRoute.islandName))
+        engine.trainerMode = .bluetooth
 
-        // Render rider-free wildlife postcard on GPU and verify valid JPEG output
-        let renderer = RidePostcardRenderer()
-        let img = try XCTUnwrap(renderer.renderPostcard(
-            shot: shots[0],
-            course: course,
-            style: .alpineHigh,
-            wildlifeDensities: .default,
-            ftp: 260,
-            width: 480,
-            height: 288
-        ))
-        let jpeg = try XCTUnwrap(RidePostcardRenderer.encodeJPEG(img, quality: 0.88))
-        XCTAssertGreaterThan(jpeg.count, 4000)
-        XCTAssertEqual(jpeg[0], 0xFF)
-        XCTAssertEqual(jpeg[1], 0xD8, "Encoded postcard must be valid JPEG (SOI FF D8)")
-
-        // Verify fallback scenic shots when all wildlife is turned off
-        let scenicOnly = RidePostcardRenderer.findCandidateShots(
-            course: course,
-            style: .forestValley,
-            wildlifeDensities: .uniform(0.0),
-            maxDistanceRidden: 1000.0
-        )
-        XCTAssertFalse(scenicOnly.isEmpty)
-        XCTAssertTrue(scenicOnly.allSatisfy { $0.species == nil })
-
-        // Verify saving activity with postcard writes both .fit and .jpg locally and in iCloud mirror
-        let localDir = tempRoot.appendingPathComponent("PhotoSaveLocal", isDirectory: true)
-        let cloudRoot = tempRoot.appendingPathComponent("PhotoSaveCloud", isDirectory: true)
-        let cloudDir = cloudRoot.appendingPathComponent("RideActivities", isDirectory: true)
-        try FileManager.default.createDirectory(at: cloudRoot, withIntermediateDirectories: true)
-
-        let recorder = ActivityRecorder(activitiesDirectory: localDir, iCloudMirrorDirectory: cloudDir)
-        let start = Date(timeIntervalSince1970: 1_765_500_000)
-        for i in 0..<8 {
-            recorder.ingestTick(
-                now: start.addingTimeInterval(Double(i)),
-                dt: 1.0,
-                isActive: true,
-                isSimulated: false,
-                workoutName: "Island Trial",
-                intervalIndex: 0,
-                intervalName: "Warmup",
-                watts: 200,
-                cadenceRPM: 90,
-                heartRateBPM: 140,
-                speedMS: 9.5,
-                altitudeMeters: 40,
-                grade: 0.01
-            )
-        }
-        let snap = try XCTUnwrap(recorder.makeSnapshot(workoutName: "Island Trial", ftp: 260, now: start.addingTimeInterval(8)))
-        let saved = try recorder.saveActivity(snap, title: "Island Trial", postcardJPEGData: jpeg)
-        XCTAssertEqual(saved.hasVirtualGPS, true)
-        let photoURL = try XCTUnwrap(recorder.photoFileURL(for: saved))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: photoURL.path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: cloudDir.appendingPathComponent(photoURL.lastPathComponent).path))
-
-        // Verify savePostcardJPEGData replaces photo and ignores unknown activity IDs
-        let replacementBytes = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])
-        XCTAssertNil(recorder.savePostcardJPEGData(replacementBytes, for: UUID()))
-        let replacedURL = try XCTUnwrap(recorder.savePostcardJPEGData(replacementBytes, for: saved.id))
-        XCTAssertEqual(try Data(contentsOf: replacedURL), replacementBytes)
-        XCTAssertEqual(try Data(contentsOf: cloudDir.appendingPathComponent(replacedURL.lastPathComponent)), replacementBytes)
-
-        // Verify soaring orbit formula moves eagle away from orbit center by orbitR
-        let eagleInst = WildlifeInstance(
-            position: SIMD3<Float>(10, 40, -100),
-            scale: 1.0,
-            yaw: 0.5,
-            orbitOrWalk: 24.0,
-            phase: 1.0,
-            courseDistance: 120.0,
-            densityThreshold: 0.1,
-            hueShift: 0.0,
-            animSpeed: 1.0,
-            isPrehistoric: false
-        )
-        let soaringPos = RidePostcardRenderer.soaringWorldPosition(for: eagleInst, at: 12.0)
-        let horizOffset = hypot(Double(soaringPos.x - 10.0), Double(soaringPos.z - (-100.0)))
-        XCTAssertEqual(horizOffset, 24.0, accuracy: 0.01)
-
-        // Verify suppressFlee keeps ground wildlife calm (runBlend == 0) even inside fleeDistance
-        let wildlifeData = AlpineHighMeshBuilder.buildCourseData(course: course).wildlife
-        if let stagPlans = wildlifeData.walkerPlans[.stag], let firstStag = stagPlans.first {
-            let evalPos = WildlifeGroundWalkerEvaluator.evaluatePlan(firstStag, at: 12.0)
-            let stagPos = SIMD3<Float>(evalPos.positionAndScale.x, evalPos.positionAndScale.y, evalPos.positionAndScale.z)
-            var outInst: [WildlifeInstance] = []
-            var outBones: [simd_float4x4] = []
-            WildlifeGroundAnimalSimulator.evaluateSnapshotWithRig(
-                species: .stag,
-                plans: [firstStag],
-                course: course,
-                terrainQuery: wildlifeData.terrainQuery,
-                riderPos: stagPos + SIMD3<Float>(0, 0, 10),
-                riderSpeed: 0,
-                worldTime: 12.0,
-                minDist: max(0, firstStag.minCourseDistance - 50),
-                maxDist: firstStag.maxCourseDistance + 50,
-                density: 1.0,
-                into: &outInst,
-                outRigBones: &outBones,
-                emitRigBones: false,
-                suppressFlee: true
-            )
-            XCTAssertEqual(outInst.count, 1)
-            XCTAssertEqual(outInst[0].poseParams.z, 0.0, accuracy: 1e-4, "suppressFlee must prevent fleeing run pose in postcards")
+        let t0 = Date(timeIntervalSince1970: 1_765_700_000)
+        for sec in 0..<8 {
+            let ts = t0.addingTimeInterval(Double(sec))
+            engine.injectTelemetryForTesting(TrainerTelemetry(watts: 180 + Double(sec) * 5, cadenceRPM: 90, heartRateBPM: 140, timestamp: ts))
+            engine.advanceClock(dt: 1.0, now: ts)
         }
 
-        // Verify hideRider: true actually omits rider pixels compared to hideRider: false
-        let metal = try XCTUnwrap(MetalRideRenderer(engine: nil, loadCustomAssets: false))
-        let midSample = course.sample(atDistance: 120.0)
-        let withRiderSnap = RideRenderSnapshot(
-            elapsed: midSample.time,
-            distance: midSample.distance,
-            physicalElevation: midSample.physicalElevation,
-            grade: midSample.grade,
-            speedMS: 10.0,
-            targetWatts: 200,
-            actualWatts: 200,
-            ftp: 260,
-            cadenceRPM: 90,
-            zone: .endurance,
-            style: .alpineHigh,
-            isPaused: false,
-            visualTime: 12.0,
-            wildlifeDensities: .uniform(0.0),
-            renderPerformance: .high,
-            hideRider: false
+        XCTAssertGreaterThanOrEqual(recorder.livePowerTrace.count, 7)
+        XCTAssertEqual(recorder.livePowerTrace.last?.watts ?? 0, 215, accuracy: 0.1)
+        for i in 1..<recorder.livePowerTrace.count {
+            XCTAssertGreaterThanOrEqual(recorder.livePowerTrace[i].workoutTime, recorder.livePowerTrace[i - 1].workoutTime)
+        }
+
+        // Checkpoint & reload into a fresh recorder -> livePowerTrace must restore cleanly
+        engine.flushRecoveryCheckpoint(now: t0.addingTimeInterval(8), sync: true)
+        let reloaded = ActivityRecorder(activitiesDirectory: dir, iCloudMirrorDirectory: nil)
+        let cp = try XCTUnwrap(reloaded.pendingRecoveryCheckpoint)
+        reloaded.restoreFromCheckpoint(cp)
+        XCTAssertEqual(reloaded.livePowerTrace, recorder.livePowerTrace)
+
+        // Legacy checkpoint JSON without a `powerTrace` key must still decode and rebuild livePowerTrace from `samples`.
+        let cpEncoder = JSONEncoder()
+        cpEncoder.dateEncodingStrategy = .iso8601
+        let cpData = try cpEncoder.encode(cp)
+        var cpJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: cpData) as? [String: Any])
+        cpJSON.removeValue(forKey: "powerTrace")
+        let legacyCPData = try JSONSerialization.data(withJSONObject: cpJSON)
+        let cpDecoder = JSONDecoder()
+        cpDecoder.dateDecodingStrategy = .iso8601
+        let legacyCP = try cpDecoder.decode(ActivityRecoveryCheckpoint.self, from: legacyCPData)
+        XCTAssertNil(legacyCP.powerTrace)
+
+        let legacyRecorder = ActivityRecorder(activitiesDirectory: tempRoot.appendingPathComponent("LegacyCP", isDirectory: true), iCloudMirrorDirectory: nil)
+        legacyRecorder.restoreFromCheckpoint(legacyCP)
+        XCTAssertEqual(legacyRecorder.livePowerTrace.count, legacyCP.samples.count)
+        XCTAssertEqual(legacyRecorder.livePowerTrace.last?.watts ?? 0, 215, accuracy: 0.1)
+
+        // Legacy activities_index.json entries containing removed `photoFileName` and `hasVirtualGPS` keys must decode cleanly.
+        let legacyRecordJSON = """
+        [
+          {
+            "id": "\(UUID().uuidString)",
+            "title": "Gulf Ride",
+            "workoutName": "Endurance",
+            "startedAt": "2026-12-10T12:00:00Z",
+            "endedAt": "2026-12-10T13:00:00Z",
+            "timerSeconds": 3600,
+            "distanceMeters": 30000,
+            "ascentMeters": 420,
+            "avgWatts": 210,
+            "normalizedPower": 215,
+            "tss": 62,
+            "avgHeartRateBPM": 145,
+            "isSimulated": false,
+            "fitFileName": "gulf.fit",
+            "photoFileName": "gulf.jpg",
+            "hasVirtualGPS": true
+          }
+        ]
+        """.data(using: .utf8)!
+        let decodedRecords = try cpDecoder.decode([SavedActivityRecord].self, from: legacyRecordJSON)
+        XCTAssertEqual(decodedRecords.count, 1)
+        XCTAssertEqual(decodedRecords[0].title, "Gulf Ride")
+        XCTAssertEqual(decodedRecords[0].fitFileName, "gulf.fit")
+
+        reloaded.discardCurrentRecording()
+        XCTAssertTrue(reloaded.livePowerTrace.isEmpty)
+    }
+
+    func testActualPowerTraceSegmentsRemainContinuousOnLongRidesAndBreakOnSeek() {
+        // 8-hour workout (28,800 1 Hz points) + 2 hours of extended past-finish riding (stride > 16)
+        var longTrace: [PowerTracePoint] = []
+        longTrace.reserveCapacity(36_000)
+        for sec in 0..<36_000 {
+            longTrace.append(PowerTracePoint(workoutTime: Double(sec), watts: 200))
+        }
+        let segments = WorkoutProfileView.buildActualPowerSegments(
+            trace: longTrace,
+            totalDuration: 28_800,
+            ftp: 250,
+            maxPowerFraction: 1.5,
+            padX: 8,
+            drawWidth: 900,
+            yBottom: 60,
+            drawHeight: 50
         )
-        var withoutRiderSnap = withRiderSnap
-        withoutRiderSnap.hideRider = true
-        let imgWithRider = try XCTUnwrap(metal.renderSnapshot(course: course, snapshot: withRiderSnap, width: 320, height: 192))
-        let imgWithoutRider = try XCTUnwrap(metal.renderSnapshot(course: course, snapshot: withoutRiderSnap, width: 320, height: 192))
-        let pngA = try XCTUnwrap(RidePostcardRenderer.encodeJPEG(imgWithRider, quality: 0.95))
-        let pngB = try XCTUnwrap(RidePostcardRenderer.encodeJPEG(imgWithoutRider, quality: 0.95))
-        XCTAssertNotEqual(pngA, pngB, "hideRider: true must omit the rider and produce a different rendered image")
+        // Must remain a single continuous segment (not shattered into isolated 1-point dots when stride > 15)
+        XCTAssertEqual(segments.count, 1)
+        XCTAssertGreaterThan(segments[0].count, 500)
+        // Last plotted point must reach the end of the workout (x ≈ padX + drawWidth = 908)
+        XCTAssertEqual(segments[0].last?.x ?? 0, 908, accuracy: 1.0)
+
+        // Backwards seek must split into two clean segments rather than drawing a horizontal line backwards.
+        let seekTrace: [PowerTracePoint] = [
+            PowerTracePoint(workoutTime: 10, watts: 180),
+            PowerTracePoint(workoutTime: 11, watts: 185),
+            PowerTracePoint(workoutTime: 12, watts: 190),
+            PowerTracePoint(workoutTime: 5, watts: 160),
+            PowerTracePoint(workoutTime: 6, watts: 165)
+        ]
+        let seekSegments = WorkoutProfileView.buildActualPowerSegments(
+            trace: seekTrace,
+            totalDuration: 600,
+            ftp: 250,
+            maxPowerFraction: 1.5,
+            padX: 8,
+            drawWidth: 600,
+            yBottom: 60,
+            drawHeight: 50
+        )
+        XCTAssertEqual(seekSegments.count, 2)
+        XCTAssertEqual(seekSegments[0].count, 3)
+        XCTAssertEqual(seekSegments[1].count, 2)
     }
 
     @MainActor

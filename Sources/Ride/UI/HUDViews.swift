@@ -3,33 +3,37 @@ import SwiftUI
 public struct TopControlBar: View {
     @ObservedObject var engine: RideEngine
     @Binding var showSetupSheet: Bool
-    @Binding var showJerseyEditor: Bool
+    @Binding var setupInitialTab: SetupTab
     @Binding var showUpdateSheet: Bool
     @Binding var showFinishSheet: Bool
     var updater: AppUpdater?
-    @State private var showSettingsPopover = false
 
     public init(
         engine: RideEngine,
         showSetupSheet: Binding<Bool>,
-        showJerseyEditor: Binding<Bool> = .constant(false),
+        setupInitialTab: Binding<SetupTab> = .constant(.workouts),
         showUpdateSheet: Binding<Bool> = .constant(false),
         showFinishSheet: Binding<Bool> = .constant(false),
         updater: AppUpdater? = nil
     ) {
         self.engine = engine
         self._showSetupSheet = showSetupSheet
-        self._showJerseyEditor = showJerseyEditor
+        self._setupInitialTab = setupInitialTab
         self._showUpdateSheet = showUpdateSheet
         self._showFinishSheet = showFinishSheet
         self.updater = updater
+    }
+
+    private func openSettings(tab: SetupTab) {
+        setupInitialTab = tab
+        showSetupSheet = true
     }
 
     public var body: some View {
         HStack(spacing: 10) {
             // Workout picker button
             Button {
-                showSetupSheet = true
+                openSettings(tab: .workouts)
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "figure.indoor.cycle")
@@ -156,9 +160,9 @@ public struct TopControlBar: View {
                 showFinishSheet = true
             }
 
-            // Trainer status badge (opens Setup sheet)
+            // Trainer status badge (opens Settings -> Trainer & Sensors)
             Button {
-                showSetupSheet = true
+                openSettings(tab: .trainer)
             } label: {
                 HStack(spacing: 6) {
                     Circle()
@@ -181,9 +185,9 @@ public struct TopControlBar: View {
                 }
             }
 
-            // Settings affordance (section markers, wildlife density & future ride preferences)
+            // Unified Settings sheet button (opens Settings -> World & Graphics)
             Button {
-                showSettingsPopover.toggle()
+                openSettings(tab: .world)
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "gearshape.fill")
@@ -198,28 +202,7 @@ public struct TopControlBar: View {
                 .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 1))
             }
             .buttonStyle(.plain)
-            .help("Ride Settings (Section Markers, Wildlife & Preferences)")
-            .popover(isPresented: $showSettingsPopover, arrowEdge: .bottom) {
-                RideSettingsPopover(
-                    engine: engine,
-                    updater: updater,
-                    onOpenJerseyEditor: {
-                        showSettingsPopover = false
-                        DispatchQueue.main.async {
-                            showJerseyEditor = true
-                        }
-                    },
-                    onOpenUpdates: {
-                        showSettingsPopover = false
-                        DispatchQueue.main.async {
-                            showUpdateSheet = true
-                            if updater?.availableRelease == nil {
-                                updater?.checkForUpdates(userInitiated: true)
-                            }
-                        }
-                    }
-                )
-            }
+            .help("Ride Settings (Workouts, Trainer & Sensors, World & Graphics, Strava)")
 
             // Minimal HUD toggle
             Button {
@@ -237,11 +220,6 @@ public struct TopControlBar: View {
             .help("Toggle Minimal HUD (H)")
         }
         .foregroundStyle(.white)
-        .onChange(of: engine.isFrozen) { _, isFrozen in
-            if isFrozen {
-                showSettingsPopover = false
-            }
-        }
     }
 }
 
@@ -596,7 +574,7 @@ public struct PowerAndMetricsHUD: View {
             // Right: Cadence, HR, Speed, Distance, Elevation
             HStack(spacing: 16) {
                 metricTile(label: "CADENCE", value: "\(Int(engine.cadenceRPM.rounded()))", unit: "RPM")
-                metricTile(label: "HEART RATE", value: engine.heartRateBPM.map { "\($0)" } ?? "--", unit: "BPM", tint: .red.opacity(0.95))
+                metricTile(label: "HEART RATE", value: engine.heartRateBPM.map { "\($0)" } ?? "--", unit: "BPM")
                 Divider().frame(height: 30).overlay(.white.opacity(0.18))
                 metricTile(label: "SPEED", value: String(format: "%.1f", engine.currentSpeedKmh), unit: "KM/H")
                 metricTile(label: "CLIMB", value: "\(Int(engine.elevationGainedMeters.rounded()))", unit: "M")
@@ -864,574 +842,6 @@ private struct EffortSliderTrack: View {
     }
 }
 
-public struct RideSettingsPopover: View {
-    @ObservedObject var engine: RideEngine
-    var updater: AppUpdater? = nil
-    var onOpenJerseyEditor: () -> Void = {}
-    var onOpenUpdates: () -> Void = {}
-    @State private var cachedJerseyPreview: NSImage? = nil
-
-    private let wildlifePresets: [(label: String, value: Double)] = [
-        ("All Off", 0.0),
-        ("Sparse", 0.25),
-        ("Balanced", 0.60),
-        ("Abundant", 1.0)
-    ]
-
-    public var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Label("Settings", systemImage: "gearshape.fill")
-                        .font(.system(size: 14, weight: .bold))
-                    Spacer()
-                }
-
-                Divider()
-
-                // Section 0: ERG Control Mode (Strict ERG vs Soft-ERG location-based goals)
-                VStack(alignment: .leading, spacing: 8) {
-                    Label("ERG Control", systemImage: "dial.medium.fill")
-                        .font(.system(size: 12, weight: .bold))
-
-                    HStack(spacing: 6) {
-                        ForEach(ErgControlMode.allCases) { mode in
-                            let selected = engine.ergControlMode == mode
-                            Button {
-                                engine.ergControlMode = mode
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: mode.iconName)
-                                        .font(.system(size: 11, weight: .semibold))
-                                    Text(mode.title)
-                                        .font(.system(size: 11.5, weight: selected ? .bold : .medium))
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
-                                .background(
-                                    selected ? Color.accentColor.opacity(0.24) : Color.primary.opacity(0.06),
-                                    in: RoundedRectangle(cornerRadius: 8)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .strokeBorder(selected ? Color.accentColor.opacity(0.70) : Color.clear, lineWidth: 1)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    Text(engine.ergControlMode.subtitle)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    if engine.ergControlMode == .softERG {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text("Auto-Gear Cadence")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Spacer()
-                                Text("\(Int(engine.softErgPreferredCadence.rounded())) RPM")
-                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                    .monospacedDigit()
-                            }
-
-                            Slider(value: $engine.softErgPreferredCadence, in: 70...100, step: 1)
-                                .controlSize(.small)
-
-                            HStack {
-                                Text(String(format: "Zwift Cog Auto-Cal: %.2f×", engine.softErgDrivetrainScale))
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                if abs(engine.softErgDrivetrainScale - 1.0) >= 0.03 {
-                                    Button("Reset") {
-                                        engine.resetSoftErgCalibration()
-                                    }
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .buttonStyle(.plain)
-                                    .foregroundStyle(Color.accentColor)
-                                }
-                            }
-                        }
-                        .padding(9)
-                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    }
-                }
-
-                Divider()
-
-                // Section 0b: Graphics & Power (Render Scale, FPS Cap & Quality Presets for 4K/5K quiet riding)
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Label("Graphics & Power", systemImage: "fan.fill")
-                            .font(.system(size: 12, weight: .bold))
-                        Spacer()
-                        Text(graphicsSummaryText)
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                    }
-
-                    HStack(spacing: 6) {
-                        ForEach(GraphicsQualityPreset.allCases) { preset in
-                            let selected = engine.renderPerformance.matchingQuickPreset == preset
-                            Button {
-                                switch preset {
-                                case .high: engine.renderPerformance = .high
-                                case .balanced: engine.renderPerformance = .balanced
-                                case .quiet: engine.renderPerformance = .quiet
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: preset.iconName)
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                    Text(preset.title)
-                                        .font(.system(size: 11, weight: selected ? .bold : .medium))
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
-                                .background(
-                                    selected ? Color.accentColor.opacity(0.24) : Color.primary.opacity(0.06),
-                                    in: RoundedRectangle(cornerRadius: 8)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .strokeBorder(selected ? Color.accentColor.opacity(0.70) : Color.clear, lineWidth: 1)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    Text(engine.renderPerformance.quality.subtitle)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text("Render Scale")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Spacer()
-                                Text(renderScaleDetailText)
-                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                                    .monospacedDigit()
-                                    .foregroundStyle(.secondary)
-                            }
-
-                            Slider(
-                                value: $engine.renderPerformance.renderScale,
-                                in: RenderPerformanceSettings.minRenderScale...RenderPerformanceSettings.maxRenderScale,
-                                step: 0.05
-                            )
-                            .controlSize(.small)
-                        }
-
-                        HStack(spacing: 6) {
-                            Text("Frame Cap")
-                                .font(.system(size: 11, weight: .semibold))
-                            Spacer()
-                            ForEach(RenderFrameRateCap.allCases) { cap in
-                                let selected = engine.renderPerformance.maxFPS == cap
-                                Button {
-                                    engine.renderPerformance.maxFPS = cap
-                                } label: {
-                                    Text(cap.title)
-                                        .font(.system(size: 10.5, weight: selected ? .bold : .medium, design: .monospaced))
-                                        .monospacedDigit()
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .background(
-                                            selected ? Color.accentColor.opacity(0.24) : Color.primary.opacity(0.06),
-                                            in: RoundedRectangle(cornerRadius: 6)
-                                        )
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 6)
-                                                .strokeBorder(selected ? Color.accentColor.opacity(0.70) : Color.clear, lineWidth: 1)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-
-                        Divider().opacity(0.35)
-
-                        Toggle(isOn: $engine.isSafeMode2D) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("HUD-Only Safe Mode (Pause 3D · Key G)")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text("Suspends 3D Metal rendering while keeping trainer ERG control and FIT power recording active.")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                    }
-                    .padding(9)
-                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                }
-
-                Divider()
-
-                // Section 1: Section Markers (Road Sign vs Overhead Gate)
-                VStack(alignment: .leading, spacing: 8) {
-                    Label("Section Markers", systemImage: "signpost.right.fill")
-                        .font(.system(size: 12, weight: .bold))
-
-                    HStack(spacing: 6) {
-                        ForEach(SectionMarkerStyle.allCases) { style in
-                            let selected = engine.sectionMarkerStyle == style
-                            Button {
-                                engine.sectionMarkerStyle = style
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: style.iconName)
-                                        .font(.system(size: 11, weight: .semibold))
-                                    Text(style.title)
-                                        .font(.system(size: 11.5, weight: selected ? .bold : .medium))
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
-                                .background(
-                                    selected ? Color.accentColor.opacity(0.24) : Color.primary.opacity(0.06),
-                                    in: RoundedRectangle(cornerRadius: 8)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .strokeBorder(selected ? Color.accentColor.opacity(0.70) : Color.clear, lineWidth: 1)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    Text(engine.sectionMarkerStyle.subtitle)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Divider()
-
-                // Section 1b: Rider Cycling Jersey (Zone Color vs. Custom Photo)
-                VStack(alignment: .leading, spacing: 8) {
-                    Label("Rider Jersey", systemImage: "tshirt.fill")
-                        .font(.system(size: 12, weight: .bold))
-
-                    HStack(spacing: 6) {
-                        let usingCustom = engine.customJersey.isEnabled && engine.hasCustomJerseyPhoto
-                        Button {
-                            engine.customJersey.isEnabled = false
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "flame.fill")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text("Zone Color")
-                                    .font(.system(size: 11.5, weight: !usingCustom ? .bold : .medium))
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background(
-                                !usingCustom ? Color.accentColor.opacity(0.24) : Color.primary.opacity(0.06),
-                                in: RoundedRectangle(cornerRadius: 8)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .strokeBorder(!usingCustom ? Color.accentColor.opacity(0.70) : Color.clear, lineWidth: 1)
-                            )
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            if engine.hasCustomJerseyPhoto {
-                                engine.customJersey.isEnabled = true
-                            } else {
-                                presentCustomJerseyOpenPanel(for: engine) {
-                                    onOpenJerseyEditor()
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "photo.fill")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text("Custom Photo")
-                                    .font(.system(size: 11.5, weight: usingCustom ? .bold : .medium))
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background(
-                                usingCustom ? Color.accentColor.opacity(0.24) : Color.primary.opacity(0.06),
-                                in: RoundedRectangle(cornerRadius: 8)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .strokeBorder(usingCustom ? Color.accentColor.opacity(0.70) : Color.clear, lineWidth: 1)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    if engine.hasCustomJerseyPhoto {
-                        HStack(spacing: 10) {
-                            if let preview = cachedJerseyPreview {
-                                Image(nsImage: preview)
-                                    .resizable()
-                                    .aspectRatio(contentMode: .fill)
-                                    .frame(width: 46, height: 54)
-                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .strokeBorder(Color.primary.opacity(0.18), lineWidth: 1)
-                                    )
-                            }
-
-                            VStack(alignment: .leading, spacing: 5) {
-                                HStack(spacing: 6) {
-                                    Button("Adjust Fit…") {
-                                        engine.customJersey.isEnabled = true
-                                        onOpenJerseyEditor()
-                                    }
-                                    .controlSize(.small)
-
-                                    Button("Replace…") {
-                                        presentCustomJerseyOpenPanel(for: engine) {
-                                            onOpenJerseyEditor()
-                                        }
-                                    }
-                                    .controlSize(.small)
-                                }
-
-                                Button(role: .destructive) {
-                                    engine.clearCustomJerseyPhoto()
-                                } label: {
-                                    Text("Remove Photo")
-                                        .font(.system(size: 10.5, weight: .medium))
-                                }
-                                .buttonStyle(.plain)
-                                .foregroundStyle(.secondary)
-                            }
-
-                            Spacer(minLength: 0)
-                        }
-                        .padding(8)
-                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    } else {
-                        Text("Pick a flat-lay photo of the back of your jersey to wear it on the 3D cyclist.")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    if let err = engine.customJerseyError {
-                        Text(err)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.red)
-                    }
-                }
-                .onAppear { refreshJerseyPreview() }
-                .onChange(of: engine.customJerseyPhotoID) { _, _ in refreshJerseyPreview() }
-                .onChange(of: engine.customJersey) { _, _ in refreshJerseyPreview() }
-
-                Divider()
-
-                // Section 2: Per-Species Wildlife Density Controls (Categorized & Extensible)
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Label("Scene Wildlife", systemImage: "pawprint.fill")
-                            .font(.system(size: 12, weight: .bold))
-                        Spacer()
-                        Text(wildlifeSummaryText)
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
-
-                    // Global quick presets
-                    HStack(spacing: 6) {
-                        ForEach(wildlifePresets, id: \.label) { preset in
-                            let isUniformMatch = WildlifeSpecies.allCases.allSatisfy {
-                                abs(engine.wildlifeDensities[$0] - preset.value) < 0.03
-                            }
-                            Button {
-                                engine.wildlifeDensities.setAll(preset.value)
-                            } label: {
-                                Text(preset.label)
-                                    .font(.system(size: 10.5, weight: isUniformMatch ? .bold : .medium))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 5)
-                                    .background(
-                                        isUniformMatch ? Color.accentColor.opacity(0.24) : Color.primary.opacity(0.06),
-                                        in: RoundedRectangle(cornerRadius: 7)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    // Categorized per-species sliders (Animals, Birds, Prehistoric, and future Whimsical!)
-                    ForEach(WildlifeCategory.allCases) { category in
-                        let catEnabled = engine.wildlifeDensities.isCategoryEnabled(category)
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Label(category.title, systemImage: category.iconName)
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Button {
-                                    engine.wildlifeDensities.setCategory(category, to: catEnabled ? 0.0 : 0.60)
-                                } label: {
-                                    Text(catEnabled ? "Turn Off" : "Turn On")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(catEnabled ? Color.secondary : Color.accentColor)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 2)
-                                        .background(Color.primary.opacity(0.06), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-
-                            ForEach(category.species) { species in
-                                speciesSliderRow(species)
-                            }
-                        }
-                        .padding(9)
-                        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    }
-                }
-
-                Divider()
-
-                // Section 3: Workout Finish Behavior
-                Toggle(isOn: $engine.continueAfterWorkout) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Continue Past Finish")
-                            .font(.system(size: 12, weight: .semibold))
-                        Text("Keep riding at the final ERG target after the workout ends")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .toggleStyle(.switch)
-
-                Divider()
-
-                // Section 4: Custom 3D Assets (USDZ / glTF / GLB PBR drop-in folder)
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("Custom 3D Assets (.usdz / .glb)", systemImage: "cube.transparent.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                    Text("Drop named models (e.g. bear.usdz, stag.glb, conifer.glb) into the Assets folder to override procedural meshes with PBR textures.")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    HStack(spacing: 8) {
-                        Button {
-                            let dir = AssetCatalog.userAssetsDirectory
-                            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                            NSWorkspace.shared.open(dir)
-                        } label: {
-                            Label("Open Folder", systemImage: "folder")
-                                .font(.system(size: 11, weight: .medium))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        Button {
-                            NotificationCenter.default.post(name: MetalRideRenderer.reloadAssetsNotification, object: nil)
-                        } label: {
-                            Label("Reload", systemImage: "arrow.clockwise")
-                                .font(.system(size: 11, weight: .medium))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-
-                if let updater {
-                    Divider()
-                    UpdateSettingsSection(updater: updater, onOpenUpdates: onOpenUpdates)
-                }
-            }
-            .padding(16)
-        }
-        .frame(width: 344)
-        .frame(maxHeight: 560)
-    }
-
-    private var graphicsSummaryText: String {
-        let pct = Int((engine.renderPerformance.renderScale * 100.0).rounded())
-        let fps = engine.renderPerformance.maxFPS.rawValue
-        if engine.renderPerformance.matchingQuickPreset == nil {
-            return "Custom · \(pct)% · \(fps) FPS"
-        }
-        return "\(pct)% · \(fps) FPS"
-    }
-
-    private var renderScaleDetailText: String {
-        let pct = Int((engine.renderPerformance.renderScale * 100.0).rounded())
-        if pct >= 100 {
-            return "100% (Native)"
-        }
-        let pxPct = Int((engine.renderPerformance.relativePixelLoad * 100.0).rounded())
-        return "\(pct)% (\(pxPct)% px)"
-    }
-
-    private var wildlifeSummaryText: String {
-        if !engine.wildlifeDensities.anyEnabled { return "All Off" }
-        let activeCount = WildlifeSpecies.allCases.filter { engine.wildlifeDensities[$0] > 0.005 }.count
-        return "\(activeCount)/\(WildlifeSpecies.allCases.count) active"
-    }
-
-    private func refreshJerseyPreview() {
-        guard let cgSrc = engine.customJerseySourceCGImage else {
-            cachedJerseyPreview = nil
-            return
-        }
-        cachedJerseyPreview = CustomJerseyTextureBuilder.makeTorsoPreviewImage(
-            source: cgSrc,
-            settings: engine.customJersey,
-            width: 84,
-            height: 98
-        )
-    }
-
-    @ViewBuilder
-    private func speciesSliderRow(_ species: WildlifeSpecies) -> some View {
-        let val = engine.wildlifeDensities[species]
-        let isOff = val <= 0.005
-        let binding = Binding<Double>(
-            get: { engine.wildlifeDensities[species] },
-            set: { engine.wildlifeDensities[species] = $0 }
-        )
-
-        HStack(spacing: 8) {
-            Text(species.displayName)
-                .font(.system(size: 11.5, weight: isOff ? .regular : .medium))
-                .foregroundStyle(isOff ? .secondary : .primary)
-                .frame(width: 98, alignment: .leading)
-                .lineLimit(1)
-
-            Slider(value: binding, in: 0...1, step: 0.05)
-                .controlSize(.small)
-
-            Button {
-                engine.wildlifeDensities[species] = isOff ? species.defaultDensity : 0.0
-            } label: {
-                Text(isOff ? "Off" : "\(Int((val * 100).rounded()))%")
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(isOff ? .secondary : .primary)
-                    .frame(width: 36, alignment: .trailing)
-            }
-            .buttonStyle(.plain)
-            .help("Click to toggle \(species.displayName) on/off")
-        }
-    }
-}
-
 public func formatTime(_ seconds: TimeInterval) -> String {
     let total = max(0, Int(seconds.rounded(.down)))
     let mins = total / 60
@@ -1512,82 +922,6 @@ private struct UpdateTopBarBadge: View {
             }
             .buttonStyle(.plain)
             .help("Ride v\(manifest.version) (build \(manifest.build)) is ready to install")
-        }
-    }
-}
-
-private struct UpdateSettingsSection: View {
-    @ObservedObject var updater: AppUpdater
-    var onOpenUpdates: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Label("Software Updates", systemImage: "icloud.and.arrow.down")
-                    .font(.system(size: 12, weight: .semibold))
-                Spacer()
-                Text(updater.currentVersion.description)
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.secondary)
-            }
-
-            Text(statusSubtitle)
-                .font(.system(size: 10))
-                .foregroundStyle(statusColor)
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 8) {
-                Button(action: onOpenUpdates) {
-                    Label(
-                        updater.availableRelease != nil ? "Install Update…" : "Check for Updates…",
-                        systemImage: updater.availableRelease != nil ? "arrow.down.circle.fill" : "arrow.triangle.2.circlepath"
-                    )
-                    .font(.system(size: 11, weight: .medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Spacer()
-
-                Toggle("Auto-check", isOn: $updater.autoCheckOnLaunch)
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
-                    .font(.system(size: 10.5))
-            }
-        }
-    }
-
-    private var statusSubtitle: String {
-        switch updater.state {
-        case .idle:
-            return "Checks \(updater.displayReleasesPath) for published builds."
-        case .checking:
-            return "Checking \(updater.displayReleasesPath)…"
-        case .upToDate(let checkedAt):
-            return "Up to date (checked \(checkedAt.formatted(date: .omitted, time: .shortened)))."
-        case .updateAvailable(let manifest):
-            return "Update ready: v\(manifest.version) (build \(manifest.build))."
-        case .downloadingFromICloud(let manifest):
-            return "Downloading v\(manifest.version) from iCloud Drive…"
-        case .installing(_, let stage):
-            return stage
-        case .folderUnavailable:
-            return "Releases folder not found yet (\(updater.displayReleasesPath))."
-        case .failed(let message):
-            return message
-        }
-    }
-
-    private var statusColor: Color {
-        switch updater.state {
-        case .updateAvailable:
-            return .green
-        case .folderUnavailable:
-            return .orange
-        case .failed:
-            return .red
-        default:
-            return .secondary
         }
     }
 }

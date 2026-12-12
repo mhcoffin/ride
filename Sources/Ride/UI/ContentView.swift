@@ -10,6 +10,8 @@ public struct ContentView: View {
     @State private var showSetupSheet = false
     @State private var setupInitialTab: SetupTab = .workouts
     @State private var pendingOpenStravaSetup = false
+    @State private var pendingOpenJerseyEditor = false
+    @State private var pendingOpenUpdateSheet = false
     @State private var showJerseyEditor = false
     @StateObject private var lookKeyMonitor = HoldToLookKeyMonitor()
 
@@ -54,7 +56,7 @@ public struct ContentView: View {
                 TopControlBar(
                     engine: engine,
                     showSetupSheet: $showSetupSheet,
-                    showJerseyEditor: $showJerseyEditor,
+                    setupInitialTab: $setupInitialTab,
                     showUpdateSheet: $showUpdateSheet,
                     showFinishSheet: $showFinishSheet,
                     updater: updater
@@ -143,9 +145,33 @@ public struct ContentView: View {
         }
         .frame(minWidth: 960, minHeight: 620)
         .sheet(isPresented: $showSetupSheet, onDismiss: {
-            setupInitialTab = .workouts
+            if pendingOpenJerseyEditor {
+                pendingOpenJerseyEditor = false
+                showJerseyEditor = true
+            } else if pendingOpenUpdateSheet {
+                pendingOpenUpdateSheet = false
+                showUpdateSheet = true
+                if updater.availableRelease == nil {
+                    updater.checkForUpdates(userInitiated: true)
+                }
+            } else {
+                setupInitialTab = .workouts
+            }
         }) {
-            SetupSheetView(engine: engine, strava: strava, initialTab: setupInitialTab)
+            SetupSheetView(
+                engine: engine,
+                strava: strava,
+                updater: updater,
+                initialTab: setupInitialTab,
+                onOpenJerseyEditor: {
+                    pendingOpenJerseyEditor = true
+                    showSetupSheet = false
+                },
+                onOpenUpdates: {
+                    pendingOpenUpdateSheet = true
+                    showSetupSheet = false
+                }
+            )
         }
         .sheet(isPresented: $showJerseyEditor) {
             CustomJerseyEditorView(engine: engine)

@@ -6,19 +6,36 @@ public struct StravaSetupView: View {
     @ObservedObject var engine: RideEngine
     @ObservedObject var recorder: ActivityRecorder
     @ObservedObject var strava: StravaUploader
+    var embeddedInScrollView: Bool = false
 
     @State private var uploadingRecordID: UUID?
     @State private var rowErrorMessage: String?
 
-    public init(engine: RideEngine, recorder: ActivityRecorder, strava: StravaUploader) {
+    public init(
+        engine: RideEngine,
+        recorder: ActivityRecorder,
+        strava: StravaUploader,
+        embeddedInScrollView: Bool = false
+    ) {
         self.engine = engine
         self.recorder = recorder
         self.strava = strava
+        self.embeddedInScrollView = embeddedInScrollView
     }
 
     public var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+        if embeddedInScrollView {
+            contentCards
+        } else {
+            ScrollView {
+                contentCards
+                    .padding(20)
+            }
+        }
+    }
+
+    private var contentCards: some View {
+        VStack(alignment: .leading, spacing: 18) {
                 // Card 1: Strava Connection
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
@@ -153,8 +170,6 @@ public struct StravaSetupView: View {
                 .padding(16)
                 .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
             }
-            .padding(20)
-        }
     }
 
     @ViewBuilder
@@ -212,16 +227,6 @@ public struct StravaSetupView: View {
             .controlSize(.small)
             .help("Reveal \(record.fitFileName) in Finder")
 
-            if let photoURL = recorder.photoFileURL(for: record) {
-                Button {
-                    NSWorkspace.shared.activateFileViewerSelecting([photoURL])
-                } label: {
-                    Image(systemName: "photo")
-                }
-                .controlSize(.small)
-                .help("Reveal wildlife photo in Finder")
-            }
-
             if let stravaURL = record.stravaURL {
                 Button {
                     NSWorkspace.shared.open(stravaURL)
@@ -271,13 +276,12 @@ public struct StravaSetupView: View {
         Task {
             defer { uploadingRecordID = nil }
             do {
-                let isLegacyIndoorOnly = !(record.hasVirtualGPS ?? false)
                 let stravaID = try await strava.uploadFITFile(
                     at: fileURL,
                     title: record.title,
-                    description: isLegacyIndoorOnly ? "Recorded with Ride" : "\(VirtualIslandRoute.islandName) · Recorded with Ride",
+                    description: "Recorded with Ride",
                     externalID: record.id.uuidString,
-                    trainer: isLegacyIndoorOnly
+                    trainer: true
                 )
                 recorder.markUploadedToStrava(activityID: record.id, stravaActivityID: stravaID)
             } catch {

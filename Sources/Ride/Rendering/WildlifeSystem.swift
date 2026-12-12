@@ -5015,8 +5015,7 @@ public final class WildlifeGroundAnimalSimulator {
         into outInstances: inout [WildlifeInstance],
         outRigBones: inout [simd_float4x4],
         emitRigBones: Bool = true,
-        applyRigidSideSlopeSink: Bool = false,
-        suppressFlee: Bool = false
+        applyRigidSideSlopeSink: Bool = false
     ) {
         outInstances.removeAll(keepingCapacity: true)
         if emitRigBones {
@@ -5057,7 +5056,7 @@ public final class WildlifeGroundAnimalSimulator {
                     let signedLat = simd_dot(pos - refS.position, refS.right)
                     let aheadDist = simd_dot(pos - riderPos, refS.tangent)
 
-                    if !suppressFlee && Self.shouldTriggerFlee(
+                    if Self.shouldTriggerFlee(
                         species: species,
                         spec: spec,
                         distToRider: distToRider,

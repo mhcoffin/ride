@@ -251,14 +251,12 @@ public final class RideEngine: ObservableObject {
     }
     @Published public private(set) var trainerState: TrainerConnectionState = .simulated
     @Published public private(set) var discoveredDevices: [DiscoveredDevice] = []
+    @Published public private(set) var bluetoothSensorStatus: BluetoothSensorStatus = .empty
     @Published public var importError: String?
 
     public let simulatedTrainer = SimulatedTrainer()
     public let bluetoothTrainer: BluetoothFTMSTrainer
     public let activityRecorder: ActivityRecorder
-    /// Weak handle to the live Metal viewport renderer so rider-free wildlife postcards reuse its
-    /// already-compiled shaders, uploaded course buffers, and loaded custom PBR assets instantaneously.
-    public weak var activeRenderer: MetalRideRenderer?
 
     /// Incremented whenever the course changes so the Metal renderer rebuilds course buffers.
     public private(set) var courseVersion: Int = 1
@@ -542,6 +540,10 @@ public final class RideEngine: ObservableObject {
         bluetoothTrainer.onDiscoveredDevicesChange = { [weak self] devices in
             self?.discoveredDevices = devices
         }
+        bluetoothTrainer.onSensorStatusChange = { [weak self] status in
+            self?.bluetoothSensorStatus = status
+        }
+        bluetoothSensorStatus = bluetoothTrainer.sensorStatus
 
         simulatedTrainer.start()
     }
@@ -598,6 +600,14 @@ public final class RideEngine: ObservableObject {
 
     public func connectBluetoothDevice(_ device: DiscoveredDevice) {
         bluetoothTrainer.connect(deviceID: device.id)
+    }
+
+    public func disconnectBluetoothTrainer() {
+        bluetoothTrainer.disconnectTrainer()
+    }
+
+    public func disconnectBluetoothHeartRate() {
+        bluetoothTrainer.disconnectHeartRate()
     }
 
     public func addAndSelectWorkout(_ workout: Workout, persist: Bool = true) {
@@ -1179,7 +1189,8 @@ public final class RideEngine: ObservableObject {
             heartRateBPM: heartRateBPM,
             speedMS: currentSpeedKmh / 3.6,
             altitudeMeters: currentElevationMeters,
-            grade: currentGrade
+            grade: currentGrade,
+            workoutTime: timelineProgressTime
         )
     }
 

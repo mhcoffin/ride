@@ -19,7 +19,7 @@ public enum RideShaders {
         float4 zoneColor;       // rgb = active PowerZone color, w = powerFraction
         float4 rideParams;      // x = riderDistance, y = speedMS, z = cadenceRPM, w = ergCompliance
         float4 sunDir;          // xyz = normalized sun direction, w = grade
-        float4 wildlifeParams;  // x = density (0..1), y = includePrehistoric (0/1), z = riderUnclip (< -0.5 hides bike contact AO, or wildlife mode), w = riderBikeLean (or swingAmp)
+        float4 wildlifeParams;  // x = density (0..1), y = includePrehistoric (0/1), z = riderUnclip (or wildlife mode), w = riderBikeLean (or swingAmp)
         float4 markerParams;    // x = sectionMarkerStyle (0 = roadSign, 1 = overheadGate), y = gateCount, z = riderTAAMask, w = customJerseyEnabled
         float4 wildlifeLegIK;   // x = frontHipY, y = frontHipZ, z = signedRearHipY (+knee / -hock), w = rearHipZ
         float4 wildlifeGaitParams; // x = walkDuty, y = runDuty, z = runStrideBoost, w = swingAmp
@@ -1825,7 +1825,6 @@ public enum RideShaders {
     // Soft ambient contact occlusion on the road directly beneath both bicycle tires & the unclipped planted right shoe!
     // Eliminates any thin-caster shadow-map gap so the tires & shoe look firmly weighted onto the asphalt.
     float bikeContactAO(float roadU, float halfRoad, float distAlongRoad, float riderDist, float unclip, float lean) {
-        if (unclip < -0.5) { return 1.0; }
         float dz = distAlongRoad - riderDist;
         if (abs(dz) > 1.45) { return 1.0; }
         float dx = roadU * halfRoad;

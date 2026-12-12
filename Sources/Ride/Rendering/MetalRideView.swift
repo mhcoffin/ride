@@ -77,7 +77,6 @@ public struct MetalRideView: NSViewRepresentable {
 
         init(engine: RideEngine) {
             self.renderer = MetalRideRenderer(engine: engine)
-            engine.activeRenderer = self.renderer
             self.lastPerformanceSettings = engine.renderPerformance
         }
 

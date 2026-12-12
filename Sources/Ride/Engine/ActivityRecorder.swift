@@ -17,10 +17,6 @@ public struct SavedActivityRecord: Codable, Identifiable, Equatable, Sendable {
     public let avgHeartRateBPM: Double?
     public let isSimulated: Bool
     public let fitFileName: String
-    public var photoFileName: String?
-    /// True for `.fit` files encoded with `VirtualIslandRoute` GPS coordinates and `sub_sport = 58`.
-    /// Legacy records decoded as `nil` upload with `trainer = true` so Strava classifies them as indoor rides.
-    public var hasVirtualGPS: Bool?
     public var stravaActivityID: Int64?
     public var stravaUploadedAt: Date?
 
@@ -28,10 +24,16 @@ public struct SavedActivityRecord: Codable, Identifiable, Equatable, Sendable {
         guard let stravaActivityID else { return nil }
         return URL(string: "https://www.strava.com/activities/\(stravaActivityID)")
     }
+}
 
-    public var stravaEditURL: URL? {
-        guard let stravaActivityID else { return nil }
-        return URL(string: "https://www.strava.com/activities/\(stravaActivityID)/edit")
+/// 1 Hz live power trace point plotted over `WorkoutProfileView` at the exact workout timeline position.
+public struct PowerTracePoint: Codable, Equatable, Sendable {
+    public let workoutTime: TimeInterval
+    public let watts: Double
+
+    public init(workoutTime: TimeInterval, watts: Double) {
+        self.workoutTime = workoutTime
+        self.watts = watts
     }
 }
 
@@ -67,6 +69,67 @@ public struct ActivityRecoveryCheckpoint: Codable, Equatable, Sendable {
     public let currentLapStartDistanceMeters: Double
     public let currentLapStartAscentMeters: Double
     public let currentLapTimerSeconds: TimeInterval
+    public let powerTrace: [PowerTracePoint]?
+
+    public init(
+        version: Int,
+        savedAt: Date,
+        recordingID: UUID,
+        workout: Workout,
+        ftp: Double,
+        intensityBias: Double,
+        ergControlModeRaw: Int,
+        workoutElapsedSeconds: TimeInterval,
+        rideDistanceMeters: Double,
+        elevationGainedMeters: Double,
+        isSimulated: Bool,
+        startTime: Date,
+        lastSampleTimestamp: Date?,
+        lastAltitudeMeters: Double?,
+        liveTimerSeconds: TimeInterval,
+        liveDistanceMeters: Double,
+        liveAscentMeters: Double,
+        samples: [RecordedSample],
+        completedLaps: [RecordedLap],
+        timerEvents: [RecordedTimerEvent],
+        currentLapIndex: Int?,
+        currentLapName: String,
+        currentLapStartTime: Date?,
+        currentLapStartSampleIndex: Int,
+        currentLapStartDistanceMeters: Double,
+        currentLapStartAscentMeters: Double,
+        currentLapTimerSeconds: TimeInterval,
+        powerTrace: [PowerTracePoint]? = nil
+    ) {
+        self.version = version
+        self.savedAt = savedAt
+        self.recordingID = recordingID
+        self.workout = workout
+        self.ftp = ftp
+        self.intensityBias = intensityBias
+        self.ergControlModeRaw = ergControlModeRaw
+        self.workoutElapsedSeconds = workoutElapsedSeconds
+        self.rideDistanceMeters = rideDistanceMeters
+        self.elevationGainedMeters = elevationGainedMeters
+        self.isSimulated = isSimulated
+        self.startTime = startTime
+        self.lastSampleTimestamp = lastSampleTimestamp
+        self.lastAltitudeMeters = lastAltitudeMeters
+        self.liveTimerSeconds = liveTimerSeconds
+        self.liveDistanceMeters = liveDistanceMeters
+        self.liveAscentMeters = liveAscentMeters
+        self.samples = samples
+        self.completedLaps = completedLaps
+        self.timerEvents = timerEvents
+        self.currentLapIndex = currentLapIndex
+        self.currentLapName = currentLapName
+        self.currentLapStartTime = currentLapStartTime
+        self.currentLapStartSampleIndex = currentLapStartSampleIndex
+        self.currentLapStartDistanceMeters = currentLapStartDistanceMeters
+        self.currentLapStartAscentMeters = currentLapStartAscentMeters
+        self.currentLapTimerSeconds = currentLapTimerSeconds
+        self.powerTrace = powerTrace
+    }
 
     public var summary: RecordedActivitySummary {
         let effectiveEnd = max(savedAt, samples.last?.timestamp ?? startTime)
@@ -216,6 +279,8 @@ public final class ActivityRecorder: ObservableObject {
     @Published public private(set) var recordedDistanceMeters: Double = 0
     @Published public private(set) var recordedAscentMeters: Double = 0
     @Published public private(set) var savedActivities: [SavedActivityRecord] = []
+    /// Live 1 Hz actual-power trace aligned to the workout timeline for `WorkoutProfileView` overlay.
+    @Published public private(set) var livePowerTrace: [PowerTracePoint] = []
     /// Non-nil on launch if a previous ride left an unsaved on-disk recovery checkpoint.
     @Published public private(set) var pendingRecoveryCheckpoint: ActivityRecoveryCheckpoint? = nil
 
@@ -302,11 +367,6 @@ public final class ActivityRecorder: ObservableObject {
         activitiesDirectory.appendingPathComponent(record.fitFileName, isDirectory: false)
     }
 
-    public func photoFileURL(for record: SavedActivityRecord) -> URL? {
-        guard let name = record.photoFileName, !name.isEmpty else { return nil }
-        return activitiesDirectory.appendingPathComponent(name, isDirectory: false)
-    }
-
     /// Feeds live telemetry from `RideEngine` at 20 Hz (or test steps).
     /// Accumulates distance/time internally at full rate and emits 1 Hz FIT samples & UI updates.
     public func ingestTick(
@@ -322,7 +382,8 @@ public final class ActivityRecorder: ObservableObject {
         heartRateBPM: Int?,
         speedMS: Double,
         altitudeMeters: Double,
-        grade: Double
+        grade: Double,
+        workoutTime: TimeInterval? = nil
     ) {
         guard dt > 0 else { return }
 
@@ -350,6 +411,7 @@ public final class ActivityRecorder: ObservableObject {
             self.liveDistanceMeters = 0
             self.liveAscentMeters = 0
             self.samples = []
+            self.livePowerTrace = []
             self.completedLaps = []
             self.timerEvents = [RecordedTimerEvent(timestamp: now, kind: .start)]
             self.currentLapIndex = intervalIndex
@@ -419,6 +481,10 @@ public final class ActivityRecorder: ObservableObject {
                 grade: grade
             )
             samples.append(sample)
+            livePowerTrace.append(PowerTracePoint(
+                workoutTime: max(0.0, workoutTime ?? liveTimerSeconds),
+                watts: max(0.0, watts)
+            ))
             syncPublishedCounters()
         }
     }
@@ -477,6 +543,7 @@ public final class ActivityRecorder: ObservableObject {
         lastAltitudeMeters = nil
         sampleAccumulatedTime = 0
         samples = []
+        livePowerTrace = []
         completedLaps = []
         timerEvents = []
         currentLapIndex = nil
@@ -540,7 +607,8 @@ public final class ActivityRecorder: ObservableObject {
             currentLapStartSampleIndex: currentLapStartSampleIndex,
             currentLapStartDistanceMeters: currentLapStartDistanceMeters,
             currentLapStartAscentMeters: currentLapStartAscentMeters,
-            currentLapTimerSeconds: currentLapTimerSeconds
+            currentLapTimerSeconds: currentLapTimerSeconds,
+            powerTrace: livePowerTrace
         )
     }
 
@@ -575,6 +643,9 @@ public final class ActivityRecorder: ObservableObject {
         liveDistanceMeters = checkpoint.liveDistanceMeters
         liveAscentMeters = checkpoint.liveAscentMeters
         samples = checkpoint.samples
+        livePowerTrace = checkpoint.powerTrace ?? checkpoint.samples.map {
+            PowerTracePoint(workoutTime: $0.elapsedSeconds, watts: $0.watts)
+        }
         completedLaps = checkpoint.completedLaps
 
         var events = checkpoint.timerEvents
@@ -605,13 +676,8 @@ public final class ActivityRecorder: ObservableObject {
     }
 
     /// Encodes `activity` to `.fit`, writes it atomically to `activitiesDirectory` (plus mirrors to
-    /// iCloud Drive/RideActivities if iCloud Drive is enabled), optionally saves a rider-free wildlife
-    /// postcard `.jpg` alongside it, and records it in `savedActivities`.
-    public func saveActivity(
-        _ activity: RecordedActivity,
-        title: String,
-        postcardJPEGData: Data? = nil
-    ) throws -> SavedActivityRecord {
+    /// iCloud Drive/RideActivities if iCloud Drive is enabled), and records it in `savedActivities`.
+    public func saveActivity(_ activity: RecordedActivity, title: String) throws -> SavedActivityRecord {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalTitle = cleanTitle.isEmpty ? activity.workoutName : cleanTitle
 
@@ -622,15 +688,6 @@ public final class ActivityRecorder: ObservableObject {
         let destURL = activitiesDirectory.appendingPathComponent(fileName, isDirectory: false)
         try fitData.write(to: destURL, options: .atomic)
 
-        var photoFileName: String? = nil
-        if let postcardJPEGData, !postcardJPEGData.isEmpty {
-            let jpgName = (fileName as NSString).deletingPathExtension + ".jpg"
-            let jpgURL = activitiesDirectory.appendingPathComponent(jpgName, isDirectory: false)
-            if (try? postcardJPEGData.write(to: jpgURL, options: .atomic)) != nil {
-                photoFileName = jpgName
-            }
-        }
-
         // Best-effort mirror to iCloud Drive/RideActivities if iCloud Drive is active on this Mac.
         if let mirrorDir = iCloudMirrorDirectory {
             let iCloudParent = mirrorDir.deletingLastPathComponent()
@@ -638,10 +695,6 @@ public final class ActivityRecorder: ObservableObject {
                 try? FileManager.default.createDirectory(at: mirrorDir, withIntermediateDirectories: true)
                 let mirrorURL = mirrorDir.appendingPathComponent(fileName, isDirectory: false)
                 try? fitData.write(to: mirrorURL, options: .atomic)
-                if let photoFileName, let postcardJPEGData {
-                    let mirrorPhotoURL = mirrorDir.appendingPathComponent(photoFileName, isDirectory: false)
-                    try? postcardJPEGData.write(to: mirrorPhotoURL, options: .atomic)
-                }
             }
         }
 
@@ -660,8 +713,6 @@ public final class ActivityRecorder: ObservableObject {
             avgHeartRateBPM: activity.summary.avgHeartRateBPM,
             isSimulated: activity.isSimulated,
             fitFileName: fileName,
-            photoFileName: photoFileName,
-            hasVirtualGPS: true,
             stravaActivityID: nil,
             stravaUploadedAt: nil
         )
@@ -679,32 +730,6 @@ public final class ActivityRecorder: ObservableObject {
             checkpointStore.clear(sync: true)
         }
         return record
-    }
-
-    /// Saves or replaces the wildlife postcard `.jpg` for an already-saved activity record.
-    @discardableResult
-    public func savePostcardJPEGData(_ jpegData: Data, for activityID: UUID) -> URL? {
-        guard !jpegData.isEmpty,
-              let idx = savedActivities.firstIndex(where: { $0.id == activityID }) else {
-            return nil
-        }
-        let record = savedActivities[idx]
-        let jpgName = (record.fitFileName as NSString).deletingPathExtension + ".jpg"
-        try? FileManager.default.createDirectory(at: activitiesDirectory, withIntermediateDirectories: true)
-        let jpgURL = activitiesDirectory.appendingPathComponent(jpgName, isDirectory: false)
-        guard (try? jpegData.write(to: jpgURL, options: .atomic)) != nil else {
-            return nil
-        }
-        if let mirrorDir = iCloudMirrorDirectory {
-            let iCloudParent = mirrorDir.deletingLastPathComponent()
-            if FileManager.default.fileExists(atPath: iCloudParent.path) {
-                try? FileManager.default.createDirectory(at: mirrorDir, withIntermediateDirectories: true)
-                try? jpegData.write(to: mirrorDir.appendingPathComponent(jpgName, isDirectory: false), options: .atomic)
-            }
-        }
-        savedActivities[idx].photoFileName = jpgName
-        persistIndex()
-        return jpgURL
     }
 
     public func markUploadedToStrava(activityID: UUID, stravaActivityID: Int64) {

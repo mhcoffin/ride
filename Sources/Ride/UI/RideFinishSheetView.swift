@@ -1,8 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Summary, rider-free wildlife postcard, `.fit` export (with Virtual Ride GPS map on
-/// "The Land That Time Forgot"), and direct Strava upload sheet shown when finishing a ride.
+/// Summary, `.fit` export, and direct Strava upload sheet shown when finishing a ride.
 public struct RideFinishSheetView: View {
     @ObservedObject var engine: RideEngine
     @ObservedObject var strava: StravaUploader
@@ -17,16 +16,6 @@ public struct RideFinishSheetView: View {
     @State private var showDiscardConfirm = false
     @State private var wasPlayingBeforeSheet = false
 
-    // Rider-free wildlife postcard state
-    @State private var postcardRenderer = RidePostcardRenderer()
-    @State private var postcardShots: [WildlifePostcardShot] = []
-    @State private var currentShotIndex: Int = 0
-    @State private var postcardImage: NSImage?
-    @State private var isRenderingPostcard: Bool = false
-    @State private var postcardFailed: Bool = false
-    @State private var copiedPhotoFeedback: Bool = false
-    @State private var postcardTask: Task<Void, Never>?
-
     public init(
         engine: RideEngine,
         strava: StravaUploader,
@@ -35,11 +24,6 @@ public struct RideFinishSheetView: View {
         self.engine = engine
         self.strava = strava
         self.onOpenStravaSetup = onOpenStravaSetup
-    }
-
-    private var currentShot: WildlifePostcardShot? {
-        guard currentShotIndex >= 0, currentShotIndex < postcardShots.count else { return nil }
-        return postcardShots[currentShotIndex]
     }
 
     public var body: some View {
@@ -54,7 +38,7 @@ public struct RideFinishSheetView: View {
                     Text("Finish Ride")
                         .font(.title3.bold())
                     if let activity {
-                        Text("\(activity.workoutName) · \(activity.laps.count) lap\(activity.laps.count == 1 ? "" : "s") · \(VirtualIslandRoute.islandName)")
+                        Text("\(activity.workoutName) · \(activity.laps.count) lap\(activity.laps.count == 1 ? "" : "s")")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -79,9 +63,6 @@ public struct RideFinishSheetView: View {
             if let activity {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        // Rider-free wildlife postcard preview
-                        postcardSection
-
                         // Title & notes fields
                         VStack(alignment: .leading, spacing: 8) {
                             TextField("Ride Title", text: $rideTitle)
@@ -239,7 +220,7 @@ public struct RideFinishSheetView: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
-        .frame(width: 590, height: 670)
+        .frame(width: 560)
         .onAppear {
             strava.resetUploadState()
             // Pause playback unconditionally (including when Bluetooth auto-paused) so no samples
@@ -255,18 +236,6 @@ public struct RideFinishSheetView: View {
                 activity = snap
                 rideTitle = snap.workoutName
                 rideDescription = Self.defaultDescription(for: snap)
-                let riddenCourseDist: Double = (engine.ergControlMode == .softERG)
-                    ? max(engine.rideDistanceMeters, snap.summary.distanceMeters)
-                    : engine.course.sampleForRide(atElapsed: engine.elapsed).distance
-                startPostcardDiscovery(maxDistanceRidden: riddenCourseDist)
-            }
-        }
-        .onDisappear {
-            // If the user dismissed without saving, cancel any in-flight preview render.
-            // If they already saved before the photo finished, let it finish saving the `.jpg` in the background.
-            if savedRecord == nil {
-                postcardTask?.cancel()
-                postcardTask = nil
             }
         }
         .confirmationDialog(
@@ -280,109 +249,6 @@ public struct RideFinishSheetView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("The recorded ride data will be permanently cleared without saving a .fit file.")
-        }
-    }
-
-    // MARK: - Wildlife Postcard Section
-
-    private var postcardSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ZStack(alignment: .bottomLeading) {
-                if let img = postcardImage {
-                    Image(nsImage: img)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 215)
-                        .clipped()
-                } else if postcardFailed {
-                    ZStack {
-                        Color.black.opacity(0.22)
-                        Label("Ride photo unavailable", systemImage: "photo")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 215)
-                } else {
-                    ZStack {
-                        Color.black.opacity(0.22)
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text("Capturing rider-free wildlife photo from your ride…")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 215)
-                }
-
-                if let shot = currentShot, postcardImage != nil {
-                    HStack(spacing: 6) {
-                        Image(systemName: shot.species != nil ? "pawprint.fill" : "mountain.2.fill")
-                            .font(.system(size: 10.5, weight: .bold))
-                            .foregroundStyle(.green)
-                        Text(shot.caption)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(.black.opacity(0.62), in: Capsule())
-                    .padding(10)
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(.primary.opacity(0.12), lineWidth: 1)
-            )
-
-            HStack(spacing: 8) {
-                if postcardShots.count > 1 {
-                    Button {
-                        cycleNextPostcardShot()
-                    } label: {
-                        Label(
-                            "Next Shot (\(currentShotIndex + 1)/\(postcardShots.count))",
-                            systemImage: "camera.rotate"
-                        )
-                        .font(.caption)
-                    }
-                    .controlSize(.small)
-                    .disabled(isRenderingPostcard)
-                }
-
-                Button {
-                    copyPostcardToClipboard()
-                } label: {
-                    Label(
-                        copiedPhotoFeedback ? "Copied!" : "Copy Photo",
-                        systemImage: copiedPhotoFeedback ? "checkmark" : "doc.on.doc"
-                    )
-                    .font(.caption)
-                }
-                .controlSize(.small)
-                .disabled(postcardImage == nil)
-
-                if let record = savedRecord, let photoURL = engine.activityRecorder.photoFileURL(for: record) {
-                    Button {
-                        NSWorkspace.shared.activateFileViewerSelecting([photoURL])
-                    } label: {
-                        Label("Reveal Photo", systemImage: "photo")
-                            .font(.caption)
-                    }
-                    .controlSize(.small)
-                }
-
-                Spacer()
-
-                Text("Map: \(VirtualIslandRoute.islandName) (Gulf of Maine)")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
         }
     }
 
@@ -407,14 +273,10 @@ public struct RideFinishSheetView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(.green)
-                    Text(
-                        record.photoFileName != nil
-                            ? "Saved \(record.fitFileName) + wildlife photo"
-                            : "Saved \(record.fitFileName)"
-                    )
-                    .font(.caption.weight(.medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                    Text("Saved \(record.fitFileName)")
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                     Spacer()
                 }
                 .padding(10)
@@ -423,7 +285,7 @@ public struct RideFinishSheetView: View {
         case .uploading:
             HStack(spacing: 10) {
                 ProgressView().controlSize(.small)
-                Text("Uploading Virtual Ride .fit to Strava…")
+                Text("Uploading .fit file to Strava…")
                     .font(.caption.weight(.semibold))
                 Spacer()
             }
@@ -432,7 +294,7 @@ public struct RideFinishSheetView: View {
         case .processing:
             HStack(spacing: 10) {
                 ProgressView().controlSize(.small)
-                Text("Strava is processing the ride & GPS map…")
+                Text("Strava is processing the ride…")
                     .font(.caption.weight(.semibold))
                 Spacer()
             }
@@ -443,35 +305,20 @@ public struct RideFinishSheetView: View {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(.green)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Uploaded to Strava (Virtual Ride + Map)!")
+                    Text("Uploaded to Strava!")
                         .font(.caption.bold())
-                    Text("TrainerRoad syncs automatically. Strava's public API restricts photo uploads — click Add Photo to drop your wildlife shot in.")
+                    Text("TrainerRoad will import it automatically via Activity Sync.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
-                VStack(alignment: .trailing, spacing: 4) {
-                    if let url = URL(string: "https://www.strava.com/activities/\(activityID)") {
-                        Button {
-                            NSWorkspace.shared.open(url)
-                        } label: {
-                            Label("View on Strava", systemImage: "arrow.up.right.square")
-                        }
-                        .controlSize(.small)
+                if let url = URL(string: "https://www.strava.com/activities/\(activityID)") {
+                    Button {
+                        NSWorkspace.shared.open(url)
+                    } label: {
+                        Label("View on Strava", systemImage: "arrow.up.right.square")
                     }
-                    if let editURL = URL(string: "https://www.strava.com/activities/\(activityID)/edit") {
-                        Button {
-                            if let record = savedRecord,
-                               let photoURL = engine.activityRecorder.photoFileURL(for: record) {
-                                NSWorkspace.shared.activateFileViewerSelecting([photoURL])
-                            }
-                            NSWorkspace.shared.open(editURL)
-                        } label: {
-                            Label("Add Photo ↗", systemImage: "photo.badge.plus")
-                        }
-                        .controlSize(.small)
-                    }
+                    .controlSize(.small)
                 }
             }
             .padding(10)
@@ -511,141 +358,12 @@ public struct RideFinishSheetView: View {
         .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
     }
 
-    // MARK: - Postcard Actions
-
-    private func startPostcardDiscovery(maxDistanceRidden: Double) {
-        let course = engine.course
-        let style = engine.visualStyle
-        let densities = engine.wildlifeDensities
-        let ftp = engine.ftp
-        let liveRenderer = engine.activeRenderer
-        let courseVersion = engine.courseVersion
-        let cachedWildlife = liveRenderer?.cachedWildlifeData(for: style, courseVersion: courseVersion)
-
-        isRenderingPostcard = true
-        postcardFailed = false
-        postcardTask?.cancel()
-        postcardTask = Task {
-            defer { isRenderingPostcard = false }
-
-            let shots: [WildlifePostcardShot]
-            if let cachedWildlife {
-                shots = RidePostcardRenderer.findCandidateShots(
-                    course: course,
-                    style: style,
-                    wildlifeDensities: densities,
-                    maxDistanceRidden: maxDistanceRidden,
-                    precomputedWildlife: cachedWildlife
-                )
-            } else {
-                shots = await Task.detached(priority: .userInitiated) {
-                    RidePostcardRenderer.findCandidateShots(
-                        course: course,
-                        style: style,
-                        wildlifeDensities: densities,
-                        maxDistanceRidden: maxDistanceRidden
-                    )
-                }.value
-            }
-            guard !Task.isCancelled else { return }
-            postcardShots = shots
-            currentShotIndex = 0
-            if let first = shots.first {
-                let img = postcardRenderer.renderPostcard(
-                    shot: first,
-                    course: course,
-                    style: style,
-                    wildlifeDensities: densities,
-                    ftp: ftp,
-                    existingRenderer: liveRenderer,
-                    courseVersion: courseVersion
-                )
-                guard !Task.isCancelled else { return }
-                if let img {
-                    postcardImage = img
-                    postcardFailed = false
-                    if let record = savedRecord, let jpeg = RidePostcardRenderer.encodeJPEG(img, quality: 0.90) {
-                        _ = engine.activityRecorder.savePostcardJPEGData(jpeg, for: record.id)
-                        if let updated = engine.activityRecorder.savedActivities.first(where: { $0.id == record.id }) {
-                            savedRecord = updated
-                        }
-                    }
-                } else {
-                    postcardFailed = true
-                }
-            } else {
-                postcardFailed = true
-            }
-        }
-    }
-
-    private func cycleNextPostcardShot() {
-        guard !postcardShots.isEmpty, !isRenderingPostcard else { return }
-        currentShotIndex = (currentShotIndex + 1) % postcardShots.count
-        let shot = postcardShots[currentShotIndex]
-        isRenderingPostcard = true
-        postcardFailed = false
-        copiedPhotoFeedback = false
-
-        let course = engine.course
-        let style = engine.visualStyle
-        let densities = engine.wildlifeDensities
-        let ftp = engine.ftp
-        let liveRenderer = engine.activeRenderer
-        let courseVersion = engine.courseVersion
-
-        postcardTask?.cancel()
-        postcardTask = Task {
-            defer { isRenderingPostcard = false }
-            let img = postcardRenderer.renderPostcard(
-                shot: shot,
-                course: course,
-                style: style,
-                wildlifeDensities: densities,
-                ftp: ftp,
-                existingRenderer: liveRenderer,
-                courseVersion: courseVersion
-            )
-            guard !Task.isCancelled else { return }
-            if let img {
-                postcardImage = img
-                if let record = savedRecord, let jpeg = RidePostcardRenderer.encodeJPEG(img, quality: 0.90) {
-                    _ = engine.activityRecorder.savePostcardJPEGData(jpeg, for: record.id)
-                    if let updated = engine.activityRecorder.savedActivities.first(where: { $0.id == record.id }) {
-                        savedRecord = updated
-                    }
-                }
-            } else {
-                postcardFailed = true
-            }
-        }
-    }
-
-    private func copyPostcardToClipboard() {
-        guard let postcardImage else { return }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.writeObjects([postcardImage])
-        copiedPhotoFeedback = true
-        Task {
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            copiedPhotoFeedback = false
-        }
-    }
-
-    // MARK: - Save & Upload Actions
-
     @discardableResult
     private func saveFITOnly() -> SavedActivityRecord? {
         guard let activity else { return nil }
         saveError = nil
         do {
-            let jpegData = postcardImage.flatMap { RidePostcardRenderer.encodeJPEG($0, quality: 0.90) }
-            let record = try engine.activityRecorder.saveActivity(
-                activity,
-                title: rideTitle,
-                postcardJPEGData: jpegData
-            )
+            let record = try engine.activityRecorder.saveActivity(activity, title: rideTitle)
             savedRecord = record
             engine.activityRecorder.discardCurrentRecording()
             return record
@@ -675,7 +393,7 @@ public struct RideFinishSheetView: View {
                     title: finalTitle,
                     description: desc,
                     externalID: record.id.uuidString,
-                    trainer: false
+                    trainer: true
                 )
                 engine.activityRecorder.markUploadedToStrava(activityID: record.id, stravaActivityID: stravaID)
                 if let updated = engine.activityRecorder.savedActivities.first(where: { $0.id == record.id }) {
@@ -700,7 +418,7 @@ public struct RideFinishSheetView: View {
     }
 
     private static func defaultDescription(for activity: RecordedActivity) -> String {
-        var parts: [String] = [VirtualIslandRoute.islandName, "Recorded with Ride"]
+        var parts: [String] = ["Recorded with Ride"]
         if let np = activity.summary.normalizedPower {
             parts.append("\(Int(np.rounded()))W NP")
         } else if let avg = activity.summary.avgWatts {

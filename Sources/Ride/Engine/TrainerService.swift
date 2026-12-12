@@ -73,6 +73,51 @@ public struct DiscoveredDevice: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Snapshot of live Bluetooth trainer and heart-rate sensor connection state for immediate UI feedback.
+public struct BluetoothSensorStatus: Equatable, Sendable {
+    public enum DeviceRowState: Equatable, Sendable {
+        case disconnected
+        case connecting
+        case connected
+    }
+
+    public var connectedTrainerID: UUID?
+    public var connectedTrainerName: String?
+    public var connectingTrainerID: UUID?
+    public var connectingTrainerName: String?
+    public var hasTrainerControl: Bool
+    public var connectedHeartRateID: UUID?
+    public var connectedHeartRateName: String?
+    public var connectingHeartRateID: UUID?
+    public var connectingHeartRateName: String?
+    public var rememberedTrainerName: String?
+    public var rememberedHeartRateName: String?
+
+    public static let empty = BluetoothSensorStatus(
+        connectedTrainerID: nil,
+        connectedTrainerName: nil,
+        connectingTrainerID: nil,
+        connectingTrainerName: nil,
+        hasTrainerControl: false,
+        connectedHeartRateID: nil,
+        connectedHeartRateName: nil,
+        connectingHeartRateID: nil,
+        connectingHeartRateName: nil,
+        rememberedTrainerName: nil,
+        rememberedHeartRateName: nil
+    )
+
+    public func rowState(for deviceID: UUID) -> DeviceRowState {
+        if deviceID == connectedTrainerID || deviceID == connectedHeartRateID {
+            return .connected
+        }
+        if deviceID == connectingTrainerID || deviceID == connectingHeartRateID {
+            return .connecting
+        }
+        return .disconnected
+    }
+}
+
 @MainActor
 public protocol TrainerController: AnyObject {
     var connectionState: TrainerConnectionState { get }
