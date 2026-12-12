@@ -2,8 +2,14 @@
 
 ## Pre-Checkin Code Review
 
-Before every git commit / checkin (docs-only commits may skip review):
+Before every commit (docs-only commits may skip review), request **two independent reviews** via `delegate_task` with `role: "review"` and `isolation: "shared"`. Use these targets at high effort.
 
-1. Delegate a code review of the full pending diff (including any untracked new files) via `delegate_task` using **Claude Opus 5.5** at **high** effort (`providerInstanceId: "claudeAgent"`, `model: "claude-opus-5-5"`, `options: { "effort": "high" }`, `role: "review"`, `isolation: "shared"`).
-2. If that provider or model is unavailable, inform the user and pause before committing rather than silently substituting a different model.
-3. Address any substantive findings (bugs, concurrency/memory safety issues, shader or rendering regressions, missing test coverage), re-run `swift test -c release`, and run a follow-up `delegate_task` re-review after non-trivial fixes before committing.
+| Reviewer | providerInstanceId | model | options |
+| --- | --- | --- | --- |
+| ChatGPT 6.3 Astra | `codex` | `gpt-6.3-astra` | `{"reasoningEffort":"high"}` |
+| Claude Opus 5.5 | `claudeAgent` | `claude-opus-5-5` | `{"effort":"high"}` |
+
+1. Give both reviewers the same scope and full pending diff, including staged, unstaged and untracked files. Ask for read-only reviews with concrete failure cases, evidence and proportionate fixes. Keep the diff stable until both finish. If either reviewer is unavailable, tell the user and pause before committing. Do not substitute another model.
+2. Verify findings against the requested behavior, code and tests. Fix substantive issues such as bugs, concurrency or memory safety problems, rendering regressions and meaningful test gaps. Use the simplest adequate fix. Decline speculative hardening, unrelated refactors and scope expansion, even if both reviewers recommend them.
+3. Re-run `swift test -c release` after fixes. For non-trivial fixes, request fresh reviews from both models before committing.
+4. Record each review in [REVIEW_LOG.md](REVIEW_LOG.md) after evaluating the round. Include the log update in the commit. Report each model's score and a short reason to the user, along with its running average and review count.
