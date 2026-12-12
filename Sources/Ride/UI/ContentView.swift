@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 public struct ContentView: View {
@@ -14,6 +15,7 @@ public struct ContentView: View {
     @State private var pendingOpenUpdateSheet = false
     @State private var showJerseyEditor = false
     @StateObject private var lookKeyMonitor = HoldToLookKeyMonitor()
+    @AppStorage(ZwiftClickController.enabledKey) private var clickEnabled = false
 
     public init(
         engine: RideEngine,
@@ -216,6 +218,9 @@ public struct ContentView: View {
             }
             lookKeyMonitor.isDisabled = isAnySheetPresented || isFrozen
         }
+        .onChange(of: clickEnabled, initial: true) { _, enabled in
+            engine.clickController.setEnabled(enabled)
+        }
         .onAppear {
             lookKeyMonitor.attach(to: engine)
             lookKeyMonitor.isDisabled = isAnySheetPresented || engine.isFrozen
@@ -240,6 +245,7 @@ private final class HoldToLookKeyMonitor: ObservableObject {
         }
     }
     private weak var engine: RideEngine?
+    private var clickSubscription: AnyCancellable?
     private var keyMonitor: Any?
     private var resignActiveObserver: NSObjectProtocol?
     private var resignKeyObserver: NSObjectProtocol?
@@ -251,6 +257,10 @@ private final class HoldToLookKeyMonitor: ObservableObject {
     func attach(to engine: RideEngine) {
         detach()
         self.engine = engine
+        clickSubscription = engine.clickController.$buttons.sink { [weak self] buttons in
+            guard let self, !self.isDisabled, NSApp.isActive else { return }
+            self.engine?.setClickHeld(buttons)
+        }
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
             guard let self else { return event }
@@ -273,6 +283,7 @@ private final class HoldToLookKeyMonitor: ObservableObject {
     }
 
     func detach() {
+        clickSubscription = nil
         clearAll()
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)

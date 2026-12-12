@@ -160,10 +160,18 @@ public final class RideEngine: ObservableObject {
     /// Maximum scenic head-turn & chase-camera glance angle in radians (~53 deg).
     public static let maxLookYawRadians: Float = 0.92
     /// Target rider head & camera glance yaw (- = look left, + = look right, 0 = straight ahead).
-    /// Driven by hold-to-look keyboard controls (`←`/`→` or `A`/`D`) and ready for Zwift Click BLE buttons!
+    /// Keyboard and Zwift Click holds are independent, so either can be released first.
     @Published public private(set) var lookYawTarget: Float = 0.0
+    let clickController = ZwiftClickController()
+    private var clickHeld: ClickButtons = []
     private var lookLeftHeld: Bool = false
     private var lookRightHeld: Bool = false
+
+    func setClickHeld(_ buttons: ClickButtons) {
+        guard !isFrozen, clickHeld != buttons else { return }
+        clickHeld = buttons
+        updateLookYawFromButtons()
+    }
 
     public func setLookLeftHeld(_ held: Bool) {
         if held && isFrozen { return }
@@ -180,6 +188,7 @@ public final class RideEngine: ObservableObject {
     }
 
     public func resetLook() {
+        clickHeld = []
         lookLeftHeld = false
         lookRightHeld = false
         if lookYawTarget != 0.0 {
@@ -188,11 +197,13 @@ public final class RideEngine: ObservableObject {
     }
 
     private func updateLookYawFromButtons() {
+        let left = lookLeftHeld || clickHeld.contains(.minus)
+        let right = lookRightHeld || clickHeld.contains(.plus)
         let next: Float
-        if lookLeftHeld == lookRightHeld {
+        if left == right {
             next = 0.0
         } else {
-            next = lookLeftHeld ? -Self.maxLookYawRadians : Self.maxLookYawRadians
+            next = left ? -Self.maxLookYawRadians : Self.maxLookYawRadians
         }
         if lookYawTarget != next {
             lookYawTarget = next

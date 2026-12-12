@@ -84,7 +84,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSBluetoothAlwaysUsageDescription</key>
-    <string>Ride uses Bluetooth to connect to your Wahoo KICKR smart trainer and heart rate monitor for ERG mode workouts.</string>
+    <string>Ride uses Bluetooth to connect to your smart trainer, heart rate monitor and Zwift Click camera controls.</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>

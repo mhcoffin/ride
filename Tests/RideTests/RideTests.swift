@@ -2348,7 +2348,7 @@ final class RideTests: XCTestCase {
 
     @MainActor
     func testRiderHeadTurnAndCameraGlanceLeftRight() throws {
-        // 1. RideEngine button-hold state machine (keyboard now, Zwift Click BLE buttons later)
+        // 1. RideEngine keyboard hold state
         let engine = RideEngine()
         XCTAssertEqual(engine.lookYawTarget, 0.0, accuracy: 1e-5)
 

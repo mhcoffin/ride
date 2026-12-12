@@ -8,3 +8,5 @@ Append one row per model per round. Use the date and a short change description 
 
 | Date | Change | Round | Reviewer | Score | What helped or hurt |
 | --- | --- | --- | --- | ---: | --- |
+| 2026-12-12 | Zwift Click V2 camera controls | Initial | ChatGPT 6.3 Astra | +2 | Confirmed mirrored holds and keyboard interaction. Identified the shared focus edge case. Kept the deliberate fresh-press behavior after focus changes. |
+| 2026-12-12 | Zwift Click V2 camera controls | Initial | Claude Opus 5.5 | +3 | Found the same focus case and checked subscription order, disconnect cleanup and trainer isolation in detail. Timing and subscription suggestions were optional. |
