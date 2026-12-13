@@ -2767,25 +2767,14 @@ public enum RideShaders {
                 asphalt = mix(asphalt, quartzSpeck, chipQuartz * 0.26 * aggContrast);
                 asphalt += fineMineral * 0.045 + (fineTex - 0.5) * 0.042;
 
-                // 3. Longitudinal Center Paver Cold-Joint Seam (pre-filtered by lateral pixel footprint fwU!)
-                float centerDrift = (fbm2(float2(distAlongRoad * 0.055, 8.1)) - 0.5) * 0.055;
-                float centerDist = abs(uMeters - centerDrift);
-                float baseCenterW = 0.018;
-                float filtCenterW = max(baseCenterW, fwU * 1.25);
-                float centerCov = clamp(baseCenterW / filtCenterW, 0.0, 1.0);
-                float centerJoint = (1.0 - smoothstep(filtCenterW * 0.45, filtCenterW * 1.45, centerDist))
-                                  * centerCov * smoothstep(0.35, 0.68, medWeather) * (1.0 - patchFill * 0.85) * (1.0 - isBridgeDeck * 0.55);
-                float centerTarMask = centerJoint * smoothstep(0.50, 0.72, macroWeather);
-                float centerOpenMask = centerJoint * (1.0 - centerTarMask);
-
-                // 4. Authentic Cracks: Transverse Thermal Cracks + Voronoi Alligator Fatigue + Edge Cracks
+                // 3. Authentic Cracks: Transverse Thermal Cracks + Voronoi Alligator Fatigue + Edge Cracks
                 // All line widths and coverages are screen-space pre-filtered via fwS / fwU so cracks never crawl or shimmer!
-                float crackTar = max(patchTarSeam, centerTarMask);
-                float crackOpen = centerOpenMask * 0.70;
+                float crackTar = patchTarSeam;
+                float crackOpen = 0.0;
                 float crackBump = patchTarSeam * 0.28;
 
                 if (uAbs < 0.99 && fwU < 0.35) {
-                    // 4A. Transverse thermal contraction cracks every ~13.5m (pre-filtered by longitudinal fwS!)
+                    // 3A. Transverse thermal contraction cracks every ~13.5m (pre-filtered by longitudinal fwS!)
                     if (fwS < 0.65) {
                         float tCellLen = 13.5;
                         float tIdx = floor(distAlongRoad / tCellLen);
@@ -2813,7 +2802,7 @@ public enum RideShaders {
                         }
                     }
 
-                    // 4B. Voronoi alligator / frost-heave cellular cracks in fatigued outer wheel-path pockets
+                    // 3B. Voronoi alligator / frost-heave cellular cracks in fatigued outer wheel-path pockets
                     float alligatorFade = 1.0 - smoothstep(0.08, 0.28, fwRoadMax);
                     float alligatorZone = smoothstep(0.54, 0.78, macroWeather)
                                         * smoothstep(0.38, 0.72, uAbs)
@@ -2834,7 +2823,7 @@ public enum RideShaders {
                         crackBump += aMask * mix(-0.24, 0.24, sealedAllig);
                     }
 
-                    // 4C. Longitudinal edge-fatigue crack along outer wheel track / shoulder margin (pre-filtered by fwU!)
+                    // 3C. Longitudinal edge-fatigue crack along outer wheel track / shoulder margin (pre-filtered by fwU!)
                     float edgeCrackZone = smoothstep(0.48, 0.72, fbm2(float2(distAlongRoad * 0.025, 19.7)))
                                         * (1.0 - isBridgeDeck) * (1.0 - patchFill * 0.85);
                     if (edgeCrackZone > 0.02 && uAbs > 0.66) {
@@ -2859,7 +2848,7 @@ public enum RideShaders {
                 roughness = mix(roughness, 0.24, tarGlossMask);
                 roughness = mix(roughness, 0.95, clamp(crackOpen * 0.7, 0.0, 0.7));
 
-                // 5. Crumbling Raveled Asphalt Edge, Inward Grit Drift & Crushed-Granite Shoulder
+                // 4. Crumbling Raveled Asphalt Edge, Inward Grit Drift & Crushed-Granite Shoulder
                 float gritDrift = smoothstep(0.80, 0.98, uAbs + (fbm2(wp * 0.55) - 0.5) * 0.15)
                                 * (0.42 + 0.58 * medWeather) * (1.0 - isBridgeDeck);
                 float3 dustyGrit = float3(0.45, 0.435, 0.395) * (0.90 + 0.20 * fineTex);
@@ -2884,7 +2873,7 @@ public enum RideShaders {
                 roadAlbedo *= (1.0 - brokenLip * 0.24);
                 roughness = mix(roughness, 0.95, shoulderT);
 
-                // 6. Physically-Plausible Road Bump Normal (subtle mineral texture + wear undulations + true curved edge lip)
+                // 5. Physically-Plausible Road Bump Normal (subtle mineral texture + wear undulations + true curved edge lip)
                 float bEps = max(0.08, fwWP * 1.6);
                 float nNearFade = 1.0 - smoothstep(0.05, 0.26, fwWP);
                 float gC = medWeather * 0.62 + fineTex * 0.38;
@@ -2927,7 +2916,7 @@ public enum RideShaders {
                     roadTexAO *= mix(1.0, pbrShoulder.ao, 0.45 * shW);
                 }
 
-                // 7. Dry Worn Asphalt Microfacet Lighting (Linear HDR GGX + Analytical Sky/Mountain Specular IBL!)
+                // 6. Dry Worn Asphalt Microfacet Lighting (Linear HDR GGX + Analytical Sky/Mountain Specular IBL!)
                 float ndl = max(0.0, dot(roadN, sunD)) * sunVis;
                 float ndv = clamp(dot(roadN, viewDir), 0.03, 1.0);
                 float3 halfVec = normalize(sunD + viewDir);

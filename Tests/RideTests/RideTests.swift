@@ -4858,4 +4858,89 @@ final class RideTests: XCTestCase {
             XCTAssertGreaterThan(fChanged, 10, "Enabling water wildlife must visibly render river species in Forest Valley")
         }
     }
+
+    @MainActor
+    func testAlpineHighRoadHasNoCenterSeam() throws {
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            throw XCTSkip("No Metal GPU available in this environment")
+        }
+        let renderer = try XCTUnwrap(MetalRideRenderer(loadCustomAssets: false))
+        let course = CourseGenerator.generate(from: .arcadeShowcase)
+        let sample = course.sample(atTime: 335.0)
+        let snap = RideRenderSnapshot(
+            elapsed: 335.0,
+            distance: sample.distance,
+            physicalElevation: sample.physicalElevation,
+            grade: sample.grade,
+            speedMS: sample.speed,
+            targetWatts: 109,
+            actualWatts: 111,
+            ftp: 260,
+            cadenceRPM: 84,
+            zone: sample.zone,
+            style: .alpineHigh,
+            isPaused: false,
+            visualTime: 12.4,
+            wildlifeDensities: .uniform(0.0)
+        )
+
+        let width = 720
+        let height = 430
+        let img = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snap, width: width, height: height))
+        let tiff = try XCTUnwrap(img.tiffRepresentation)
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: tiff))
+
+        // Sample both the road strip ahead of the cyclist's helmet (y in 51%..59%) and the close
+        // foreground strip below the rear wheel (y in 90%..98%). Previously, the longitudinal paver
+        // cold-joint seam created a clear dark notch along dx = -1..0 relative to flanking crown asphalt.
+        let cx = rep.pixelsWide / 2
+        func meanColumnLuma(dx: Int, yStart: Int, yEnd: Int) throws -> Double {
+            var sum = 0.0
+            var count = 0.0
+            for y in yStart..<yEnd {
+                let c = try XCTUnwrap(rep.colorAt(x: cx + dx, y: y)?.usingColorSpace(.sRGB))
+                sum += 255.0 * (0.2126 * Double(c.redComponent) + 0.7152 * Double(c.greenComponent) + 0.0722 * Double(c.blueComponent))
+                count += 1.0
+            }
+            return sum / max(1.0, count)
+        }
+
+        let aheadStart = Int(Double(rep.pixelsHigh) * 0.51)
+        let aheadEnd = Int(Double(rep.pixelsHigh) * 0.59)
+        let aheadCenterMin = try min(
+            meanColumnLuma(dx: -1, yStart: aheadStart, yEnd: aheadEnd),
+            min(
+                meanColumnLuma(dx: 0, yStart: aheadStart, yEnd: aheadEnd),
+                meanColumnLuma(dx: 1, yStart: aheadStart, yEnd: aheadEnd)
+            )
+        )
+        let aheadFlankMean = try 0.5 * (
+            meanColumnLuma(dx: -3, yStart: aheadStart, yEnd: aheadEnd)
+                + meanColumnLuma(dx: 3, yStart: aheadStart, yEnd: aheadEnd)
+        )
+        XCTAssertGreaterThan(
+            aheadCenterMin,
+            aheadFlankMean - 2.0,
+            "Alpine High road centerline ahead of rider (min=\(aheadCenterMin)) should not have a dark center seam relative to flanking crown asphalt (flank=\(aheadFlankMean))"
+        )
+
+        let fgStart = Int(Double(rep.pixelsHigh) * 0.90)
+        let fgEnd = Int(Double(rep.pixelsHigh) * 0.98)
+        let fgCenterMin = try min(
+            meanColumnLuma(dx: -1, yStart: fgStart, yEnd: fgEnd),
+            min(
+                meanColumnLuma(dx: 0, yStart: fgStart, yEnd: fgEnd),
+                meanColumnLuma(dx: 1, yStart: fgStart, yEnd: fgEnd)
+            )
+        )
+        let fgFlankMean = try 0.5 * (
+            meanColumnLuma(dx: -4, yStart: fgStart, yEnd: fgEnd)
+                + meanColumnLuma(dx: 4, yStart: fgStart, yEnd: fgEnd)
+        )
+        XCTAssertGreaterThan(
+            fgCenterMin,
+            fgFlankMean - 8.0,
+            "Alpine High foreground road centerline below rider (min=\(fgCenterMin)) should not have a dark center seam relative to flanking crown asphalt (flank=\(fgFlankMean))"
+        )
+    }
 }
