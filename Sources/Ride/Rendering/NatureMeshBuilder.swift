@@ -273,28 +273,48 @@ public enum NatureMeshBuilder {
         let totalDist = course.totalDistance
         guard course.samples.count >= 2, totalDist > 1.0 else { return .empty }
 
-        // Uniform physical distance resampling: 2.8m longitudinal rings up to ~17.4 km, scaling smoothly
-        // on multi-hour rides to cap total rings (~6,200) and keep GPU buffers under ~80 MB total.
-        let ringSpacing: Double = Double(hydrology.longitudinalSpacing)
+        // Uniform 2.8m longitudinal rings up to ~17.6 km; on longer multi-hour rides, locally refine
+        // left-valley tributary confluences (2.8m) and steep/curved main-river transitions (6.5m) while
+        // spacing background rings strictly inside the 6,400-ring GPU ceiling (~80 MB).
+        let backgroundSpacing: Double = Double(hydrology.longitudinalSpacing)
+        let refinementSpans = hydrology.terrainRefinementSpans
         var ringSamples: [CourseSample] = []
-        ringSamples.reserveCapacity(min(6400, Int(totalDist / ringSpacing) + 16))
+        ringSamples.reserveCapacity(min(6400, Int(totalDist / min(backgroundSpacing, 10.0)) + 256))
 
         var d: Double = 0.0
+        var spanIdx = 0
         while d < totalDist {
             ringSamples.append(course.sample(atDistance: d))
-            d += ringSpacing
+            while spanIdx < refinementSpans.count && Double(refinementSpans[spanIdx].maxD) <= d + 0.05 {
+                spanIdx += 1
+            }
+            if spanIdx < refinementSpans.count {
+                let sMin = Double(refinementSpans[spanIdx].minD)
+                let sMax = Double(refinementSpans[spanIdx].maxD)
+                let sStep = Double(refinementSpans[spanIdx].step)
+                if d >= sMin - 0.05 {
+                    let step = d + sStep
+                    d = (step > sMax && sMax - d > 0.5) ? sMax : step
+                } else {
+                    let step = d + backgroundSpacing
+                    d = (step > sMin) ? max(d + 0.5, sMin) : step
+                }
+            } else {
+                d += backgroundSpacing
+            }
         }
         if let last = course.samples.last, (ringSamples.last?.distance ?? -1) < last.distance - 0.1 {
             ringSamples.append(last)
         }
         guard ringSamples.count >= 2 else { return .empty }
 
-        // 60 dense lateral bands from road verge (5.5m) out to 248m alpine ridgelines:
-        // - Near field & riverbanks (5.5..26m): 0.8..2.0m steps
+        // 60 dense lateral bands from tucked under road shoulder (5.0m, 0.65m under the 5.65m shoulder outer edge
+        // so curved multi-hour terrain chords never open gaps) out to 248m alpine ridgelines:
+        // - Near field & riverbanks (5.0..26m): 0.8..2.0m steps
         // - Valley floodplain & tributary draws (28..80m): 2.3..4.6m steps
         // - Distant mountain walls & bare alpine peaks (85..248m): ~5.5m steps all the way to the crest!
         let offsets: [Float] = [
-            5.5, 6.3, 7.2, 8.2, 9.3, 10.5, 11.8, 13.2, 14.7, 16.3,
+            5.0, 6.3, 7.2, 8.2, 9.3, 10.5, 11.8, 13.2, 14.7, 16.3,
             18.0, 19.8, 21.7, 23.7, 25.8, 28.1, 30.6, 33.2, 36.0, 39.0,
             42.2, 45.6, 49.2, 53.0, 57.0, 61.3, 65.8, 70.5, 75.5, 80.7,
             86.0, 91.5, 97.0, 102.5, 108.0, 113.5, 119.0, 124.5, 130.0, 135.5,

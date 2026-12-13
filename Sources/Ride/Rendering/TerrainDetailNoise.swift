@@ -234,11 +234,30 @@ public struct IndexedTerrainMesh {
                 let row1 = baseOff + (r + 1) * bandCount
 
                 for b in 0..<(bandCount - 1) {
-                    let i00 = UInt32(row0 + b)
-                    let i01 = UInt32(row0 + b + 1)
-                    let i10 = UInt32(row1 + b)
-                    let i11 = UInt32(row1 + b + 1)
-                    let flipDiag = ((r + b) & 1) == 1
+                    let idx00 = row0 + b
+                    let idx01 = row0 + b + 1
+                    let idx10 = row1 + b
+                    let idx11 = row1 + b + 1
+                    let i00 = UInt32(idx00)
+                    let i01 = UInt32(idx01)
+                    let i10 = UInt32(idx10)
+                    let i11 = UInt32(idx11)
+
+                    // On open terrain, alternate quad diagonals to avoid directional striping.
+                    // Across wet stream channels (both endpoints of the lower diagonal have wetness > 0.55),
+                    // choose the lower diagonal so a bank-to-bank edge never bridges across an oblique creek
+                    // or confluence mouth (leaving drier shrub/grass banks untouched).
+                    var flipDiag = ((r + b) & 1) == 1
+                    let v00 = vertices[idx00], v01 = vertices[idx01], v10 = vertices[idx10], v11 = vertices[idx11]
+                    let diag00_11 = v00.position.y + v11.position.y
+                    let diag01_10 = v01.position.y + v10.position.y
+                    if abs(diag00_11 - diag01_10) > 0.12 {
+                        let prefer00_11 = diag00_11 < diag01_10
+                        let lowerMinWet = prefer00_11 ? min(v00.color.x, v11.color.x) : min(v01.color.x, v10.color.x)
+                        if lowerMinWet > 0.55 {
+                            flipDiag = side > 0 ? !prefer00_11 : prefer00_11
+                        }
+                    }
 
                     if side > 0 {
                         if !flipDiag {

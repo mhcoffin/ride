@@ -45,6 +45,9 @@ public final class HydrologyTerrain: @unchecked Sendable {
     public let watershedReachCount: Int
     /// Target longitudinal terrain ring spacing (meters), shared with `evaluate` for Nyquist band-limiting.
     public let longitudinalSpacing: Float
+    /// Merged `[minD, maxD, step]` course-distance spans requiring localized terrain ring refinement on longer rides
+    /// (`2.8 m` across left-valley tributary confluences; `6.5 m` across steep/curved main-river transitions).
+    public let terrainRefinementSpans: [(minD: Float, maxD: Float, step: Float)]
 
     private struct RiverNode {
         let pos: SIMD2<Float>
@@ -71,6 +74,7 @@ public final class HydrologyTerrain: @unchecked Sendable {
         tributaryCount: Int,
         watershedReachCount: Int,
         longitudinalSpacing: Float,
+        terrainRefinementSpans: [(minD: Float, maxD: Float, step: Float)],
         bucketOrigin: Float,
         bucketCount: Int,
         bucketOffsets: [Int],
@@ -83,6 +87,7 @@ public final class HydrologyTerrain: @unchecked Sendable {
         self.tributaryCount = tributaryCount
         self.watershedReachCount = watershedReachCount
         self.longitudinalSpacing = longitudinalSpacing
+        self.terrainRefinementSpans = terrainRefinementSpans
         self.bucketOrigin = bucketOrigin
         self.bucketCount = bucketCount
         self.bucketOffsets = bucketOffsets
@@ -389,6 +394,7 @@ public final class HydrologyTerrain: @unchecked Sendable {
         // and its water ribbon is ordered strictly HIGHEST (headwater) -> LOWEST (confluence)!
         var tributaryCount = 0
         var wetChains: [[(pos: SIMD2<Float>, bedY: Float, waterY: Float, halfW: Float, downstreamDist: Float, slope: Float, courseD: Float)]] = []
+        var rawLeftConfluenceSpans: [(minD: Float, maxD: Float)] = []
 
         func spawnTributary(
             startPos: SIMD2<Float>,
@@ -400,7 +406,8 @@ public final class HydrologyTerrain: @unchecked Sendable {
             courseD: Float,
             drama: Float,
             seed: Float,
-            isLeftValley: Bool
+            isLeftValley: Bool,
+            parentRiverSlope: Float = 0.0
         ) {
             let branchID = nextBranchID
             nextBranchID += 1
@@ -425,7 +432,7 @@ public final class HydrologyTerrain: @unchecked Sendable {
 
             var curP = startPos
             var curY = startY
-            var prevLegEndHW: Float = 1.55
+            var prevLegEndHW: Float = isLeftValley ? 1.85 : 1.55
             var uphillNodes: [(pos: SIMD2<Float>, bedY: Float, waterY: Float, halfW: Float, isWet: Bool, slope: Float, courseD: Float)] = [
                 (pos: startPos, bedY: startY, waterY: startY + 0.58, halfW: prevLegEndHW, isWet: true, slope: 0.12, courseD: courseD)
             ]
@@ -457,15 +464,23 @@ public final class HydrologyTerrain: @unchecked Sendable {
                 let targetFluvialY = startY + baseRise * pow(t1, 1.38)
                 // Deeply incise steep mountain tributaries into real rocky V-ravines (not shallow perched ditches!)
                 let carvedCeiling = envAtNext - (2.8 + t1 * 4.4)
-                // Strictly rising uphill (so reverse flow is strictly downhill!)
-                let nextY = max(curY + 0.35, min(targetFluvialY, carvedCeiling))
+                // Strictly rising uphill (on left-valley confluences >= 0.44m per leg -> >= 0.11m per sub-step so
+                // downhill 0.08m clamp never sinks the confluence). On sIdx == 0, aim to match the parent river's
+                // upstream slope, while strictly respecting `carvedCeiling` so tributaries never perch above terrain.
+                let legUpstreamProj = max(0.0, simd_dot(nextP - curP, upstreamBiasDir))
+                let parentSlopeTargetY: Float = (isLeftValley && sIdx == 0) ? (curY + parentRiverSlope * legUpstreamProj + 0.18) : targetFluvialY
+                let minLegRise: Float = isLeftValley ? 0.44 : 0.35
+                let nextY = max(curY + minLegRise, min(max(targetFluvialY, parentSlopeTargetY), carvedCeiling))
 
                 // Hydraulic geometry: steep mountain torrents cut narrow gorges rather than broad rivers!
                 // Carry prevLegEndHW across segment joins for continuous width (zero step jumps at joins).
                 let legEstSlope = max(0.0, (nextY - curY) / max(1.0, segLen))
                 let steepNarrow: Float = 1.0 / (1.0 + max(0.0, legEstSlope - 0.08) * 2.2)
                 let w0 = prevLegEndHW
-                let w1 = max(0.72, (1.55 - t1 * 0.80) * steepNarrow)
+                let mouthStartW: Float = isLeftValley ? 1.85 : 1.55
+                let widthTaper: Float = isLeftValley ? 0.90 : 0.80
+                let minLegW: Float = (isLeftValley && sIdx == 0) ? 1.25 : 0.72
+                let w1 = max(minLegW, (mouthStartW - t1 * widthTaper) * steepNarrow)
                 prevLegEndHW = w1
                 let isDeeplyIncised = (envAtNext - nextY) > 1.4
                 let isPerennial = (isLeftValley ? (sIdx < 3) : (sIdx < 2 && isDeeplyIncised))
@@ -499,9 +514,11 @@ public final class HydrologyTerrain: @unchecked Sendable {
                         let subP = curP + (nextP - curP) * f + legPerp * latOff
 
                         // Smooth C1 ravine bed in terrain segments (step-pool drops are sculpted into buildIndexedWaterMesh!)
-                        let subBedY = max(prevSubBedY + 0.06, curY + legRise * f)
+                        // Left-valley min +0.09m rise per sub-step guarantees reversing with -0.08m never sinks the confluence.
+                        let minSubRise: Float = isLeftValley ? 0.09 : 0.06
+                        let subBedY = max(prevSubBedY + minSubRise, curY + legRise * f)
                         let subWaterOff = 0.58 * (1.0 - globalT * 0.28)
-                        let subWaterY = max(prevSubWaterY + 0.06, subBedY + subWaterOff)
+                        let subWaterY = max(prevSubWaterY + minSubRise, subBedY + subWaterOff)
 
                         // Gentle organic fluvial width breathing (constricted on steep cascade chutes!)
                         let swell: Float = 1.0 + 0.14 * sin(f * .pi * 2.0 + seed * 1.7)
@@ -618,10 +635,55 @@ public final class HydrologyTerrain: @unchecked Sendable {
                     wetChain.append((pos: downhill[k].pos, bedY: bY, waterY: wY, halfW: hw, downstreamDist: distDown, slope: downhill[k].slope, courseD: downhill[k].courseD))
                 }
                 wetChains.append(wetChain)
+                if isLeftValley {
+                    // Record the terrain-ring courseD span covering the final 20 m into the confluence mouth
+                    // (compensating for terrainLateralDir bend shift on curves) so longer courses locally refine
+                    // terrain rings to ~2.8 m across every mouth instead of bridging over tributaries.
+                    var minRingD = Float.greatestFiniteMagnitude
+                    var maxRingD = -Float.greatestFiniteMagnitude
+                    var distFromMouth: Float = 0
+                    for idx in stride(from: wetChain.count - 1, through: 0, by: -1) {
+                        let n = wetChain[idx]
+                        if idx < wetChain.count - 1 {
+                            distFromMouth += simd_length(n.pos - wetChain[idx + 1].pos)
+                        }
+                        var ringD = clamp(n.courseD, 0, totalDist)
+                        for _ in 0..<3 {
+                            let cs = course.sample(atDistance: Double(ringD))
+                            let rel = n.pos - SIMD2<Float>(cs.position.x, cs.position.z)
+                            let tang2 = SIMD2<Float>(cs.tangent.x, cs.tangent.z)
+                            let right2 = SIMD2<Float>(cs.right.x, cs.right.z)
+                            let estLat = max(5.5, -simd_dot(rel, right2))
+                            let latDir3 = Self.terrainLateralDir(sampleRight: cs.right, lat: estLat)
+                            let latDir2 = SIMD2<Float>(latDir3.x, latDir3.z)
+                            // Exact 2x2 intersection of ring ray (cs.pos + deltaD*tang2 - lat*latDir2 == n.pos)
+                            let det = tang2.y * latDir2.x - tang2.x * latDir2.y
+                            if abs(det) > 1e-4 {
+                                let deltaD = (rel.y * latDir2.x - rel.x * latDir2.y) / det
+                                ringD = clamp(ringD + deltaD, 0, totalDist)
+                            }
+                        }
+                        minRingD = min(minRingD, ringD)
+                        maxRingD = max(maxRingD, ringD)
+                        if distFromMouth >= 19.0 { break }
+                    }
+                    if minRingD <= maxRingD {
+                        rawLeftConfluenceSpans.append((
+                            minD: max(0, minRingD - 2.0),
+                            maxD: min(totalDist, maxRingD + 2.0)
+                        ))
+                    }
+                }
             }
         }
 
         // Spawn Left-side tributaries branching uphill off active Main River reaches (skipping dry mountain passes!)
+        let baseRingSpacing = max(Float(2.8), totalDist / 6200.0)
+        // Up to ~17.6 km (baseRingSpacing <= 2.85 m), uniform 2.8 m rings already resolve every confluence
+        // with zero extra rings. On longer rides, cap left-valley tributary count around ~115 so localized
+        // 2.8 m confluence refinement + 6.5 m main-river transition refinement both stay comfortably inside
+        // the 6,400-ring budget while keeping background spacing close to HEAD.
+        let leftTribLongScale: Float = baseRingSpacing > 2.85 ? max(1.0, totalDist / 8_500.0) : 1.0
         var dLeft: Float = 16.0
         var leftSeed: Float = 1.0
         while dLeft < totalDist + 20.0 {
@@ -638,6 +700,11 @@ public final class HydrologyTerrain: @unchecked Sendable {
                     let fwd = simd_normalize(SIMD2<Float>(s.tangent.x, s.tangent.z))
                     let startPos = riverNode.pos + outward * (riverNode.halfW * 0.12)
                     let startLat = simd_length(startPos - SIMD2<Float>(s.position.x, s.position.z))
+                    let upstreamNode = chain[max(0, nIdx - 1)]
+                    let upstreamSlope = max(
+                        riverNode.slope,
+                        (upstreamNode.waterY - riverNode.waterY) / max(1.0, simd_length(upstreamNode.pos - riverNode.pos))
+                    )
                     spawnTributary(
                         startPos: startPos,
                         startY: riverNode.waterY - 0.58,
@@ -648,12 +715,13 @@ public final class HydrologyTerrain: @unchecked Sendable {
                         courseD: dLeft,
                         drama: s.mountainScale,
                         seed: leftSeed,
-                        isLeftValley: true
+                        isLeftValley: true,
+                        parentRiverSlope: upstreamSlope
                     )
                 }
             }
             let jitter = hash21(leftSeed * 2.3, 4.1) * 30.0
-            dLeft += 58.0 + jitter
+            dLeft += (58.0 + jitter) * leftTribLongScale
             leftSeed += 1.0
         }
 
@@ -713,13 +781,127 @@ public final class HydrologyTerrain: @unchecked Sendable {
         }
         bucketOffsets[bucketCount] = bucketIndices.count
 
-        let ringSpacing = max(Float(2.8), Float(course.totalDistance) / 6200.0)
+        // Build merged localized terrain refinement spans on longer courses (baseRingSpacing > 2.85 m):
+        // - 2.8 m across every left-valley wet tributary confluence mouth
+        // - 7.5 m across steep concave grade breaks, narrow chutes & sharp lateral bends on the main river
+        //   (budget-capped <= 360 rings so total rings always stay <= 6,400 with near-HEAD background spacing).
+        var mergedSpans: [(minD: Float, maxD: Float, step: Float)] = []
+        var ringSpacing = baseRingSpacing
+        if baseRingSpacing > 2.85 {
+            var allRawSpans: [(minD: Float, maxD: Float, step: Float)] = rawLeftConfluenceSpans.map {
+                (minD: $0.minD, maxD: $0.maxD, step: Float(2.8))
+            }
+            if baseRingSpacing > 6.5 {
+                var riverCandidates: [(minD: Float, maxD: Float, severity: Float)] = []
+                for chain in mainChains where chain.count >= 3 {
+                    for k in 1..<(chain.count - 1) {
+                        let prev = chain[k - 1]
+                        let cur = chain[k]
+                        let next = chain[k + 1]
+                        if cur.courseD < 0 || cur.courseD > totalDist { continue }
+                        let dIn = cur.pos - prev.pos
+                        let dOut = next.pos - cur.pos
+                        let lenIn = max(1.0, simd_length(dIn))
+                        let lenOut = max(1.0, simd_length(dOut))
+                        let slopeIn = (prev.waterY - cur.waterY) / lenIn
+                        let slopeOut = (cur.waterY - next.waterY) / lenOut
+                        let concavity = max(0.0, slopeIn - slopeOut)
+                        let bendDot = simd_dot(dIn / lenIn, dOut / lenOut)
+                        let bendAngle = acos(max(-1.0, min(1.0, bendDot))) // radians
+                        let narrowSteep: Float = (cur.halfW < 4.5 && cur.slope > 0.055) ? (cur.slope * 2.0) : 0.0
+                        let severity = concavity * 8.0 + max(0.0, bendAngle - 0.14) * 3.0 + narrowSteep
+                        if severity > 0.16 {
+                            // Map river node pos to exact terrain ringD on curves
+                            var ringD = clamp(cur.courseD, 0, totalDist)
+                            for _ in 0..<2 {
+                                let cs = course.sample(atDistance: Double(ringD))
+                                let rel = cur.pos - SIMD2<Float>(cs.position.x, cs.position.z)
+                                let tang2 = SIMD2<Float>(cs.tangent.x, cs.tangent.z)
+                                let right2 = SIMD2<Float>(cs.right.x, cs.right.z)
+                                let estLat = max(5.5, -simd_dot(rel, right2))
+                                let latDir3 = Self.terrainLateralDir(sampleRight: cs.right, lat: estLat)
+                                let latDir2 = SIMD2<Float>(latDir3.x, latDir3.z)
+                                let det = tang2.y * latDir2.x - tang2.x * latDir2.y
+                                if abs(det) > 1e-4 {
+                                    ringD = clamp(ringD + (rel.y * latDir2.x - rel.x * latDir2.y) / det, 0, totalDist)
+                                }
+                            }
+                            let spanMin = max(0, min(cur.courseD, ringD) - 12.0)
+                            let spanMax = min(totalDist, max(cur.courseD, ringD) + 12.0)
+                            riverCandidates.append((minD: spanMin, maxD: spanMax, severity: severity))
+                        }
+                    }
+                }
+                // Merge adjacent river candidates first, keeping peak severity per cluster, then take top budget-fitting clusters
+                let sortedRiver = riverCandidates.sorted { $0.minD < $1.minD }
+                var clusteredRiver: [(minD: Float, maxD: Float, severity: Float)] = []
+                for c in sortedRiver {
+                    if let last = clusteredRiver.last, c.minD <= last.maxD + 6.5 {
+                        clusteredRiver[clusteredRiver.count - 1].maxD = max(last.maxD, c.maxD)
+                        clusteredRiver[clusteredRiver.count - 1].severity = max(last.severity, c.severity)
+                    } else {
+                        clusteredRiver.append(c)
+                    }
+                }
+                let mainStep: Float = 7.5
+                var mainRingBudget = 360
+                for cluster in clusteredRiver.sorted(by: { $0.severity > $1.severity }) {
+                    let cost = max(2, Int(ceil((cluster.maxD - cluster.minD) / mainStep)) + 1)
+                    if cost <= mainRingBudget {
+                        allRawSpans.append((minD: cluster.minD, maxD: cluster.maxD, step: mainStep))
+                        mainRingBudget -= cost
+                    }
+                }
+            }
+
+            if !allRawSpans.isEmpty {
+                // Sort and split/merge overlapping spans while preserving the finer step (2.8 m) inside confluences
+                let sorted = allRawSpans.sorted { $0.minD < $1.minD }
+                for span in sorted {
+                    if let last = mergedSpans.last, span.minD <= last.maxD + 2.8 {
+                        if abs(last.step - span.step) < 0.1 {
+                            mergedSpans[mergedSpans.count - 1].maxD = max(last.maxD, span.maxD)
+                        } else if span.step < last.step {
+                            // Finer confluence span overrides the overlapped portion of a coarser river span
+                            let prevMax = last.maxD
+                            if span.minD > last.minD + 0.5 {
+                                mergedSpans[mergedSpans.count - 1].maxD = span.minD
+                                mergedSpans.append(span)
+                            } else {
+                                mergedSpans[mergedSpans.count - 1] = (minD: last.minD, maxD: max(last.minD, span.maxD), step: span.step)
+                            }
+                            if prevMax > span.maxD + 0.5 {
+                                mergedSpans.append((minD: span.maxD, maxD: prevMax, step: last.step))
+                            }
+                        } else {
+                            // Coarser river span extends past the end of a finer confluence span
+                            if span.maxD > last.maxD + 0.5 {
+                                mergedSpans.append((minD: last.maxD, maxD: span.maxD, step: span.step))
+                            }
+                        }
+                    } else {
+                        mergedSpans.append(span)
+                    }
+                }
+                var refinedRings = 0
+                var refinedLen: Float = 0
+                for span in mergedSpans {
+                    let len = max(0, span.maxD - span.minD)
+                    refinedLen += len
+                    refinedRings += max(2, Int(ceil(len / span.step)) + 1)
+                }
+                let remainingLen = max(1.0, totalDist - refinedLen)
+                let remainingBudget = max(1400, 6220 - refinedRings)
+                ringSpacing = max(Float(2.8), remainingLen / Float(remainingBudget))
+            }
+        }
         return HydrologyTerrain(
             segments: segments,
             mainRiverSegmentCount: mainSegCount,
             tributaryCount: tributaryCount,
             watershedReachCount: mainChains.count,
             longitudinalSpacing: ringSpacing,
+            terrainRefinementSpans: mergedSpans,
             bucketOrigin: bucketOrigin,
             bucketCount: bucketCount,
             bucketOffsets: bucketOffsets,
@@ -799,6 +981,9 @@ public final class HydrologyTerrain: @unchecked Sendable {
         var maxGully: Float = 0.0
         var maxSediment: Float = 0.0
         var isUnderwater = false
+        var wetTribSurfaceY: Float = Float.greatestFiniteMagnitude
+        var wetTribWaterY: Float = -Float.greatestFiniteMagnitude
+        var wetTribBreachMask: Float = 0.0
 
         // Lazily evaluate organic bank meander & point-bar asymmetry at most once per point (skipped on dry far slopes)
         var bankNoiseLoaded = false
@@ -855,8 +1040,9 @@ public final class HydrologyTerrain: @unchecked Sendable {
                                 ensureBankNoise()
                             }
                             let effHalfW = seg.isWet ? max(0.60, chHalfW * (1.0 + bankN1 * 0.34)) : chHalfW
-                            // Keep carved gorge floor >= 1.15m half-width so 2.8m terrain triangles never bridge over narrow creeks!
-                            let carveHalfW = seg.isWet ? max(1.15, effHalfW) : effHalfW
+                            // Keep wet creek beds gently guarded against local quad bridging while staying inside bankTuck (chHalfW + 1.00m).
+                            let gridGuardHW: Float = 1.40 + smoothstep(32.0, 62.0, lateralDist) * 0.75
+                            let carveHalfW = seg.isWet ? min(chHalfW + 0.85, max(gridGuardHW, effHalfW * 1.03)) : effHalfW
                             let localAsym: Float = (seg.order == 2 || seg.isWet) ? barAsym : 0.5
                             let dBank = max(0, dist - carveHalfW)
                             let segSlope = max(0.0, (seg.waterY0 - seg.waterY1) / max(0.5, seg.downstreamDist1 - seg.downstreamDist0))
@@ -865,11 +1051,15 @@ public final class HydrologyTerrain: @unchecked Sendable {
                                 ? (0.34 + (1.0 - localAsym) * 0.30 + gorgeSteep * 0.28)
                                 : 0.56
                             let edgeLift: Float = 0.28 + (1.0 - localAsym) * 0.22 + gorgeSteep * 0.18
+                            // Modest cascade scour keeps step-pool drops above terrain without over-excavating banks.
+                            let cascadeScour: Float = seg.isWet ? (0.22 + gorgeSteep * 0.80) : 0.0
+                            let carvedBedY = chBedY - cascadeScour
                             let segSurfaceY: Float
                             if dist < carveHalfW {
                                 let u = dist / max(0.25, carveHalfW)
-                                let bankRise = max(0.42, (chWaterY - chBedY) + edgeLift)
-                                segSurfaceY = chBedY + bankRise * pow(u, 1.9 + (1.0 - localAsym) * 0.45)
+                                let bankRise = max(0.42, (chWaterY - carvedBedY) + edgeLift)
+                                let bedExp: Float = seg.isWet ? 2.50 : (1.9 + (1.0 - localAsym) * 0.45)
+                                segSurfaceY = carvedBedY + bankRise * pow(u, bedExp)
                             } else {
                                 let bankY = seg.isWet ? (chWaterY + edgeLift) : (chBedY + 0.28)
                                 segSurfaceY = bankY + pow(dBank, 0.94) * valleyWallSlope
@@ -883,10 +1073,22 @@ public final class HydrologyTerrain: @unchecked Sendable {
 
                             // Hydrological attributes for biome shading & riparian vegetation (irregular broken-up pebble banks!)
                             if seg.isWet {
+                                // Track the wet tributary's mouth profile so Step 2C releases riverbank levee influence
+                                // ONLY where the levee actually stands above the tributary water surface (preventing
+                                // both blocked mouths and unnecessary outer-bank depression).
+                                let mouthPad: Float = 1.65
+                                if dist < carveHalfW + mouthPad {
+                                    let breachT = 1.0 - smoothstep(carveHalfW * 0.78, carveHalfW + mouthPad, dist)
+                                    wetTribBreachMask = max(wetTribBreachMask, breachT)
+                                    if segSurfaceY < wetTribSurfaceY {
+                                        wetTribSurfaceY = segSurfaceY
+                                        wetTribWaterY = chWaterY
+                                    }
+                                }
                                 let wetReach: Float = max(0.7, (1.2 + barAsym * 2.4 + bankN1 * 0.9) * (1.0 - gorgeSteep * 0.32))
                                 let w = max(0, (1.0 - smoothstep(0.0, wetReach, dBank)) * (0.72 + 0.28 * barAsym))
                                 maxWetness = max(maxWetness, w)
-                                if dist < effHalfW * 0.96 && carvedY < chWaterY - 0.02 {
+                                if dist < carveHalfW * 0.90 && carvedY < chWaterY - 0.02 {
                                     isUnderwater = true
                                 }
                             }
@@ -903,7 +1105,11 @@ public final class HydrologyTerrain: @unchecked Sendable {
         var effRiverHalfW = riverHalfW
         if riverDist < 85.0 {
             ensureBankNoise()
-            effRiverHalfW = max(1.0, riverHalfW * (1.0 + bankN1 * 0.34))
+            let baseRiverHW = max(1.0, riverHalfW * (1.0 + bankN1 * 0.34))
+            // Keep narrow headwater main-river beds guarded against coarse lateral bands (3.2m at lat=40m)
+            // while remaining >= 0.85m strictly inside the main river's 2.35m bankTuck.
+            let riverGridGuard: Float = 2.2 + smoothstep(26.0, 52.0, lateralDist) * 0.9
+            effRiverHalfW = max(baseRiverHW, min(riverHalfW + 1.5, riverGridGuard))
             let rBarAsym = barAsym
 
             let dBank = max(0, riverDist - effRiverHalfW)
@@ -931,11 +1137,27 @@ public final class HydrologyTerrain: @unchecked Sendable {
                 maxGully = max(maxGully, exp(-pow(dBank / 18.0, 1.5)) * 0.55)
             }
 
-            let riverInfluence = 1.0 - smoothstep(effRiverHalfW + 1.5, effRiverHalfW + 18.0, riverDist)
+            // Always shrink smoothMin k near wet tributaries so Step 2C's k/4 (1.875m) dip never craters
+            // mouths or drops ground below outer ribbon edges; only release riverbank levee influence where
+            // the levee actually stands above the tributary's water level.
+            let invMask = 1.0 - wetTribBreachMask
+            let sminRiverK: Float = 1.4 + 6.1 * invMask * invMask
+            let leveeBlocking: Float = (wetTribBreachMask > 0.001 && wetTribWaterY > -Float.greatestFiniteMagnitude)
+                ? smoothstep(-0.25, 0.15, riverSurfaceY - wetTribWaterY)
+                : 0.0
+            let effectiveBreach = wetTribBreachMask * leveeBlocking
+            let riverInfluence = (1.0 - smoothstep(effRiverHalfW + 1.5, effRiverHalfW + 18.0, riverDist)) * (1.0 - effectiveBreach)
             let riverOuterFade = 1.0 - smoothstep(52.0, 85.0, riverDist)
-            let sminRiver = smoothMin(carvedY, riverSurfaceY, k: 7.5)
+            let sminRiver = smoothMin(carvedY, riverSurfaceY, k: sminRiverK)
             let targetRiverY = sminRiver + (riverSurfaceY - sminRiver) * riverInfluence
             carvedY = carvedY + (targetRiverY - carvedY) * riverOuterFade
+            if effectiveBreach > 0.001 && wetTribSurfaceY < Float.greatestFiniteMagnitude {
+                let breachedY = smoothMin(carvedY, wetTribSurfaceY, k: 0.65)
+                carvedY = carvedY + (breachedY - carvedY) * effectiveBreach
+                if wetTribBreachMask > 0.60 && carvedY < wetTribWaterY - 0.02 {
+                    isUnderwater = true
+                }
+            }
 
             if riverDist <= effRiverHalfW * 0.98 && carvedY < riverWaterY - 0.02 {
                 isUnderwater = true
@@ -945,7 +1167,7 @@ public final class HydrologyTerrain: @unchecked Sendable {
         // 2D. Interfluve Watershed Divides, Stratified Rock Ledges & Multi-Scale Geomorphological Detail
         // Between adjacent tributaries (tribD1 ≈ tribD2), lift gentle natural alpine spurs
         let divide = tribD2 < 220.0 ? clamp(1.0 - (tribD2 - tribD1) / max(18.0, tribD2 * 0.72), 0.0, 1.0) : 0.35
-        let divideCrest = pow(divide, 1.45) * smoothstep(28.0, 95.0, lateralDist) * (1.0 - maxGully * 0.85)
+        let divideCrest = pow(divide, 1.45) * smoothstep(28.0, 95.0, lateralDist) * (1.0 - maxGully * 0.85) * (1.0 - wetTribBreachMask)
         let spurLift = divideCrest * (6.5 + 16.0 * farLatNorm) * (0.45 + 0.55 * macroRidge) * drama
 
         // Subtle horizontal rock strata bands on exposed high peaks
@@ -1117,6 +1339,17 @@ public final class HydrologyTerrain: @unchecked Sendable {
                     )
                 }
 
+                let isMainRiver = (waterKind < 0.25)
+                let legAcross = SIMD2<Float>(-tang.y, tang.x)
+                func mainRiverLegCrossesWetTributary() -> Bool {
+                    guard isMainRiver else { return false }
+                    let midP = (a.pos + b.pos) * 0.5
+                    let midD = (a.courseD + b.courseD) * 0.5
+                    let bankOff = (a.halfW + b.halfW) * 0.5 + bankTuckBase * 0.55
+                    let clearL = minWetTributaryBankClearance(at: midP - legAcross * bankOff, nearCourseD: midD)
+                    let clearR = minWetTributaryBankClearance(at: midP + legAcross * bankOff, nearCourseD: midD)
+                    return min(clearL, clearR) < 3.5
+                }
                 if segSlope >= waterfallSlopeThreshold && segDrop >= waterfallDropThreshold {
                     // Varied natural alpine cascade geomorphology (NO uniform man-made stair-stepping!):
                     // Each steep leg deterministically chooses among:
@@ -1126,7 +1359,6 @@ public final class HydrologyTerrain: @unchecked Sendable {
                     let hType  = hash21(chainSeed * 23.1 + Float(i) * 9.7, 17.3)
                     let hStep  = hash21(chainSeed * 11.3 + Float(i) * 5.7, 7.9)
                     let hShift = hash21(chainSeed * 7.1 + Float(i) * 13.9, 31.1)
-                    let isMainRiver = (waterKind < 0.25)
                     let triggerCutoff: Float = isMainRiver ? 0.38 : 0.60
 
                     if hType < triggerCutoff {
@@ -1141,7 +1373,11 @@ public final class HydrologyTerrain: @unchecked Sendable {
                             ? min(0.92, dropAtLip + 0.68 + hStep * 0.16)
                             : min(0.78, dropAtLip + 0.38 + hStep * 0.20)
                         let dropFracPool: Float = dropFracEnd + (1.0 - dropFracEnd) * 0.52
-                        let maxSag: Float = min(0.72, max(0.28, segDrop * 0.68))
+                        let nearMouthLeg = !isMainRiver && (i >= nodes.count - 4)
+                        let maxSag: Float = nearMouthLeg
+                            ? min(0.30, max(0.16, segDrop * 0.42))
+                            : min(0.72, max(0.28, segDrop * 0.68))
+                        let poolFloorOffset: Float = isMainRiver ? 0.20 : 0.38
 
                         let fallFaceSlope = ((dropFracEnd - dropAtLip) * segDrop) / max(0.35, (dropEndT - t0) * segLen)
                         let poolSlope = ((1.0 - dropFracEnd) * segDrop) / max(0.5, (1.0 - dropEndT) * segLen)
@@ -1160,7 +1396,7 @@ public final class HydrologyTerrain: @unchecked Sendable {
                             let linearY = a.waterY - segDrop * key.t
                             let linearBedY = a.bedY + (b.bedY - a.bedY) * key.t
                             let steppedY = a.waterY - segDrop * key.dropF
-                            let waterY = max(steppedY, max(linearY - maxSag, linearBedY + 0.20))
+                            let waterY = max(steppedY, max(linearY - maxSag, linearBedY + poolFloorOffset))
                             let hw = a.halfW + (b.halfW - a.halfW) * key.t
                             let distD = a.downstreamDist + segLen * key.t
                             let courseD = a.courseD + (b.courseD - a.courseD) * key.t
@@ -1172,9 +1408,13 @@ public final class HydrologyTerrain: @unchecked Sendable {
                         }
                     } else {
                         // Irregular steep boulder rapids / rocky chute (breaks up spacing between real waterfalls!)
-                        let endK = isFinalLeg ? 2 : 1
+                        var subSteps = 2
+                        if mainRiverLegCrossesWetTributary() {
+                            subSteps = max(subSteps, 3)
+                        }
+                        let endK = isFinalLeg ? subSteps : (subSteps - 1)
                         for k in 0...endK {
-                            let t = Float(k) * 0.5
+                            let t = Float(k) / Float(subSteps)
                             let waterY = a.waterY - segDrop * t
                             let localSlope = max(a.slope * (1.0 - t) + b.slope * t, segSlope)
                             let hw = a.halfW + (b.halfW - a.halfW) * t
@@ -1185,7 +1425,12 @@ public final class HydrologyTerrain: @unchecked Sendable {
                         }
                     }
                 } else {
-                    let subSteps = (segSlope >= 0.045 || segLen > 16.0) ? 2 : 1
+                    var subSteps = (segSlope >= 0.045 || segLen > 16.0) ? 2 : 1
+                    if mainRiverLegCrossesWetTributary() {
+                        // Subdivide only the main-river leg crossing a wet tributary mouth (~4m rings) so outer bankUV
+                        // opens crisply across the confluence mouth without inflating long-ride vertex budgets.
+                        subSteps = max(subSteps, 3)
+                    }
                     let endK = isFinalLeg ? subSteps : (subSteps - 1)
                     for k in 0...endK {
                         let t = Float(k) / Float(subSteps)
@@ -1255,7 +1500,24 @@ public final class HydrologyTerrain: @unchecked Sendable {
                     }
                     curRingMinY = min(curRingMinY, yVal)
                     let vPos = SIMD3<Float>(p2.x, yVal, p2.y)
-                    vertices.append(RideVertex(position: vPos, normal: surfNorm, color: vColor, uv: SIMD2<Float>(u * uvScale, st.downstreamDist), extra: extra))
+                    var bankUV = u * uvScale
+                    // At wet tributary confluences, pull outer bankTuck vertices back into open water so
+                    // evalMountainStreamWater does not paint opaque shallow mud/cobble strips across the merge.
+                    if abs(bankUV) > 0.55 {
+                        let mouthOpen: Float
+                        if waterKind < 0.25 {
+                            let tribClearance = minWetTributaryBankClearance(at: p2, nearCourseD: st.courseD)
+                            mouthOpen = 1.0 - smoothstep(0.6, 2.4, tribClearance)
+                        } else {
+                            let riverClearance = minMainRiverBankClearance(at: p2, nearCourseD: st.courseD)
+                            mouthOpen = 1.0 - smoothstep(-0.2, 1.6, riverClearance)
+                        }
+                        if mouthOpen > 0.001 {
+                            let targetU = (bankUV >= 0 ? 1.0 : -1.0) * Float(0.38)
+                            bankUV = bankUV + (targetU - bankUV) * mouthOpen
+                        }
+                    }
+                    vertices.append(RideVertex(position: vPos, normal: surfNorm, color: vColor, uv: SIMD2<Float>(bankUV, st.downstreamDist), extra: extra))
                 }
                 prevRingMinY = curRingMinY
             }
@@ -1347,7 +1609,7 @@ public final class HydrologyTerrain: @unchecked Sendable {
                 nodes: mapped,
                 chainSeed: Float(cIdx) + 100.0,
                 lateralU: [-1.0, 0.0, 1.0],
-                bankTuckBase: 0.95,
+                bankTuckBase: 1.00,
                 baseEnergy: 0.24,
                 slopeGain: 2.8,
                 waterKind: 0.5,
@@ -1359,6 +1621,48 @@ public final class HydrologyTerrain: @unchecked Sendable {
 
         chunks.sort { $0.minDist < $1.minDist }
         return IndexedWaterMesh(vertices: vertices, indices: indices, chunks: chunks, obstacles: obstacles)
+    }
+
+    /// Signed distance from `p` to the nearest wet Order-2 tributary channel edge (`dist - halfWidth`).
+    private func minWetTributaryBankClearance(at p: SIMD2<Float>, nearCourseD: Float) -> Float {
+        guard bucketCount > 0 else { return .greatestFiniteMagnitude }
+        let maxBucket = bucketCount - 1
+        let centerB = max(0, min(maxBucket, Int(floor((nearCourseD - bucketOrigin) / bucketSize))))
+        let bMin = max(0, centerB - 2)
+        let bMax = min(maxBucket, centerB + 2)
+        let idxStart = bucketOffsets[bMin]
+        let idxEnd = bucketOffsets[bMax + 1]
+        guard idxStart < idxEnd else { return .greatestFiniteMagnitude }
+        var minClearance = Float.greatestFiniteMagnitude
+        for k in idxStart..<idxEnd {
+            let seg = segments[bucketIndices[k]]
+            guard seg.order == 2 && seg.isWet else { continue }
+            let (dist, t) = pointToSegmentDistance(p, seg.p0, seg.p1)
+            let hw = seg.halfWidth0 + (seg.halfWidth1 - seg.halfWidth0) * t
+            minClearance = min(minClearance, dist - hw)
+        }
+        return minClearance
+    }
+
+    /// Signed distance from `p` to the nearest Order-3 main river channel edge (`dist - halfWidth`).
+    private func minMainRiverBankClearance(at p: SIMD2<Float>, nearCourseD: Float) -> Float {
+        guard bucketCount > 0 else { return .greatestFiniteMagnitude }
+        let maxBucket = bucketCount - 1
+        let centerB = max(0, min(maxBucket, Int(floor((nearCourseD - bucketOrigin) / bucketSize))))
+        let bMin = max(0, centerB - 2)
+        let bMax = min(maxBucket, centerB + 2)
+        let idxStart = bucketOffsets[bMin]
+        let idxEnd = bucketOffsets[bMax + 1]
+        guard idxStart < idxEnd else { return .greatestFiniteMagnitude }
+        var minClearance = Float.greatestFiniteMagnitude
+        for k in idxStart..<idxEnd {
+            let seg = segments[bucketIndices[k]]
+            guard seg.order == 3 else { continue }
+            let (dist, t) = pointToSegmentDistance(p, seg.p0, seg.p1)
+            let hw = seg.halfWidth0 + (seg.halfWidth1 - seg.halfWidth0) * t
+            minClearance = min(minClearance, dist - hw)
+        }
+        return minClearance
     }
 
     /// Populates weathered 3D river boulders along irregular main riverbanks, steep mountain tributary cascades,
@@ -1398,6 +1702,8 @@ public final class HydrologyTerrain: @unchecked Sendable {
                     let boulderRadius = 1.21 * scale * (1.0 + abs(hueShift) * 0.24)
                     let bLat = abs(simd_dot(bPos2 - roadP2, roadR2))
                     if bLat < 5.6 + boulderRadius { continue }
+                    // Keep tributary confluence mouths clear of main-river bank boulder walls
+                    if minWetTributaryBankClearance(at: bPos2, nearCourseD: clampedD) < boulderRadius * 0.45 { continue }
 
                     let yPos = node.waterY - 0.18 + hLat * 0.24
                     boulders.append(NatureInstance(
@@ -1466,6 +1772,8 @@ public final class HydrologyTerrain: @unchecked Sendable {
                     let boulderRadius = 1.21 * scale * (1.0 + abs(hueShift) * 0.24)
                     let bLat = abs(simd_dot(bPos2 - roadP2, roadR2))
                     if bLat < 5.6 + boulderRadius { continue }
+                    // Keep tributary shoreline boulders out of the open main-river confluence mouth
+                    if minMainRiverBankClearance(at: bPos2, nearCourseD: estD) < 0.6 { continue }
 
                     boulders.append(NatureInstance(
                         position: SIMD3<Float>(bPos2.x, node.waterY - 0.16 + hLat * 0.22, bPos2.y),
