@@ -173,7 +173,8 @@ public enum WildlifeSpecies: Int, CaseIterable, Identifiable, Codable, Hashable,
                 runSpeed: 2.55, runDuty: 0.58, runStrideBoost: 0.22,
                 curiousDistance: 135.0, fleeDistance: 38.0, safeDistance: 66.0,
                 speedFearFactor: 0.75, minFleeDuration: 4.0, fleeMaxSlope: 0.44,
-                maxFleeTurnRate: 0.62, maxLookYaw: 1.05, curiousHeadPitch: -0.26
+                maxFleeTurnRate: 0.62, maxLookYaw: 1.05, curiousHeadPitch: -0.26,
+                maxFleeWaterDepth: 3.00
             )
         case .triceratops:
             return WildlifeGroundWalkSpec(
@@ -190,7 +191,8 @@ public enum WildlifeSpecies: Int, CaseIterable, Identifiable, Codable, Hashable,
                 runSpeed: 4.10, runDuty: 0.46, runStrideBoost: 0.38,
                 curiousDistance: 105.0, fleeDistance: 34.0, safeDistance: 58.0,
                 speedFearFactor: 0.75, minFleeDuration: 3.5, fleeMaxSlope: 0.40,
-                maxFleeTurnRate: 1.60, maxLookYaw: 0.72, curiousHeadPitch: 0.12
+                maxFleeTurnRate: 1.60, maxLookYaw: 0.72, curiousHeadPitch: 0.12,
+                maxFleeWaterDepth: 0.90
             )
         case .stag:
             return WildlifeGroundWalkSpec(
@@ -207,7 +209,8 @@ public enum WildlifeSpecies: Int, CaseIterable, Identifiable, Codable, Hashable,
                 runSpeed: 6.40, runDuty: 0.38, runStrideBoost: 0.55,
                 curiousDistance: 96.0, fleeDistance: 34.0, safeDistance: 62.0,
                 speedFearFactor: 0.90, minFleeDuration: 3.4, fleeMaxSlope: 0.46,
-                maxFleeTurnRate: 2.60, maxLookYaw: 0.95, curiousHeadPitch: 0.14
+                maxFleeTurnRate: 2.60, maxLookYaw: 0.95, curiousHeadPitch: 0.14,
+                maxFleeWaterDepth: 1.05
             )
         case .bear:
             return WildlifeGroundWalkSpec(
@@ -224,7 +227,8 @@ public enum WildlifeSpecies: Int, CaseIterable, Identifiable, Codable, Hashable,
                 runSpeed: 3.40, runDuty: 0.46, runStrideBoost: 0.38,
                 curiousDistance: 85.0, fleeDistance: 11.5, safeDistance: 24.0,
                 speedFearFactor: 0.15, minFleeDuration: 2.8, fleeMaxSlope: 0.44,
-                maxFleeTurnRate: 1.55, maxLookYaw: 0.88, curiousHeadPitch: 0.14
+                maxFleeTurnRate: 1.55, maxLookYaw: 0.88, curiousHeadPitch: 0.14,
+                maxFleeWaterDepth: 0.78
             )
         case .ibex:
             return WildlifeGroundWalkSpec(
@@ -241,7 +245,8 @@ public enum WildlifeSpecies: Int, CaseIterable, Identifiable, Codable, Hashable,
                 runSpeed: 5.50, runDuty: 0.40, runStrideBoost: 0.50,
                 curiousDistance: 92.0, fleeDistance: 32.0, safeDistance: 58.0,
                 speedFearFactor: 0.80, minFleeDuration: 3.2, fleeMaxSlope: 0.60,
-                maxFleeTurnRate: 2.80, maxLookYaw: 0.95, curiousHeadPitch: 0.14
+                maxFleeTurnRate: 2.80, maxLookYaw: 0.95, curiousHeadPitch: 0.14,
+                maxFleeWaterDepth: 0.48
             )
         case .walkingBird:
             return WildlifeGroundWalkSpec(
@@ -258,7 +263,8 @@ public enum WildlifeSpecies: Int, CaseIterable, Identifiable, Codable, Hashable,
                 runSpeed: 2.95, runDuty: 0.42, runStrideBoost: 0.45,
                 curiousDistance: 54.0, fleeDistance: 21.0, safeDistance: 36.0,
                 speedFearFactor: 0.60, minFleeDuration: 2.4, fleeMaxSlope: 0.38,
-                maxFleeTurnRate: 3.40, maxLookYaw: 0.95, curiousHeadPitch: 0.12
+                maxFleeTurnRate: 3.40, maxLookYaw: 0.95, curiousHeadPitch: 0.12,
+                maxFleeWaterDepth: 0.0
             )
         default:
             return nil
@@ -307,6 +313,8 @@ public struct WildlifeGroundWalkSpec: Sendable {
     public let maxFleeTurnRate: Float
     public let maxLookYaw: Float
     public let curiousHeadPitch: Float
+    /// Maximum water depth (meters at scale 1.0) this species can wade through when fleeing or returning.
+    public let maxFleeWaterDepth: Float
 }
 
 /// Per-species wildlife density map (each species independently adjustable 0.0 ... 1.0).
@@ -572,9 +580,9 @@ public struct WildlifeWaterChannel: Sendable {
 
 /// Evaluates terrain height & suitability at a point off-road for terrain-agnostic wildlife placement.
 public struct WildlifeTerrainQuery {
-    public let evaluate: (_ sample: CourseSample, _ side: Float, _ lat: Float) -> (position: SIMD3<Float>, relH: Float, isWetOrWater: Bool, slope: Float)
+    public let evaluate: (_ sample: CourseSample, _ side: Float, _ lat: Float) -> (position: SIMD3<Float>, relH: Float, isWetOrWater: Bool, slope: Float, waterDepth: Float)
     /// Optional exact world-XZ terrain evaluator (bypasses lateral-direction bending so bank & shallow-water queries land at exact `worldXZ`).
-    public let evaluateWorldPoint: ((_ sample: CourseSample, _ worldXZ: SIMD2<Float>) -> (position: SIMD3<Float>, relH: Float, isWetOrWater: Bool, slope: Float))?
+    public let evaluateWorldPoint: ((_ sample: CourseSample, _ worldXZ: SIMD2<Float>) -> (position: SIMD3<Float>, relH: Float, isWetOrWater: Bool, slope: Float, waterDepth: Float))?
     public let bridgeCrossings: [AlpineBridgeCrossing]
     public let tarns: [AlpineTarn]
     public let hasRoadsidePosts: Bool
@@ -584,8 +592,8 @@ public struct WildlifeTerrainQuery {
     public let obstacleFootprints: [SIMD4<Float>]
 
     public init(
-        evaluate: @escaping (_ sample: CourseSample, _ side: Float, _ lat: Float) -> (position: SIMD3<Float>, relH: Float, isWetOrWater: Bool, slope: Float),
-        evaluateWorldPoint: ((_ sample: CourseSample, _ worldXZ: SIMD2<Float>) -> (position: SIMD3<Float>, relH: Float, isWetOrWater: Bool, slope: Float))? = nil,
+        evaluate: @escaping (_ sample: CourseSample, _ side: Float, _ lat: Float) -> (position: SIMD3<Float>, relH: Float, isWetOrWater: Bool, slope: Float, waterDepth: Float),
+        evaluateWorldPoint: ((_ sample: CourseSample, _ worldXZ: SIMD2<Float>) -> (position: SIMD3<Float>, relH: Float, isWetOrWater: Bool, slope: Float, waterDepth: Float))? = nil,
         bridgeCrossings: [AlpineBridgeCrossing],
         tarns: [AlpineTarn],
         hasRoadsidePosts: Bool,
@@ -2416,14 +2424,14 @@ public enum WildlifeSystem {
             return true
         }
 
-        func evalExactTerrain(at p2: SIMD2<Float>, courseD: Float) -> (position: SIMD3<Float>, relH: Float, isWetOrWater: Bool, slope: Float)? {
+        func evalExactTerrain(at p2: SIMD2<Float>, courseD: Float) -> (position: SIMD3<Float>, relH: Float, isWetOrWater: Bool, slope: Float, waterDepth: Float)? {
             guard courseD >= 14.0 && courseD <= Float(totalDist) - 14.0 else { return nil }
             let s = course.sample(atDistance: Double(courseD))
             // Prefer exact barycentric sampling of the rendered terrain mesh triangles so grounded wildlife
             // sits flush on the actual GPU surface (0 cm float/clip even across coarse bank/ravine triangles!).
             if let mesh = terrainMesh {
                 guard let hit = mesh.sampleSurface(at: p2, nearCourseDist: courseD) else { return nil }
-                return (SIMD3<Float>(p2.x, hit.y, p2.y), hit.y - s.position.y, false, hit.slope)
+                return (SIMD3<Float>(p2.x, hit.y, p2.y), hit.y - s.position.y, false, hit.slope, 0.0)
             }
             if let evalWorld = query.evaluateWorldPoint {
                 return evalWorld(s, p2)
@@ -6046,11 +6054,21 @@ public final class WildlifeGroundAnimalSimulator {
         var stateTimer: Float = 0.0
         var blockedTimer: Float = 0.0
         var pathTimeShift: Double = 0.0
+        var waterDepth: Float = 0.0
+        var waterSurfaceY: Float = 0.0
+        var smoothWadeFrac: Float = 0.0
+        var smoothSnoutClearance: Float = 0.0
+        var steerYaw: Float = 0.0
+        var hasSteerYaw: Bool = false
+        var steerLockTimer: Float = 0.0
+        var steerTurnSign: Float = 0.0
+        var yawRate: Float = 0.0
         var initialized: Bool = false
     }
 
     private var statesBySpecies: [WildlifeSpecies: [AnimalState]] = [:]
     private var lastRiderDistBySpecies: [WildlifeSpecies: Float] = [:]
+    private var wadingRipplesBySpecies: [WildlifeSpecies: [SIMD4<Float>]] = [:]
     private var rigBoneScratch: [simd_float4x4] = [simd_float4x4](repeating: matrix_identity_float4x4, count: LandAnimalRigSolver.boneCount)
 
     public init() {}
@@ -6058,15 +6076,42 @@ public final class WildlifeGroundAnimalSimulator {
     public func reset() {
         statesBySpecies.removeAll(keepingCapacity: true)
         lastRiderDistBySpecies.removeAll(keepingCapacity: true)
+        wadingRipplesBySpecies.removeAll(keepingCapacity: true)
     }
 
     public func clear(species: WildlifeSpecies) {
         statesBySpecies.removeValue(forKey: species)
         lastRiderDistBySpecies.removeValue(forKey: species)
+        wadingRipplesBySpecies.removeValue(forKey: species)
     }
 
     public func phases(for species: WildlifeSpecies) -> [BehaviorPhase] {
         (statesBySpecies[species] ?? []).map { $0.phase }
+    }
+
+    public func waterDepths(for species: WildlifeSpecies) -> [Float] {
+        (statesBySpecies[species] ?? []).map { $0.waterDepth }
+    }
+
+    /// Collects active waterline splash/wake circles `(worldX, waterY, worldZ, radius)` for all visible wading animals,
+    /// prioritizing the nearest waders to `riderPos` when more than `maxCount` are active.
+    public func collectWadingRipples(near riderPos: SIMD3<Float>? = nil, into out: inout [SIMD4<Float>], maxCount: Int = 16) {
+        out.removeAll(keepingCapacity: true)
+        guard maxCount > 0 else { return }
+        for species in WildlifeSpecies.allCases where species.isDynamicGroundWalker {
+            guard let list = wadingRipplesBySpecies[species], !list.isEmpty else { continue }
+            out.append(contentsOf: list)
+        }
+        if out.count > maxCount {
+            if let rp = riderPos {
+                out.sort { a, b in
+                    let da = (a.x - rp.x) * (a.x - rp.x) + (a.z - rp.z) * (a.z - rp.z)
+                    let db = (b.x - rp.x) * (b.x - rp.x) + (b.z - rp.z) * (b.z - rp.z)
+                    return da < db
+                }
+            }
+            out.removeSubrange(maxCount...)
+        }
     }
 
     /// Advances visible land animals in real time (`dt`), applying curiosity head-tracking, fear-triggered fleeing
@@ -6119,7 +6164,10 @@ public final class WildlifeGroundAnimalSimulator {
         if emitRigBones {
             outRigBones.removeAll(keepingCapacity: true)
         }
-        guard !plans.isEmpty, let spec = species.groundWalkSpec else { return }
+        guard !plans.isEmpty, let spec = species.groundWalkSpec else {
+            wadingRipplesBySpecies.removeValue(forKey: species)
+            return
+        }
         if density <= 0.005 {
             clear(species: species)
             return
@@ -6129,6 +6177,8 @@ public final class WildlifeGroundAnimalSimulator {
         if states.count != plans.count {
             states = [AnimalState](repeating: AnimalState(), count: plans.count)
         }
+        var wadingRipples = wadingRipplesBySpecies.removeValue(forKey: species) ?? []
+        wadingRipples.removeAll(keepingCapacity: true)
 
         // Detect large timeline scrubs independently per species so every species resets cleanly
         let didScrub: Bool
@@ -6212,6 +6262,7 @@ public final class WildlifeGroundAnimalSimulator {
             let curiousExitDist = spec.curiousDistance * 1.18
 
             // State machine transitions
+            let prevPhase = st.phase
             switch st.phase {
             case .roaming:
                 if shouldFlee {
@@ -6240,7 +6291,8 @@ public final class WildlifeGroundAnimalSimulator {
             case .fleeing:
                 if (distToRider >= spec.safeDistance && st.stateTimer >= spec.minFleeDuration) || st.stateTimer >= 12.0 {
                     st.phase = .returning
-                    st.stateTimer = 0.0
+                    // If finishing flight mid-stream, skip the 2.5s stationary pause so the animal wades smoothly to dry ground
+                    st.stateTimer = st.waterDepth > 0.12 ? 2.5 : 0.0
                 }
             case .returning:
                 if shouldFlee {
@@ -6257,6 +6309,11 @@ public final class WildlifeGroundAnimalSimulator {
                 }
             }
 
+            if st.phase != prevPhase {
+                st.hasSteerYaw = false
+                st.steerLockTimer = 0.0
+                st.steerTurnSign = 0.0
+            }
             st.stateTimer += clampedDt
             let dampSlow = 1.0 - exp(-clampedDt * 3.5)
             let dampMed  = 1.0 - exp(-clampedDt * 5.2)
@@ -6352,6 +6409,14 @@ public final class WildlifeGroundAnimalSimulator {
                 st.lookYaw += (0.0 - st.lookYaw) * dampSlow
                 st.alertLevel += (0.0 - st.alertLevel) * dampSlow
                 st.headPitch += (0.0 - st.headPitch) * dampSlow
+                st.waterDepth = 0.0
+                st.waterSurfaceY = 0.0
+                st.smoothWadeFrac += (0.0 - st.smoothWadeFrac) * dampMed
+                st.smoothSnoutClearance += (0.0 - st.smoothSnoutClearance) * dampMed
+                st.hasSteerYaw = false
+                st.steerLockTimer = 0.0
+                st.steerTurnSign = 0.0
+                st.yawRate = 0.0
 
             case .curious:
                 // Slow/pause calmly in place, lift head out of grazing, and smoothly turn head/neck to watch the cyclist!
@@ -6371,15 +6436,21 @@ public final class WildlifeGroundAnimalSimulator {
                 } else {
                     targetSpeed = 0.0
                 }
-                st.speed += (targetSpeed - st.speed) * dampSlow
+                let maxWadeD = spec.maxFleeWaterDepth * plan.scale
+                let curWadeFrac = (maxWadeD > 0.01 && st.waterDepth > 0.04) ? min(1.0, st.waterDepth / maxWadeD) : 0.0
+                let curDrag: Float = (species == .brachiosaurus) ? (1.0 - 0.28 * curWadeFrac) : (1.0 - 0.48 * curWadeFrac)
+                st.speed += (targetSpeed * curDrag - st.speed) * dampSlow
                 st.runBlend += (0.0 - st.runBlend) * dampMed
 
                 if st.speed > 0.04, let query = terrainQuery {
+                    let curiousMaxWater: Float = isBoldApproachingBear ? (0.35 * plan.scale) : 0.0
                     let moved = Self.advanceOnTerrain(
                         state: &st,
                         targetDirXZ: isBoldApproachingBear ? toRiderDir : fwdXZ,
                         maxTurnRate: isBoldApproachingBear ? 1.15 : 0.25,
                         maxSlope: spec.maxSlope,
+                        maxWaterDepth: curiousMaxWater,
+                        waterAvoidanceWeight: 2.2,
                         spec: spec,
                         plan: plan,
                         course: course,
@@ -6394,6 +6465,8 @@ public final class WildlifeGroundAnimalSimulator {
                     st.turnBias += (0.0 - st.turnBias) * dampMed
                 }
 
+                let liveCurWadeFrac = (maxWadeD > 0.01 && st.waterDepth > 0.04) ? min(1.0, st.waterDepth / maxWadeD) : 0.0
+                st.smoothWadeFrac += (liveCurWadeFrac - st.smoothWadeFrac) * dampMed
                 let speedFrac = st.speed / max(0.2, spec.cruiseSpeed)
                 let targetGait = Self.smoothstep01(0.0, 0.36, speedFrac)
                 st.gaitBlend += (targetGait - st.gaitBlend) * dampMed
@@ -6403,23 +6476,30 @@ public final class WildlifeGroundAnimalSimulator {
                 st.headPitch += (targetCuriousHeadPitch - st.headPitch) * dampSlow
 
             case .fleeing:
-                // Steer directly away from both cyclist and road across verified dry, gentle 3D terrain!
+                // Steer directly away from both cyclist and road across verified terrain, wading through water up to
+                // species-appropriate depth so large animals trapped between road and river calmly wade instead of twitching!
                 let refS = course.sample(atDistance: Double(max(5.0, min(totalCourseDist - 5.0, st.courseDistance))))
                 let outwardRoadXZ = simd_normalize(SIMD2<Float>(refS.right.x, refS.right.z)) * st.side
                 let awayRiderXZ = -toRiderDir
                 let rawEscape = awayRiderXZ * 0.62 + outwardRoadXZ * 0.72
                 let escapeDir = simd_length(rawEscape) > 1e-3 ? simd_normalize(rawEscape) : outwardRoadXZ
 
+                let maxWadeD = spec.maxFleeWaterDepth * plan.scale
+                let preWadeFrac = (maxWadeD > 0.01 && st.waterDepth > 0.04) ? min(1.0, st.waterDepth / maxWadeD) : 0.0
+                let dragFactor: Float = (species == .brachiosaurus) ? (1.0 - 0.28 * preWadeFrac) : (1.0 - 0.48 * preWadeFrac)
                 let accelRate: Float = (species == .brachiosaurus) ? 2.8 : 5.8
                 let speedDamp = 1.0 - exp(-clampedDt * accelRate)
-                st.speed += (spec.runSpeed - st.speed) * speedDamp
+                st.speed += (spec.runSpeed * dragFactor - st.speed) * speedDamp
 
                 if let query = terrainQuery {
+                    let waterWeight: Float = (species == .brachiosaurus) ? 0.55 : (species == .triceratops ? 0.72 : 1.05)
                     let moved = Self.advanceOnTerrain(
                         state: &st,
                         targetDirXZ: escapeDir,
                         maxTurnRate: spec.maxFleeTurnRate,
                         maxSlope: spec.fleeMaxSlope,
+                        maxWaterDepth: maxWadeD,
+                        waterAvoidanceWeight: waterWeight,
                         spec: spec,
                         plan: plan,
                         course: course,
@@ -6428,7 +6508,7 @@ public final class WildlifeGroundAnimalSimulator {
                         dt: clampedDt
                     )
                     if !moved {
-                        // Boxed against cliff/water: stop warily instead of ever entering water or cliffs!
+                        // Boxed against steep cliff or over-deep water: stop warily instead of clipping or submerging!
                         st.speed += (0.0 - st.speed) * dampFast
                     }
                 } else {
@@ -6443,8 +6523,11 @@ public final class WildlifeGroundAnimalSimulator {
                     Self.advanceStridePhase(state: &st, distStep: st.speed * clampedDt, absYawDelta: abs(dYaw), spec: spec, plan: plan)
                 }
 
+                let liveWadeFrac = (maxWadeD > 0.01 && st.waterDepth > 0.04) ? min(1.0, st.waterDepth / maxWadeD) : 0.0
+                st.smoothWadeFrac += (liveWadeFrac - st.smoothWadeFrac) * dampMed
+                let runDrag: Float = (species == .brachiosaurus) ? (1.0 - 0.35 * liveWadeFrac) : (1.0 - 0.65 * liveWadeFrac)
                 let walkFrac = Self.smoothstep01(0.0, 0.36, st.speed / max(0.2, spec.cruiseSpeed))
-                let targetRun = Self.smoothstep01(spec.cruiseSpeed * 1.05, spec.runSpeed * 0.82, st.speed)
+                let targetRun = Self.smoothstep01(spec.cruiseSpeed * 1.05, spec.runSpeed * 0.82, st.speed) * runDrag
                 st.gaitBlend += (walkFrac - st.gaitBlend) * dampFast
                 st.runBlend += (targetRun - st.runBlend) * dampMed
                 st.lookYaw += (0.0 - st.lookYaw) * dampMed
@@ -6452,6 +6535,7 @@ public final class WildlifeGroundAnimalSimulator {
                 st.headPitch += ((species == .walkingBird ? -0.14 : 0.08) - st.headPitch) * dampMed
 
             case .returning:
+                let maxWadeD = spec.maxFleeWaterDepth * plan.scale
                 if st.stateTimer < 2.5 {
                     // Post-escape cautious pause: decelerate smoothly & glance back at the cyclist!
                     st.speed += (0.0 - st.speed) * dampMed
@@ -6461,6 +6545,8 @@ public final class WildlifeGroundAnimalSimulator {
                             targetDirXZ: fwdXZ,
                             maxTurnRate: 0.4,
                             maxSlope: spec.fleeMaxSlope,
+                            maxWaterDepth: maxWadeD,
+                            waterAvoidanceWeight: 0.9,
                             spec: spec,
                             plan: plan,
                             course: course,
@@ -6471,6 +6557,8 @@ public final class WildlifeGroundAnimalSimulator {
                     } else {
                         st.turnBias += (0.0 - st.turnBias) * dampMed
                     }
+                    let liveWadeFrac = (maxWadeD > 0.01 && st.waterDepth > 0.04) ? min(1.0, st.waterDepth / maxWadeD) : 0.0
+                    st.smoothWadeFrac += (liveWadeFrac - st.smoothWadeFrac) * dampMed
                     let targetGait = Self.smoothstep01(0.0, 0.36, st.speed / max(0.2, spec.cruiseSpeed))
                     st.gaitBlend += (targetGait - st.gaitBlend) * dampMed
                     st.runBlend += (0.0 - st.runBlend) * dampMed
@@ -6478,7 +6566,8 @@ public final class WildlifeGroundAnimalSimulator {
                     st.alertLevel += (0.85 - st.alertLevel) * dampSlow
                     st.headPitch += (spec.curiousHeadPitch * 0.65 - st.headPitch) * dampSlow
                 } else {
-                    // Calmly walk back toward waiting home spot, then pivot cleanly in place to match home path heading!
+                    // Calmly walk back toward waiting home spot (wading cleanly back across streams if needed),
+                    // then pivot cleanly in place to match home path heading!
                     let toHomeXZ = SIMD2<Float>(homeInst.positionAndScale.x - st.position.x, homeInst.positionAndScale.z - st.position.z)
                     let homeDist = simd_length(toHomeXZ)
                     var turnStepSpeed: Float = 0.0
@@ -6488,7 +6577,9 @@ public final class WildlifeGroundAnimalSimulator {
                         let homeDir = toHomeXZ / homeDist
                         let homeDirYaw = atan2(homeDir.x, -homeDir.y)
                         let dirErr = atan2(sin(homeDirYaw - st.yaw), cos(homeDirYaw - st.yaw))
-                        let returnCruise = max(plan.cruiseSpeed, spec.cruiseSpeed) * 1.30
+                        let preWadeFrac = (maxWadeD > 0.01 && st.waterDepth > 0.04) ? min(1.0, st.waterDepth / maxWadeD) : 0.0
+                        let retDrag: Float = (species == .brachiosaurus) ? (1.0 - 0.25 * preWadeFrac) : (1.0 - 0.42 * preWadeFrac)
+                        let returnCruise = max(plan.cruiseSpeed, spec.cruiseSpeed) * 1.30 * retDrag
                         let rawWalkSpeed = min(returnCruise, max(0.18, homeDist * 0.85))
                         let targetWalkSpeed = rawWalkSpeed * max(0.18, cos(dirErr))
                         st.speed += (targetWalkSpeed - st.speed) * dampSlow
@@ -6497,6 +6588,8 @@ public final class WildlifeGroundAnimalSimulator {
                             targetDirXZ: homeDir,
                             maxTurnRate: min(1.25, max(0.35, spec.maxFleeTurnRate * 0.65)),
                             maxSlope: spec.fleeMaxSlope,
+                            maxWaterDepth: maxWadeD,
+                            waterAvoidanceWeight: 0.65,
                             spec: spec,
                             plan: plan,
                             course: course,
@@ -6529,13 +6622,15 @@ public final class WildlifeGroundAnimalSimulator {
                         st.turnBias += (targetTurnBias - st.turnBias) * dampMed
                     }
 
-                    // Out-of-view escape hatch: only re-seed once strictly outside the behind-rider render window
-                    // so a visible (or glance-back) animal can never pop or teleport!
-                    let behindRenderWindow = st.courseDistance < minDist
+                    // Out-of-view escape hatch: only re-seed once BOTH current and home positions are strictly
+                    // outside the behind-rider render window so a visible (or glance-back) animal can never pop or teleport!
+                    let behindRenderWindow = st.courseDistance < minDist && plan.maxCourseDistance < minDist
                     if behindRenderWindow && ((st.blockedTimer >= 4.0 && distToRider > 85.0) || (st.stateTimer >= 18.0 && distToRider > 120.0)) {
                         let freshEval = WildlifeGroundWalkerEvaluator.evaluatePlanWithSlope(plan, at: worldTime)
                         st = Self.makeInitialState(from: freshEval.instance, crossSlope: freshEval.crossSlope, plan: plan, course: course)
                     } else {
+                        let liveWadeFrac = (maxWadeD > 0.01 && st.waterDepth > 0.04) ? min(1.0, st.waterDepth / maxWadeD) : 0.0
+                        st.smoothWadeFrac += (liveWadeFrac - st.smoothWadeFrac) * dampMed
                         let effectiveStepSpeed = max(st.speed, turnStepSpeed)
                         let targetGait = Self.smoothstep01(0.0, 0.36, effectiveStepSpeed / max(0.2, spec.cruiseSpeed))
                         st.gaitBlend += (targetGait - st.gaitBlend) * dampMed
@@ -6549,6 +6644,20 @@ public final class WildlifeGroundAnimalSimulator {
             states[idx] = st
 
             if st.courseDistance >= minDist && st.courseDistance <= maxDist {
+                if st.waterDepth > 0.05 {
+                    let moveScale: Float = 0.78 + 0.36 * min(1.0, st.speed / max(0.3, spec.cruiseSpeed))
+                    let waterY = st.waterSurfaceY
+                    if species == .brachiosaurus || species == .triceratops {
+                        let halfWB = spec.wheelbase * 0.46 * plan.scale
+                        let wFwd = SIMD2<Float>(sin(st.yaw), -cos(st.yaw))
+                        let r = max(0.55, spec.halfStanceX * plan.scale * 0.92) * moveScale
+                        wadingRipples.append(SIMD4<Float>(st.position.x + wFwd.x * halfWB, waterY, st.position.z + wFwd.y * halfWB, r))
+                        wadingRipples.append(SIMD4<Float>(st.position.x - wFwd.x * halfWB, waterY, st.position.z - wFwd.y * halfWB, r))
+                    } else {
+                        let r = max(0.45, spec.wheelbase * plan.scale * 0.62) * moveScale
+                        wadingRipples.append(SIMD4<Float>(st.position.x, waterY, st.position.z, r))
+                    }
+                }
                 var inst = Self.makeInstance(state: st, plan: plan)
                 if applyRigidSideSlopeSink {
                     let extraSink = (abs(tan(st.crossSlope)) * spec.halfStanceX * 0.55 + spec.halfStanceX * 0.06) * plan.scale
@@ -6569,6 +6678,34 @@ public final class WildlifeGroundAnimalSimulator {
                         course: course,
                         terrainQuery: terrainQuery
                     )
+                    var minSnoutLocalY: Float? = nil
+                    if let query = terrainQuery,
+                       (st.phase != .roaming || st.waterDepth > 0.01),
+                       let def = LandAnimalRigSolver.skeletonDef(for: species),
+                       !def.isBiped, def.gaitModel != .elephantGiraffe {
+                        let safeScale = max(0.25, plan.scale)
+                        let snoutReach = abs(def.snoutPos.z) * safeScale
+                        let sFwd = SIMD2<Float>(sin(st.yaw), -cos(st.yaw))
+                        let snoutXZ = SIMD2<Float>(st.position.x + sFwd.x * snoutReach, st.position.z + sFwd.y * snoutReach)
+                        var highestWaterY: Float? = st.waterDepth > 0.01 ? st.waterSurfaceY : nil
+                        if let evalWorld = query.evaluateWorldPoint {
+                            let sRef = course.sample(atDistance: Double(max(0.0, min(totalCourseDist, st.courseDistance))))
+                            let evSn = evalWorld(sRef, snoutXZ)
+                            if evSn.waterDepth > 0.01 {
+                                let snW = evSn.position.y + evSn.waterDepth
+                                highestWaterY = highestWaterY.map { max($0, snW) } ?? snW
+                            }
+                        }
+                        if let swY = highestWaterY {
+                            st.smoothSnoutClearance += (1.0 - st.smoothSnoutClearance) * dampMed
+                            let localWaterY = (swY - st.position.y) / safeScale
+                            // Immediate hard floor (+0.02 m) keeps snout dry on sudden drops; comfort margin (+0.26 m) ramps smoothly
+                            minSnoutLocalY = localWaterY + 0.02 + 0.26 * st.smoothSnoutClearance
+                        } else {
+                            st.smoothSnoutClearance += (0.0 - st.smoothSnoutClearance) * dampMed
+                        }
+                        states[idx].smoothSnoutClearance = st.smoothSnoutClearance
+                    }
                     let poseIn = LandAnimalPoseInput(
                         worldTime: worldTime,
                         animSeed: animSeed,
@@ -6585,7 +6722,9 @@ public final class WildlifeGroundAnimalSimulator {
                         runDuty: spec.runDuty,
                         swingAmp: spec.swingAmp,
                         runStrideBoost: spec.runStrideBoost,
-                        footGroundYOverrides: footYOverrides
+                        footGroundYOverrides: footYOverrides,
+                        wadeDepthNorm: st.smoothWadeFrac,
+                        minSnoutLocalY: minSnoutLocalY
                     )
                     LandAnimalRigSolver.solveRig(species: species, input: poseIn, into: &rigBoneScratch)
                     outRigBones.append(contentsOf: rigBoneScratch)
@@ -6595,6 +6734,7 @@ public final class WildlifeGroundAnimalSimulator {
         }
 
         statesBySpecies[species] = states
+        wadingRipplesBySpecies[species] = wadingRipples
     }
 
     /// Pure deterministic evaluator for offline snapshots (captures curiosity head-tracking & fleeing poses cleanly).
@@ -6888,6 +7028,8 @@ public final class WildlifeGroundAnimalSimulator {
         targetDirXZ: SIMD2<Float>,
         maxTurnRate: Float,
         maxSlope: Float,
+        maxWaterDepth: Float,
+        waterAvoidanceWeight: Float,
         spec: WildlifeGroundWalkSpec,
         plan: GroundWalkPlan,
         course: Course,
@@ -6898,6 +7040,9 @@ public final class WildlifeGroundAnimalSimulator {
         guard dt > 1e-6 else { return true }
         let fleeMaxLat = min(135.0, spec.maxLat + 24.0)
         let fleeMaxRelH = spec.maxRelH + 14.0
+        let canUseWetBank = maxWaterDepth > 0.01 || st.waterDepth > 0.02
+        // Hard-cap at maxWaterDepth when below it (zero ratchet); if already deeper (e.g. after phase change), allow staying at or below current depth.
+        let allowedWaterDepth: Float = (st.waterDepth > maxWaterDepth) ? st.waterDepth : maxWaterDepth
 
         // 1. Project `st.position.xz` accurately into native terrain `(dHere, latHere)` via 2 Newton-Jacobian iterations
         //    so fleeing/curious steps ALWAYS originate from the animal's exact live world XZ (zero frame-1 teleport!).
@@ -6946,7 +7091,7 @@ public final class WildlifeGroundAnimalSimulator {
             return (dHere + alphaD * dStepRef, latHere + alphaL * 2.0)
         }
 
-        func evalTerrainDL(_ candD: Float, _ candLat: Float) -> (pos: SIMD3<Float>, d: Float, lat: Float, slope: Float)? {
+        func evalTerrainDL(_ candD: Float, _ candLat: Float) -> (pos: SIMD3<Float>, d: Float, lat: Float, slope: Float, waterDepth: Float)? {
             guard candD >= 18.0 && candD <= totalCourseDist - 18.0 && candLat >= minAllowedLat && candLat <= fleeMaxLat else {
                 return nil
             }
@@ -6955,7 +7100,17 @@ public final class WildlifeGroundAnimalSimulator {
             }
             let s = course.sample(atDistance: Double(candD))
             let ev = query.evaluate(s, st.side, candLat)
-            guard !ev.isWetOrWater && ev.slope <= maxSlope && ev.relH <= fleeMaxRelH else { return nil }
+            if canUseWetBank {
+                guard ev.waterDepth <= allowedWaterDepth else { return nil }
+            } else {
+                guard !ev.isWetOrWater else { return nil }
+            }
+            // Allow stepping down/up natural valley riverbanks (relH < 6.0m or actually in water) while keeping steep upland gullies blocked
+            let onRiverBankOrWater = ev.waterDepth > 0.0 || st.waterDepth > 0.02 || (ev.isWetOrWater && ev.relH < 6.0)
+            let effectiveMaxSlope: Float = (canUseWetBank && onRiverBankOrWater)
+                ? max(maxSlope, min(0.75, maxSlope + 0.28))
+                : maxSlope
+            guard ev.slope <= effectiveMaxSlope && ev.relH <= fleeMaxRelH else { return nil }
             let evXZ = SIMD2<Float>(ev.position.x, ev.position.z)
             // Verify road clearance at candD and ±12m to protect the road apex and inside of tight bends
             // (if animal started slightly inside clearance, still allow stepping strictly AWAY from road!)
@@ -6966,34 +7121,132 @@ public final class WildlifeGroundAnimalSimulator {
             if simd_distance(evXZ, SIMD2<Float>(sPrev.position.x, sPrev.position.z)) < reqClearance { return nil }
             let sNext = course.sample(atDistance: Double(min(totalCourseDist - 5.0, candD + 12.0)))
             if simd_distance(evXZ, SIMD2<Float>(sNext.position.x, sNext.position.z)) < reqClearance { return nil }
-            return (ev.position, candD, candLat, ev.slope)
+
+            // Steer cleanly around large river/bank boulders (skipping small cobbles large species step over;
+            // ±72m course-distance window covers even wide lateral hairpin bends cleanly).
+            if !query.obstacleFootprints.isEmpty {
+                let footprints = query.obstacleFootprints
+                let minBlockingR = max(0.38, spec.halfStanceX * plan.scale * 0.45)
+                var oLo = 0, oHi = footprints.count
+                let minObsD = candD - 72.0
+                while oLo < oHi {
+                    let mid = (oLo + oHi) >> 1
+                    if footprints[mid].w < minObsD { oLo = mid + 1 } else { oHi = mid }
+                }
+                let maxObsD = candD + 72.0
+                var oIdx = oLo
+                while oIdx < footprints.count && footprints[oIdx].w <= maxObsD {
+                    let obs = footprints[oIdx]
+                    if obs.z >= minBlockingR {
+                        let minClear = obs.z * 0.78 + spec.halfStanceX * plan.scale * 0.45
+                        let candObsDist = hypot(evXZ.x - obs.x, evXZ.y - obs.y)
+                        if candObsDist < minClear {
+                            let curObsDist = hypot(st.position.x - obs.x, st.position.z - obs.y)
+                            if candObsDist <= curObsDist + 0.001 {
+                                return nil
+                            }
+                        }
+                    }
+                    oIdx += 1
+                }
+            }
+            return (ev.position, candD, candLat, ev.slope, ev.waterDepth)
         }
 
-        // Probe an 11-ray ±112° fan so fleeing animals route smoothly around cliffs, tarns, rivers & hillocks along open contours!
+        // Probe an 11-ray ±112° fan PLUS the previously committed steering heading with depth-rim cushioning
+        // and directional hysteresis: open dry-ground rays relaxing toward the target are unpenalized (zero stale
+        // heading lock), while flips across the target or rebounds into a depth rim/obstacle are damped!
+        st.steerLockTimer = max(0.0, st.steerLockTimer - dt)
+        if st.steerLockTimer <= 0.0 {
+            st.steerTurnSign = 0.0
+        }
+        let targetBaseYaw = atan2(targetDirXZ.x, -targetDirXZ.y)
+        let committedOff: Float = st.hasSteerYaw
+            ? atan2(sin(st.steerYaw - targetBaseYaw), cos(st.steerYaw - targetBaseYaw))
+            : 0.0
         let probeDist = max(2.2, min(4.2, st.speed * 0.60))
         let angleOffsets: [Float] = [0.0, 0.32, -0.32, 0.65, -0.65, 1.05, -1.05, 1.48, -1.48, 1.95, -1.95]
+
+        func scoreCandidate(_ candDir: SIMD2<Float>, isCommitted: Bool) -> Float? {
+            let targetDL = worldOffsetToDL(dx: (st.position.x - pHere.x) + candDir.x * probeDist,
+                                           dz: (st.position.z - pHere.z) + candDir.y * probeDist)
+            guard let probe = evalTerrainDL(targetDL.d, targetDL.lat) else { return nil }
+            let midDL = worldOffsetToDL(dx: (st.position.x - pHere.x) + candDir.x * (probeDist * 0.5),
+                                        dz: (st.position.z - pHere.z) + candDir.y * (probeDist * 0.5))
+            guard let midProbe = evalTerrainDL(midDL.d, midDL.lat) else { return nil }
+            let effDepth = max(probe.waterDepth, midProbe.waterDepth)
+            let effSlope = max(probe.slope, midProbe.slope)
+            let candYaw = atan2(candDir.x, -candDir.y)
+            let candOff = atan2(sin(candYaw - targetBaseYaw), cos(candYaw - targetBaseYaw))
+            let angFromTarget = abs(candOff)
+            let signedTurn = atan2(sin(candYaw - st.yaw), cos(candYaw - st.yaw))
+            let turnFromCurrent = abs(signedTurn)
+            let depthNorm = maxWaterDepth > 0.01 ? min(1.5, effDepth / maxWaterDepth) : 0.0
+            let rimT = Self.smoothstep01(0.70, 1.0, depthNorm)
+            let depthBarrier = rimT * rimT * 2.2
+            var switchCost: Float = 0.0
+            if st.hasSteerYaw && !isCommitted {
+                let relaxesTowardTarget =
+                    depthBarrier < 0.05 &&
+                    st.steerLockTimer <= 0.0 &&
+                    candOff * committedOff >= 0.0 &&
+                    abs(candOff) < abs(committedOff) - 1e-3
+                if !relaxesTowardTarget {
+                    let switchAng = abs(atan2(sin(candYaw - st.steerYaw), cos(candYaw - st.steerYaw)))
+                    switchCost = min(1.0, switchAng / 0.40) * 0.95
+                }
+            }
+            if st.steerLockTimer > 0.0 && st.steerTurnSign != 0.0 && (signedTurn * st.steerTurnSign) < -0.02 {
+                // Strongly prefer continuing the active turn direction while a viable same-side escape exists,
+                // while still allowing an opposite-side override if the same side is completely blocked.
+                switchCost += 2.40
+            }
+            return angFromTarget * 1.35 + effSlope * 1.65 + depthNorm * waterAvoidanceWeight + depthBarrier + turnFromCurrent * 0.25 + switchCost
+        }
+
         var bestDir: SIMD2<Float>? = nil
         var bestScore: Float = Float.greatestFiniteMagnitude
+        if st.hasSteerYaw {
+            let committedDir = SIMD2<Float>(sin(st.steerYaw), -cos(st.steerYaw))
+            if let s = scoreCandidate(committedDir, isCommitted: true) {
+                bestScore = s
+                bestDir = committedDir
+            }
+        }
         for angOff in angleOffsets {
             let c = cos(angOff), s = sin(angOff)
             let candDir = SIMD2<Float>(targetDirXZ.x * c - targetDirXZ.y * s, targetDirXZ.x * s + targetDirXZ.y * c)
-            let targetDL = worldOffsetToDL(dx: (st.position.x - pHere.x) + candDir.x * probeDist,
-                                           dz: (st.position.z - pHere.z) + candDir.y * probeDist)
-            if let probe = evalTerrainDL(targetDL.d, targetDL.lat) {
-                let score = abs(angOff) * 1.35 + probe.slope * 2.0
-                if score < bestScore {
-                    bestScore = score
-                    bestDir = candDir
-                }
+            if let score = scoreCandidate(candDir, isCommitted: false), score < bestScore {
+                bestScore = score
+                bestDir = candDir
             }
         }
         guard let chosenDir = bestDir else { return false }
 
-        // Smoothly steer heading toward chosenDir capped at maxTurnRate
+        // Smoothly steer heading toward chosenDir with inertial yaw-rate damping (eliminates bang-bang twitching!)
         let targetYaw = atan2(chosenDir.x, -chosenDir.y)
         let rawDelta = atan2(sin(targetYaw - st.yaw), cos(targetYaw - st.yaw))
+        let turnSign: Float = abs(rawDelta) > 0.05 ? (rawDelta > 0.0 ? 1.0 : -1.0) : 0.0
+        if st.hasSteerYaw {
+            let steerShift = abs(atan2(sin(targetYaw - st.steerYaw), cos(targetYaw - st.steerYaw)))
+            if turnSign != 0.0 && (steerShift > 0.14 || (st.steerTurnSign != 0.0 && turnSign != st.steerTurnSign)) {
+                st.steerLockTimer = 0.70
+                st.steerTurnSign = turnSign
+            }
+        } else if abs(rawDelta) > 0.14 {
+            st.steerLockTimer = 0.70
+            st.steerTurnSign = rawDelta > 0.0 ? 1.0 : -1.0
+        }
+        st.steerYaw = targetYaw
+        st.hasSteerYaw = true
+        // Critically damped (zeta ~ 1.025) yaw-rate controller scaled to species agility:
+        // brisk escape turns for nimble deer/ibex, heavy smooth inertia for dinosaurs, zero overshoot settling.
+        let yawKp = max(2.4, maxTurnRate * 2.2)
+        let desiredYawRate = max(-maxTurnRate, min(maxTurnRate, rawDelta * yawKp))
+        let yawDamp = 1.0 - exp(-dt * (yawKp * 4.2))
+        st.yawRate += (desiredYawRate - st.yawRate) * yawDamp
         let maxDelta = maxTurnRate * dt
-        let appliedDelta = max(-maxDelta, min(maxDelta, rawDelta))
+        let appliedDelta = max(-maxDelta, min(maxDelta, st.yawRate * dt))
         st.yaw = atan2(sin(st.yaw + appliedDelta), cos(st.yaw + appliedDelta))
 
         let liveFwd = SIMD2<Float>(sin(st.yaw), -cos(st.yaw))
@@ -7001,7 +7254,7 @@ public final class WildlifeGroundAnimalSimulator {
         let liveDL = worldOffsetToDL(dx: (st.position.x - pHere.x) + liveFwd.x * stepDist,
                                      dz: (st.position.z - pHere.z) + liveFwd.y * stepDist)
 
-        let nextGround: (pos: SIMD3<Float>, d: Float, lat: Float, slope: Float)
+        let nextGround: (pos: SIMD3<Float>, d: Float, lat: Float, slope: Float, waterDepth: Float)
         if let g = evalTerrainDL(liveDL.d, liveDL.lat) {
             nextGround = g
         } else if abs(rawDelta) <= 0.35 {
@@ -7068,6 +7321,8 @@ public final class WildlifeGroundAnimalSimulator {
         st.position = nextPos
         st.courseDistance = nextGround.d
         st.lateralDist = nextGround.lat
+        st.waterDepth = nextGround.waterDepth
+        st.waterSurfaceY = nextGround.waterDepth > 0.01 ? (nextGround.pos.y + nextGround.waterDepth) : 0.0
         let pitchDamp = 1.0 - exp(-dt * 5.0)
         st.pitch += (pitchTarget - st.pitch) * pitchDamp
         st.crossSlope += (crossTarget - st.crossSlope) * pitchDamp

@@ -1321,7 +1321,9 @@ public enum RideShaders {
         bool isAlpine,
         const device float4* waterObstacles,
         uint obsStart,
-        uint obsCount
+        uint obsCount,
+        const device float4* dynamicWaders,
+        uint waderCount
     ) {
         float2 wp = worldPos.xz;
         float rawBankU = abs(roadU);
@@ -1389,6 +1391,42 @@ public enum RideShaders {
                 float fadeDown = (1.0 - wakeT) * (1.0 - wakeT * 0.35);
                 rockWakeFoam = max(rockWakeFoam, (shearArm * 0.92 + leeCore * 0.58) * fadeDown);
                 rockEddyMask = max(rockEddyMask, leeCore * 0.85);
+            }
+        }
+
+        // 0B. Dynamic Wading Wildlife Splash Collars, Concentric Ripples & Trailing Wakes
+        uint maxWaders = min(waderCount, 16u);
+        for (uint w = 0; w < maxWaders; w++) {
+            float4 wad = dynamicWaders[w];
+            float r = wad.w;
+            if (r <= 0.05) { continue; }
+            float2 toFrag = wp - wad.xz;
+            float maxRange = r * 4.6;
+            float distSq = dot(toFrag, toFrag);
+            if (distSq > maxRange * maxRange) { continue; }
+            if (abs(worldPos.y - wad.y) > 1.8) { continue; }
+
+            float radDist = sqrt(max(1e-5, distSq));
+            float invR = 1.0 / max(0.30, r);
+            float normDist = radDist * invR;
+            float2 radDir = toFrag / radDist;
+
+            float collarArg = max(0.0, normDist - 0.85) / 0.48;
+            float collar = exp(-(collarArg * collarArg));
+            float ringEnv = smoothstep(0.65, 1.15, normDist) * (1.0 - smoothstep(1.3, 4.4, normDist)) * rippleFade;
+            float ringWave = sin(radDist * 5.8 - t * 8.5);
+            rockBowWave = max(rockBowWave, collar * 0.92 + max(0.0, ringWave) * ringEnv * 0.42);
+            rockNormalPush += radDir * (collar * 0.55 + ringWave * ringEnv * 0.38);
+
+            float along = dot(toFrag, flowFwd);
+            float across = dot(toFrag, flowRight);
+            if (along > -0.20 * r && along < 4.2 * r) {
+                float wakeT = clamp((along + 0.10 * r) / (4.2 * r), 0.0, 1.0);
+                float wakeHalfW = r * (0.72 + wakeT * 0.95);
+                float shearArg = (abs(across) - wakeHalfW * 0.80) / max(0.20, r * (0.34 + wakeT * 0.36));
+                float shearArm = exp(-(shearArg * shearArg));
+                float fadeDown = (1.0 - wakeT) * (1.0 - wakeT * 0.35);
+                rockWakeFoam = max(rockWakeFoam, shearArm * 0.80 * fadeDown);
             }
         }
 
@@ -1589,7 +1627,9 @@ public enum RideShaders {
         float3 sunD,
         float3 sunLight,
         float shadow,
-        float sunVis
+        float sunVis,
+        const device float4* dynamicWaders,
+        uint waderCount
     ) {
         float2 wp = worldPos.xz;
         float rU = clamp(radialU, 0.0, 1.0);
@@ -1603,6 +1643,30 @@ public enum RideShaders {
         float w2 = mix(0.5, vnoise2(uv2), rippleFade);
         float rX = (fbm2(uv1 + float2(0.16, 0.0)) - w1) * (0.58 * waveFade) + (mix(0.5, vnoise2(uv2 + float2(0.20, 0.0)), rippleFade) - w2) * 0.22;
         float rZ = (fbm2(uv1 + float2(0.0, 0.16)) - w1) * (0.58 * waveFade) + (mix(0.5, vnoise2(uv2 + float2(0.0, 0.20)), rippleFade) - w2) * 0.22;
+
+        // Dynamic concentric ripples & splash collar around wading animals in calm glacial tarns
+        float wadeFoam = 0.0;
+        uint maxWaders = min(waderCount, 16u);
+        for (uint w = 0; w < maxWaders; w++) {
+            float4 wad = dynamicWaders[w];
+            float r = wad.w;
+            if (r <= 0.05) { continue; }
+            float2 toFrag = wp - wad.xz;
+            float maxRange = r * 5.0;
+            float distSq = dot(toFrag, toFrag);
+            if (distSq > maxRange * maxRange) { continue; }
+            if (abs(worldPos.y - wad.y) > 1.8) { continue; }
+            float radDist = sqrt(max(1e-5, distSq));
+            float normDist = radDist / max(0.30, r);
+            float2 radDir = toFrag / radDist;
+            float collarArg = max(0.0, normDist - 0.85) / 0.46;
+            float collar = exp(-(collarArg * collarArg));
+            float ringEnv = smoothstep(0.65, 1.10, normDist) * (1.0 - smoothstep(1.4, 4.8, normDist)) * waveFade;
+            float ringWave = sin(radDist * 5.4 - t * 7.5);
+            rX += radDir.x * (collar * 0.35 + ringWave * ringEnv * 0.28);
+            rZ += radDir.y * (collar * 0.35 + ringWave * ringEnv * 0.28);
+            wadeFoam = max(wadeFoam, collar * 0.80 + max(0.0, ringWave) * ringEnv * 0.32);
+        }
         float3 lakeN = normalize(float3(rX, 1.0, rZ));
 
         // Organic shore depth from irregular cove rim (radialU == 1.0 sits right at the visible beach!)
@@ -1646,10 +1710,10 @@ public enum RideShaders {
         float sparkle = pow(max(0.0, dot(lakeN, halfVec)), 170.0) * 2.65 * rippleFade * sunVis;
         col += sunLight * sparkle;
 
-        // Delicate organic lapping shore foam only right at the rocky waterline
+        // Delicate organic lapping shore foam only right at the rocky waterline + wading splash foam
         float lapLine = (1.0 - smoothstep(0.0, 0.42, shoreDistM)) * smoothstep(0.44, 0.76, w1 * 0.65 + w2 * 0.35);
         float3 lapFoam = float3(0.84, 0.90, 0.95) * (evalDiffuseIBL(float3(0.0, 1.0, 0.0), true) * 0.90 + sunLight * 0.65 * sunVis);
-        col = mix(col, lapFoam, lapLine * 0.42);
+        col = mix(col, lapFoam, clamp(max(lapLine * 0.42, wadeFoam * 0.68), 0.0, 0.85));
         return col;
     }
 
@@ -2334,6 +2398,7 @@ public enum RideShaders {
         constant RideUniforms& u [[buffer(0)]],
         const device float4* waterObstacles [[buffer(1)]],
         constant uint4& waterObsRange [[buffer(2)]],
+        const device float4* dynamicWaders [[buffer(3)]],
         depth2d_array<float> shadowMap [[texture(0)]],
         texture2d_array<float> worldAlbedoArray [[texture(1)]],
         texture2d_array<float> worldNormalArray [[texture(2)]],
@@ -2610,7 +2675,8 @@ public enum RideShaders {
                 col = evalMountainStreamWater(
                     in.worldPos, n, roadU, distAlongRoad, clamp(relH, 0.08, 1.0), halfW, fallIn, boilIn,
                     fwW, t, viewDir, sunD, sunLight, shadow, sunVis, false,
-                    waterObstacles, waterObsRange.x, waterObsRange.y
+                    waterObstacles, waterObsRange.x, waterObsRange.y,
+                    dynamicWaders, waterObsRange.z
                 );
             } else if (matID == 2) {
                 // Natural timber gantry pillars + crisp zone-colored race banner crossbar
@@ -3110,7 +3176,8 @@ public enum RideShaders {
                 if (isLake > 0.5) {
                     float minRad = max(4.0, in.extra.z);
                     col = evalGlacialTarnWater(
-                        in.worldPos, abs(roadU), minRad, fwW, t, viewDir, sunD, sunLight, shadow, sunVis
+                        in.worldPos, abs(roadU), minRad, fwW, t, viewDir, sunD, sunLight, shadow, sunVis,
+                        dynamicWaders, waterObsRange.z
                     );
                 } else {
                     float halfW = max(0.5, in.extra.z);
@@ -3119,7 +3186,8 @@ public enum RideShaders {
                     col = evalMountainStreamWater(
                         in.worldPos, n, roadU, distAlongRoad, clamp(relH, 0.14, 1.0), halfW, fallIn, boilIn,
                         fwW, t, viewDir, sunD, sunLight, shadow, sunVis, true,
-                        waterObstacles, waterObsRange.x, waterObsRange.y
+                        waterObstacles, waterObsRange.x, waterObsRange.y,
+                        dynamicWaders, waterObsRange.z
                     );
                 }
             } else if (matID == 7) {

@@ -29,6 +29,7 @@ public struct HydrologyTerrainSample: Sendable {
     public let sediment: Float         // 0..1: alluvial floodplain soil, pebble bars & talus scree
     public let ridgeExposure: Float    // 0..1: crisp interfluve / watershed divide crest
     public let isUnderwater: Bool
+    public let waterDepth: Float       // >= 0: meters of standing/flowing water above terrain surface
 }
 
 /// Hydrology-first (river-network) terrain generator inspired by Genevaux et al. (SIGGRAPH 2013)
@@ -939,7 +940,8 @@ public final class HydrologyTerrain: @unchecked Sendable {
                 gullyConcavity: 0.0,
                 sediment: 0.35,
                 ridgeExposure: 0.0,
-                isUnderwater: false
+                isUnderwater: false,
+                waterDepth: 0.0
             )
         }
 
@@ -981,6 +983,7 @@ public final class HydrologyTerrain: @unchecked Sendable {
         var maxGully: Float = 0.0
         var maxSediment: Float = 0.0
         var isUnderwater = false
+        var waterSurfaceY: Float = -Float.greatestFiniteMagnitude
         var wetTribSurfaceY: Float = Float.greatestFiniteMagnitude
         var wetTribWaterY: Float = -Float.greatestFiniteMagnitude
         var wetTribBreachMask: Float = 0.0
@@ -1091,6 +1094,9 @@ public final class HydrologyTerrain: @unchecked Sendable {
                                 if dist < carveHalfW * 0.90 && carvedY < chWaterY - 0.02 {
                                     isUnderwater = true
                                 }
+                                if dist <= max(carveHalfW, chHalfW) + 0.25 {
+                                    waterSurfaceY = max(waterSurfaceY, chWaterY)
+                                }
                             }
                             let g = exp(-pow(dBank / max(5.0, seg.valleySpan * 0.34), 1.5)) * (seg.order == 2 ? (0.92 + gorgeSteep * 0.08) : 0.78) * carveWeight
                             maxGully = max(maxGully, g)
@@ -1162,6 +1168,9 @@ public final class HydrologyTerrain: @unchecked Sendable {
             if riverDist <= effRiverHalfW * 0.98 && carvedY < riverWaterY - 0.02 {
                 isUnderwater = true
             }
+            if riverDist <= effRiverHalfW * 1.08 {
+                waterSurfaceY = max(waterSurfaceY, riverWaterY)
+            }
         }
 
         // 2D. Interfluve Watershed Divides, Stratified Rock Ledges & Multi-Scale Geomorphological Detail
@@ -1210,6 +1219,7 @@ public final class HydrologyTerrain: @unchecked Sendable {
 
         // Never mark immediate road embankment as underwater
         let finalUnderwater = isUnderwater && (lateralDist > 12.5)
+        let finalWaterDepth: Float = (lateralDist > 12.5 && waterSurfaceY > finalY) ? (waterSurfaceY - finalY) : 0.0
 
         return HydrologyTerrainSample(
             position: SIMD3<Float>(base.x, finalY, base.z),
@@ -1218,7 +1228,8 @@ public final class HydrologyTerrain: @unchecked Sendable {
             gullyConcavity: maxGully * roadBlend,
             sediment: max(maxSediment * roadBlend, (1.0 - roadBlend) * 0.35),
             ridgeExposure: ridgeExposure * roadBlend,
-            isUnderwater: finalUnderwater
+            isUnderwater: finalUnderwater,
+            waterDepth: finalWaterDepth
         )
     }
 

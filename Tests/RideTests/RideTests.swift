@@ -4763,8 +4763,8 @@ final class RideTests: XCTestCase {
             curY -= segLen * segSlope
         }
         let kinkQuery = WildlifeTerrainQuery(
-            evaluate: { s, side, lat in (s.position + s.right * (side * lat) + SIMD3<Float>(0, -2.0, 0), -2.0, false, 0.05) },
-            evaluateWorldPoint: { s, p2 in (SIMD3<Float>(p2.x, s.position.y - 2.0, p2.y), -2.0, false, 0.05) },
+            evaluate: { s, side, lat in (s.position + s.right * (side * lat) + SIMD3<Float>(0, -2.0, 0), -2.0, false, 0.05, 0.0) },
+            evaluateWorldPoint: { s, p2 in (SIMD3<Float>(p2.x, s.position.y - 2.0, p2.y), -2.0, false, 0.05, 0.0) },
             bridgeCrossings: [],
             tarns: [],
             hasRoadsidePosts: false,
@@ -5432,5 +5432,514 @@ final class RideTests: XCTestCase {
                 "\(label): rendered tributary centerline samples within 18 m of mouth must stay above terrain (buried=\(buriedRibbonSamples)/\(checkedRibbonSamples), worst: \(worstRibbonInfo))"
             )
         }
+    }
+
+    func testLargeAnimalsWadeCalmlyWhenFrightenedBetweenRoadAndRiver() throws {
+        // 1. Real Forest Valley showcase course: place large animals on the narrow dry bank between road and main river,
+        //    then ride past them to verify they calmly wade into/across the river without bank-edge twitching.
+        let course = CourseGenerator.generate(from: .arcadeShowcase)
+        let data = NatureMeshBuilder.buildCourseData(course: course)
+        let query = try XCTUnwrap(data.wildlife.terrainQuery)
+
+        // Locate a real Forest Valley river reach with dry ground near the road and deep flowing water directly outside it
+        var trapD: Float? = nil
+        var trapBankLat: Float = 16.0
+        var trapRiverCenterLat: Float = 28.0
+        var trapRiverDepth: Float = 0.0
+        for d in stride(from: Float(220.0), to: Float(course.totalDistance - 240.0), by: 25.0) {
+            let s = course.sample(atDistance: Double(d))
+            let bankEv = query.evaluate(s, -1.0, 15.5)
+            guard !bankEv.isWetOrWater && bankEv.waterDepth == 0 && bankEv.slope <= 0.36 else { continue }
+            var peakDepth: Float = 0.0
+            var peakLat: Float = 0.0
+            for lat in stride(from: Float(18.0), through: 44.0, by: 2.0) {
+                let rEv = query.evaluate(s, -1.0, lat)
+                if rEv.waterDepth > peakDepth {
+                    peakDepth = rEv.waterDepth
+                    peakLat = lat
+                }
+            }
+            if peakDepth >= 0.85 && peakDepth <= 1.85 {
+                let farEv = query.evaluate(s, -1.0, peakLat + 14.0)
+                if farEv.waterDepth == 0 && farEv.slope <= 0.44 {
+                    trapD = d
+                    trapBankLat = 15.5
+                    trapRiverCenterLat = peakLat
+                    trapRiverDepth = peakDepth
+                    break
+                }
+            }
+        }
+        let dTrap = try XCTUnwrap(trapD, "Showcase Forest Valley course must contain a dry bank directly between road and main river")
+        let sTrap = course.sample(atDistance: Double(dTrap))
+        let bankStart = query.evaluate(sTrap, -1.0, trapBankLat)
+        let roadYaw = atan2(sTrap.tangent.x, -sTrap.tangent.z)
+
+        func makeStationaryPlan(species: WildlifeSpecies, pos: SIMD3<Float>, yaw: Float, d: Float, scale: Float = 1.0) -> GroundWalkPlan {
+            let spec = species.groundWalkSpec!
+            let wp = GroundWalkWaypoint(position: pos, yaw: yaw, pitch: 0.0, crossSlope: 0.0, curvature: 0.0, arcLength: 0.0, courseDistance: d)
+            return GroundWalkPlan(
+                species: species, waypoints: [wp], isClosedLoop: false, totalLength: 0.0,
+                courseDistance: d, minCourseDistance: d, maxCourseDistance: d,
+                scale: scale, cruiseSpeed: 0.0, swingAmp: spec.swingAmp, duty: spec.duty,
+                turnRefRadius: spec.turnRefRadius, turnFootRadius: spec.turnRefRadius,
+                maxTurnYawRate: spec.maxFleeTurnRate, startArcOffset: 0.0, timeOffset: 0.0,
+                boutWalkDuration: 0.0, boutPauseDuration: 10.0, rampDuration: 1.0,
+                densityThreshold: 0.0, hueShift: 0.0, phaseSeed: 1.0
+            )
+        }
+
+        // 1a. Brachiosaurus trapped between road and river: must smoothly wade across, emit ripples, avoid twitching, and return!
+        let brachPlan = makeStationaryPlan(species: .brachiosaurus, pos: bankStart.position, yaw: roadYaw, d: dTrap, scale: 1.05)
+        let brachSim = WildlifeGroundAnimalSimulator()
+        var outInst: [WildlifeInstance] = []
+        var ripples: [SIMD4<Float>] = []
+        let dt: Float = 1.0 / 30.0
+        var worldTime: Double = 0.0
+        var brachPeakDepth: Float = 0.0
+        var brachMaxLat: Float = trapBankLat
+        var brachSawRipples = false
+        var prevYaw: Float? = nil
+        var prevSign: Float = 0.0
+        var yawReversals = 0
+
+        for stepIdx in 0..<360 {
+            let riderD = dTrap - 28.0 + Float(stepIdx) * dt * 8.5
+            let riderS = course.sample(atDistance: Double(max(0, min(Float(course.totalDistance), riderD))))
+            brachSim.step(
+                species: .brachiosaurus, plans: [brachPlan], course: course, terrainQuery: query,
+                riderPos: riderS.position, riderDist: riderD, riderSpeed: 8.5,
+                worldTime: worldTime, dt: dt, minDist: riderD - 180, maxDist: riderD + 260,
+                into: &outInst
+            )
+            let depth = brachSim.waterDepths(for: .brachiosaurus).first ?? 0.0
+            brachPeakDepth = max(brachPeakDepth, depth)
+            if depth > 0.08 {
+                brachSim.collectWadingRipples(into: &ripples)
+                if ripples.count >= 2 { brachSawRipples = true }
+            }
+            if let inst = outInst.first {
+                let p = SIMD3<Float>(inst.positionAndScale.x, inst.positionAndScale.y, inst.positionAndScale.z)
+                let curS = course.sample(atDistance: Double(inst.motionParams.w))
+                let curLat = abs(simd_dot(p - curS.position, curS.right))
+                brachMaxLat = max(brachMaxLat, curLat)
+                if brachSim.phases(for: .brachiosaurus).first == .fleeing {
+                    let yaw = inst.motionParams.x
+                    if let py = prevYaw {
+                        let dYaw = atan2(sin(yaw - py), cos(yaw - py))
+                        if abs(dYaw) > 0.012 {
+                            let sgn: Float = dYaw > 0 ? 1.0 : -1.0
+                            if prevSign != 0 && sgn != prevSign { yawReversals += 1 }
+                            prevSign = sgn
+                        }
+                    }
+                    prevYaw = yaw
+                }
+            }
+            worldTime += Double(dt)
+        }
+        XCTAssertGreaterThan(brachPeakDepth, min(0.55, trapRiverDepth * 0.5), "Frightened Brachiosaurus trapped by river must wade into the river (peakDepth=\(brachPeakDepth)m, riverDepth=\(trapRiverDepth)m)")
+        XCTAssertGreaterThan(brachMaxLat, trapRiverCenterLat, "Frightened Brachiosaurus must wade past river centerline (\(trapRiverCenterLat)m) instead of halting on the bank (maxLat=\(brachMaxLat)m)")
+        XCTAssertTrue(brachSawRipples, "Wading Brachiosaurus must emit front/rear leg waterline ripples")
+        XCTAssertLessThanOrEqual(yawReversals, 2, "Wading Brachiosaurus must turn smoothly without twitching (reversals=\(yawReversals))")
+
+        // Verify Brachiosaurus can calmly wade BACK during `.returning` once the rider is far ahead
+        let farRiderD = min(Float(course.totalDistance) - 20.0, dTrap + 180.0)
+        let farRiderS = course.sample(atDistance: Double(farRiderD))
+        let startRetDist = outInst.first.map { hypot($0.positionAndScale.x - bankStart.position.x, $0.positionAndScale.z - bankStart.position.z) } ?? 0.0
+        for _ in 0..<450 {
+            brachSim.step(
+                species: .brachiosaurus, plans: [brachPlan], course: course, terrainQuery: query,
+                riderPos: farRiderS.position, riderDist: farRiderD, riderSpeed: 8.5,
+                worldTime: worldTime, dt: dt, minDist: dTrap - 220, maxDist: farRiderD + 220,
+                into: &outInst
+            )
+            worldTime += Double(dt)
+        }
+        let endRetDist = outInst.first.map { hypot($0.positionAndScale.x - bankStart.position.x, $0.positionAndScale.z - bankStart.position.z) } ?? 999.0
+        XCTAssertLessThan(endRetDist, startRetDist * 0.45, "Brachiosaurus must wade back toward home during .returning instead of stranding on far bank (start=\(startRetDist)m, end=\(endRetDist)m)")
+
+        // 1b. Triceratops across real Forest Valley reaches (695 m, 1295 m, 2970 m, 4770 m, and 1170 m reversed):
+        //     must wade smoothly without depth-boundary twitching AND keep snout strictly above water!
+        let tricDef = try XCTUnwrap(LandAnimalRigSolver.skeletonDef(for: .triceratops))
+        let tricSnoutBind = SIMD4<Float>(tricDef.snoutPos.x, tricDef.snoutPos.y, tricDef.snoutPos.z, 1.0)
+        let tricFixtures: [(d: Float, reversed: Bool, fpsList: [Int])] = [
+            (695.0, false, [30, 60]),
+            (1295.0, false, [30]),
+            (1395.0, false, [30, 60]),
+            (2970.0, false, [30, 60]),
+            (3245.0, true, [60]),
+            (4770.0, true, [60]),
+            (6795.0, true, [30, 60]),
+            (1170.0, true, [60])
+        ]
+        for fx in tricFixtures {
+            let tricD = fx.d
+            let sT = course.sample(atDistance: Double(tricD))
+            let tStart = query.evaluate(sT, -1.0, 15.5)
+            let tYaw = fx.reversed ? atan2(-sT.tangent.x, sT.tangent.z) : atan2(sT.tangent.x, -sT.tangent.z)
+            let tPlan = makeStationaryPlan(species: .triceratops, pos: tStart.position, yaw: tYaw, d: tricD, scale: 1.05)
+
+            for fps in fx.fpsList {
+                let sim = WildlifeGroundAnimalSimulator()
+                let stepDt: Float = 1.0 / Float(fps)
+                let totalSteps = 11 * fps
+                var wt: Double = 0.0
+                var rigBones: [simd_float4x4] = []
+                var tPrevYaw: Float? = nil
+                var tPrevSign: Float = 0.0
+                var tLastTurnTime: Double = -10.0
+                var tReversals = 0
+                var tRapidTwitches = 0
+                var tRevLog: [String] = []
+                var tPeakDepth: Float = 0.0
+                var submergedSnoutFrames = 0
+                var worstSnoutClearance: Float = .greatestFiniteMagnitude
+                var prevSnoutWorldY: Float? = nil
+                var prevSnoutWet = false
+                var maxSnoutFrameJumpY: Float = 0.0
+                var maxWaterEntrySnoutJumpY: Float = 0.0
+                var maxSnoutJumpInfo = ""
+                var maxWaterEntryInfo = ""
+
+                for k in 0..<totalSteps {
+                    let rD = tricD - 28.0 + Float(k) * stepDt * 8.5
+                    let rS = course.sample(atDistance: Double(max(0, min(Float(course.totalDistance), rD))))
+                    sim.stepWithRig(
+                        species: .triceratops, plans: [tPlan], course: course, terrainQuery: query,
+                        riderPos: rS.position, riderDist: rD, riderSpeed: 8.5,
+                        worldTime: wt, dt: stepDt, minDist: rD - 180, maxDist: rD + 260,
+                        into: &outInst, outRigBones: &rigBones, emitRigBones: true
+                    )
+                    let curDepth = sim.waterDepths(for: .triceratops).first ?? 0.0
+                    tPeakDepth = max(tPeakDepth, curDepth)
+                    if let inst = outInst.first, rigBones.count >= LandAnimalRigSolver.boneCount {
+                        let yaw = inst.motionParams.x
+                        if sim.phases(for: .triceratops).first == .fleeing {
+                            if let py = tPrevYaw {
+                                let dy = atan2(sin(yaw - py), cos(yaw - py))
+                                if abs(dy) > 0.012 {
+                                    let sgn: Float = dy > 0 ? 1.0 : -1.0
+                                    if tPrevSign != 0 && sgn != tPrevSign {
+                                        tReversals += 1
+                                        let gap = wt - tLastTurnTime
+                                        if gap < 0.50 { tRapidTwitches += 1 }
+                                        tRevLog.append(String(format: "t=%.2fs(gap=%.2fs,d=%.2fm,dy=%+.3f)", wt, gap, curDepth, dy))
+                                        tLastTurnTime = wt
+                                    }
+                                    tPrevSign = sgn
+                                }
+                            }
+                            tPrevYaw = yaw
+                        }
+                        // Transform solved head-bone snout into world space and check clearance & single-frame vertical continuity
+                        let snoutLocal = rigBones[LandAnimalBone.head.rawValue] * tricSnoutBind
+                        let sc = inst.positionAndScale.w
+                        let cosY = cos(yaw), sinY = sin(yaw)
+                        let snoutWorld = SIMD3<Float>(
+                            inst.positionAndScale.x + (snoutLocal.x * cosY - snoutLocal.z * sinY) * sc,
+                            inst.positionAndScale.y + snoutLocal.y * sc,
+                            inst.positionAndScale.z + (snoutLocal.x * sinY + snoutLocal.z * cosY) * sc
+                        )
+                        var curSnoutWet = false
+                        if let evalWorld = query.evaluateWorldPoint {
+                            let sNow = course.sample(atDistance: Double(inst.motionParams.w))
+                            let evSnout = evalWorld(sNow, SIMD2<Float>(snoutWorld.x, snoutWorld.z))
+                            if evSnout.waterDepth > 0.02 {
+                                curSnoutWet = true
+                                let waterY = evSnout.position.y + evSnout.waterDepth
+                                let clearance = snoutWorld.y - waterY
+                                worstSnoutClearance = min(worstSnoutClearance, clearance)
+                                if clearance < 0.0 { submergedSnoutFrames += 1 }
+                            }
+                        }
+                        if let prevSY = prevSnoutWorldY {
+                            let jY = abs(snoutWorld.y - prevSY)
+                            if jY > maxSnoutFrameJumpY {
+                                maxSnoutFrameJumpY = jY
+                                maxSnoutJumpInfo = String(format: "f=%d t=%.2fs bodyD=%.2fm jump=%+.3fm", k, wt, curDepth, snoutWorld.y - prevSY)
+                            }
+                            if curSnoutWet && !prevSnoutWet && jY > maxWaterEntrySnoutJumpY {
+                                maxWaterEntrySnoutJumpY = jY
+                                maxWaterEntryInfo = String(format: "f=%d t=%.2fs bodyD=%.2fm jump=%+.3fm", k, wt, curDepth, snoutWorld.y - prevSY)
+                            }
+                        }
+                        prevSnoutWorldY = snoutWorld.y
+                        prevSnoutWet = curSnoutWet
+                    }
+                    wt += Double(stepDt)
+                }
+                let maxReversals = (tricD == 2970.0 || tricD == 3245.0 || tricD == 1395.0) ? 6 : 3
+                let maxAllowedSnoutJump: Float = (fps >= 60) ? 0.28 : 0.42
+                let maxAllowedWaterEntryJump: Float = (fps >= 60) ? 0.14 : 0.24
+                XCTAssertGreaterThan(tPeakDepth, 0.25, "Triceratops at d=\(tricD)m (\(fps)fps) should wade into river shallows (peakDepth=\(tPeakDepth)m)")
+                XCTAssertLessThanOrEqual(tReversals, maxReversals, "Triceratops at d=\(tricD)m (\(fps)fps) must not twitch at depth boundary (reversals=\(tReversals), log=\(tRevLog.joined(separator: ", ")))")
+                XCTAssertLessThanOrEqual(tRapidTwitches, 1, "Triceratops at d=\(tricD)m (\(fps)fps) must have no sustained rapid (<0.5s) steering oscillation (twitches=\(tRapidTwitches), log=\(tRevLog.joined(separator: ", ")))")
+                XCTAssertEqual(submergedSnoutFrames, 0, "Triceratops at d=\(tricD)m (\(fps)fps) must keep snout above water (submergedFrames=\(submergedSnoutFrames), worstClearance=\(worstSnoutClearance)m)")
+                XCTAssertLessThanOrEqual(maxSnoutFrameJumpY, maxAllowedSnoutJump, "Triceratops at d=\(tricD)m (\(fps)fps) must move snout without abrupt single-frame pops (maxJumpY=\(maxSnoutFrameJumpY)m, \(maxSnoutJumpInfo))")
+                XCTAssertLessThanOrEqual(maxWaterEntrySnoutJumpY, maxAllowedWaterEntryJump, "Triceratops at d=\(tricD)m (\(fps)fps) must not pop head abruptly when snout enters projected water (maxEntryJumpY=\(maxWaterEntrySnoutJumpY)m, \(maxWaterEntryInfo))")
+            }
+        }
+
+        // 1c. Real Forest Valley Stag near a bend-offset river boulder (d=1520 m, lat=15.5 m, scale=1.05, 60 FPS):
+        //     boulder tagged >35 m away in courseDistance (1533.6 m vs crossing at 1498.6 m) must still be avoided cleanly!
+        let stagBoulderD: Float = 1520.0
+        let sSB = course.sample(atDistance: Double(stagBoulderD))
+        let sbStart = query.evaluate(sSB, -1.0, 15.5)
+        let sbYaw = atan2(sSB.tangent.x, -sSB.tangent.z)
+        let sbPlan = makeStationaryPlan(species: .stag, pos: sbStart.position, yaw: sbYaw, d: stagBoulderD, scale: 1.05)
+        let sbSim = WildlifeGroundAnimalSimulator()
+        let sbSpec = WildlifeSpecies.stag.groundWalkSpec!
+        let sbMinBlockingR = max(0.38, sbSpec.halfStanceX * 1.05 * 0.45)
+        var worstStagBoulderMargin: Float = .greatestFiniteMagnitude
+        let dt60: Float = 1.0 / 60.0
+        worldTime = 0.0
+        for stepIdx in 0..<600 {
+            let rD = stagBoulderD - 28.0 + Float(stepIdx) * dt60 * 8.5
+            let rS = course.sample(atDistance: Double(max(0, min(Float(course.totalDistance), rD))))
+            sbSim.step(
+                species: .stag, plans: [sbPlan], course: course, terrainQuery: query,
+                riderPos: rS.position, riderDist: rD, riderSpeed: 8.5,
+                worldTime: worldTime, dt: dt60, minDist: rD - 180, maxDist: rD + 260,
+                into: &outInst
+            )
+            if let inst = outInst.first {
+                for obs in query.obstacleFootprints where abs(obs.w - inst.motionParams.w) <= 80.0 && obs.z >= sbMinBlockingR {
+                    let dist = hypot(inst.positionAndScale.x - obs.x, inst.positionAndScale.z - obs.y)
+                    let req = obs.z * 0.78 + sbSpec.halfStanceX * 1.05 * 0.45
+                    worstStagBoulderMargin = min(worstStagBoulderMargin, dist - req)
+                }
+            }
+            worldTime += Double(dt60)
+        }
+        XCTAssertGreaterThan(worstStagBoulderMargin, -0.15, "Fleeing Stag at d=1520 m must steer clear of bend-offset river boulders (worstMargin=\(worstStagBoulderMargin)m)")
+
+        // 1d. Walking Grouse on the exact same bank must stay completely dry (maxFleeWaterDepth == 0)
+        let grousePlan = makeStationaryPlan(species: .walkingBird, pos: bankStart.position, yaw: roadYaw, d: dTrap, scale: 1.0)
+        let grouseSim = WildlifeGroundAnimalSimulator()
+        var grousePeakDepth: Float = 0.0
+        worldTime = 0.0
+        for stepIdx in 0..<180 {
+            let riderD = dTrap - 22.0 + Float(stepIdx) * dt * 8.0
+            let riderS = course.sample(atDistance: Double(max(0, min(Float(course.totalDistance), riderD))))
+            grouseSim.step(
+                species: .walkingBird, plans: [grousePlan], course: course, terrainQuery: query,
+                riderPos: riderS.position, riderDist: riderD, riderSpeed: 8.0,
+                worldTime: worldTime, dt: dt, minDist: riderD - 140, maxDist: riderD + 200,
+                into: &outInst
+            )
+            grousePeakDepth = max(grousePeakDepth, grouseSim.waterDepths(for: .walkingBird).first ?? 0.0)
+            worldTime += Double(dt)
+        }
+        XCTAssertEqual(grousePeakDepth, 0.0, accuracy: 1e-4, "Small ground birds (walkingBird) must still avoid entering water")
+
+        // 2. Synthetic deep-channel + boulder fixture: verify species depth cap and non-vacuous river-boulder avoidance
+        let testD: Float = 400.0
+        let sTest = course.sample(atDistance: Double(testD))
+        func makeSyntheticQuery(obstacles: [SIMD4<Float>]) -> WildlifeTerrainQuery {
+            WildlifeTerrainQuery(
+                evaluate: { s, side, lat in
+                    let p = s.position + s.right * (side * lat)
+                    // Smooth river channel centered at lat = 30 m, halfW = 10 m, center depth = 2.2 m
+                    let u = abs(lat - 30.0) / 10.0
+                    let depth: Float = (side < 0 && u < 1.0) ? (2.2 * (1.0 - u * u)) : 0.0
+                    let wet: Bool = (side < 0 && abs(lat - 30.0) < 11.5)
+                    let y = s.position.y - 0.5 - depth
+                    let slope: Float = (side < 0 && u < 1.0) ? min(0.55, 0.44 * u) : 0.04
+                    return (SIMD3<Float>(p.x, y, p.z), y - s.position.y, wet, slope, depth)
+                },
+                bridgeCrossings: [],
+                tarns: [],
+                hasRoadsidePosts: false,
+                obstacleFootprints: obstacles
+            )
+        }
+        let openSyntheticQuery = makeSyntheticQuery(obstacles: [])
+
+        // 2a. Red Deer Stag (maxFleeWaterDepth = 1.05m) wades shallow margin but never enters the 2.2m deep center!
+        let stagStart = openSyntheticQuery.evaluate(sTest, -1.0, 17.5).position
+        let stagPlan = makeStationaryPlan(species: .stag, pos: stagStart, yaw: atan2(sTest.tangent.x, -sTest.tangent.z), d: testD, scale: 1.0)
+        let stagSim = WildlifeGroundAnimalSimulator()
+        var stagPeakDepth: Float = 0.0
+        worldTime = 0.0
+        for stepIdx in 0..<240 {
+            let riderD = testD - 18.0 + Float(stepIdx) * dt * 6.0
+            let riderS = course.sample(atDistance: Double(riderD))
+            stagSim.step(
+                species: .stag, plans: [stagPlan], course: course, terrainQuery: openSyntheticQuery,
+                riderPos: riderS.position, riderDist: riderD, riderSpeed: 6.0,
+                worldTime: worldTime, dt: dt, minDist: riderD - 150, maxDist: riderD + 200,
+                into: &outInst
+            )
+            stagPeakDepth = max(stagPeakDepth, stagSim.waterDepths(for: .stag).first ?? 0.0)
+            worldTime += Double(dt)
+        }
+        let stagCap = WildlifeSpecies.stag.groundWalkSpec!.maxFleeWaterDepth
+        XCTAssertGreaterThan(stagPeakDepth, 0.20, "Frightened Red Deer should wade into shallow river shelf")
+        XCTAssertLessThanOrEqual(stagPeakDepth, stagCap + 0.02, "Red Deer must strictly respect its maximum wading depth without ratcheting (\(stagCap)m, observed=\(stagPeakDepth)m)")
+
+        // 2b. Non-vacuous boulder avoidance: first record Triceratops's unobstructed wading path, place a 1.45 m boulder
+        //     DIRECTLY on that unobstructed trajectory (confirming collision without obstacles), then confirm avoidance with obstacles!
+        let tricStart = openSyntheticQuery.evaluate(sTest, -1.0, 18.0).position
+        let tricPlan = makeStationaryPlan(species: .triceratops, pos: tricStart, yaw: atan2(sTest.tangent.x, -sTest.tangent.z), d: testD, scale: 1.0)
+        let tricOpenSim = WildlifeGroundAnimalSimulator()
+        var boulderTarget: SIMD4<Float>? = nil
+        var tricPeakDepth: Float = 0.0
+        worldTime = 0.0
+        for stepIdx in 0..<240 {
+            let riderD = testD - 18.0 + Float(stepIdx) * dt * 6.0
+            let riderS = course.sample(atDistance: Double(riderD))
+            tricOpenSim.step(
+                species: .triceratops, plans: [tricPlan], course: course, terrainQuery: openSyntheticQuery,
+                riderPos: riderS.position, riderDist: riderD, riderSpeed: 6.0,
+                worldTime: worldTime, dt: dt, minDist: riderD - 150, maxDist: riderD + 200,
+                into: &outInst
+            )
+            let dNow = tricOpenSim.waterDepths(for: .triceratops).first ?? 0.0
+            tricPeakDepth = max(tricPeakDepth, dNow)
+            if boulderTarget == nil, dNow > 0.25, let inst = outInst.first,
+               hypot(inst.positionAndScale.x - tricStart.x, inst.positionAndScale.z - tricStart.z) > 6.0 {
+                // Offset courseDistance tag by +36 m to exercise the widened ±72 m bend-safe search window
+                boulderTarget = SIMD4<Float>(inst.positionAndScale.x, inst.positionAndScale.z, 1.45, inst.motionParams.w + 36.0)
+            }
+            worldTime += Double(dt)
+        }
+        let tricCap = WildlifeSpecies.triceratops.groundWalkSpec!.maxFleeWaterDepth
+        XCTAssertGreaterThan(tricPeakDepth, 0.35, "Frightened Triceratops must wade into water when fleeing away from road")
+        XCTAssertLessThanOrEqual(tricPeakDepth, tricCap + 0.02, "Triceratops must strictly respect its wading depth cap without ratcheting (\(tricCap)m, observed=\(tricPeakDepth)m)")
+
+        let placedBoulder = try XCTUnwrap(boulderTarget, "Unobstructed Triceratops wading path must reach >6 m into water for boulder test")
+        let blockedSyntheticQuery = makeSyntheticQuery(obstacles: [placedBoulder])
+        let tricBlockedSim = WildlifeGroundAnimalSimulator()
+        var minBoulderDist: Float = .greatestFiniteMagnitude
+        worldTime = 0.0
+        for stepIdx in 0..<240 {
+            let riderD = testD - 18.0 + Float(stepIdx) * dt * 6.0
+            let riderS = course.sample(atDistance: Double(riderD))
+            tricBlockedSim.step(
+                species: .triceratops, plans: [tricPlan], course: course, terrainQuery: blockedSyntheticQuery,
+                riderPos: riderS.position, riderDist: riderD, riderSpeed: 6.0,
+                worldTime: worldTime, dt: dt, minDist: riderD - 150, maxDist: riderD + 200,
+                into: &outInst
+            )
+            if let inst = outInst.first {
+                minBoulderDist = min(minBoulderDist, hypot(inst.positionAndScale.x - placedBoulder.x, inst.positionAndScale.z - placedBoulder.y))
+            }
+            worldTime += Double(dt)
+        }
+        XCTAssertGreaterThan(minBoulderDist, 1.35, "Wading Triceratops must deflect around a 1.45 m boulder placed directly on its unobstructed path (minDist=\(minBoulderDist)m)")
+
+        // 2c. Open dry-ground heading convergence: verify switching hysteresis never locks a stale heading on open dry ground!
+        let flatDryQuery = WildlifeTerrainQuery(
+            evaluate: { s, side, lat in
+                let p = s.position + s.right * (side * lat)
+                return (SIMD3<Float>(p.x, s.position.y, p.z), 0.0, false, 0.02, 0.0)
+            },
+            bridgeCrossings: [],
+            tarns: [],
+            hasRoadsidePosts: false
+        )
+        let dryStagStart = flatDryQuery.evaluate(sTest, 1.0, 14.0).position
+        let dryStagPlan = makeStationaryPlan(species: .stag, pos: dryStagStart, yaw: atan2(sTest.tangent.x, -sTest.tangent.z), d: testD, scale: 1.0)
+        let dryStagSim = WildlifeGroundAnimalSimulator()
+        worldTime = 0.0
+        // Rider approaches from behind and passes well ahead, rotating escapeDir by ~55 deg
+        var lastDryErr: Float = .pi
+        for stepIdx in 0..<140 {
+            let rD = testD - 22.0 + Float(stepIdx) * dt * 11.0
+            let rS = course.sample(atDistance: Double(rD))
+            dryStagSim.step(
+                species: .stag, plans: [dryStagPlan], course: course, terrainQuery: flatDryQuery,
+                riderPos: rS.position, riderDist: rD, riderSpeed: 11.0,
+                worldTime: worldTime, dt: dt, minDist: rD - 180, maxDist: rD + 220,
+                into: &outInst
+            )
+            if dryStagSim.phases(for: .stag).first == .fleeing, let inst = outInst.first {
+                let p = SIMD2<Float>(inst.positionAndScale.x, inst.positionAndScale.z)
+                let curS = course.sample(atDistance: Double(inst.motionParams.w))
+                let outXZ = simd_normalize(SIMD2<Float>(curS.right.x, curS.right.z))
+                let awayR = simd_normalize(p - SIMD2<Float>(rS.position.x, rS.position.z))
+                let escDir = simd_normalize(awayR * 0.62 + outXZ * 0.72)
+                let escYaw = atan2(escDir.x, -escDir.y)
+                lastDryErr = abs(atan2(sin(inst.motionParams.x - escYaw), cos(inst.motionParams.x - escYaw)))
+            }
+            worldTime += Double(dt)
+        }
+        XCTAssertLessThan(lastDryErr, 0.35, "Fleeing Stag on open dry ground must smoothly track rotating escape direction without stale-heading lock (err=\(lastDryErr) rad)")
+
+        // 3. Wading gait biomechanics: lifted swing foot and raised head when wading vs dry land (and zero dry lift on Brachiosaurus!)
+        for sp in [WildlifeSpecies.triceratops, .stag] {
+            let spec = sp.groundWalkSpec!
+            let def = try XCTUnwrap(LandAnimalRigSolver.skeletonDef(for: sp))
+            let midSwingPhase: Float = .pi * 1.72 // LF limb in swing
+            let dryIn = LandAnimalPoseInput(
+                worldTime: 1.0, animSeed: 1.0, stridePhase: midSwingPhase,
+                gaitBlend: 1.0, runBlend: 0.4, turnBias: 0.0,
+                terrainPitch: 0.0, terrainCrossSlope: 0.0,
+                lookYaw: 0.0, alertLevel: 1.0, headPitch: 0.08,
+                walkDuty: spec.duty, runDuty: spec.runDuty,
+                swingAmp: spec.swingAmp, runStrideBoost: spec.runStrideBoost,
+                wadeDepthNorm: 0.0
+            )
+            var wadeIn = dryIn
+            wadeIn.wadeDepthNorm = 1.0
+            var dryMats: [simd_float4x4] = []
+            var wadeMats: [simd_float4x4] = []
+            LandAnimalRigSolver.solveRig(species: sp, input: dryIn, into: &dryMats)
+            LandAnimalRigSolver.solveRig(species: sp, input: wadeIn, into: &wadeMats)
+
+            let headBind = SIMD4<Float>(def.snoutPos.x, def.snoutPos.y, def.snoutPos.z, 1.0)
+            let drySnoutY = (dryMats[LandAnimalBone.head.rawValue] * headBind).y
+            let wadeSnoutY = (wadeMats[LandAnimalBone.head.rawValue] * headBind).y
+            XCTAssertGreaterThan(wadeSnoutY, drySnoutY + 0.08, "\(sp.displayName) must raise head/snout higher while wading deep (dry=\(drySnoutY), wade=\(wadeSnoutY))")
+            XCTAssertGreaterThan(wadeSnoutY, spec.maxFleeWaterDepth + 0.15, "\(sp.displayName) snout must sit comfortably above maxFleeWaterDepth (\(spec.maxFleeWaterDepth)m) while wading (snoutY=\(wadeSnoutY)m)")
+
+            // Also verify returning gait (runBlend=0, headPitch=0, downhill pitch=-0.22) keeps snout strictly above maxFleeWaterDepth!
+            var downhillReturnIn = wadeIn
+            downhillReturnIn.runBlend = 0.0
+            downhillReturnIn.headPitch = 0.0
+            downhillReturnIn.terrainPitch = -0.22
+            LandAnimalRigSolver.solveRig(species: sp, input: downhillReturnIn, into: &wadeMats)
+            let downhillSnoutY = (wadeMats[LandAnimalBone.head.rawValue] * headBind).y
+            XCTAssertGreaterThan(downhillSnoutY, spec.maxFleeWaterDepth + 0.05, "\(sp.displayName) must keep snout above maxFleeWaterDepth even during downhill return wading (snoutY=\(downhillSnoutY)m, cap=\(spec.maxFleeWaterDepth)m)")
+
+            let lfBind = SIMD4<Float>(-def.forelimb.foot.x, def.forelimb.foot.y, def.forelimb.foot.z, 1.0)
+            var maxDryFootY: Float = -10.0
+            var maxWadeFootY: Float = -10.0
+            for k in 0..<16 {
+                let ph = Float(k) * (.pi * 2.0 / 16.0)
+                var dIn = dryIn; dIn.stridePhase = ph
+                var wIn = wadeIn; wIn.stridePhase = ph
+                LandAnimalRigSolver.solveRig(species: sp, input: dIn, into: &dryMats)
+                LandAnimalRigSolver.solveRig(species: sp, input: wIn, into: &wadeMats)
+                maxDryFootY = max(maxDryFootY, (dryMats[LandAnimalBone.lfFoot.rawValue] * lfBind).y)
+                maxWadeFootY = max(maxWadeFootY, (wadeMats[LandAnimalBone.lfFoot.rawValue] * lfBind).y)
+                for m in wadeMats {
+                    XCTAssertTrue(m.columns.3.x.isFinite && m.columns.3.y.isFinite && m.columns.3.z.isFinite)
+                }
+            }
+            XCTAssertGreaterThan(maxWadeFootY, maxDryFootY + 0.04, "\(sp.displayName) must lift feet higher during swing phase when wading (dry=\(maxDryFootY), wade=\(maxWadeFootY))")
+        }
+
+        // Verify Brachiosaurus wading lift is strictly 0 on dry land (wadeDepthNorm == 0 vs 1)
+        let bRigSpec = WildlifeSpecies.brachiosaurus.groundWalkSpec!
+        let bDef = try XCTUnwrap(LandAnimalRigSolver.skeletonDef(for: .brachiosaurus))
+        let bSnoutBind = SIMD4<Float>(bDef.snoutPos.x, bDef.snoutPos.y, bDef.snoutPos.z, 1.0)
+        let bDryIn = LandAnimalPoseInput(
+            worldTime: 1.0, animSeed: 1.0, stridePhase: 0.5,
+            gaitBlend: 1.0, runBlend: 0.0, turnBias: 0.0,
+            terrainPitch: 0.0, terrainCrossSlope: 0.0,
+            lookYaw: 0.0, alertLevel: 0.0, headPitch: 0.0,
+            walkDuty: bRigSpec.duty, runDuty: bRigSpec.runDuty,
+            swingAmp: bRigSpec.swingAmp, runStrideBoost: bRigSpec.runStrideBoost,
+            wadeDepthNorm: 0.0
+        )
+        var bWadeIn = bDryIn; bWadeIn.wadeDepthNorm = 1.0
+        var bDryMats: [simd_float4x4] = [], bWadeMats: [simd_float4x4] = []
+        LandAnimalRigSolver.solveRig(species: .brachiosaurus, input: bDryIn, into: &bDryMats)
+        LandAnimalRigSolver.solveRig(species: .brachiosaurus, input: bWadeIn, into: &bWadeMats)
+        let bDryHeadY = (bDryMats[LandAnimalBone.head.rawValue] * bSnoutBind).y
+        let bWadeHeadY = (bWadeMats[LandAnimalBone.head.rawValue] * bSnoutBind).y
+        XCTAssertGreaterThan(bWadeHeadY, bDryHeadY + 0.05, "Brachiosaurus neck lift must activate when wading (dry=\(bDryHeadY), wade=\(bWadeHeadY))")
     }
 }

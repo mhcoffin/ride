@@ -50,6 +50,7 @@ public struct AlpineHighTerrainSample {
     public let sediment: Float
     public let ridgeExposure: Float
     public let isUnderwater: Bool
+    public let waterDepth: Float
 }
 
 /// High-resolution smooth alpine pass terrain & hydrology model for the `Alpine High` visual style.
@@ -510,7 +511,8 @@ public struct AlpineHighTerrain {
                 gullyConcavity: 0.0,
                 sediment: 0.30,
                 ridgeExposure: 0.0,
-                isUnderwater: false
+                isUnderwater: false,
+                waterDepth: 0.0
             )
         }
 
@@ -538,6 +540,7 @@ public struct AlpineHighTerrain {
         var maxGully: Float = 0.0
         var maxSediment: Float = 0.0
         var isUnderwater = false
+        var waterSurfaceY: Float = -Float.greatestFiniteMagnitude
 
         // Track nearest stream segment so adjacent segments along a stream never fight or lift the riverbed!
         var bestStreamDist: Float = 1e6
@@ -614,6 +617,9 @@ public struct AlpineHighTerrain {
             if bestStreamDist <= effHalfW * 0.98 && carvedY < bestStreamWaterY - 0.02 {
                 isUnderwater = true
             }
+            if bestStreamDist <= effHalfW * 1.08 {
+                waterSurfaceY = max(waterSurfaceY, bestStreamWaterY)
+            }
         }
 
         // 3. Carve Moraine-Dammed Glacial Tarns (Lakes) with Indented Rocky Coves & Natural Pebble Beaches
@@ -650,6 +656,7 @@ public struct AlpineHighTerrain {
                                     if r < 0.97 {
                                         isUnderwater = true
                                     }
+                                    waterSurfaceY = max(waterSurfaceY, tarn.waterY)
                                 } else {
                                     let shoreLip: Float = 0.18 + (1.0 - beachVar) * 0.22
                                     let bankDist = (r - 1.0) * min(tarn.radiusAlong, tarn.radiusAcross)
@@ -714,7 +721,9 @@ public struct AlpineHighTerrain {
         let effectiveRoadBlend = allowUnderBridge ? 1.0 : max(baseRoadBlend, archOpen)
         let finalY = vergeEdgeY + (carvedY - vergeEdgeY) * effectiveRoadBlend
 
-        let finalUnderwater = isUnderwater && (allowUnderBridge || absLat > 7.5 || archOpen > 0.35)
+        let allowWater = (allowUnderBridge || absLat > 7.5 || archOpen > 0.35)
+        let finalUnderwater = isUnderwater && allowWater
+        let finalWaterDepth: Float = (allowWater && waterSurfaceY > finalY) ? (waterSurfaceY - finalY) : 0.0
 
         return AlpineHighTerrainSample(
             position: SIMD3<Float>(base.x, finalY, base.z),
@@ -723,7 +732,8 @@ public struct AlpineHighTerrain {
             gullyConcavity: maxGully * effectiveRoadBlend,
             sediment: max(maxSediment * effectiveRoadBlend, (1.0 - effectiveRoadBlend) * 0.25),
             ridgeExposure: ridgeExposure * effectiveRoadBlend,
-            isUnderwater: finalUnderwater
+            isUnderwater: finalUnderwater,
+            waterDepth: finalWaterDepth
         )
     }
 
@@ -1370,7 +1380,7 @@ public enum AlpineHighMeshBuilder {
                 let pt = terrain.evaluate(sample: s, side: side, lateralDist: lat, lateralDir: dir)
                 let ptUp = terrain.evaluate(sample: s, side: side, lateralDist: lat + 2.5, lateralDir: alpineTerrainLateralDir(sampleRight: s.right, lat: lat + 2.5))
                 let slope = abs(ptUp.position.y - pt.position.y) / 2.5
-                return (pt.position, pt.relH, pt.isUnderwater || pt.wetness > 0.34, slope)
+                return (pt.position, pt.relH, pt.isUnderwater || pt.wetness > 0.34, slope, pt.waterDepth)
             },
             evaluateWorldPoint: { s, worldXZ in
                 let delta = SIMD3<Float>(worldXZ.x - s.position.x, 0, worldXZ.y - s.position.z)
@@ -1385,7 +1395,7 @@ public enum AlpineHighMeshBuilder {
                 let perpDir = (perpDist > 1e-4 ? (perpDelta / perpDist) : unitOut) * side
                 let ptPerp = terrain.evaluate(sample: s, side: side, lateralDist: perpDist, lateralDir: perpDir)
                 let slope = hypot(ptOut.position.y - pt.position.y, ptPerp.position.y - pt.position.y) / 2.0
-                return (pt.position, pt.relH, pt.isUnderwater || pt.wetness > 0.34, slope)
+                return (pt.position, pt.relH, pt.isUnderwater || pt.wetness > 0.34, slope, pt.waterDepth)
             },
             bridgeCrossings: terrain.bridgeCrossings,
             tarns: terrain.tarns,

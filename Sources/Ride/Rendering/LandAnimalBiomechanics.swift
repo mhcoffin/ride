@@ -147,6 +147,10 @@ public struct LandAnimalPoseInput: Sendable {
     /// Optional exact per-foot local terrain height overrides (x=LF, y=RF, z=LR, w=RR in unscaled animal-local Y)
     /// sampled directly from the 3D terrain surface so feet plant flush even on convex crests & concave hollows!
     public var footGroundYOverrides: SIMD4<Float>?
+    /// Normalized wading depth (0 = dry land, 1 = deep wading) for lifted wading knees, damped bounce, and head-up clearance.
+    public var wadeDepthNorm: Float
+    /// Optional minimum unscaled animal-local Y height that the snout must clear (e.g. live water surface at projected snout XZ + margin).
+    public var minSnoutLocalY: Float?
 
     public init(
         worldTime: Double,
@@ -164,7 +168,9 @@ public struct LandAnimalPoseInput: Sendable {
         runDuty: Float,
         swingAmp: Float,
         runStrideBoost: Float,
-        footGroundYOverrides: SIMD4<Float>? = nil
+        footGroundYOverrides: SIMD4<Float>? = nil,
+        wadeDepthNorm: Float = 0.0,
+        minSnoutLocalY: Float? = nil
     ) {
         self.worldTime = worldTime
         self.animSeed = animSeed
@@ -182,6 +188,8 @@ public struct LandAnimalPoseInput: Sendable {
         self.swingAmp = swingAmp
         self.runStrideBoost = runStrideBoost
         self.footGroundYOverrides = footGroundYOverrides
+        self.wadeDepthNorm = wadeDepthNorm
+        self.minSnoutLocalY = minSnoutLocalY
     }
 }
 
@@ -801,6 +809,7 @@ public enum LandAnimalRigSolver {
         let gait = clamp01(input.gaitBlend)
         let run = clamp01(input.runBlend)
         let alert = clamp01(input.alertLevel)
+        let wade = clamp01(input.wadeDepthNorm)
         let turnBias = max(-1.0, min(1.0, input.turnBias))
         let phase = input.stridePhase
         let twoPi: Float = .pi * 2.0
@@ -856,7 +865,7 @@ public enum LandAnimalRigSolver {
             gallopBounce = (sin(phase * 2.0) * 0.50 - 0.25) * def.runBounceAmp * gait * run
         } else {
             // Bounded aerial suspension peaks between LF push-off (t=0.08) and RH strike (t=0.68) -> peak around phase ~ 0.38*2pi
-            gallopBounce = (sin(phase - 0.65) * 0.55 + 0.32) * def.runBounceAmp * gait * run
+            gallopBounce = (sin(phase - 0.65) * 0.55 + 0.32) * def.runBounceAmp * gait * run * (1.0 - 0.72 * wade)
         }
         let breathHeave = breathWave * def.breathAmp * (0.45 + 0.55 * idleWeight)
 
@@ -883,7 +892,13 @@ public enum LandAnimalRigSolver {
         let bodySwayX = sin(swayPhase) * def.walkSwayX * gait * (1.0 - 0.55 * run) + weightShift
 
         // Spine terrain slope conformance (partial pitch + partial roll, while legs remain vertical against gravity!)
-        let trunkBasePitch = input.terrainPitch * def.trunkPitchFollow
+        // When walking downhill into water, partially level the trunk so long-headed quadrupeds (Triceratops, Bear)
+        // keep their muzzle comfortably above the waterline instead of pitching nose-first into the river.
+        let wadePrompt = smoothstep01(0.02, 0.25, wade)
+        let effectiveTerrainPitch: Float = (input.terrainPitch < 0.0 && wadePrompt > 0.0 && def.gaitModel != .elephantGiraffe && !def.isBiped)
+            ? input.terrainPitch * mix(1.0, 0.52, wadePrompt)
+            : input.terrainPitch
+        let trunkBasePitch = effectiveTerrainPitch * def.trunkPitchFollow
         let trunkBaseRoll = -input.terrainCrossSlope * def.trunkRollFollow // negative rollRight lifts +X when terrain rises right
 
         // Dynamic gait pitching & lumbar spinal pumping:
@@ -954,7 +969,12 @@ public enum LandAnimalRigSolver {
         let strideNeckWave = mix(sin(phase * 2.0 - 0.7), sin(phase - 0.7), gallopNodBlend)
         let strideNeckNod = strideNeckWave * def.neckSwingCounterPitch * gait * (1.0 + 0.8 * run)
         let alertPitch = def.alertNeckLift * alert * (1.0 - run * 0.6)
-        let runNeckExtend: Float = (def.gaitModel == .rhinoceros ? -0.14 : (def.gaitModel == .elephantGiraffe ? -0.10 : -0.12)) * run * gait
+        // Elevate neck/head promptly while wading (plus downhill-pitch compensation) so snout and eyes stay dry above the waterline
+        let downhillComp: Float = (def.gaitModel == .elephantGiraffe || def.isBiped)
+            ? 0.0
+            : max(0.0, -thoraxPitch) * 0.72 * wadePrompt
+        let wadeNeckLift: Float = (def.gaitModel == .elephantGiraffe ? (0.04 * wade) : (def.isBiped ? 0.0 : (0.14 * wadePrompt + 0.16 * wade))) + downhillComp
+        let runNeckExtend: Float = (def.gaitModel == .rhinoceros ? -0.14 : (def.gaitModel == .elephantGiraffe ? -0.10 : -0.12)) * run * gait * (1.0 - 0.75 * wadePrompt)
 
         // Avian optokinetic Hold-and-Thrust head-bobbing on Walking Grouse!
         var avianBobZ: Float = 0.0
@@ -967,26 +987,46 @@ public enum LandAnimalRigSolver {
         }
 
         // Distribute yaw & pitch gracefully across neck0, neck1, and rigid head!
-        let neck0Pitch = thoraxPitch * 0.45 + def.grazeNeckPitch * grazeWave * 0.65 + alertPitch * 0.55 + strideNeckNod + runNeckExtend - avianBobZ * 2.2
+        var neck0Pitch = thoraxPitch * 0.45 + def.grazeNeckPitch * grazeWave * 0.65 + (alertPitch + wadeNeckLift) * 0.60 + strideNeckNod + runNeckExtend - avianBobZ * 2.2
         let neck0Yaw   = thoraxYaw * 0.55 + totalLookYaw * 0.34
         let neck0Roll  = thoraxRoll * 0.45
 
-        let neck1Pitch = thoraxPitch * 0.20 + def.grazeNeckPitch * grazeWave * 0.35 + alertPitch * 0.45 + input.headPitch * 0.30 + strideNeckNod * 0.5 + runNeckExtend * 0.5 + avianBobZ * 1.4
+        var neck1Pitch = thoraxPitch * 0.20 + def.grazeNeckPitch * grazeWave * 0.35 + (alertPitch + wadeNeckLift) * 0.50 + input.headPitch * 0.30 + strideNeckNod * 0.5 + runNeckExtend * 0.5 + avianBobZ * 1.4
         let neck1Yaw   = neck0Yaw + totalLookYaw * 0.36
         let neck1Roll  = thoraxRoll * 0.18 + totalLookYaw * 0.04
 
         // Rigid skull orientation: horizon-leveled (cancels slope roll & excess trunk pitch!) + crisp head gaze + slight curious head tilt!
         let curiousTilt = sin(input.lookYaw) * 0.08 * alert * (1.0 - run)
-        let headPitch = def.grazeHeadPitch * grazeWave + grazeNibble + input.headPitch * 0.70 + (def.isBiped ? (0.04 * run) : 0.0)
+        var headPitch = def.grazeHeadPitch * grazeWave + grazeNibble + input.headPitch * 0.70 + wadeNeckLift * 0.55 + (def.isBiped ? (0.04 * run) : 0.0)
         let headYaw   = neck1Yaw + totalLookYaw * 0.30
         let headRoll  = curiousTilt
 
-        let rotNeck0 = makeEuler(pitch: neck0Pitch, yawRight: neck0Yaw, rollRight: neck0Roll)
-        let rotNeck1 = makeEuler(pitch: neck1Pitch, yawRight: neck1Yaw, rollRight: neck1Roll)
-        let rotHead  = makeEuler(pitch: headPitch,  yawRight: headYaw,  rollRight: headRoll)
+        var rotNeck0 = makeEuler(pitch: neck0Pitch, yawRight: neck0Yaw, rollRight: neck0Roll)
+        var rotNeck1 = makeEuler(pitch: neck1Pitch, yawRight: neck1Yaw, rollRight: neck1Roll)
+        var rotHead  = makeEuler(pitch: headPitch,  yawRight: headYaw,  rollRight: headRoll)
 
-        let neck1Posed = neckBasePosed + mul3(rotNeck0, def.neck1Pos - def.neck0Pos) + SIMD3<Float>(0, avianBobY * 0.5, avianBobZ * 0.45)
-        let headPosed  = neck1Posed + mul3(rotNeck1, def.headPos - def.neck1Pos) + SIMD3<Float>(0, avianBobY * 0.5, avianBobZ * 0.55)
+        var neck1Posed = neckBasePosed + mul3(rotNeck0, def.neck1Pos - def.neck0Pos) + SIMD3<Float>(0, avianBobY * 0.5, avianBobZ * 0.45)
+        var headPosed  = neck1Posed + mul3(rotNeck1, def.headPos - def.neck1Pos) + SIMD3<Float>(0, avianBobY * 0.5, avianBobZ * 0.55)
+
+        // Closed-loop snout waterline clearance: when live water at the projected snout sits above the posed snout
+        // (e.g. pitching downhill into a river before body depth rises), lift neck & head cleanly above the surface.
+        if let minSnoutY = input.minSnoutLocalY, !def.isBiped {
+            let snoutOffFromHead = def.snoutPos - def.headPos
+            let posedSnoutY = (headPosed + mul3(rotHead, snoutOffFromHead)).y
+            if posedSnoutY < minSnoutY {
+                let deficit = minSnoutY - posedSnoutY
+                let leverArm = max(0.35, hypot(def.snoutPos.z - def.neck0Pos.z, def.snoutPos.y - def.neck0Pos.y))
+                let extraRad = min(0.72, asin(min(0.92, deficit / leverArm)) * 1.15)
+                neck0Pitch += extraRad * 0.45
+                neck1Pitch += extraRad * 0.65
+                headPitch  += extraRad * 0.90
+                rotNeck0 = makeEuler(pitch: neck0Pitch, yawRight: neck0Yaw, rollRight: neck0Roll)
+                rotNeck1 = makeEuler(pitch: neck1Pitch, yawRight: neck1Yaw, rollRight: neck1Roll)
+                rotHead  = makeEuler(pitch: headPitch,  yawRight: headYaw,  rollRight: headRoll)
+                neck1Posed = neckBasePosed + mul3(rotNeck0, def.neck1Pos - def.neck0Pos) + SIMD3<Float>(0, avianBobY * 0.5, avianBobZ * 0.45)
+                headPosed  = neck1Posed + mul3(rotNeck1, def.headPos - def.neck1Pos) + SIMD3<Float>(0, avianBobY * 0.5, avianBobZ * 0.55)
+            }
+        }
 
         outMatrices[LandAnimalBone.neck0.rawValue] = makeSkinFromRigid(bindOrigin: def.neck0Pos, posedOrigin: neckBasePosed, posedRot: rotNeck0)
         outMatrices[LandAnimalBone.neck1.rawValue] = makeSkinFromRigid(bindOrigin: def.neck1Pos, posedOrigin: neck1Posed, posedRot: rotNeck1)
@@ -1061,7 +1101,7 @@ public enum LandAnimalRigSolver {
             } else {
                 exactGroundY = planeGroundY
             }
-            let liftH = mix(bind.walkLiftHeight, bind.runLiftHeight, run)
+            let liftH = mix(bind.walkLiftHeight, bind.runLiftHeight, run) * (1.0 + 0.55 * wade)
             let targetFootY = exactGroundY + step.yLift * liftH * gait
 
             // Foot / pastern pitch: heel-strike (+), flat stance (0), toe-off (-), mid-swing hoof/toe tuck (-)

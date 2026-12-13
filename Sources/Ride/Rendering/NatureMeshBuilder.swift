@@ -212,7 +212,7 @@ public enum NatureMeshBuilder {
                 let pt = hydrology.evaluate(sample: s, side: side, lateralDist: lat, lateralDir: dir)
                 let ptUp = hydrology.evaluate(sample: s, side: side, lateralDist: lat + 2.5, lateralDir: terrainLateralDir(sampleRight: s.right, lat: lat + 2.5))
                 let slope = abs(ptUp.position.y - pt.position.y) / 2.5
-                return (pt.position, pt.relH, pt.isUnderwater || pt.wetness > 0.36, slope)
+                return (pt.position, pt.relH, pt.isUnderwater || pt.wetness > 0.36, slope, pt.waterDepth)
             },
             evaluateWorldPoint: { s, worldXZ in
                 let delta = SIMD3<Float>(worldXZ.x - s.position.x, 0, worldXZ.y - s.position.z)
@@ -227,7 +227,7 @@ public enum NatureMeshBuilder {
                 let perpDir = (perpDist > 1e-4 ? (perpDelta / perpDist) : unitOut) * side
                 let ptPerp = hydrology.evaluate(sample: s, side: side, lateralDist: perpDist, lateralDir: perpDir)
                 let slope = hypot(ptOut.position.y - pt.position.y, ptPerp.position.y - pt.position.y) / 2.0
-                return (pt.position, pt.relH, pt.isUnderwater || pt.wetness > 0.36, slope)
+                return (pt.position, pt.relH, pt.isUnderwater || pt.wetness > 0.36, slope, pt.waterDepth)
             },
             bridgeCrossings: [],
             tarns: [],

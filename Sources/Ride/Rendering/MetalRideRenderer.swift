@@ -380,6 +380,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private var dynamicFlockScratch: [WildlifeInstance] = []
     private var dynamicRigBoneRings: [WildlifeSpecies: (buffers: [MTLBuffer], capacity: Int, ringIndex: Int)] = [:]
     private var dynamicRigBoneScratch: [simd_float4x4] = []
+    private var dynamicWaderScratch: [SIMD4<Float>] = []
     private let identityRigBoneBuffer: MTLBuffer
 
     // Compact 3D roadside section sign mesh & high-DPI mipmapped texture array (refreshes when course/FTP/bias changes)
@@ -2040,9 +2041,17 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                     dynamicFlocksForFrame[species] = (buf, dynamicFlockScratch.count, rigBuf)
                 }
             }
-        } else if frameDelta != nil {
-            forestGroundSimulator.reset()
-            alpineGroundSimulator.reset()
+            if frameDelta != nil {
+                groundSim.collectWadingRipples(near: riderWorldPos, into: &dynamicWaderScratch, maxCount: 16)
+            } else {
+                dynamicWaderScratch.removeAll(keepingCapacity: true)
+            }
+        } else {
+            dynamicWaderScratch.removeAll(keepingCapacity: true)
+            if frameDelta != nil {
+                forestGroundSimulator.reset()
+                alpineGroundSimulator.reset()
+            }
         }
 
         // 0. 3-Cascade Directional Sun Shadow Map Passes (depth-only 2048x2048 x 3 array slices)
@@ -2239,6 +2248,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         var zeroObsRange = SIMD4<UInt32>(0, 0, 0, 0)
         encoder.setFragmentBuffer(emptyWaterObstacleBuffer, offset: 0, index: 1)
         encoder.setFragmentBytes(&zeroObsRange, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 2)
+        encoder.setFragmentBuffer(emptyWaterObstacleBuffer, offset: 0, index: 3)
 
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
@@ -2272,12 +2282,14 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             vertexBuffer: buffers.waterVertexBuffer,
             indexBuffer: buffers.waterIndexBuffer,
             obstacleBuffer: buffers.waterObstacleBuffer,
+            dynamicWaders: dynamicWaderScratch,
             chunks: buffers.waterChunks,
             minDist: riderDist - 140 - glanceBackExtra,
             maxDist: riderDist + 1240
         )
         encoder.setFragmentBuffer(emptyWaterObstacleBuffer, offset: 0, index: 1)
         encoder.setFragmentBytes(&zeroObsRange, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 2)
+        encoder.setFragmentBuffer(emptyWaterObstacleBuffer, offset: 0, index: 3)
 
         // 2b. Instanced Detailed Forest & Swaying Meadow Pass (with automatic USDZ / glTF PBR slot overrides!)
         encoder.setRenderPipelineState(scenePipelines.nature)
@@ -2727,6 +2739,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         vertexBuffer: MTLBuffer?,
         indexBuffer: MTLBuffer?,
         obstacleBuffer: MTLBuffer?,
+        dynamicWaders: [SIMD4<Float>],
         chunks: [WaterMeshChunk],
         minDist: Float,
         maxDist: Float
@@ -2738,6 +2751,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         }
         var boundVertexBuffer = false
         let obsBuf = obstacleBuffer ?? emptyWaterObstacleBuffer
+        let waderCount = UInt32(min(dynamicWaders.count, 16))
         let indexStride = MemoryLayout<UInt32>.stride
         for chunk in chunks {
             if chunk.minDist > maxDist { break }
@@ -2745,12 +2759,21 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             if !boundVertexBuffer {
                 encoder.setVertexBuffer(vBuf, offset: 0, index: 0)
                 encoder.setFragmentBuffer(obsBuf, offset: 0, index: 1)
+                if waderCount > 0 {
+                    dynamicWaders.withUnsafeBytes { raw in
+                        if let base = raw.baseAddress {
+                            encoder.setFragmentBytes(base, length: Int(waderCount) * MemoryLayout<SIMD4<Float>>.stride, index: 3)
+                        }
+                    }
+                } else {
+                    encoder.setFragmentBuffer(emptyWaterObstacleBuffer, offset: 0, index: 3)
+                }
                 boundVertexBuffer = true
             }
             var obsRange = SIMD4<UInt32>(
                 UInt32(max(0, chunk.obstacleStart)),
                 obstacleBuffer != nil ? UInt32(max(0, chunk.obstacleCount)) : 0,
-                0,
+                waderCount,
                 0
             )
             encoder.setFragmentBytes(&obsRange, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 2)
@@ -2838,6 +2861,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         if !isShadowPass {
             encoder.setCullMode(.none)
             encoder.setFragmentBuffer(emptyWaterObstacleBuffer, offset: 0, index: 1)
+            encoder.setFragmentBuffer(emptyWaterObstacleBuffer, offset: 0, index: 3)
             bindWorldPBRTextures(to: encoder)
         }
     }
