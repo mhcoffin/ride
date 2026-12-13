@@ -2669,7 +2669,7 @@ public enum RideShaders {
             } else if (matID == 6) {
                 // Turbulent strictly-downhill alpine river & cascading step-pool mountain creek water!
                 float fwW = max(0.002, max(fwidth(in.worldPos.x), fwidth(in.worldPos.z)));
-                float halfW = max(0.5, in.extra.z);
+                float halfW = max(0.16, in.extra.z);
                 float fallIn = clamp(in.color.r, 0.0, 1.0);
                 float boilIn = clamp(in.color.g, 0.0, 1.0);
                 col = evalMountainStreamWater(
@@ -3180,7 +3180,7 @@ public enum RideShaders {
                         dynamicWaders, waterObsRange.z
                     );
                 } else {
-                    float halfW = max(0.5, in.extra.z);
+                    float halfW = max(0.16, in.extra.z);
                     float fallIn = clamp(in.color.r, 0.0, 1.0);
                     float boilIn = clamp(in.color.g, 0.0, 1.0);
                     col = evalMountainStreamWater(

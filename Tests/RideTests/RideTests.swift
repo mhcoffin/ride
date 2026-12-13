@@ -1752,7 +1752,7 @@ final class RideTests: XCTestCase {
                 XCTAssertTrue(v.position.x.isFinite && v.position.y.isFinite && v.position.z.isFinite)
                 XCTAssertTrue(v.normal.x.isFinite && v.normal.y.isFinite && v.normal.z.isFinite)
                 XCTAssertGreaterThan(v.normal.y, 0.5, "\(label) water surface normals must point upward")
-                XCTAssertGreaterThan(v.extra.z, 0.5, "\(label) water vertices must encode positive physical half-width/radius")
+                XCTAssertGreaterThan(v.extra.z, 0.15, "\(label) water vertices must encode positive physical half-width/radius")
             }
 
             // 3. Verify sorted, radius-aware road-clear river & shoreline boulder placements
@@ -4778,6 +4778,7 @@ final class RideTests: XCTestCase {
         let forestData = NatureMeshBuilder.buildCourseData(course: course)
 
         func minDistanceToChannels(_ p2: SIMD2<Float>, channels: [WildlifeWaterChannel]) -> (dist: Float, halfWidth: Float) {
+            var bestRatio = Float.greatestFiniteMagnitude
             var bestDist = Float.greatestFiniteMagnitude
             var bestHW: Float = 0.0
             for ch in channels {
@@ -4789,9 +4790,12 @@ final class RideTests: XCTestCase {
                     let t = lenSq > 1e-6 ? max(0.0, min(1.0, simd_dot(p2 - a.position, ab) / lenSq)) : 0.0
                     let closest = a.position + ab * t
                     let d = simd_length(p2 - closest)
-                    if d < bestDist {
+                    let hw = a.halfWidth + (b.halfWidth - a.halfWidth) * t
+                    let ratio = d / max(0.05, hw)
+                    if ratio < bestRatio {
+                        bestRatio = ratio
                         bestDist = d
-                        bestHW = a.halfWidth + (b.halfWidth - a.halfWidth) * t
+                        bestHW = hw
                     }
                 }
             }
@@ -5652,6 +5656,407 @@ final class RideTests: XCTestCase {
                 buriedRibbonSamples, 0,
                 "\(label): rendered tributary centerline samples within 18 m of mouth must stay above terrain (buried=\(buriedRibbonSamples)/\(checkedRibbonSamples), worst: \(worstRibbonInfo))"
             )
+        }
+    }
+
+    func testForestValleyTributaryFlowScalesWithWatershedAndTapersAtOrigin() {
+        let course = CourseGenerator.generate(from: .arcadeShowcase)
+        let hydrology = HydrologyTerrain.generate(for: course)
+        let terrainMesh = NatureMeshBuilder.buildSmoothTerrain(course: course, hydrology: hydrology)
+        let channels = hydrology.extractWildlifeWaterChannels()
+        let mainRivers = channels.filter { $0.isMainRiver }
+        let tributaries = channels.filter { !$0.isMainRiver }
+
+        XCTAssertGreaterThan(tributaries.count, 50, "Expected Forest Valley showcase course to contain wet tributaries")
+        // Some tiny/shallow/undercut draws should stay dry rather than forcing surface water on every small bump
+        XCTAssertLessThan(
+            tributaries.count,
+            hydrology.tributaryCount,
+            "Tiny or unincised watersheds should remain dry gullies instead of unconditionally carrying flowing water"
+        )
+
+        var drySegsByBranch: [Int: [HydrologyChannelSegment]] = [:]
+        var wetSegs: [HydrologyChannelSegment] = []
+        for seg in hydrology.segments where seg.order == 2 {
+            if seg.isWet {
+                wetSegs.append(seg)
+            } else {
+                drySegsByBranch[seg.branchID, default: []].append(seg)
+            }
+        }
+
+        var maxHeadHW: Float = 0
+        var maxMouthHW: Float = 0
+        var minMouthHW: Float = Float.greatestFiniteMagnitude
+        var maxNode0To1Ratio: Float = 0
+        var smallWatershedMouthWidths: [Float] = []
+        var largeWatershedMouthWidths: [Float] = []
+        var smallWatershedLengths: [Float] = []
+        var largeWatershedLengths: [Float] = []
+        var leftMouthChecked = 0
+        var oversizedVsMainRiver = 0
+        var headwaterBankCraters = 0
+        var floatingHeadwaters = 0
+        var worstHeadFloat: Float = -Float.greatestFiniteMagnitude
+        var worstHeadFloatInfo = ""
+
+        for (tIdx, trib) in tributaries.enumerated() {
+            guard trib.nodes.count >= 3, let head = trib.nodes.first, let mouth = trib.nodes.last else { continue }
+            maxHeadHW = max(maxHeadHW, head.halfWidth)
+            maxMouthHW = max(maxMouthHW, mouth.halfWidth)
+            minMouthHW = min(minMouthHW, mouth.halfWidth)
+            maxNode0To1Ratio = max(maxNode0To1Ratio, trib.nodes[1].halfWidth / max(0.05, head.halfWidth))
+
+            // Every tributary must widen meaningfully from its narrow spring origin toward its mouth
+            XCTAssertGreaterThan(
+                mouth.halfWidth,
+                head.halfWidth * 1.4,
+                "Tributary mouth (hw=\(mouth.halfWidth)) should widen progressively from its narrow origin (hw=\(head.halfWidth))"
+            )
+
+            // Every visible wet spring must sit grounded on the rendered terrain (never floating high over competing canyons)
+            if let headSurf = terrainMesh.sampleSurface(at: head.position, nearCourseDist: head.courseDistance, searchMargin: 64.0) {
+                let floatH = head.waterY - headSurf.y
+                if floatH > worstHeadFloat {
+                    worstHeadFloat = floatH
+                    worstHeadFloatInfo = "trib#\(tIdx) mouthD=\(String(format: "%.1f", mouth.courseDistance))m headY=\(String(format: "%.2f", head.waterY)) meshY=\(String(format: "%.2f", headSurf.y)) float=\(String(format: "%+.2f", floatH))m"
+                }
+                if floatH > 1.25 {
+                    floatingHeadwaters += 1
+                }
+            }
+
+            var wetLen: Float = 0
+            for k in 1..<trib.nodes.count {
+                wetLen += simd_length(trib.nodes[k].position - trib.nodes[k - 1].position)
+            }
+
+            let sM = course.sample(atDistance: Double(max(0, min(Float(course.totalDistance), mouth.courseDistance))))
+            let mouthLat = simd_dot(mouth.position - SIMD2<Float>(sM.position.x, sM.position.z), SIMD2<Float>(sM.right.x, sM.right.z))
+            let side: Float = mouthLat < 0 ? -1.0 : 1.0
+
+            // Check Strahler/Playfair subordination on left-valley tributaries joining the main river
+            if side < 0 {
+                var bestRiverDist = Float.greatestFiniteMagnitude
+                var bestRiverHW: Float = 0
+                for mr in mainRivers {
+                    for rn in mr.nodes where abs(rn.courseDistance - mouth.courseDistance) < 60.0 {
+                        let d = simd_length(rn.position - mouth.position)
+                        if d < bestRiverDist {
+                            bestRiverDist = d
+                            bestRiverHW = rn.halfWidth
+                        }
+                    }
+                }
+                if bestRiverDist < 12.0 {
+                    leftMouthChecked += 1
+                    if mouth.halfWidth > max(0.45, bestRiverHW * 0.48) + 0.05 {
+                        oversizedVsMainRiver += 1
+                    }
+                }
+            }
+
+            // Follow the actual generated dry Order-2 spine through rendered terrain triangles, stopping at the first real saddle!
+            if let headSeg = wetSegs.min(by: { simd_length($0.p0 - head.position) < simd_length($1.p0 - head.position) }),
+               let dryBranchSegs = drySegsByBranch[headSeg.branchID] {
+                let orderedDry = dryBranchSegs.sorted { $0.y1 < $1.y1 }
+                var peakY = head.waterY
+                var stoppedAtSaddle = false
+                for ds in orderedDry where !stoppedAtSaddle {
+                    for f: Float in [0.5, 1.0] {
+                        let p = ds.p1 + (ds.p0 - ds.p1) * f
+                        guard let surf = terrainMesh.sampleSurface(at: p, nearCourseDist: ds.courseDistMid, searchMargin: 64.0) else {
+                            stoppedAtSaddle = true
+                            break
+                        }
+                        if surf.y > peakY {
+                            peakY = surf.y
+                        } else if (peakY - mouth.waterY) > 6.0 && surf.y < peakY - 2.0 {
+                            stoppedAtSaddle = true
+                            break
+                        }
+                    }
+                }
+                let localRelief = peakY - mouth.waterY
+                if localRelief < 30.0 {
+                    smallWatershedMouthWidths.append(mouth.halfWidth)
+                    smallWatershedLengths.append(wetLen)
+                } else if localRelief > 44.0 {
+                    largeWatershedMouthWidths.append(mouth.halfWidth)
+                    largeWatershedLengths.append(wetLen)
+                }
+            }
+
+            // Verify multi-segment wet tributary headwaters no longer crater a wide trough >1.2 m below water
+            let tang = simd_normalize(trib.nodes[1].position - head.position)
+            let across = SIMD2<Float>(-tang.y, tang.x)
+            var craterSideCount = 0
+            for bankSign: Float in [-1.0, 1.0] {
+                let bankP = head.position + across * (bankSign * 4.5)
+                if let surf = terrainMesh.sampleSurface(at: bankP, nearCourseDist: head.courseDistance, searchMargin: 48.0),
+                   surf.y < head.waterY - 1.2 {
+                    craterSideCount += 1
+                }
+            }
+            if craterSideCount == 2 {
+                headwaterBankCraters += 1
+            }
+        }
+
+        XCTAssertEqual(floatingHeadwaters, 0, "No wet tributary spring should float >1.25 m above rendered terrain (worst: \(worstHeadFloatInfo))")
+        XCTAssertLessThanOrEqual(maxHeadHW, 0.30, "All wet tributary origins should start as narrow springs (<= 0.30 m half-width, got \(maxHeadHW))")
+        XCTAssertLessThanOrEqual(maxNode0To1Ratio, 1.75, "Tributary width should taper smoothly from node 0 to node 1 without abrupt jumps (got \(maxNode0To1Ratio)x)")
+        XCTAssertLessThanOrEqual(maxMouthHW, 1.25, "Forest Valley tributary mouths should remain creek-sized relative to the main valley river (got \(maxMouthHW))")
+        XCTAssertGreaterThan(maxMouthHW - minMouthHW, 0.45, "Tributary widths should vary meaningfully with watershed size")
+        XCTAssertGreaterThan(leftMouthChecked, 40)
+        XCTAssertEqual(oversizedVsMainRiver, 0, "Left-valley tributaries must remain subordinate in width to the parent main river")
+        XCTAssertLessThanOrEqual(headwaterBankCraters, 6, "Wet tributary headwaters should not broadly crater both outer banks (>4.5 m off-axis) more than 1.2 m below water (got \(headwaterBankCraters))")
+
+        XCTAssertFalse(smallWatershedMouthWidths.isEmpty, "Showcase course should include small-watershed tributaries")
+        XCTAssertFalse(largeWatershedMouthWidths.isEmpty, "Showcase course should include large-watershed tributaries")
+        let meanSmallW = smallWatershedMouthWidths.reduce(0, +) / Float(max(1, smallWatershedMouthWidths.count))
+        let meanLargeW = largeWatershedMouthWidths.reduce(0, +) / Float(max(1, largeWatershedMouthWidths.count))
+        let meanSmallL = smallWatershedLengths.reduce(0, +) / Float(max(1, smallWatershedLengths.count))
+        let meanLargeL = largeWatershedLengths.reduce(0, +) / Float(max(1, largeWatershedLengths.count))
+        XCTAssertLessThan(
+            meanSmallW,
+            meanLargeW * 0.78,
+            "Small local watersheds (mean mouth halfW=\(String(format: "%.2f", meanSmallW))m) should carry noticeably less water than large alpine watersheds (\(String(format: "%.2f", meanLargeW))m)"
+        )
+        XCTAssertLessThan(
+            meanSmallL,
+            meanLargeL * 0.80,
+            "Small local watersheds (mean wetLen=\(String(format: "%.1f", meanSmallL))m) should have shorter wet reaches than large alpine watersheds (\(String(format: "%.1f", meanLargeL))m)"
+        )
+
+        // Pin the reported elapsed-time 3:10 left-valley tributary (mouth near d ≈ 2249 m) and verify its
+        // small foreground watershed produces a modest brook tucked well below the hilltop with bounded outer edges.
+        let sample3m10 = course.sampleForRide(atElapsed: 190.0)
+        let leftTribs = tributaries.filter { ch in
+            guard let m = ch.nodes.last else { return false }
+            let s = course.sample(atDistance: Double(max(0, min(Float(course.totalDistance), m.courseDistance))))
+            return simd_dot(m.position - SIMD2<Float>(s.position.x, s.position.z), SIMD2<Float>(s.right.x, s.right.z)) < 0
+        }
+        let trib3m10 = leftTribs.first(where: { abs(($0.nodes.last?.courseDistance ?? 0) - Float(sample3m10.distance)) < 30.0 })
+        XCTAssertNotNil(trib3m10, "Expected pinned left-valley tributary near elapsed time 3:10 (d ≈ \(Int(sample3m10.distance)) m)")
+        if let t = trib3m10, let head = t.nodes.first, let mouth = t.nodes.last {
+            XCTAssertLessThanOrEqual(head.halfWidth, 0.25, "3:10 tributary should start narrow at its visible origin")
+            XCTAssertLessThanOrEqual(mouth.halfWidth, 0.85, "3:10 small foreground-hill tributary should stay modest at its mouth (got \(mouth.halfWidth)m)")
+            XCTAssertLessThan(head.halfWidth, mouth.halfWidth * 0.45, "3:10 tributary origin should be much narrower than its confluence mouth")
+            let sH = course.sample(atDistance: Double(max(0, min(Float(course.totalDistance), head.courseDistance))))
+            let headLat = abs(simd_dot(head.position - SIMD2<Float>(sH.position.x, sH.position.z), SIMD2<Float>(sH.right.x, sH.right.z)))
+            XCTAssertLessThan(headLat, 75.0, "3:10 tributary origin should emerge low in the shaded hollow well below the hilltop (got lat=\(headLat)m)")
+            let tang = simd_normalize(t.nodes[1].position - head.position)
+            let across = SIMD2<Float>(-tang.y, tang.x)
+            for bankSign: Float in [-1.0, 1.0] {
+                let edgeP = head.position + across * (bankSign * (head.halfWidth + 0.22))
+                if let surf = terrainMesh.sampleSurface(at: edgeP, nearCourseDist: head.courseDistance, searchMargin: 48.0) {
+                    XCTAssertLessThan(head.waterY - surf.y, 0.60, "3:10 tributary source ribbon edges must stay close to rendered ground (got \(head.waterY - surf.y)m)")
+                }
+            }
+        }
+
+        // Verify branch-blending cutoff stays C0/C1-continuous when a distant branch exits `maxDist` (no 0.23 m step)
+        let s170 = course.sample(atDistance: 170.0)
+        var maxCutoffJump: Float = 0
+        var prevY = hydrology.evaluate(sample: s170, side: -1.0, lateralDist: 155.0).position.y
+        for lat in stride(from: Float(155.004), through: Float(156.5), by: 0.004) {
+            let y = hydrology.evaluate(sample: s170, side: -1.0, lateralDist: lat).position.y
+            maxCutoffJump = max(maxCutoffJump, abs(y - prevY))
+            prevY = y
+        }
+        XCTAssertLessThan(maxCutoffJump, 0.02, "Inter-branch smoothMin cutoff must remain continuous (4 mm step jump=\(maxCutoffJump)m)")
+
+        // Verify wet-bed inner channel meets the cobble bench continuously at `dist == effHalfW` (no 18 cm step)
+        let s8427 = course.sample(atDistance: 8427.57)
+        var maxBenchJump: Float = 0
+        var prevBenchY = hydrology.evaluate(sample: s8427, side: 1.0, lateralDist: 39.5).position.y
+        for lat in stride(from: Float(39.502), through: Float(42.5), by: 0.002) {
+            let y = hydrology.evaluate(sample: s8427, side: 1.0, lateralDist: lat).position.y
+            maxBenchJump = max(maxBenchJump, abs(y - prevBenchY))
+            prevBenchY = y
+        }
+        XCTAssertLessThan(maxBenchJump, 0.015, "Wet-bed inner channel to cobble bench transition must remain continuous (2 mm step jump=\(maxBenchJump)m)")
+
+        // Verify fine (2.8 m), intermediate (~4.2 m), and coarse multi-hour rides keep BOTH left- and right-side wet
+        // creeks continuously exposed from narrow springs without mid-reach burial, mid-reach floating outside the
+        // main river channel, or right-side terrain spires.
+        let mid34m72 = Workout(
+            name: "34-Minute Endurance 72%",
+            intervals: [WorkoutInterval(name: "Endurance", duration: 2040, startPowerFraction: 0.72)]
+        )
+        let long72 = Workout(
+            name: "3-Hour Endurance 72%",
+            intervals: [WorkoutInterval(name: "Endurance", duration: 10800, startPowerFraction: 0.72)]
+        )
+        let long60 = Workout(
+            name: "3-Hour Endurance 60%",
+            intervals: [WorkoutInterval(name: "Endurance", duration: 10800, startPowerFraction: 0.60)]
+        )
+        var fixtures: [(label: String, course: Course, hydro: HydrologyTerrain, terrain: IndexedTerrainMesh, checkRightSpire: Bool, expectAbundant72: Bool)] = [
+            ("Arcade Showcase", course, hydrology, terrainMesh, false, false)
+        ]
+        var extraWorkouts: [(String, Workout, Bool, Bool)] = [
+            ("34m @ 72% FTP", mid34m72, false, false),
+            ("3h @ 72% FTP", long72, false, true),
+            ("3h @ 60% FTP", long60, true, false)
+        ]
+        if let pettitPass = Workout.sampleLibrary.first(where: { $0.name.contains("Pettit Pass") }) {
+            extraWorkouts.insert(("Pettit Pass", pettitPass, false, false), at: 1)
+        }
+        for (label, workout, checkSpire, expect72) in extraWorkouts {
+            let c = CourseGenerator.generate(from: workout)
+            let h = HydrologyTerrain.generate(for: c)
+            let t = NatureMeshBuilder.buildSmoothTerrain(course: c, hydrology: h)
+            fixtures.append((label, c, h, t, checkSpire, expect72))
+        }
+
+        for fix in fixtures {
+            let label = fix.label
+            let longCourse = fix.course
+            let longHydro = fix.hydro
+            let longTerrain = fix.terrain
+            XCTAssertLessThanOrEqual(longTerrain.ringCount, 6400, "\(label) terrain must stay within 6,400-ring budget")
+
+            if fix.checkRightSpire {
+                // Verify right-side terrain near d = 1367 m has no localized main-river-override vertical spire
+                let bandCount = longTerrain.bandCount
+                let sideVertCount = longTerrain.ringCount * bandCount
+                var maxNearJump: Float = 0
+                var maxAnyJump: Float = 0
+                var worstNearInfo = ""
+                var worstAnyInfo = ""
+                for r in 0..<longTerrain.ringCount {
+                    let rd = longTerrain.ringDistances[r]
+                    if rd < 600.0 || rd > 2200.0 { continue }
+                    let row = sideVertCount + r * bandCount
+                    for b in 0..<(bandCount - 1) {
+                        let p0 = longTerrain.vertices[row + b].position
+                        let p1 = longTerrain.vertices[row + b + 1].position
+                        let dy = abs(p1.y - p0.y)
+                        if dy > maxAnyJump {
+                            maxAnyJump = dy
+                            worstAnyInfo = "d=\(String(format: "%.1f", rd))m band=\(b)->\(b + 1) dy=\(String(format: "%.2f", dy))m"
+                        }
+                        if rd >= 1350.0 && rd <= 1385.0
+                            && HydrologyTerrain.terrainLateralOffsets[b] >= 20.0
+                            && HydrologyTerrain.terrainLateralOffsets[b + 1] <= 36.5
+                            && dy > maxNearJump {
+                            maxNearJump = dy
+                            worstNearInfo = "d=\(String(format: "%.1f", rd))m band=\(b)->\(b + 1) dy=\(String(format: "%.2f", dy))m"
+                        }
+                    }
+                }
+                XCTAssertLessThan(maxNearJump, 10.0, "\(label) right-side terrain near d=1367 m must not have localized spires (\(worstNearInfo))")
+                XCTAssertLessThan(maxAnyJump, 60.0, "\(label) right-side terrain must not have 200 m spires (\(worstAnyInfo))")
+            }
+
+            let mainRiverSegs = longHydro.segments.filter { $0.order == 3 }
+            func nearMainRiver(_ p: SIMD2<Float>, courseD: Float) -> Bool {
+                for seg in mainRiverSegs {
+                    if abs(seg.courseDistMid - courseD) > 80.0 { continue }
+                    let ab = seg.p1 - seg.p0
+                    let len2 = max(1e-6, simd_length_squared(ab))
+                    let t = max(0.0, min(1.0, simd_dot(p - seg.p0, ab) / len2))
+                    let d = simd_length(p - (seg.p0 + ab * t))
+                    let hw = seg.halfWidth0 + (seg.halfWidth1 - seg.halfWidth0) * t
+                    if d < hw + 4.5 { return true }
+                }
+                return false
+            }
+
+            let longTribs = longHydro.extractWildlifeWaterChannels().filter { ch in
+                guard !ch.isMainRiver, let m = ch.nodes.last,
+                      m.courseDistance > 50.0, m.courseDistance < Float(longCourse.totalDistance) - 50.0 else { return false }
+                return true
+            }
+            var leftCount = 0
+            var rightCount = 0
+            var fullyBuried = 0
+            var buriedCenterlineCreeks = 0
+            var wideFirstExposed = 0
+            var floatingSprings = 0
+            var floatingMidReachCreeks = 0
+            var worstInfo = ""
+
+            for ch in longTribs where ch.nodes.count >= 2 {
+                let mouth = ch.nodes.last!
+                let head = ch.nodes.first!
+                let sM = longCourse.sample(atDistance: Double(mouth.courseDistance))
+                let isLeft = simd_dot(mouth.position - SIMD2<Float>(sM.position.x, sM.position.z), SIMD2<Float>(sM.right.x, sM.right.z)) < 0
+                if isLeft { leftCount += 1 } else { rightCount += 1 }
+
+                if let headSurf = longTerrain.sampleSurface(at: head.position, nearCourseDist: head.courseDistance, searchMargin: 64.0),
+                   head.waterY - headSurf.y > 1.25 {
+                    floatingSprings += 1
+                    if worstInfo.isEmpty {
+                        worstInfo = "floatSpring(\(isLeft ? "L" : "R")) d=\(String(format: "%.1f", mouth.courseDistance))m float=\(String(format: "%+.2f", head.waterY - headSurf.y))m"
+                    }
+                }
+
+                var firstExposedHW: Float? = nil
+                var hadBuriedSample = false
+                var hadMidFloatSample = false
+                for k in 0..<(ch.nodes.count - 1) {
+                    let a = ch.nodes[k]
+                    let b = ch.nodes[k + 1]
+                    let legLen = simd_length(b.position - a.position)
+                    let steps = max(2, Int(ceil(legLen / 0.5)))
+                    for s in 0...steps {
+                        let t = Float(s) / Float(steps)
+                        let p = a.position + (b.position - a.position) * t
+                        let wY = a.waterY + (b.waterY - a.waterY) * t
+                        let hw = a.halfWidth + (b.halfWidth - a.halfWidth) * t
+                        let cD = a.courseDistance + (b.courseDistance - a.courseDistance) * t
+                        if let surf = longTerrain.sampleSurface(at: p, nearCourseDist: cD, searchMargin: 64.0) {
+                            if wY > surf.y {
+                                if firstExposedHW == nil {
+                                    firstExposedHW = hw
+                                }
+                                if wY - surf.y > 1.25 && (!isLeft || !nearMainRiver(p, courseD: cD)) {
+                                    hadMidFloatSample = true
+                                    if worstInfo.isEmpty {
+                                        worstInfo = "midFloat(\(isLeft ? "L" : "R")) d=\(String(format: "%.1f", mouth.courseDistance))m float=\(String(format: "%+.2f", wY - surf.y))m"
+                                    }
+                                }
+                            } else {
+                                hadBuriedSample = true
+                            }
+                        }
+                    }
+                }
+                if hadMidFloatSample {
+                    floatingMidReachCreeks += 1
+                }
+                if let fhw = firstExposedHW {
+                    if fhw > 0.45 {
+                        wideFirstExposed += 1
+                        if worstInfo.isEmpty {
+                            worstInfo = "wideFirstExposed(\(isLeft ? "L" : "R")) d=\(String(format: "%.1f", mouth.courseDistance))m firstHW=\(String(format: "%.2f", fhw))m mouthHW=\(String(format: "%.2f", mouth.halfWidth))m"
+                        }
+                    }
+                    if hadBuriedSample {
+                        buriedCenterlineCreeks += 1
+                        if worstInfo.isEmpty {
+                            worstInfo = "midBuried(\(isLeft ? "L" : "R")) d=\(String(format: "%.1f", mouth.courseDistance))m"
+                        }
+                    }
+                } else {
+                    fullyBuried += 1
+                    if worstInfo.isEmpty {
+                        worstInfo = "fullyBuried(\(isLeft ? "L" : "R")) d=\(String(format: "%.1f", mouth.courseDistance))m"
+                    }
+                }
+            }
+            if fix.expectAbundant72 {
+                XCTAssertGreaterThan(leftCount, 95, "\(label) should retain >95 wet left-side tributaries (got \(leftCount))")
+                XCTAssertGreaterThan(rightCount, 5, "\(label) should retain terrain-resolved right-side creeks (got \(rightCount))")
+            }
+            XCTAssertEqual(floatingSprings, 0, "\(label) must not have springs floating >1.25 m above rendered terrain (count=\(floatingSprings), \(worstInfo))")
+            XCTAssertEqual(floatingMidReachCreeks, 0, "\(label) must not have creek reaches floating >1.25 m outside main river (count=\(floatingMidReachCreeks), \(worstInfo))")
+            XCTAssertEqual(fullyBuried, 0, "\(label) must not emit completely buried creeks (buried=\(fullyBuried), \(worstInfo))")
+            XCTAssertEqual(buriedCenterlineCreeks, 0, "\(label) surviving creeks must stay continuously exposed without disappearing underground (count=\(buriedCenterlineCreeks), \(worstInfo))")
+            XCTAssertEqual(wideFirstExposed, 0, "\(label) creeks must not first emerge already wide (>0.45 m halfW, count=\(wideFirstExposed), \(worstInfo))")
         }
     }
 
