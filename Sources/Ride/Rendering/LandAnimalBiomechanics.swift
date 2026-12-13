@@ -66,12 +66,12 @@ public struct LimbBindDef: Sendable {
     public let lowerBendDir: Float      // Forelimb carpus = +1 (forward); Hindlimb/bird hock = -1 (backward)
     /// Lateral outward plane tilt (radians) for slightly averted elbows (Triceratops ~0.18, Bear ~0.11, others 0).
     public let abductionRad: Float
-    /// How straight the upper pair stays during weight-bearing stance (0..1; 0.94 elephant pillar, 0.72 cursorial/rhino).
+    /// How straight the limb column stays during weight-bearing stance (0..1; 0.96 elephant pillar, 0.78-0.90 agile/rhino).
     public let stanceStraightness: Float
     /// Foot-lift height at peak swing (meters in unscaled bind space).
     public let walkLiftHeight: Float
     public let runLiftHeight: Float
-    /// How much the lower joint (carpus / hock) folds during peak swing flexion (fraction of total limb reach).
+    /// How much the lower joint (carpus / hock) folds during peak swing flexion (drives forelimb carpus angle / hindlimb L12 shortening).
     public let swingFoldFactor: Float
     /// How much the foot/pastern pitches down/back (toe-tuck / hoof-curl) during mid-swing (radians).
     public let swingFootDroopRad: Float
@@ -727,7 +727,9 @@ public enum LandAnimalRigSolver {
             }
         }
 
-        // 2. Construct the limb's primary sagittal solving plane (stage 2 applies lateral elbow flare when abductionRad != 0).
+        // 2. Construct the limb's primary sagittal solving plane (forelimbs also apply optional lateral elbow abduction).
+        let isForelimb = (bind.upperBendDir < 0 && bind.lowerBendDir > 0)
+        let heavyForelimbBlend = clamp01((abs(bind.abductionRad) - 0.04) / 0.08)
         let dVec = j3 - j0
         let D = max(0.02, simd_length(dVec))
         let eHat = dVec / D
@@ -740,52 +742,112 @@ public enum LandAnimalRigSolver {
         // cross(planeLat, eHat) = (1,0,0) x (0,-1,0) = (0, 0, -1) = FORWARD (-Z)!!
         let fwdPerp = simd_normalize(simd_cross(planeLat, eHat))
 
-        // 3. Stage-1 Two-Bone IK on `(J0, J3)` with effective upper-pair chord `L12` and lower segment `L3`
-        //    to find exact `J2` (Carpus/Wrist on forelimb, Hock/Intertarsal on hindlimb & bird!).
-        let dRest = simd_length(b3 - b0)
-        let compressFrac = clamp01((Ltot - D) / max(0.05, Ltot - dRest * 0.55))
-        // Blend smoothly between straight column at full extension and anatomical upper-pair bend at rest/compression/swing
-        let l12Max = (L1 + L2) * 0.994
-        let l12Min = abs(L1 - L2) + 0.04 * (L1 + L2)
-        let targetL12Base = mix(l12Max, min(l12Max, L12Rest * (0.94 + 0.06 * bind.stanceStraightness)), pow(compressFrac, 0.72))
-        let swingShorten = (L1 + L2) * bind.swingFoldFactor * swingLiftFrac
-        let rawL12 = targetL12Base - swingShorten
+        // 3. Solve 3-bone vertebrate limb `(J0 -> J1 -> J2 -> J3)`:
+        //    - Quadruped FORELIMBS (`upperBendDir < 0, lowerBendDir > 0`):
+        //      In real elephants, sauropods, ungulates & carnivores, the carpus/wrist ("front knee", `J2`) locks
+        //      into a straight weight-bearing column during stance and only flexes forward when unweighted/lifted
+        //      in swing; stance compression is absorbed by the elbow (`J1`) flexing backward.
+        //      Factorizing Stage-1 `(L1, L23)` -> `J1` (elbow) and Stage-2 `(L2, L3)` -> `J2` (carpus) directly
+        //      controls carpus straightness in stance and crisp forward carpus flexion during swing!
+        //    - Quadruped HINDLIMBS & AVIAN LEGS (`upperBendDir > 0, lowerBendDir < 0`):
+        //      Retain their natural Z-shaped stifle/hock posture via Stage-1 `(L12, L3)` -> `J2` (hock/ankle)
+        //      followed by Stage-2 `(L1, L2)` -> `J1` (stifle/knee).
+        let j1: SIMD3<Float>
+        let j2: SIMD3<Float>
 
-        // Strict triangle-inequality feasibility clamp for BOTH Stage-1 `(L12, L3, D)` AND Stage-2 `(L1, L2, L12)`!
-        let eps = 0.006 * Ltot
-        let feasibleLo = max(l12Min, abs(D - L3) + eps)
-        let feasibleHi = min(l12Max, D + L3 - eps)
-        let L12: Float
-        if feasibleLo <= feasibleHi {
-            L12 = max(feasibleLo, min(feasibleHi, rawL12))
-        } else {
-            L12 = 0.5 * (feasibleLo + feasibleHi)
-        }
+        if isForelimb {
+            // Target carpus ("front knee") bend angle: straight columnar strut in stance (~2-3 deg),
+            // smoothly flexing forward only when unweighted/lifted during swing, then extending straight before touchdown.
+            let stanceCarpusRad = mix(0.055, 0.032, clamp01((bind.stanceStraightness - 0.85) / 0.12))
+            let peakSwingCarpusRad = min(1.75, 0.55 + bind.swingFoldFactor * 3.1)
+            let swingFlex = pow(clamp01(swingLiftFrac), 1.25)
+            let targetCarpusRad = mix(stanceCarpusRad, peakSwingCarpusRad, swingFlex)
+            let rawL23Target = sqrt(max(1e-6, L2 * L2 + L3 * L3 + 2.0 * L2 * L3 * cos(targetCarpusRad)))
+            // During lifted swing, cap Stage-1 chord bend (58 deg slender/columnar, 48 deg thick muscular limbs)
+            // so deep gallop/wading compression redistributes into natural carpus tuck rather than elbow fold-through.
+            // Ramp in gradually across mid-lift (0.18..0.68) so steep-slope stance elbows don't flick the carpus at lift-off.
+            let maxStage1Rad = mix(1.0123, 0.8378, heavyForelimbBlend)
+            let sinPhi = sin(maxStage1Rad)
+            let disc = D * D - L1 * L1 * sinPhi * sinPhi
+            let l23ElbowCap: Float = disc >= 0.0 ? (-L1 * cos(maxStage1Rad) + sqrt(disc)) : 0.0
+            let capW = smoothstep01(0.18, 0.68, swingLiftFrac)
+            let rawL23 = mix(rawL23Target, min(rawL23Target, l23ElbowCap), capW)
 
-        let a1 = (L12 * L12 - L3 * L3 + D * D) / (2.0 * D)
-        let h1 = sqrt(max(0.0, L12 * L12 - a1 * a1))
-        let j2 = j0 + eHat * a1 + fwdPerp * (bind.lowerBendDir * h1)
-
-        // 4. Stage-2 Two-Bone IK on `(J0, J2)` with exact upper bone `L1` and middle bone `L2`
-        //    to find exact `J1` (Elbow on forelimb bending BACKWARD, Stifle/Knee on hindlimb bending FORWARD!).
-        let uVec = j2 - j0
-        let uD = max(0.01, simd_length(uVec))
-        let uHat = uVec / uD
-        // Optional outward lateral bow for slightly averted Triceratops/Bear elbows
-        var upperFwdPerp = simd_normalize(simd_cross(planeLat, uHat))
-        if abs(bind.abductionRad) > 1e-4 && bind.upperBendDir < 0 {
-            // Bow elbow gently outward (+sideSign in X) as well as backward (+Z)
-            let outBias = SIMD3<Float>(sideSign * sin(bind.abductionRad) * 1.15, 0, 0)
-            let combined = upperFwdPerp * bind.upperBendDir + outBias
-            let proj = combined - uHat * simd_dot(combined, uHat)
-            if simd_length_squared(proj) > 1e-6 {
-                upperFwdPerp = simd_normalize(proj) * bind.upperBendDir
+            // Strict triangle-inequality feasibility clamp for BOTH Stage-1 `(L1, L23, D)` AND Stage-2 `(L2, L3, L23)`!
+            let eps = 0.004 * Ltot
+            let l23Min = abs(L2 - L3) + 0.04 * (L2 + L3)
+            let l23Max = (L2 + L3) * 0.9998
+            let feasibleLo = max(l23Min, abs(D - L1) + eps)
+            let feasibleHi = min(l23Max, D + L1 - eps)
+            let L23: Float
+            if feasibleLo <= feasibleHi {
+                L23 = max(feasibleLo, min(feasibleHi, rawL23))
+            } else {
+                L23 = 0.5 * (feasibleLo + feasibleHi)
             }
-        }
 
-        let a2 = (L1 * L1 - L2 * L2 + uD * uD) / (2.0 * uD)
-        let h2 = sqrt(max(0.0, L1 * L1 - a2 * a2))
-        let j1 = j0 + uHat * a2 + upperFwdPerp * (bind.upperBendDir * h2)
+            // Stage-1 Two-Bone IK on `(J0, J3)` with `(L1, L23)` -> exact Elbow `J1` (bends backward `+Z`, optional lateral bow)
+            var elbowDir = fwdPerp * bind.upperBendDir
+            if abs(bind.abductionRad) > 1e-4 {
+                let outBias = SIMD3<Float>(sideSign * sin(bind.abductionRad) * 1.15, 0, 0)
+                let combined = elbowDir + outBias
+                let projOut = combined - eHat * simd_dot(combined, eHat)
+                if simd_length_squared(projOut) > 1e-6 {
+                    elbowDir = simd_normalize(projOut)
+                }
+            }
+            let a1 = (L1 * L1 - L23 * L23 + D * D) / (2.0 * D)
+            let h1 = sqrt(max(0.0, L1 * L1 - a1 * a1))
+            j1 = j0 + eHat * a1 + elbowDir * h1
+
+            // Stage-2 Two-Bone IK on `(J1, J3)` with `(L2, L3)` -> exact Carpus `J2` (columnar in stance, bends forward `-Z` in swing)
+            let lVec = j3 - j1
+            let lD = max(0.01, simd_length(lVec))
+            let lHat = lVec / lD
+            let lProj = refLat - lHat * simd_dot(refLat, lHat)
+            let lPlaneLat = simd_length_squared(lProj) > 1e-6 ? simd_normalize(lProj) : SIMD3<Float>(1, 0, 0)
+            let lowerFwdPerp = simd_normalize(simd_cross(lPlaneLat, lHat))
+            let a2 = (L2 * L2 - L3 * L3 + lD * lD) / (2.0 * lD)
+            let h2 = sqrt(max(0.0, L2 * L2 - a2 * a2))
+            j2 = j1 + lHat * a2 + lowerFwdPerp * (bind.lowerBendDir * h2)
+        } else {
+            // Stage-1 Two-Bone IK on `(J0, J3)` with effective upper-pair chord `L12` and lower segment `L3`
+            // to find exact `J2` (Hock/Intertarsal on hindlimb & bird!).
+            let dRest = simd_length(b3 - b0)
+            let compressFrac = clamp01((Ltot - D) / max(0.05, Ltot - dRest * 0.55))
+            // Blend smoothly between straight column at full extension and anatomical upper-pair bend at rest/compression/swing
+            let l12Max = (L1 + L2) * 0.994
+            let l12Min = abs(L1 - L2) + 0.04 * (L1 + L2)
+            let targetL12Base = mix(l12Max, min(l12Max, L12Rest * (0.94 + 0.06 * bind.stanceStraightness)), pow(compressFrac, 0.72))
+            let swingShorten = (L1 + L2) * bind.swingFoldFactor * swingLiftFrac
+            let rawL12 = targetL12Base - swingShorten
+
+            // Strict triangle-inequality feasibility clamp for BOTH Stage-1 `(L12, L3, D)` AND Stage-2 `(L1, L2, L12)`!
+            let eps = 0.006 * Ltot
+            let feasibleLo = max(l12Min, abs(D - L3) + eps)
+            let feasibleHi = min(l12Max, D + L3 - eps)
+            let L12: Float
+            if feasibleLo <= feasibleHi {
+                L12 = max(feasibleLo, min(feasibleHi, rawL12))
+            } else {
+                L12 = 0.5 * (feasibleLo + feasibleHi)
+            }
+
+            let a1 = (L12 * L12 - L3 * L3 + D * D) / (2.0 * D)
+            let h1 = sqrt(max(0.0, L12 * L12 - a1 * a1))
+            j2 = j0 + eHat * a1 + fwdPerp * (bind.lowerBendDir * h1)
+
+            // Stage-2 Two-Bone IK on `(J0, J2)` with exact upper bone `L1` and middle bone `L2`
+            // to find exact `J1` (Stifle/Knee bending FORWARD!).
+            let uVec = j2 - j0
+            let uD = max(0.01, simd_length(uVec))
+            let uHat = uVec / uD
+            let upperFwdPerp = simd_normalize(simd_cross(planeLat, uHat))
+
+            let a2 = (L1 * L1 - L2 * L2 + uD * uD) / (2.0 * uD)
+            let h2 = sqrt(max(0.0, L1 * L1 - a2 * a2))
+            j1 = j0 + uHat * a2 + upperFwdPerp * (bind.upperBendDir * h2)
+        }
 
         return SolvedLimbJoints(j0: j0, j1: j1, j2: j2, j3: j3, j4: j4)
     }
@@ -1101,7 +1163,24 @@ public enum LandAnimalRigSolver {
             } else {
                 exactGroundY = planeGroundY
             }
-            let liftH = mix(bind.walkLiftHeight, bind.runLiftHeight, run) * (1.0 + 0.55 * wade)
+            let rawLiftH = mix(bind.walkLiftHeight, bind.runLiftHeight, run) * (1.0 + 0.55 * wade)
+            let liftH: Float
+            if bind.upperBendDir < 0 && bind.lowerBendDir > 0 {
+                // Cap upward forelimb swing lift against available shoulder-to-ground clearance so extreme
+                // gallop/wading lifts never fold upper arm and forearm through each other while keeping the
+                // swinging foot strictly above the terrain surface on all slopes.
+                let lTotEst = simd_length(mid1Bind - rootBind) + simd_length(mid2Bind - mid1Bind) + simd_length(ankleBind - mid2Bind)
+                let l4Est = simd_length(footBind - ankleBind)
+                let heavyBlend = clamp01((abs(bind.abductionRad) - 0.04) / 0.08)
+                let minChord = lTotEst * mix(0.64, 0.68, heavyBlend)
+                let dx = targetFootX - rootPosed.x
+                let dz = targetFootZ - rootPosed.z
+                let minVert = sqrt(max(0.0, minChord * minChord - dx * dx - dz * dz))
+                let maxLiftAboveGround = max(0.04 * lTotEst, (rootPosed.y - exactGroundY) - (minVert + l4Est * 0.85))
+                liftH = min(rawLiftH, maxLiftAboveGround)
+            } else {
+                liftH = rawLiftH
+            }
             let targetFootY = exactGroundY + step.yLift * liftH * gait
 
             // Foot / pastern pitch: heel-strike (+), flat stance (0), toe-off (-), mid-swing hoof/toe tuck (-)

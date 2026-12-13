@@ -3798,6 +3798,34 @@ final class RideTests: XCTestCase {
                     XCTAssertGreaterThan(solvedSwing.j1.x, solvedSwing.j0.x, "\(sp) forelimb elbow should bow slightly outward laterally")
                 }
 
+                // Quadruped forelimb stance vs swing carpus ("front knee") check:
+                // Under full weight-bearing stance (including compressed mid-stance/slope load), carpus must stay
+                // straight/columnar (~< 6 deg) while elbow absorbs compression; during lifted swing, carpus flexes cleanly!
+                let fSpanY = max(0.2, fBind.root.y - fBind.foot.y)
+                for compFrac: Float in [0.0, 0.04, 0.10] {
+                    let solvedStance = LandAnimalRigSolver.solveThreeBoneLimb(
+                        bind: fBind,
+                        sideSign: 1.0,
+                        rootWorld: fBind.root - SIMD3<Float>(0, fSpanY * compFrac, 0),
+                        footWorld: fBind.foot,
+                        footPitchRad: 0.0,
+                        groundNormal: SIMD3<Float>(0, 1, 0),
+                        stanceWeight: 1.0,
+                        swingLiftFrac: 0.0
+                    )
+                    XCTAssertEqual(simd_length(solvedStance.j1 - solvedStance.j0), L1, accuracy: 1e-3, "\(sp) stance L1 must be preserved")
+                    XCTAssertEqual(simd_length(solvedStance.j2 - solvedStance.j1), L2, accuracy: 1e-3, "\(sp) stance L2 must be preserved")
+                    XCTAssertEqual(simd_length(solvedStance.j3 - solvedStance.j2), L3, accuracy: 1e-3, "\(sp) stance L3 must be preserved")
+                    let uFore = simd_normalize(solvedStance.j2 - solvedStance.j1)
+                    let uCan = simd_normalize(solvedStance.j3 - solvedStance.j2)
+                    let carpusBendDeg = acos(max(-1.0, min(1.0, simd_dot(uFore, uCan)))) * 180.0 / .pi
+                    XCTAssertLessThan(carpusBendDeg, 6.0, "\(sp) weighted stance carpus ('front knee') must stay straight at \(Int(compFrac * 100))% compression (got \(carpusBendDeg) deg)")
+                }
+                let swFore = simd_normalize(solvedSwing.j2 - solvedSwing.j1)
+                let swCan = simd_normalize(solvedSwing.j3 - solvedSwing.j2)
+                let swingCarpusBendDeg = acos(max(-1.0, min(1.0, simd_dot(swFore, swCan)))) * 180.0 / .pi
+                XCTAssertGreaterThan(swingCarpusBendDeg, 35.0, "\(sp) unweighted swing carpus ('front knee') must flex cleanly when lifted (got \(swingCarpusBendDeg) deg)")
+
                 // Quadruped hindlimb: stifle bends FORWARD (-Z), hock/ankle bends BACKWARD (+Z)!
                 let hBind = def.hindlimb
                 let hL1 = simd_length(hBind.mid1 - hBind.root)
@@ -3887,9 +3915,202 @@ final class RideTests: XCTestCase {
             XCTAssertEqual(posedDist, bindDist, accuracy: 1e-4, "\(sp) skull bone must preserve rigid geometry with zero shear")
         }
 
-        // 4. Verify Brachiosaurus elephantine high duty factor & monotonic zero-moonwalk cervid gallop transition
+        // 4. Verify Brachiosaurus elephantine high duty factor, full-stride straight-stance / bent-swing front carpus,
+        //    and monotonic zero-moonwalk cervid gallop transition
         let brachSpec = try XCTUnwrap(WildlifeSpecies.brachiosaurus.groundWalkSpec)
+        let brachDef = try XCTUnwrap(LandAnimalRigSolver.skeletonDef(for: .brachiosaurus))
         XCTAssertGreaterThanOrEqual(brachSpec.duty, 0.72, "Brachiosaurus should use elephantine high duty factor (>= 0.72)")
+        let brachOffsets = LandAnimalRigSolver.gaitPhaseOffsets(model: brachDef.gaitModel, runBlend: 0.0)
+        for terrainPitch: Float in [0.0, 0.14, -0.14, brachSpec.maxPitch, -brachSpec.maxPitch] {
+            var maxStanceCarpusDeg: Float = 0.0
+            var maxStanceElbowDeg: Float = 0.0
+            var maxSwingCarpusDeg: Float = 0.0
+            var walkMats: [simd_float4x4] = []
+            for stepIdx in 0..<32 {
+                let phase = Float(stepIdx) * (2.0 * .pi / 32.0)
+                let walkIn = LandAnimalPoseInput(
+                    worldTime: Double(stepIdx) * 0.15,
+                    animSeed: 1.9,
+                    stridePhase: phase,
+                    gaitBlend: 1.0,
+                    runBlend: 0.0,
+                    turnBias: 0.0,
+                    terrainPitch: terrainPitch,
+                    terrainCrossSlope: 0.08,
+                    lookYaw: 0.0,
+                    alertLevel: 0.0,
+                    headPitch: 0.0,
+                    walkDuty: brachSpec.duty,
+                    runDuty: brachSpec.runDuty,
+                    swingAmp: brachSpec.swingAmp,
+                    runStrideBoost: brachSpec.runStrideBoost
+                )
+                LandAnimalRigSolver.solveRig(species: .brachiosaurus, input: walkIn, into: &walkMats)
+                for (sideSign, off, upperIdx, lowerIdx, cannonIdx) in [
+                    (Float(-1.0), brachOffsets.lf, LandAnimalBone.lfUpper.rawValue, LandAnimalBone.lfLower.rawValue, LandAnimalBone.lfCannon.rawValue),
+                    (Float(1.0),  brachOffsets.rf, LandAnimalBone.rfUpper.rawValue, LandAnimalBone.rfLower.rawValue, LandAnimalBone.rfCannon.rawValue)
+                ] {
+                    let b0 = SIMD4<Float>(brachDef.forelimb.root.x * sideSign, brachDef.forelimb.root.y, brachDef.forelimb.root.z, 1.0)
+                    let b1 = SIMD4<Float>(brachDef.forelimb.mid1.x * sideSign, brachDef.forelimb.mid1.y, brachDef.forelimb.mid1.z, 1.0)
+                    let b2 = SIMD4<Float>(brachDef.forelimb.mid2.x * sideSign, brachDef.forelimb.mid2.y, brachDef.forelimb.mid2.z, 1.0)
+                    let b3 = SIMD4<Float>(brachDef.forelimb.ankle.x * sideSign, brachDef.forelimb.ankle.y, brachDef.forelimb.ankle.z, 1.0)
+                    let p0 = walkMats[upperIdx] * b0
+                    let p1u = walkMats[upperIdx] * b1
+                    let p1 = walkMats[lowerIdx] * b1
+                    let p2 = walkMats[lowerIdx] * b2
+                    let p2c = walkMats[cannonIdx] * b2
+                    let p3 = walkMats[cannonIdx] * b3
+                    let vUpper = simd_normalize(SIMD3<Float>(p1u.x - p0.x, p1u.y - p0.y, p1u.z - p0.z))
+                    let vFore = simd_normalize(SIMD3<Float>(p2.x - p1.x, p2.y - p1.y, p2.z - p1.z))
+                    let vCan = simd_normalize(SIMD3<Float>(p3.x - p2c.x, p3.y - p2c.y, p3.z - p2c.z))
+                    let elbowDeg = acos(max(-1.0, min(1.0, simd_dot(vUpper, vFore)))) * 180.0 / .pi
+                    let carpusDeg = acos(max(-1.0, min(1.0, simd_dot(vFore, vCan)))) * 180.0 / .pi
+                    let cyc = LandAnimalRigSolver.evalStepCycle(phaseRad: phase + off * 2.0 * .pi, duty: brachSpec.duty)
+                    if cyc.yLift == 0.0 {
+                        maxStanceCarpusDeg = max(maxStanceCarpusDeg, carpusDeg)
+                        maxStanceElbowDeg = max(maxStanceElbowDeg, elbowDeg)
+                    } else if cyc.yLift > 0.85 {
+                        maxSwingCarpusDeg = max(maxSwingCarpusDeg, carpusDeg)
+                    }
+                }
+            }
+            let elbowLimit: Float = abs(terrainPitch) <= 0.15 ? 60.0 : 72.0
+            XCTAssertLessThan(maxStanceCarpusDeg, 6.0, "Brachiosaurus forelimb carpus must stay straight during weighted stance (pitch=\(terrainPitch), max=\(maxStanceCarpusDeg) deg)")
+            XCTAssertLessThan(maxStanceElbowDeg, elbowLimit, "Brachiosaurus forelimb stance elbow must stay bounded (pitch=\(terrainPitch), max=\(maxStanceElbowDeg) deg)")
+            XCTAssertGreaterThan(maxSwingCarpusDeg, 40.0, "Brachiosaurus forelimb carpus must flex cleanly during lifted swing (pitch=\(terrainPitch), max=\(maxSwingCarpusDeg) deg)")
+        }
+
+        // 4b. Verify gallop + wading forelimb swing never over-folds the elbow or carpus into self-intersection,
+        //     and steep-slope walking lift-off stays smooth without carpus snap across all 5 quadrupeds
+        for sp in [WildlifeSpecies.brachiosaurus, .triceratops, .stag, .ibex, .bear] {
+            let def = try XCTUnwrap(LandAnimalRigSolver.skeletonDef(for: sp))
+            let spec = try XCTUnwrap(sp.groundWalkSpec)
+            var runMats: [simd_float4x4] = []
+            for (terrainPitch, crossSlope, wadeNorm) in [
+                (Float(0.0), Float(0.0), Float(0.0)),
+                (Float(0.14), Float(0.08), Float(0.0)),
+                (spec.maxPitch, Float(0.15), Float(0.0)),
+                (Float(0.0), Float(0.0), Float(1.0))
+            ] {
+                var maxElbowDeg: Float = 0.0
+                var maxCarpusDeg: Float = 0.0
+                let slopeFwd = tan(terrainPitch)
+                let slopeRight = tan(crossSlope)
+                for stepIdx in 0..<64 {
+                    let phase = Float(stepIdx) * (2.0 * .pi / 64.0)
+                    let runIn = LandAnimalPoseInput(
+                        worldTime: Double(stepIdx) * 0.075,
+                        animSeed: 1.9,
+                        stridePhase: phase,
+                        gaitBlend: 1.0,
+                        runBlend: 1.0,
+                        turnBias: 0.0,
+                        terrainPitch: terrainPitch,
+                        terrainCrossSlope: crossSlope,
+                        lookYaw: 0.0,
+                        alertLevel: 1.0,
+                        headPitch: 0.0,
+                        walkDuty: spec.duty,
+                        runDuty: spec.runDuty,
+                        swingAmp: spec.swingAmp,
+                        runStrideBoost: spec.runStrideBoost,
+                        wadeDepthNorm: wadeNorm
+                    )
+                    LandAnimalRigSolver.solveRig(species: sp, input: runIn, into: &runMats)
+                    for (sideSign, upperIdx, lowerIdx, cannonIdx, footIdx) in [
+                        (Float(-1.0), LandAnimalBone.lfUpper.rawValue, LandAnimalBone.lfLower.rawValue, LandAnimalBone.lfCannon.rawValue, LandAnimalBone.lfFoot.rawValue),
+                        (Float(1.0),  LandAnimalBone.rfUpper.rawValue, LandAnimalBone.rfLower.rawValue, LandAnimalBone.rfCannon.rawValue, LandAnimalBone.rfFoot.rawValue)
+                    ] {
+                        let b0 = SIMD4<Float>(def.forelimb.root.x * sideSign, def.forelimb.root.y, def.forelimb.root.z, 1.0)
+                        let b1 = SIMD4<Float>(def.forelimb.mid1.x * sideSign, def.forelimb.mid1.y, def.forelimb.mid1.z, 1.0)
+                        let b2 = SIMD4<Float>(def.forelimb.mid2.x * sideSign, def.forelimb.mid2.y, def.forelimb.mid2.z, 1.0)
+                        let b3 = SIMD4<Float>(def.forelimb.ankle.x * sideSign, def.forelimb.ankle.y, def.forelimb.ankle.z, 1.0)
+                        let b4 = SIMD4<Float>(def.forelimb.foot.x * sideSign, def.forelimb.foot.y, def.forelimb.foot.z, 1.0)
+                        let p0 = runMats[upperIdx] * b0
+                        let p1u = runMats[upperIdx] * b1
+                        let p1 = runMats[lowerIdx] * b1
+                        let p2 = runMats[lowerIdx] * b2
+                        let p2c = runMats[cannonIdx] * b2
+                        let p3 = runMats[cannonIdx] * b3
+                        let p4 = runMats[footIdx] * b4
+                        let groundAtFoot = -p4.z * slopeFwd + p4.x * slopeRight
+                        XCTAssertGreaterThanOrEqual(p4.y, groundAtFoot - 0.005, "\(sp) gallop forefoot must not penetrate terrain (pitch=\(terrainPitch), cross=\(crossSlope), footY=\(p4.y), groundY=\(groundAtFoot))")
+                        let vUpper = simd_normalize(SIMD3<Float>(p1u.x - p0.x, p1u.y - p0.y, p1u.z - p0.z))
+                        let vFore = simd_normalize(SIMD3<Float>(p2.x - p1.x, p2.y - p1.y, p2.z - p1.z))
+                        let vCan = simd_normalize(SIMD3<Float>(p3.x - p2c.x, p3.y - p2c.y, p3.z - p2c.z))
+                        let elbowDeg = acos(max(-1.0, min(1.0, simd_dot(vUpper, vFore)))) * 180.0 / .pi
+                        let carpusDeg = acos(max(-1.0, min(1.0, simd_dot(vFore, vCan)))) * 180.0 / .pi
+                        maxElbowDeg = max(maxElbowDeg, elbowDeg)
+                        maxCarpusDeg = max(maxCarpusDeg, carpusDeg)
+                    }
+                }
+                let elbowBound: Float = ((sp == .bear || sp == .triceratops) && terrainPitch == 0.0 && wadeNorm == 0.0) ? 90.0 : 120.0
+                XCTAssertLessThan(maxElbowDeg, elbowBound, "\(sp) gallop/wading forelimb elbow must not over-fold (pitch=\(terrainPitch), cross=\(crossSlope), wade=\(wadeNorm), max=\(maxElbowDeg) deg)")
+                XCTAssertLessThan(maxCarpusDeg, 140.0, "\(sp) gallop/wading forelimb carpus must stay bounded (pitch=\(terrainPitch), cross=\(crossSlope), wade=\(wadeNorm), max=\(maxCarpusDeg) deg)")
+            }
+
+            // Steep-slope walking continuity (both forelimbs) & full-production-slope swing ground clearance
+            let maxProdCross = min(0.45, spec.maxPitch * 1.35)
+            for (terrainPitch, crossSlope) in [(-spec.maxPitch, Float(-0.15)), (spec.maxPitch, Float(0.15)), (spec.maxPitch, maxProdCross), (-spec.maxPitch, maxProdCross)] {
+                let slopeFwd = tan(terrainPitch)
+                let slopeRight = tan(crossSlope)
+                var prevCarpusL: Float? = nil
+                var prevCarpusR: Float? = nil
+                var maxStepDeg: Float = 0.0
+                for stepIdx in 0...256 {
+                    let phase = Float(stepIdx % 256) * (2.0 * .pi / 256.0)
+                    let walkIn = LandAnimalPoseInput(
+                        worldTime: 10.0,
+                        animSeed: 1.9,
+                        stridePhase: phase,
+                        gaitBlend: 1.0,
+                        runBlend: 0.0,
+                        turnBias: 0.0,
+                        terrainPitch: terrainPitch,
+                        terrainCrossSlope: crossSlope,
+                        lookYaw: 0.0,
+                        alertLevel: 0.0,
+                        headPitch: 0.0,
+                        walkDuty: spec.duty,
+                        runDuty: spec.runDuty,
+                        swingAmp: spec.swingAmp,
+                        runStrideBoost: spec.runStrideBoost
+                    )
+                    LandAnimalRigSolver.solveRig(species: sp, input: walkIn, into: &runMats)
+                    for (isRight, sideSign, lowerIdx, cannonIdx, footIdx) in [
+                        (false, Float(-1.0), LandAnimalBone.lfLower.rawValue, LandAnimalBone.lfCannon.rawValue, LandAnimalBone.lfFoot.rawValue),
+                        (true,  Float(1.0),  LandAnimalBone.rfLower.rawValue, LandAnimalBone.rfCannon.rawValue, LandAnimalBone.rfFoot.rawValue)
+                    ] {
+                        let b1 = SIMD4<Float>(def.forelimb.mid1.x * sideSign, def.forelimb.mid1.y, def.forelimb.mid1.z, 1.0)
+                        let b2 = SIMD4<Float>(def.forelimb.mid2.x * sideSign, def.forelimb.mid2.y, def.forelimb.mid2.z, 1.0)
+                        let b3 = SIMD4<Float>(def.forelimb.ankle.x * sideSign, def.forelimb.ankle.y, def.forelimb.ankle.z, 1.0)
+                        let b4 = SIMD4<Float>(def.forelimb.foot.x * sideSign, def.forelimb.foot.y, def.forelimb.foot.z, 1.0)
+                        let p1 = runMats[lowerIdx] * b1
+                        let p2 = runMats[lowerIdx] * b2
+                        let p2c = runMats[cannonIdx] * b2
+                        let p3 = runMats[cannonIdx] * b3
+                        let p4 = runMats[footIdx] * b4
+                        let groundAtFoot = -p4.z * slopeFwd + p4.x * slopeRight
+                        XCTAssertGreaterThanOrEqual(p4.y, groundAtFoot - 0.005, "\(sp) walking forefoot must stay above terrain (pitch=\(terrainPitch), cross=\(crossSlope), footY=\(p4.y), groundY=\(groundAtFoot))")
+                        let vFore = simd_normalize(SIMD3<Float>(p2.x - p1.x, p2.y - p1.y, p2.z - p1.z))
+                        let vCan = simd_normalize(SIMD3<Float>(p3.x - p2c.x, p3.y - p2c.y, p3.z - p2c.z))
+                        let carpusDeg = acos(max(-1.0, min(1.0, simd_dot(vFore, vCan)))) * 180.0 / .pi
+                        if isRight {
+                            if let prev = prevCarpusR { maxStepDeg = max(maxStepDeg, abs(carpusDeg - prev)) }
+                            prevCarpusR = carpusDeg
+                        } else {
+                            if let prev = prevCarpusL { maxStepDeg = max(maxStepDeg, abs(carpusDeg - prev)) }
+                            prevCarpusL = carpusDeg
+                        }
+                    }
+                }
+                if abs(crossSlope) <= 0.16 {
+                    XCTAssertLessThan(maxStepDeg, 16.0, "\(sp) forelimb carpus must not snap at steep-slope lift-off (pitch=\(terrainPitch), cross=\(crossSlope), maxStep=\(maxStepDeg) deg)")
+                } else {
+                    XCTAssertLessThan(maxStepDeg, 22.0, "\(sp) forelimb carpus step must stay bounded even at max cross-slope (pitch=\(terrainPitch), cross=\(crossSlope), maxStep=\(maxStepDeg) deg)")
+                }
+            }
+        }
         let cervidWalk = LandAnimalRigSolver.gaitPhaseOffsets(model: .cervid, runBlend: 0.0)
         let cervidGallop = LandAnimalRigSolver.gaitPhaseOffsets(model: .cervid, runBlend: 1.0)
         func circDist(_ a: Float, _ b: Float) -> Float {
