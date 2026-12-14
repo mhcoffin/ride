@@ -374,8 +374,10 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     // Dynamic corvid flock & interactive land-animal simulators (triple-buffered shared GPU instance rings)
     private let forestFlockSimulator = WildlifeFlockSimulator()
     private let alpineFlockSimulator = WildlifeFlockSimulator()
+    private let riverFlockSimulator = WildlifeFlockSimulator()
     private let forestGroundSimulator = WildlifeGroundAnimalSimulator()
     private let alpineGroundSimulator = WildlifeGroundAnimalSimulator()
+    private let riverGroundSimulator = WildlifeGroundAnimalSimulator()
     private var dynamicFlockRings: [WildlifeSpecies: (buffers: [MTLBuffer], capacity: Int, ringIndex: Int)] = [:]
     private var dynamicFlockScratch: [WildlifeInstance] = []
     private var dynamicRigBoneRings: [WildlifeSpecies: (buffers: [MTLBuffer], capacity: Int, ringIndex: Int)] = [:]
@@ -389,6 +391,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private var signGateSpans: [SectionSignBuilder.SignGateSpan] = []
     private var signTextureArray: MTLTexture?
     private var uploadedSignCourseVersion: Int = -1
+    private var uploadedSignUsesValleyCourse: Bool = false
+    private var uploadedSignSnapshotKey: String? = nil
     private var uploadedSignWattKey: Int = -1
 
     // Custom cycling jersey photo atlas (1024x1024 sRGB mipmapped texture bound at fragment slot 7)
@@ -435,12 +439,15 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         var flockPlans: [WildlifeSpecies: [FlockBirdFlightPlan]] = [:]
         var walkerPlans: [WildlifeSpecies: [GroundWalkPlan]] = [:]
         var wildlifeTerrainQuery: WildlifeTerrainQuery? = nil
+        var adaptedCourse: Course? = nil
+        var snapshotCourseKey: String? = nil
         var uploadedCourseVersion: Int = -1
     }
 
-    // Forest Valley (Style 0) and Alpine High (Style 1) per-course smooth terrain & distance-sorted instance buffers
+    // Forest Valley (Style 0), Alpine High (Style 1), and River Valley (Style 2) per-course smooth terrain & instance buffers
     private var forestValleyBuffers = NatureWorldBuffers()
     private var alpineHighBuffers = NatureWorldBuffers()
+    private var riverValleyBuffers = NatureWorldBuffers()
 
     private weak var engine: RideEngine?
     private var lastFrameDate: Date = Date()
@@ -1180,6 +1187,41 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         alpineGroundSimulator.reset()
     }
 
+    private func uploadRiverValleyCourse(_ course: Course, version: Int, snapshotKey: String? = nil) {
+        let built = RiverValleyMeshBuilder.build(for: course)
+        var buffers = makeNatureWorldBuffers(from: built.data, version: version)
+        buffers.adaptedCourse = built.adaptedCourse
+        buffers.snapshotCourseKey = snapshotKey
+        riverValleyBuffers = buffers
+        riverFlockSimulator.reset()
+        riverGroundSimulator.reset()
+    }
+
+    private static func snapshotCourseKey(for course: Course) -> String {
+        var hash: UInt64 = 14695981039346656037
+        @inline(__always) func mix(_ v: UInt64) {
+            hash ^= v
+            hash &*= 1099511628211
+        }
+        @inline(__always) func mixString(_ s: String) {
+            for b in s.utf8 { mix(UInt64(b)) }
+            mix(0xFF)
+        }
+        mixString(course.workout.id.uuidString)
+        mixString(course.workout.name)
+        mix(course.sampleStep.bitPattern)
+        mix(UInt64(course.samples.count))
+        mix(course.totalDistance.bitPattern)
+        mix(course.workoutEndDistance.bitPattern)
+        for iv in course.workout.intervals {
+            mix(iv.duration.bitPattern)
+            mix(iv.startPowerFraction.bitPattern)
+            mix(iv.endPowerFraction.bitPattern)
+            mixString(iv.name)
+        }
+        return String(format: "%016llx", hash)
+    }
+
     private func ensureDynamicFlockBuffer(for species: WildlifeSpecies, instanceCount: Int) -> MTLBuffer? {
         guard instanceCount > 0 else { return nil }
         let needed = max(instanceCount, 64)
@@ -1220,9 +1262,20 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         return buf
     }
 
-    private func ensureSectionSigns(course: Course, version: Int, ftp: Double, intensityBias: Double, ergMode: ErgControlMode) {
+    private func ensureSectionSigns(
+        course: Course,
+        version: Int,
+        usesValleyCourse: Bool,
+        snapshotKey: String? = nil,
+        ftp: Double,
+        intensityBias: Double,
+        ergMode: ErgControlMode
+    ) {
         let wattKey = Int((ftp * intensityBias * 10.0).rounded()) * 4 + ergMode.rawValue
-        if uploadedSignCourseVersion != version {
+        let geometryChanged = uploadedSignCourseVersion != version
+            || uploadedSignUsesValleyCourse != usesValleyCourse
+            || (version == -999 && uploadedSignSnapshotKey != snapshotKey)
+        if geometryChanged {
             let mesh = SectionSignBuilder.buildMesh(gates: course.gates)
             signVertexCount = mesh.vertices.count
             signGateSpans = mesh.gateSpans
@@ -1244,6 +1297,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 ergControlMode: ergMode
             )
             uploadedSignCourseVersion = version
+            uploadedSignUsesValleyCourse = usesValleyCourse
+            uploadedSignSnapshotKey = snapshotKey
             uploadedSignWattKey = wattKey
         } else if uploadedSignWattKey != wattKey {
             signTextureArray = SectionSignBuilder.buildTextureArray(
@@ -1525,8 +1580,21 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         if engine.visualStyle == .alpineHigh && alpineHighBuffers.uploadedCourseVersion != engine.courseVersion {
             uploadAlpineHighCourse(engine.course, version: engine.courseVersion)
         }
+        if engine.visualStyle == .riverValley && riverValleyBuffers.uploadedCourseVersion != engine.courseVersion {
+            uploadRiverValleyCourse(engine.course, version: engine.courseVersion)
+        }
+        let activeCourse = engine.visualStyle == .riverValley
+            ? (riverValleyBuffers.adaptedCourse ?? engine.course)
+            : engine.course
         if engine.sectionMarkerStyle == .roadSign {
-            ensureSectionSigns(course: engine.course, version: engine.courseVersion, ftp: engine.ftp, intensityBias: engine.intensityBias, ergMode: engine.ergControlMode)
+            ensureSectionSigns(
+                course: activeCourse,
+                version: engine.courseVersion,
+                usesValleyCourse: engine.visualStyle == .riverValley,
+                ftp: engine.ftp,
+                intensityBias: engine.intensityBias,
+                ergMode: engine.ergControlMode
+            )
         }
         ensureCustomJerseyTexture(engine: engine)
 
@@ -1557,7 +1625,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             finalPassDescriptor: passDesc,
             targetWidth: scaled.width,
             targetHeight: scaled.height,
-            course: engine.course,
+            course: activeCourse,
             snapshot: snapshot,
             aspect: Float(drawableW) / Float(drawableH),
             frameDelta: Float(dt),
@@ -1582,14 +1650,31 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     /// Note: `enableTAA: true` exercises the renderer's shared ping-pong TAA history (intended for multi-frame tests).
     public func renderSnapshot(course: Course, snapshot: RideRenderSnapshot, width: Int = 1440, height: Int = 860, enableTAA: Bool = false) -> NSImage? {
         guard width > 0, height > 0 else { return nil }
-        if snapshot.style == .forestValley && forestValleyBuffers.uploadedCourseVersion != -999 {
+        let snapKey = Self.snapshotCourseKey(for: course)
+        if snapshot.style == .forestValley && (forestValleyBuffers.uploadedCourseVersion != -999 || forestValleyBuffers.snapshotCourseKey != snapKey) {
             uploadNatureCourse(course, version: -999)
+            forestValleyBuffers.snapshotCourseKey = snapKey
         }
-        if snapshot.style == .alpineHigh && alpineHighBuffers.uploadedCourseVersion != -999 {
+        if snapshot.style == .alpineHigh && (alpineHighBuffers.uploadedCourseVersion != -999 || alpineHighBuffers.snapshotCourseKey != snapKey) {
             uploadAlpineHighCourse(course, version: -999)
+            alpineHighBuffers.snapshotCourseKey = snapKey
         }
+        if snapshot.style == .riverValley && (riverValleyBuffers.uploadedCourseVersion != -999 || riverValleyBuffers.snapshotCourseKey != snapKey) {
+            uploadRiverValleyCourse(course, version: -999, snapshotKey: snapKey)
+        }
+        let activeCourse = snapshot.style == .riverValley
+            ? (riverValleyBuffers.adaptedCourse ?? course)
+            : course
         if snapshot.sectionMarkerStyle == .roadSign {
-            ensureSectionSigns(course: course, version: -999, ftp: snapshot.ftp, intensityBias: snapshot.intensityBias, ergMode: snapshot.ergControlMode)
+            ensureSectionSigns(
+                course: activeCourse,
+                version: -999,
+                usesValleyCourse: snapshot.style == .riverValley,
+                snapshotKey: snapKey,
+                ftp: snapshot.ftp,
+                intensityBias: snapshot.intensityBias,
+                ergMode: snapshot.ergControlMode
+            )
         }
 
         let outputDesc = MTLTextureDescriptor.texture2DDescriptor(
@@ -1614,7 +1699,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             finalPassDescriptor: finalPass,
             targetWidth: scaled.width,
             targetHeight: scaled.height,
-            course: course,
+            course: activeCourse,
             snapshot: snapshot,
             aspect: Float(width) / Float(height),
             frameDelta: nil,
@@ -1836,6 +1921,9 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         case .alpineHigh:
             // Crisp high-altitude afternoon cross-sun: carves sharp snow/granite ridges & bridge arches cleanly off the HUD
             sunDir = simd_normalize(SIMD3<Float>(0.73, 0.50, -0.46))
+        case .riverValley:
+            // Warm golden afternoon cross-sun high enough to flood the broad valley floor, rivers & wooded hills with light
+            sunDir = simd_normalize(SIMD3<Float>(0.62, 0.58, -0.52))
         }
 
         // Build 3 texel-snapped orthographic directional shadow cascades (Near 2.15cm/tx, Mid 7.8cm/tx, Far 24.4cm/tx)
@@ -1928,12 +2016,27 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         }
 
         let riderDist = Float(riderSample.distance)
-        let buffers = snapshot.style == .alpineHigh ? alpineHighBuffers : forestValleyBuffers
+        let buffers: NatureWorldBuffers
+        let flockSim: WildlifeFlockSimulator
+        let groundSim: WildlifeGroundAnimalSimulator
+        switch snapshot.style {
+        case .forestValley:
+            buffers = forestValleyBuffers
+            flockSim = forestFlockSimulator
+            groundSim = forestGroundSimulator
+        case .alpineHigh:
+            buffers = alpineHighBuffers
+            flockSim = alpineFlockSimulator
+            groundSim = alpineGroundSimulator
+        case .riverValley:
+            buffers = riverValleyBuffers
+            flockSim = riverFlockSimulator
+            groundSim = riverGroundSimulator
+        }
 
         // Update visible dynamic corvid flocks & terrain-walking ground wildlife once per frame before shadow & main passes
         var dynamicFlocksForFrame: [WildlifeSpecies: (buffer: MTLBuffer, count: Int, rigBuffer: MTLBuffer?)] = [:]
         if snapshot.wildlifeDensities.anyEnabled {
-            let flockSim = snapshot.style == .alpineHigh ? alpineFlockSimulator : forestFlockSimulator
             let flockMinDist = riderDist - 120.0 - Float(abs(camYaw) > 0.0005 ? 50.0 : 0.0)
             let flockMaxDist = riderDist + 680.0
             for species in WildlifeSpecies.allCases where species.isDynamicFlock {
@@ -1969,7 +2072,6 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 }
             }
 
-            let groundSim = snapshot.style == .alpineHigh ? alpineGroundSimulator : forestGroundSimulator
             let riderWorldPos = riderSample.position
             let riderSpeedF = Float(snapshot.speedMS)
             for species in WildlifeSpecies.allCases where species.isDynamicGroundWalker {
@@ -1978,6 +2080,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                     if frameDelta != nil {
                         forestGroundSimulator.clear(species: species)
                         alpineGroundSimulator.clear(species: species)
+                        riverGroundSimulator.clear(species: species)
                     }
                     continue
                 }
@@ -2051,6 +2154,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             if frameDelta != nil {
                 forestGroundSimulator.reset()
                 alpineGroundSimulator.reset()
+                riverGroundSimulator.reset()
             }
         }
 

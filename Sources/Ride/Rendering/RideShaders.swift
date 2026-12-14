@@ -1052,13 +1052,13 @@ public enum RideShaders {
     // True 2D Eroded Alpine Cordillera Heightfield H(x, z) in meters above camera base (6 noise taps -> 2.7x faster!):
     // Produces real 3D sloping mountain flanks, glacial U-valleys, overlapping ridgelines & knife-edge arêtes
     // (raymarched in 3D -> ZERO vertical cliff extrusion / shower-curtain walls!)
-    float evalDistantAlpineHeight(float2 xz, float dist, bool isAlpine) {
-        // Gentle radial rise beyond the 1.15 km corridor edge into multi-km alpine massifs
+    float evalDistantAlpineHeight(float2 xz, float dist, bool isAlpine, bool isRiverValley, float forwardBias) {
+        // Gentle radial rise beyond the corridor edge into multi-km alpine massifs
         float distRamp = smoothstep(1150.0, 3200.0, dist);
         float farBoost = smoothstep(3000.0, 8800.0, dist);
         if (distRamp <= 0.001) { return -400.0; }
 
-        float2 p = xz * 0.00024;
+        float2 p = xz * (isRiverValley ? 0.00031 : 0.00024) + (isRiverValley ? float2(1.65, -0.85) : float2(0.0));
         // Single-octave organic domain warp carves sweeping glacial cirques & curved alpine arêtes
         float2 warp = float2(
             vnoise2(p * 1.15 + float2(3.7, -5.1)),
@@ -1084,6 +1084,13 @@ public enum RideShaders {
 
         // Broad valley basins alternating with towering glacial massifs
         float massifMask = 0.24 + 0.76 * smoothstep(0.18, 0.84, vnoise2(p * 0.52 + float2(11.3, -7.9)));
+        if (isRiverValley) {
+            // Rugged multi-peak granite & snow alpine cordillera framing the head of the valley (-Z)
+            float headwallBoost = mix(0.70, 1.46, forwardBias);
+            massifMask = mix(massifMask, 0.56 + 0.44 * massifMask, forwardBias);
+            float maxPeakH = mix(460.0, 2150.0, farBoost) * headwallBoost;
+            return -88.0 + sum * massifMask * maxPeakH * distRamp;
+        }
         float maxPeakH = mix(360.0, 1740.0, farBoost) * (isAlpine ? 1.08 : 0.88);
         return -95.0 + sum * massifMask * maxPeakH * distRamp;
     }
@@ -1096,10 +1103,14 @@ public enum RideShaders {
         float3 rayDir,
         float3 camPos,
         float3 sunD,
-        bool isAlpine
+        bool isAlpine,
+        bool isRiverValley
     ) {
         float h = rayDir.y;
-        if (h > 0.26 || h < -0.14) { return skyAndClouds; }
+        float maxRayY = isRiverValley ? 0.34 : 0.26;
+        if (h > maxRayY || h < -0.14) { return skyAndClouds; }
+
+        float forwardBias = isRiverValley ? smoothstep(0.05, 0.82, -rayDir.z) : 0.0;
 
         // World-anchored origin (gently parallax-scaled so distant cordillera frames multi-hour rides smoothly!)
         float2 originXZ = camPos.xz * 0.30;
@@ -1107,12 +1118,12 @@ public enum RideShaders {
         float prevT = t;
         bool hit = false;
 
-        // 28 fine exponential 3D heightfield steps (1.2 km -> ~10.8 km, max step ~440 m -> crisp stipple-free silhouettes!)
+        // 28 fine exponential 3D heightfield steps (1.0..1.2 km -> ~10.8 km, max step ~440 m -> crisp stipple-free silhouettes!)
         const int MARCH_STEPS = 28;
         for (int i = 0; i < MARCH_STEPS; i++) {
             float2 rpXZ = originXZ + rayDir.xz * t;
             float rayRelY = rayDir.y * t;
-            float terrH = evalDistantAlpineHeight(rpXZ, t, isAlpine);
+            float terrH = evalDistantAlpineHeight(rpXZ, t, isAlpine, isRiverValley, forwardBias);
             if (rayRelY < terrH) {
                 hit = true;
                 break;
@@ -1122,13 +1133,14 @@ public enum RideShaders {
         }
         if (!hit) { return skyAndClouds; }
 
-        // 4-step binary refinement for crisp, artifact-free 3D ridge silhouettes
+        // Binary refinement for crisp, artifact-free 3D ridge silhouettes (9 steps for River Valley's taller distant peaks)
         float lo = prevT;
         float hi = t;
-        for (int b = 0; b < 4; b++) {
+        int refineSteps = isRiverValley ? 9 : 4;
+        for (int b = 0; b < refineSteps; b++) {
             float mid = 0.5 * (lo + hi);
             float2 mXZ = originXZ + rayDir.xz * mid;
-            if (rayDir.y * mid < evalDistantAlpineHeight(mXZ, mid, isAlpine)) {
+            if (rayDir.y * mid < evalDistantAlpineHeight(mXZ, mid, isAlpine, isRiverValley, forwardBias)) {
                 hi = mid;
             } else {
                 lo = mid;
@@ -1136,14 +1148,14 @@ public enum RideShaders {
         }
         float hitT = 0.5 * (lo + hi);
         float2 hitXZ = originXZ + rayDir.xz * hitT;
-        float hitY = evalDistantAlpineHeight(hitXZ, hitT, isAlpine);
+        float hitY = evalDistantAlpineHeight(hitXZ, hitT, isAlpine, isRiverValley, forwardBias);
 
         // True 3D surface normal from central-difference gradient of H(x, z) -> genuine sloped mountain faces!
         float eps = clamp(hitT * 0.009, 18.0, 90.0);
-        float hL = evalDistantAlpineHeight(hitXZ - float2(eps, 0.0), hitT, isAlpine);
-        float hR = evalDistantAlpineHeight(hitXZ + float2(eps, 0.0), hitT, isAlpine);
-        float hD = evalDistantAlpineHeight(hitXZ - float2(0.0, eps), hitT, isAlpine);
-        float hU = evalDistantAlpineHeight(hitXZ + float2(0.0, eps), hitT, isAlpine);
+        float hL = evalDistantAlpineHeight(hitXZ - float2(eps, 0.0), hitT, isAlpine, isRiverValley, forwardBias);
+        float hR = evalDistantAlpineHeight(hitXZ + float2(eps, 0.0), hitT, isAlpine, isRiverValley, forwardBias);
+        float hD = evalDistantAlpineHeight(hitXZ - float2(0.0, eps), hitT, isAlpine, isRiverValley, forwardBias);
+        float hU = evalDistantAlpineHeight(hitXZ + float2(0.0, eps), hitT, isAlpine, isRiverValley, forwardBias);
         float3 mtnN = normalize(float3(hL - hR, 2.0 * eps, hD - hU));
 
         // High-frequency crag detail normal modulation evaluated once at hit point (3D world-space, zero vertical banding!)
@@ -1162,16 +1174,18 @@ public enum RideShaders {
             : mix(float3(0.10, 0.12, 0.15), float3(0.26, 0.27, 0.29), rockNoise);
         float3 forestBelt = isAlpine ? float3(0.045, 0.102, 0.062) : float3(0.042, 0.108, 0.048);
 
-        float timberElev = isAlpine ? 220.0 : 340.0;
+        float timberElev = isAlpine ? 220.0 : (isRiverValley ? mix(360.0, 260.0, forwardBias) : 340.0);
         float timberMask = (1.0 - smoothstep(timberElev * 0.45, timberElev, hitY + (rockNoise - 0.5) * 90.0))
                          * smoothstep(0.54, 0.82, mtnN.y);
         float3 surfAlbedo = mix(graniteCol, forestBelt, timberMask * (isAlpine ? 0.62 : 0.86));
 
         // Sun-aspect & slope-driven alpine snowpack (steep granite arêtes cut sharply through snow!)
-        float snowLine = isAlpine ? 240.0 : 420.0;
+        float snowLine = isAlpine ? 240.0 : (isRiverValley ? mix(540.0, 480.0, forwardBias) : 420.0);
         float sunAspect = dot(mtnN.xz, sunD.xz);
         float snowElev = smoothstep(snowLine - 90.0, snowLine + 160.0, hitY - sunAspect * 85.0 + (cragA - 0.5) * 140.0);
-        float snowSlope = smoothstep(0.46, 0.70, mtnN.y + (cragA - 0.5) * 0.18);
+        float snowSlope = isRiverValley
+            ? smoothstep(0.56, 0.78, mtnN.y + (cragA - 0.5) * 0.22)
+            : smoothstep(0.46, 0.70, mtnN.y + (cragA - 0.5) * 0.18);
         float snowMask = clamp(snowElev * snowSlope, 0.0, 1.0);
         float3 snowAlb = float3(0.88, 0.92, 0.98);
         surfAlbedo = mix(surfAlbedo, snowAlb, snowMask * 0.95);
@@ -1181,7 +1195,7 @@ public enum RideShaders {
         float3 ambSky = evalDiffuseIBL(mtnN, isAlpine);
         float ndl = max(0.0, dot(mtnN, sunD));
         // Cheap 1-tap directional ridge shadow toward the sun for extra 3D relief depth!
-        float sunSampleH = evalDistantAlpineHeight(hitXZ + sunD.xz * 480.0, hitT, isAlpine);
+        float sunSampleH = evalDistantAlpineHeight(hitXZ + sunD.xz * 480.0, hitT, isAlpine, isRiverValley, forwardBias);
         float ridgeShadow = smoothstep(45.0, -35.0, sunSampleH - (hitY + sunD.y * 480.0));
         float3 shadowFill = mix(ambSky * float3(0.56, 0.76, 1.18), ambSky * float3(0.58, 0.84, 1.44), snowMask);
         float3 litMtn = surfAlbedo * (shadowFill * 0.66 + sunLight * (ndl * mix(0.28, 1.0, ridgeShadow)) * (isAlpine ? 0.90 : 0.80));
@@ -1189,10 +1203,10 @@ public enum RideShaders {
         // Physical Rayleigh + Mie aerial perspective by exact 3D hit distance + soft low-valley mist
         float3 skyHorizon = isAlpine ? evalAlpineSkyBase(normalize(float3(rayDir.x, max(0.01, h), rayDir.z)), sunD)
                                      : evalForestSkyBase(normalize(float3(rayDir.x, max(0.01, h), rayDir.z)), sunD);
-        float aerialDensity = isAlpine ? 0.000110 : 0.000150;
+        float aerialDensity = isAlpine ? 0.000110 : (isRiverValley ? mix(0.000145, 0.000082, forwardBias) : 0.000150);
         float aerialT = 1.0 - exp(-hitT * aerialDensity);
-        float valleyMist = exp(-max(0.0, hitY + 90.0) * (isAlpine ? 0.0038 : 0.0030)) * 0.34;
-        float mistAmt = clamp(aerialT + valleyMist * (1.0 - aerialT), 0.0, 0.88);
+        float valleyMist = exp(-max(0.0, hitY + 90.0) * (isAlpine ? 0.0038 : (isRiverValley ? 0.0046 : 0.0030))) * (isRiverValley ? 0.26 : 0.34);
+        float mistAmt = clamp(aerialT + valleyMist * (1.0 - aerialT), 0.0, isRiverValley ? 0.78 : 0.88);
         float3 mtnFinal = mix(litMtn, skyHorizon, mistAmt);
 
         // Smooth far-range fade into horizon sky right at the outer ~10.8 km limit
@@ -1717,8 +1731,8 @@ public enum RideShaders {
         return col;
     }
 
-    // Linear HDR atmospheric perspective & seamless dissolve into physical sky + multi-km alpine backdrop (Forest Valley)
-    float3 naturalAtmosphericFog(float3 col, float viewDist, float3 worldPos, float3 cameraPos, float3 sunDir) {
+    // Linear HDR atmospheric perspective & seamless dissolve into physical sky + multi-km alpine backdrop (Forest & River Valley)
+    float3 naturalAtmosphericFog(float3 col, float viewDist, float3 worldPos, float3 cameraPos, float3 sunDir, bool isRiverValley = false) {
         float3 rayDir = normalize(worldPos - cameraPos);
         float sunAmt = max(0.0, dot(rayDir, sunDir));
         float3 coolMist = float3(0.410, 0.575, 0.755);
@@ -1735,7 +1749,7 @@ public enum RideShaders {
         float horizonDissolve = smoothstep(760.0, 1110.0, viewDist);
         if (horizonDissolve > 0.001) {
             float3 exactSky = evalForestSkyBase(rayDir, sunDir);
-            float3 backdrop = evalDistantAlpineRanges(exactSky, rayDir, cameraPos, sunDir, false);
+            float3 backdrop = evalDistantAlpineRanges(exactSky, rayDir, cameraPos, sunDir, false, isRiverValley);
             return mix(fogged, backdrop, horizonDissolve);
         }
         return fogged;
@@ -1759,7 +1773,7 @@ public enum RideShaders {
         float horizonDissolve = smoothstep(780.0, 1115.0, viewDist);
         if (horizonDissolve > 0.001) {
             float3 exactSky = evalAlpineSkyBase(rayDir, sunDir);
-            float3 backdrop = evalDistantAlpineRanges(exactSky, rayDir, cameraPos, sunDir, true);
+            float3 backdrop = evalDistantAlpineRanges(exactSky, rayDir, cameraPos, sunDir, true, false);
             return mix(fogged, backdrop, horizonDissolve);
         }
         return fogged;
@@ -1938,7 +1952,9 @@ public enum RideShaders {
         float4 worldFar = u.invViewProjection * farClip;
         float3 rayDir = normalize(worldFar.xyz / worldFar.w - u.cameraPos.xyz);
 
-        bool isAlpine = (int(round(u.forwardDir.w)) == 1);
+        int style = int(round(u.forwardDir.w));
+        bool isAlpine = (style == 1);
+        bool isRiverValley = (style == 2);
         float t = u.cameraPos.w;
         float3 sunD = normalize(u.sunDir.xyz);
 
@@ -1955,7 +1971,7 @@ public enum RideShaders {
         col = evalVolumetricSkyClouds(col, rayDir, u.cameraPos.xyz, sunD, t, ign, isAlpine);
 
         // 3. True 3D Heightfield-Raymarched Multi-Kilometer Eroded Alpine Cordillera Backdrop
-        col = evalDistantAlpineRanges(col, rayDir, u.cameraPos.xyz, sunD, isAlpine);
+        col = evalDistantAlpineRanges(col, rayDir, u.cameraPos.xyz, sunD, isAlpine, isRiverValley);
 
         SceneFragOut out;
         out.color = float4(col, 1.0);
@@ -2424,9 +2440,9 @@ public enum RideShaders {
         float3 col = float3(0.5);
 
         // ===========================================================
-        // STYLE 0: FOREST VALLEY (Physical Linear HDR Woodland & Meadows)
+        // STYLE 0 & 2: FOREST VALLEY / RIVER VALLEY (Physical Linear HDR Woodland & Meadows)
         // ===========================================================
-        if (style == 0) {
+        if (style == 0 || style == 2) {
             float3 viewDir = normalize(u.cameraPos.xyz - in.worldPos);
             float3 sunLight = float3(3.25, 2.92, 2.24);
             float3 skyAmb = evalDiffuseIBL(n, false);
@@ -2701,7 +2717,7 @@ public enum RideShaders {
                 col = evalCyclistPBR(in, n, viewDir, sunD, sunLight, shadow, dapple, activeZoneCol, u, customJerseyTex, false);
             }
 
-            col = naturalAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD);
+            col = naturalAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, style == 2);
         }
 
         // ===========================================================
@@ -3965,7 +3981,7 @@ public enum RideShaders {
 
         col = isAlpine
             ? alpineAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD)
-            : naturalAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD);
+            : naturalAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, style == 2);
         SceneFragOut out;
         out.color = float4(col, alpha);
         out.waterMask = 0.0;
@@ -5492,7 +5508,7 @@ public enum RideShaders {
         if (isAlpine) {
             col = alpineAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD);
         } else {
-            col = naturalAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD);
+            col = naturalAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, style == 2);
         }
         SceneFragOut out;
         out.color = float4(col, 1.0);
@@ -5620,7 +5636,7 @@ public enum RideShaders {
         if (isAlpine) {
             col = alpineAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD);
         } else {
-            col = naturalAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD);
+            col = naturalAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, style == 2);
         }
         SceneFragOut out;
         out.color = float4(col, 1.0);
@@ -5685,7 +5701,7 @@ public enum RideShaders {
         float4x4 invViewProjection; // Camera-relative inverse VP
         float4 cameraPosAndTime;    // xyz = camera world pos (for world ripple phase), w = visualTime
         float4 texelAndFrame;       // xy = 1/fullW, 1/fullH, z = frameIndex, w = unused padding
-        float4 projAndStyle;        // x = proj[0][0], y = proj[1][1], z = farZ, w = style (0/1)
+        float4 projAndStyle;        // x = proj[0][0], y = proj[1][1], z = farZ, w = style (0/1/2)
     };
 
     inline float3 reconstructCamRelFromDepth(float2 uv, float depth, float4x4 invVPRel) {
@@ -5910,14 +5926,26 @@ public enum RideShaders {
             bool isCalmTarn = (wmRaw > 0.72);
             float3 V = -P / max(viewDist, 1e-4);
 
-            // Subtle animated capillary water normal: frequencies are exact integer multiples of 2*pi/512 so 512m fmod wraps seamlessly!
+            // Subtle animated capillary water normal (style 2 uses multi-directional distance-damped ripples for broad smooth valley rivers;
+            // styles 0 & 1 preserve their original ripple profile verbatim).
             float2 worldXZ = P.xz + fmod(p.cameraPosAndTime.xz, 512.0);
-            float rippleAmp = isCalmTarn ? 0.018 : 0.048;
             const float kWrap = 0.0122718463; // 2*pi / 512
-            float r1 = sin(worldXZ.x * (138.0 * kWrap) + worldXZ.y * (106.0 * kWrap) + t * 1.4)
-                     * cos(worldXZ.y * (171.0 * kWrap) - t * 1.1);
-            float r2 = sin(worldXZ.x * (252.0 * kWrap) - worldXZ.y * (220.0 * kWrap) - t * 1.9);
-            float3 waterN = normalize(float3(r1 * rippleAmp, 1.0, r2 * rippleAmp));
+            float3 waterN;
+            if (int(round(p.projAndStyle.w)) == 2) {
+                float distDamp = 1.0 - smoothstep(26.0, 135.0, viewDist);
+                float rippleAmp = (isCalmTarn ? 0.016 : 0.026) * (0.30 + 0.70 * distDamp);
+                float r1 = sin(worldXZ.x * (138.0 * kWrap) + worldXZ.y * (106.0 * kWrap) + t * 1.4)
+                         * cos(worldXZ.y * (171.0 * kWrap) - t * 1.1);
+                float r2 = sin(worldXZ.x * (211.0 * kWrap) - worldXZ.y * (193.0 * kWrap) - t * 1.7);
+                float r3 = cos(worldXZ.x * (89.0 * kWrap)  - worldXZ.y * (263.0 * kWrap) + t * 1.3);
+                waterN = normalize(float3((r1 * 0.55 + r3 * 0.45) * rippleAmp, 1.0, (r2 * 0.58 - r1 * 0.42) * rippleAmp));
+            } else {
+                float rippleAmp = isCalmTarn ? 0.018 : 0.048;
+                float r1 = sin(worldXZ.x * (138.0 * kWrap) + worldXZ.y * (106.0 * kWrap) + t * 1.4)
+                         * cos(worldXZ.y * (171.0 * kWrap) - t * 1.1);
+                float r2 = sin(worldXZ.x * (252.0 * kWrap) - worldXZ.y * (220.0 * kWrap) - t * 1.9);
+                waterN = normalize(float3(r1 * rippleAmp, 1.0, r2 * rippleAmp));
+            }
 
             float3 R = reflect(-V, waterN);
             R.y = max(R.y, 0.012);
@@ -6714,7 +6742,8 @@ public enum RideShaders {
         float ao = mix(1.0, occlusionTex.sample(pbrSamp, in.uv).r, mat.pbrParams.w);
         float3 emissive = emissiveTex.sample(pbrSamp, in.uv).rgb * mat.emissiveAndAlpha.rgb;
 
-        bool isAlpine = (int(round(u.forwardDir.w)) == 1);
+        int style = int(round(u.forwardDir.w));
+        bool isAlpine = (style == 1);
         float3 sunD = normalize(u.sunDir.xyz);
         float3 viewDir = normalize(u.cameraPos.xyz - in.worldPos);
         float3 sunLight = isAlpine ? float3(3.35, 3.18, 2.82) : float3(3.25, 2.92, 2.24);
@@ -6756,7 +6785,7 @@ public enum RideShaders {
         float3 col = diffuseIBL + specIBL + direct + emissive;
         col = isAlpine
             ? alpineAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD)
-            : naturalAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD);
+            : naturalAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, style == 2);
 
         SceneFragOut out;
         out.color = float4(col, (mat.emissiveAndAlpha.w >= 0.0) ? baseSample.a : 1.0);

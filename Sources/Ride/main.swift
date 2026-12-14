@@ -255,6 +255,7 @@ enum SnapshotRunner {
         let style: VisualStyle = switch styleName.lowercased() {
         case "forest", "forestvalley", "forest_valley": .forestValley
         case "alpine", "alpinehigh", "alpine_high": .alpineHigh
+        case "river", "rivervalley", "river_valley": .riverValley
         default: .alpineHigh
         }
 

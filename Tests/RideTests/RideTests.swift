@@ -6568,4 +6568,838 @@ final class RideTests: XCTestCase {
         let bWadeHeadY = (bWadeMats[LandAnimalBone.head.rawValue] * bSnoutBind).y
         XCTAssertGreaterThan(bWadeHeadY, bDryHeadY + 0.05, "Brachiosaurus neck lift must activate when wading (dry=\(bDryHeadY), wade=\(bWadeHeadY))")
     }
+
+    // MARK: - River Valley World Tests
+
+    func testRiverValleyMergingStreamsAndDownhillHydrology() throws {
+        XCTAssertTrue(VisualStyle.allCases.contains(.riverValley))
+        XCTAssertEqual(VisualStyle.riverValley.title, "River Valley")
+        XCTAssertEqual(VisualStyle.riverValley.shortcutKey, "3")
+
+        let recovery10m = Workout(
+            name: "10m Recovery",
+            intervals: [WorkoutInterval(name: "Easy", duration: 600, startPowerFraction: 0.45)]
+        )
+        let threshold10m = Workout(
+            name: "10m Threshold",
+            intervals: [WorkoutInterval(name: "Threshold", duration: 600, startPowerFraction: 1.00)]
+        )
+
+        for workout in [Workout.arcadeShowcase, Workout.sweetSpotClimb, recovery10m, threshold10m] {
+            let baseCourse = CourseGenerator.generate(from: workout)
+            let terrain = RiverValleyTerrain.generate(for: baseCourse)
+
+            XCTAssertGreaterThanOrEqual(terrain.confluences.count, 4, "\(workout.name) must have >= 4 Y-confluences")
+            let finalMerger = try XCTUnwrap(terrain.confluences.first)
+            XCTAssertGreaterThan(finalMerger.u, 150.0, "\(workout.name): cyclist at u=0 must start downstream of final merger")
+
+            let downstreamStreams = terrain.branches.filter { branch in
+                guard let firstU = branch.nodes.first?.u, let lastU = branch.nodes.last?.u else { return false }
+                return lastU <= 20.0 && firstU >= 20.0
+            }
+            XCTAssertEqual(downstreamStreams.count, 1, "\(workout.name): downstream of final merger must be 1 single broad river")
+            XCTAssertTrue(downstreamStreams[0].isTrunk)
+
+            let upperU = max(finalMerger.u + 400.0, -terrain.adaptedCourse.sample(atDistance: terrain.adaptedCourse.workoutEndDistance * 0.88).position.z)
+            let upperStreams = terrain.branches.filter { branch in
+                guard let firstU = branch.nodes.first?.u, let lastU = branch.nodes.last?.u else { return false }
+                return lastU <= upperU && firstU >= upperU
+            }
+            XCTAssertGreaterThanOrEqual(upperStreams.count, 4, "\(workout.name): upper valley must have >= 4 mountain streams")
+
+            let branchByID = Dictionary(uniqueKeysWithValues: terrain.branches.map { ($0.id, $0) })
+            var sawWideSmoothReach = false
+            var sawNarrowSteepReach = false
+
+            for branch in terrain.branches {
+                XCTAssertGreaterThanOrEqual(branch.nodes.count, 3)
+                for i in 0..<(branch.nodes.count - 1) {
+                    let hi = branch.nodes[i]
+                    let lo = branch.nodes[i + 1]
+                    XCTAssertGreaterThan(hi.waterY, lo.waterY, "\(workout.name) branch \(branch.id) must flow strictly downhill")
+                    XCTAssertGreaterThan(hi.u, lo.u)
+                    XCTAssertGreaterThan(hi.waterY, hi.bedY + 0.5)
+                    if branch.isTrunk && hi.slope < 0.022 && hi.halfW >= 9.0 { sawWideSmoothReach = true }
+                    if hi.slope >= 0.050 && hi.halfW <= 9.5 { sawNarrowSteepReach = true }
+                }
+            }
+            XCTAssertTrue(sawWideSmoothReach, "\(workout.name) must include wide smooth low-slope river reaches")
+            XCTAssertTrue(sawNarrowSteepReach, "\(workout.name) must include narrow faster steep river reaches")
+
+            for conf in terrain.confluences {
+                let parent = try XCTUnwrap(branchByID[conf.downstreamBranchID])
+                let kidA = try XCTUnwrap(branchByID[conf.upstreamBranchIDs.0])
+                let kidB = try XCTUnwrap(branchByID[conf.upstreamBranchIDs.1])
+                let parentHead = try XCTUnwrap(parent.nodes.first)
+                let mouthA = try XCTUnwrap(kidA.nodes.last)
+                let mouthB = try XCTUnwrap(kidB.nodes.last)
+
+                XCTAssertLessThan(simd_length(mouthA.pos - parentHead.pos), 0.05)
+                XCTAssertLessThan(simd_length(mouthB.pos - parentHead.pos), 0.05)
+                XCTAssertLessThan(abs(mouthA.waterY - parentHead.waterY), 0.05)
+                XCTAssertLessThan(abs(mouthB.waterY - parentHead.waterY), 0.05)
+            }
+
+            XCTAssertGreaterThan(terrain.waterfallDropCount, 0, "\(workout.name) must generate waterfalls even on pure climb/recovery profiles")
+        }
+
+        let showcaseTerrain = RiverValleyTerrain.generate(for: CourseGenerator.generate(from: .arcadeShowcase))
+        let waterMesh = showcaseTerrain.buildIndexedWaterMesh()
+        XCTAssertTrue(waterMesh.vertices.contains { $0.color.x > 0.5 }, "Water mesh must include physical waterfall curtain vertices")
+        XCTAssertTrue(waterMesh.vertices.contains { $0.color.y > 0.5 }, "Water mesh must include plunge-pool boil vertices")
+    }
+
+    func testRiverValleyRenderedWaterClearanceBanksAndBranchSeparation() throws {
+        let threshold10m = Workout(
+            name: "10m 100% FTP",
+            intervals: [WorkoutInterval(name: "Threshold", duration: 600, startPowerFraction: 1.00)]
+        )
+        let recovery3h = Workout(
+            name: "3h 45% Recovery",
+            intervals: [WorkoutInterval(name: "Easy", duration: 10_800, startPowerFraction: 0.45)]
+        )
+        let alternating3hIntervals: [WorkoutInterval] = (0..<40).flatMap { idx in
+            [
+                WorkoutInterval(name: "VO2 \(idx)", duration: 120, startPowerFraction: 1.18),
+                WorkoutInterval(name: "Easy \(idx)", duration: 150, startPowerFraction: 0.42)
+            ]
+        }
+        let alternating3h = Workout(name: "3h Alternating 118/42", intervals: alternating3hIntervals)
+        let fixtures: [Workout] = [.arcadeShowcase, .sweetSpotClimb, .vo2MaxSummitRepeats, threshold10m, recovery3h, alternating3h]
+
+        for workout in fixtures {
+            let baseCourse = CourseGenerator.generate(from: workout)
+            let build = RiverValleyMeshBuilder.build(for: baseCourse)
+            let terrain = build.terrain
+            let mesh = build.data.terrainMesh
+            let waterMesh = build.data.waterMesh
+            let course = build.adaptedCourse
+
+            // Terrain ring count must stay bounded within the ~6,400-ring GPU budget shared with Forest Valley & Alpine High
+            XCTAssertLessThanOrEqual(mesh.ringCount, 6400, "\(workout.name): River Valley terrain ring count must stay <= 6400 (got \(mesh.ringCount))")
+
+            // 1. Verify NO river centerlines are buried by rendered terrain triangles and NO outer ribbon edges float above dry banks
+            var buriedCenterCount = 0
+            var maxBurial: Float = 0.0
+            var worstBuriedInfo = ""
+            var floatingOuterCount = 0
+            var maxOuterFloat: Float = 0.0
+            var worstFloatInfo = ""
+            var checkedCenters = 0
+            var checkedOuters = 0
+
+            // Water mesh has 5 vertices per ring: [-1.0, -0.5, 0.0, 0.5, 1.0]
+            // Check EVERY water ring exhaustively on 3h 45% Recovery as well as normal workouts!
+            let ringCount = waterMesh.vertices.count / 5
+            let ringStep = (workout.name == "3h 45% Recovery" || ringCount <= 6000) ? 1 : max(1, ringCount / 2200)
+            for r in stride(from: 0, to: ringCount, by: ringStep) {
+                let cVert = waterMesh.vertices[r * 5 + 2]
+                let cXZ = SIMD2<Float>(cVert.position.x, cVert.position.z)
+                let cDist = terrain.approximateCourseDistance(at: -cXZ.y)
+                if cDist < 15.0 || cDist > Float(course.totalDistance) - 25.0 { continue }
+
+                if let hit = mesh.sampleSurface(at: cXZ, nearCourseDist: cDist, searchMargin: 60.0) {
+                    checkedCenters += 1
+                    let burial = hit.y - cVert.position.y
+                    if burial > 0.02 {
+                        buriedCenterCount += 1
+                        if burial > maxBurial {
+                            maxBurial = burial
+                            let s = course.sample(atDistance: Double(cDist))
+                            let ev = terrain.evaluateWorldPoint(sample: s, worldXZ: cXZ)
+                            worstBuriedInfo = "u=\(-cXZ.y) x=\(cXZ.x) hw=\(cVert.extra.z) wY=\(cVert.position.y) hitY=\(hit.y) evalY=\(ev.position.y) fall=\(cVert.color.x) boil=\(cVert.color.y)"
+                        }
+                    }
+                }
+
+                // Check outer ribbon vertices away from Y-confluences (where two diverging child branches share open water over ~60 m)
+                let nearConf = terrain.confluences.contains { simd_length(cXZ - $0.position) < 68.0 }
+                if !nearConf {
+                    for edgeOffset in [0, 4] {
+                        let eVert = waterMesh.vertices[r * 5 + edgeOffset]
+                        let eXZ = SIMD2<Float>(eVert.position.x, eVert.position.z)
+                        if let hit = mesh.sampleSurface(at: eXZ, nearCourseDist: cDist, searchMargin: 60.0) {
+                            checkedOuters += 1
+                            let floatGap = eVert.position.y - hit.y
+                            if floatGap > 0.18 {
+                                floatingOuterCount += 1
+                                if floatGap > maxOuterFloat {
+                                    maxOuterFloat = floatGap
+                                    let s = course.sample(atDistance: Double(cDist))
+                                    let ev = terrain.evaluateWorldPoint(sample: s, worldXZ: eXZ)
+                                    worstFloatInfo = "u=\(-eXZ.y) cU=\(-cXZ.y) edge=\(edgeOffset) hw=\(eVert.extra.z) wY=\(eVert.position.y) hitY=\(hit.y) evalY=\(ev.position.y)"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            XCTAssertGreaterThan(checkedCenters, 150)
+            XCTAssertEqual(buriedCenterCount, 0, "\(workout.name): rendered terrain must not bury water centerlines (buried=\(buriedCenterCount)/\(checkedCenters), maxBurial=\(maxBurial)m, \(worstBuriedInfo))")
+            XCTAssertGreaterThan(checkedOuters, 200)
+            XCTAssertEqual(floatingOuterCount, 0, "\(workout.name): water ribbon outer edges must tuck cleanly into dry banks (floating=\(floatingOuterCount)/\(checkedOuters), maxFloat=\(maxOuterFloat)m, \(worstFloatInfo))")
+
+            // 1b. Rendered-triangle road-shoulder coverage, road-protrusion & wildflower grounding check on 3h alternating stress workout
+            if workout.name == "3h Alternating 118/42" {
+                var missingShoulderCount = 0
+                var roadProtrusionCount = 0
+                var maxProtrusion: Float = 0.0
+                let sampleStride = max(1, course.samples.count / 900)
+                for idx in stride(from: 2, to: course.samples.count - 2, by: sampleStride) {
+                    let s = course.samples[idx]
+                    let d = Float(s.distance)
+                    for side: Float in [-1.0, 1.0] {
+                        let shP = s.position + s.right * (side * 5.65)
+                        if let hit = mesh.sampleSurface(at: SIMD2<Float>(shP.x, shP.z), nearCourseDist: d, searchMargin: 40.0) {
+                            if abs(hit.y - (s.position.y - 0.34)) > 0.22 {
+                                missingShoulderCount += 1
+                            }
+                        } else {
+                            missingShoulderCount += 1
+                        }
+
+                        // Terrain must never protrude above the road deck at ±4.0 m lateral offset
+                        let deckP = s.position + s.right * (side * 4.0)
+                        if let deckHit = mesh.sampleSurface(at: SIMD2<Float>(deckP.x, deckP.z), nearCourseDist: d, searchMargin: 40.0) {
+                            let prot = deckHit.y - s.position.y
+                            if prot > 0.02 {
+                                roadProtrusionCount += 1
+                                maxProtrusion = max(maxProtrusion, prot)
+                            }
+                        }
+                    }
+                }
+                XCTAssertEqual(missingShoulderCount, 0, "3h Alternating: rendered terrain must cover every 5.65m road shoulder flush")
+                XCTAssertEqual(roadProtrusionCount, 0, "3h Alternating: rendered terrain must never protrude above road deck (maxProtrusion=\(maxProtrusion)m)")
+
+                var floatingFlowers = 0
+                for inst in build.data.wildflowerInstances {
+                    let xz = SIMD2<Float>(inst.positionAndScale.x, inst.positionAndScale.z)
+                    if let hit = mesh.sampleSurface(at: xz, nearCourseDist: inst.params.w, searchMargin: 60.0) {
+                        if inst.positionAndScale.y - hit.y > 0.15 { floatingFlowers += 1 }
+                    } else {
+                        floatingFlowers += 1
+                    }
+                }
+                XCTAssertEqual(floatingFlowers, 0, "3h Alternating: all wildflowers must be grounded on rendered terrain triangles")
+            }
+
+            // 1c. Y-confluence water-triangle grid coverage + downstream boundary height-continuity check on Showcase & Baird Peaks
+            if workout.name == Workout.arcadeShowcase.name || workout.name == Workout.vo2MaxSummitRepeats.name {
+                func highestWaterY(at p: SIMD2<Float>, nearDist: Float) -> Float? {
+                    var bestY: Float = -Float.greatestFiniteMagnitude
+                    var found = false
+                    for chunk in waterMesh.chunks where chunk.maxDist >= nearDist - 40.0 && chunk.minDist <= nearDist + 40.0 {
+                        let start = chunk.indexStart
+                        let end = min(waterMesh.indices.count, start + chunk.indexCount)
+                        var k = start
+                        while k + 2 < end {
+                            let p0 = waterMesh.vertices[Int(waterMesh.indices[k])].position
+                            let p1 = waterMesh.vertices[Int(waterMesh.indices[k + 1])].position
+                            let p2 = waterMesh.vertices[Int(waterMesh.indices[k + 2])].position
+                            k += 3
+                            let minX = min(p0.x, min(p1.x, p2.x)), maxX = max(p0.x, max(p1.x, p2.x))
+                            if p.x < minX - 1e-3 || p.x > maxX + 1e-3 { continue }
+                            let minZ = min(p0.z, min(p1.z, p2.z)), maxZ = max(p0.z, max(p1.z, p2.z))
+                            if p.y < minZ - 1e-3 || p.y > maxZ + 1e-3 { continue }
+                            let v0x = p1.x - p0.x, v0z = p1.z - p0.z
+                            let v1x = p2.x - p0.x, v1z = p2.z - p0.z
+                            let det = v0x * v1z - v1x * v0z
+                            if abs(det) < 1e-6 { continue }
+                            let invDet = 1.0 / det
+                            let dx = p.x - p0.x, dz = p.y - p0.z
+                            let v = (dx * v1z - v1x * dz) * invDet
+                            if v < -1e-3 || v > 1.001 { continue }
+                            let w = (v0x * dz - dx * v0z) * invDet
+                            if w < -1e-3 || v + w > 1.001 { continue }
+                            let u = 1.0 - v - w
+                            let y = u * p0.y + v * p1.y + w * p2.y
+                            if !found || y > bestY {
+                                bestY = y
+                                found = true
+                            }
+                        }
+                    }
+                    return found ? bestY : nil
+                }
+
+                var exposedConfCells = 0
+                var worstHoleInfo = ""
+                var maxCapStep: Float = 0.0
+                var worstCapInfo = ""
+                let branchByID = Dictionary(uniqueKeysWithValues: terrain.branches.map { ($0.id, $0) })
+                for conf in terrain.confluences {
+                    if conf.courseDistance < 25.0 || conf.courseDistance > Float(course.totalDistance) - 35.0 { continue }
+                    let confSample = course.sample(atDistance: Double(conf.courseDistance))
+                    let probeR: Float = 15.0
+                    let step: Float = 0.20
+                    var dx = -probeR
+                    while dx <= probeR {
+                        var dz = -probeR
+                        while dz <= probeR {
+                            let pt = SIMD2<Float>(conf.position.x + dx, conf.position.y + dz)
+                            let ev = terrain.evaluateWorldPoint(sample: confSample, worldXZ: pt)
+                            if ev.isUnderwater && ev.waterDepth > 0.12 {
+                                if let hit = mesh.sampleSurface(at: pt, nearCourseDist: conf.courseDistance, searchMargin: 50.0) {
+                                    let localWaterY = ev.position.y + ev.waterDepth
+                                    if hit.y < localWaterY - 0.12 && highestWaterY(at: pt, nearDist: conf.courseDistance) == nil {
+                                        exposedConfCells += 1
+                                        if worstHoleInfo.isEmpty {
+                                            worstHoleInfo = "conf u=\(conf.u) pt=(\(pt.x), \(pt.y)) bedY=\(hit.y) localWY=\(localWaterY)"
+                                        }
+                                    }
+                                }
+                            }
+                            dz += step
+                        }
+                        dx += step
+                    }
+
+                    // Verify no floating water step across the confluence cap (7.0 m) OR child overlap (7.5 m) downstream boundaries
+                    if let parent = branchByID[conf.downstreamBranchID], parent.nodes.count >= 2 {
+                        let p0 = parent.nodes[0].pos
+                        let p1 = parent.nodes[1].pos
+                        let pTang = simd_normalize(p1 - p0)
+                        let pAcross = SIMD2<Float>(-pTang.y, pTang.x)
+                        for boundaryDist: Float in [7.0, 7.5] {
+                            for latOff: Float in [-2.0, 0.0, 2.0] {
+                                let pBefore = p0 + pTang * (boundaryDist - 0.02) + pAcross * latOff
+                                let pAfter = p0 + pTang * (boundaryDist + 0.02) + pAcross * latOff
+                                if let yBefore = highestWaterY(at: pBefore, nearDist: conf.courseDistance),
+                                   let yAfter = highestWaterY(at: pAfter, nearDist: conf.courseDistance) {
+                                    let disc = abs(yBefore - yAfter)
+                                    if disc > maxCapStep {
+                                        maxCapStep = disc
+                                        worstCapInfo = "conf d=\(conf.courseDistance) b=\(boundaryDist) lat=\(latOff) yBefore=\(yBefore) yAfter=\(yAfter)"
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Verify no exposed water surface steps across the upstream sibling-overlap zone (0..85 m upstream)
+                    var upOff: Float = 8.0
+                    while upOff <= 84.0 {
+                        let probeU = conf.u + upOff
+                        let probeD = terrain.approximateCourseDistance(at: probeU)
+                        let baseX = RiverValleyTerrain.valleyCenterX(at: probeU) + (conf.position.x - RiverValleyTerrain.valleyCenterX(at: conf.u))
+                        var prevWY: Float? = nil
+                        var prevExposed = false
+                        var lx: Float = -24.0
+                        while lx <= 24.0 {
+                            let pt = SIMD2<Float>(baseX + lx, -probeU)
+                            let wY = highestWaterY(at: pt, nearDist: probeD)
+                            let tY = mesh.sampleSurface(at: pt, nearCourseDist: probeD, searchMargin: 50.0)?.y
+                            let exposed = (wY != nil && tY != nil && wY! > tY! + 0.05)
+                            if exposed, prevExposed, let curW = wY, let oldW = prevWY {
+                                let stepJump = abs(curW - oldW)
+                                if stepJump > maxCapStep {
+                                    maxCapStep = stepJump
+                                    worstCapInfo = "upstream overlap conf u=\(conf.u) probeU=\(probeU) x=\(pt.x) curW=\(curW) oldW=\(oldW)"
+                                }
+                            }
+                            prevWY = wY
+                            prevExposed = exposed
+                            lx += 0.25
+                        }
+                        upOff += 8.0
+                    }
+                }
+                XCTAssertEqual(exposedConfCells, 0, "\(workout.name): Y-confluences must have zero exposed riverbed holes (exposed=\(exposedConfCells), \(worstHoleInfo))")
+                XCTAssertLessThan(maxCapStep, 0.05, "\(workout.name): confluence cap/overlap water surface must be height-continuous (maxStep=\(maxCapStep)m, \(worstCapInfo))")
+            }
+
+            // 2. Verify NO two distinct branches overlap outside their shared Y-confluence approach zone (95 m)
+            //    and NO water edge intrudes within 4.5 m of the road's 5.65 m left shoulder!
+            var branchOverlapCount = 0
+            var worstOverlapInfo = ""
+            var roadWaterIntrusionCount = 0
+            for i in 0..<terrain.branches.count {
+                let bi = terrain.branches[i]
+                for ni in stride(from: 0, to: bi.nodes.count, by: 2) {
+                    let a = bi.nodes[ni]
+                    // Road clearance check
+                    let s = course.sample(atDistance: Double(max(0, min(Float(course.totalDistance), a.courseD))))
+                    let roadLeftEdgeX = s.position.x - 5.65
+                    let waterRightEdgeX = a.pos.x + a.halfW + a.bankTuck
+                    if a.u > 0 && a.u < -course.samples.last!.position.z - 20.0 && waterRightEdgeX > roadLeftEdgeX - 4.0 {
+                        roadWaterIntrusionCount += 1
+                    }
+
+                    for j in (i + 1)..<terrain.branches.count {
+                        let bj = terrain.branches[j]
+                        guard let bjHi = bj.nodes.first?.u, let bjLo = bj.nodes.last?.u else { continue }
+                        if a.u < bjLo - 10.0 || a.u > bjHi + 10.0 { continue }
+                        // Skip inside ±105 m of any confluence
+                        if terrain.confluences.contains(where: { abs(a.u - $0.u) < 105.0 }) { continue }
+                        for b in bj.nodes where abs(b.u - a.u) <= 8.0 {
+                            let dx = abs(a.pos.x - b.pos.x)
+                            let minSep = a.halfW + a.bankTuck + b.halfW + b.bankTuck
+                            if dx < minSep {
+                                branchOverlapCount += 1
+                                if worstOverlapInfo.isEmpty {
+                                    worstOverlapInfo = "b\(bi.id) vs b\(bj.id) u=\(a.u) dx=\(dx) minSep=\(minSep)"
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            XCTAssertEqual(branchOverlapCount, 0, "\(workout.name): distinct river branches must not overlap outside confluences (count=\(branchOverlapCount), \(worstOverlapInfo))")
+            XCTAssertEqual(roadWaterIntrusionCount, 0, "\(workout.name): river water edges must stay well clear of the road shoulder (count=\(roadWaterIntrusionCount))")
+        }
+    }
+
+    func testRiverValleyTrailMeandersHillsShoulderContinuityAndStressWorkouts() {
+        let recovery2h = Workout(
+            name: "2h 50% Recovery",
+            intervals: [WorkoutInterval(name: "Easy", duration: 7200, startPowerFraction: 0.50)]
+        )
+        let threshold1h = Workout(
+            name: "1h 100% Climb",
+            intervals: [WorkoutInterval(name: "Climb", duration: 3600, startPowerFraction: 1.00)]
+        )
+        let allWorkouts: [Workout] = Workout.sampleLibrary + [recovery2h, threshold1h]
+
+        for workout in allWorkouts {
+            let baseCourse = CourseGenerator.generate(from: workout)
+            let terrain = RiverValleyTerrain.generate(for: baseCourse)
+            let adapted = terrain.adaptedCourse
+
+            XCTAssertEqual(adapted.samples.count, baseCourse.samples.count)
+            XCTAssertEqual(adapted.segments.count, baseCourse.segments.count)
+            XCTAssertEqual(adapted.gates.count, baseCourse.gates.count)
+            XCTAssertEqual(adapted.totalDistance, baseCourse.totalDistance, accuracy: 1e-6)
+            XCTAssertEqual(adapted.workoutEndDistance, baseCourse.workoutEndDistance, accuracy: 1e-6)
+
+            var maxTrailAboveTerrain: Float = -1e9
+            let strideStep = max(1, adapted.samples.count / 400)
+            for i in stride(from: 0, to: adapted.samples.count, by: strideStep) {
+                let a = adapted.samples[i]
+                let b = baseCourse.samples[i]
+                XCTAssertEqual(a.time, b.time, accuracy: 1e-6)
+                XCTAssertEqual(a.distance, b.distance, accuracy: 1e-6)
+                XCTAssertEqual(a.physicalElevation, b.physicalElevation, accuracy: 1e-6)
+                XCTAssertEqual(a.grade, b.grade, accuracy: 1e-6)
+                XCTAssertEqual(a.speed, b.speed, accuracy: 1e-6)
+
+                if i > 0 {
+                    XCTAssertLessThan(a.position.z, adapted.samples[i - 1].position.z, "\(workout.name): trail must progress monotonically up-valley")
+                }
+                let u = -a.position.z
+                let xRel = a.position.x - RiverValleyTerrain.valleyCenterX(at: u)
+                XCTAssertGreaterThan(xRel, 28.0, "\(workout.name): trail must stay on right side of valley (xRel=\(xRel))")
+                let floorY = terrain.valleyFloorY(at: u)
+                let hAboveFloor = a.position.y - floorY
+                XCTAssertGreaterThanOrEqual(hAboveFloor, 4.0, "\(workout.name): trail must stay above valley floor")
+                XCTAssertLessThanOrEqual(hAboveFloor, 62.5, "\(workout.name): trail must stay in bounded hillside band (got \(hAboveFloor)m)")
+
+                // Verify trail sits flush on the right hillside (never floating on an artificial narrow ridge above surrounding terrain!)
+                let left40 = terrain.evaluate(sample: a, side: -1.0, lateralDist: 40.0, lateralDir: RiverValleyTerrain.terrainLateralDir(sampleRight: a.right, lat: 40.0))
+                let right40 = terrain.evaluate(sample: a, side: 1.0, lateralDist: 40.0, lateralDir: RiverValleyTerrain.terrainLateralDir(sampleRight: a.right, lat: 40.0))
+                maxTrailAboveTerrain = max(maxTrailAboveTerrain, a.position.y - max(left40.position.y, right40.position.y))
+
+                // Exact road-shoulder continuity at 5.65 m on both sides
+                for side: Float in [-1.0, 1.0] {
+                    let sh = terrain.evaluate(sample: a, side: side, lateralDist: 5.65, lateralDir: RiverValleyTerrain.terrainLateralDir(sampleRight: a.right, lat: 5.65))
+                    XCTAssertEqual(sh.position.y, a.position.y - 0.34, accuracy: 0.05, "\(workout.name): 5.65m road shoulder must stay flush")
+                }
+            }
+            XCTAssertLessThan(maxTrailAboveTerrain, 16.0, "\(workout.name): trail must stay nestled into the right hillside (maxAboveSurrounding=\(maxTrailAboveTerrain)m)")
+        }
+
+        // Showcase climb -> descent meandering verification + post-finish continuation direction
+        let showcaseBase = CourseGenerator.generate(from: .arcadeShowcase)
+        let showcaseTerrain = RiverValleyTerrain.generate(for: showcaseBase)
+        let adapted = showcaseTerrain.adaptedCourse
+        func valleyOffset(atTime t: TimeInterval) -> (xRel: Float, heightAboveValley: Float) {
+            let s = adapted.sample(atTime: t)
+            let u = -s.position.z
+            return (s.position.x - RiverValleyTerrain.valleyCenterX(at: u), s.position.y - showcaseTerrain.valleyFloorY(at: u))
+        }
+        let startPos = valleyOffset(atTime: 15.0)
+        let climb1Top = valleyOffset(atTime: 132.0)
+        let descent1Bot = valleyOffset(atTime: 178.0)
+        let climb2Top = valleyOffset(atTime: 310.0)
+        let descent2Bot = valleyOffset(atTime: 372.0)
+
+        XCTAssertGreaterThan(climb1Top.xRel, startPos.xRel + 15.0, "Trail must meander right into hills on Climb 1")
+        XCTAssertGreaterThan(climb1Top.heightAboveValley, startPos.heightAboveValley + 8.0)
+        XCTAssertLessThan(descent1Bot.xRel, climb1Top.xRel - 12.0, "Trail must meander back left toward river on Descent 1")
+        XCTAssertLessThan(descent1Bot.heightAboveValley, climb1Top.heightAboveValley - 6.0)
+        XCTAssertGreaterThan(climb2Top.xRel, descent1Bot.xRel + 25.0, "Trail must meander deep into right hills on steep Threshold/VO2 climb")
+        XCTAssertLessThan(descent2Bot.xRel, climb2Top.xRel - 15.0, "Trail must swing back toward valley floor on Alpine Descent")
+
+        // Post-finish cooldown continuation must remain descending at EVERY playable post-finish sample
+        // (`workout.totalDuration` .. `Course.maxSafeRideTime`) across all library workouts, mixed multi-descent
+        // workouts, and low-power recovery rides.
+        let recovery10m = Workout(
+            name: "10m 45% Recovery",
+            intervals: [WorkoutInterval(name: "Easy", duration: 600, startPowerFraction: 0.45)]
+        )
+        let recovery35pct = Workout(
+            name: "10m 35% Recovery",
+            intervals: [WorkoutInterval(name: "Very Easy", duration: 600, startPowerFraction: 0.35)]
+        )
+        let mixedClimbThenLongCooldown = Workout(
+            name: "2m Climb + 10m Cooldown",
+            intervals: [
+                WorkoutInterval(name: "Climb", duration: 120, startPowerFraction: 1.00),
+                WorkoutInterval(name: "Cooldown", duration: 600, startPowerFraction: 0.45)
+            ]
+        )
+        let fourIntervalMixed = Workout(
+            name: "4-Interval Mixed Descent",
+            intervals: [
+                WorkoutInterval(name: "Climb 1", duration: 120, startPowerFraction: 1.00),
+                WorkoutInterval(name: "Easy 1", duration: 300, startPowerFraction: 0.45),
+                WorkoutInterval(name: "Short Climb", duration: 30, startPowerFraction: 0.80),
+                WorkoutInterval(name: "Cooldown", duration: 300, startPowerFraction: 0.45)
+            ]
+        )
+        let sillClimbThenCooldown = Workout(
+            name: "Easy + 30s Sill Climb + Cooldown",
+            intervals: [
+                WorkoutInterval(name: "Easy 1", duration: 210, startPowerFraction: 0.45),
+                WorkoutInterval(name: "Short Climb", duration: 30, startPowerFraction: 0.85),
+                WorkoutInterval(name: "Cooldown", duration: 300, startPowerFraction: 0.45)
+            ]
+        )
+        let rampTo55Finish = Workout(
+            name: "Easy + 60s Ramp 45->55",
+            intervals: [
+                WorkoutInterval(name: "Easy", duration: 300, startPowerFraction: 0.45),
+                WorkoutInterval(name: "Ramp55", duration: 60, startPowerFraction: 0.45, endPowerFraction: 0.55)
+            ]
+        )
+        let steepDropRampFinish = Workout(
+            name: "Easy + 5s Ramp 118->40",
+            intervals: [
+                WorkoutInterval(name: "Easy", duration: 300, startPowerFraction: 0.45),
+                WorkoutInterval(name: "DropRamp", duration: 5, startPowerFraction: 1.18, endPowerFraction: 0.40)
+            ]
+        )
+        for workout in Workout.sampleLibrary + [recovery10m, recovery35pct, mixedClimbThenLongCooldown, fourIntervalMixed, sillClimbThenCooldown, rampTo55Finish, steepDropRampFinish] {
+            let base = CourseGenerator.generate(from: workout)
+            let finishBase = base.sample(atTime: workout.totalDuration)
+            guard finishBase.grade < -1e-4 else { continue }
+            let rvTerrain = RiverValleyTerrain.generate(for: base)
+            let rvCourse = rvTerrain.adaptedCourse
+            let endT = workout.totalDuration
+            let maxPlayT = base.maxSafeRideTime
+            var prevY = rvCourse.sample(atTime: endT).position.y
+            var checkedSamples = 0
+            for s in rvCourse.samples where s.time > endT && s.time <= maxPlayT {
+                XCTAssertLessThan(s.position.y, prevY, "\(workout.name): post-finish t=+\(s.time - endT)s must keep descending monotonically")
+                XCTAssertLessThan(s.tangent.y, 0.0, "\(workout.name): post-finish t=+\(s.time - endT)s tangent must point downhill")
+                prevY = s.position.y
+                checkedSamples += 1
+            }
+            XCTAssertGreaterThan(checkedSamples, 100)
+        }
+
+        // Hard 6,400-ring budget enforcement + rendered shoulder & water geometry on high-frequency multi-hour rides
+        let rapid10sIntervals: [WorkoutInterval] = (0..<540).flatMap { idx in
+            [
+                WorkoutInterval(name: "On \(idx)", duration: 10, startPowerFraction: 1.18),
+                WorkoutInterval(name: "Off \(idx)", duration: 10, startPowerFraction: 0.40)
+            ]
+        }
+        let rapid10s = Workout(name: "3h 540x10s Rapid", intervals: rapid10sIntervals)
+        let rapid10sBuild = RiverValleyMeshBuilder.build(for: CourseGenerator.generate(from: rapid10s))
+        let rapidMesh = rapid10sBuild.data.terrainMesh
+        let rapidCourse = rapid10sBuild.adaptedCourse
+        XCTAssertLessThanOrEqual(rapidMesh.ringCount, 6400, "3h rapid-interval workout must enforce hard 6,400-ring terrain budget (got \(rapidMesh.ringCount))")
+
+        var rapidShoulderMisses = 0
+        var rapidShoulderHeightFails = 0
+        var worstRapidDY: Float = 0.0
+        for idx in 2..<(rapidCourse.samples.count - 2) {
+            let s = rapidCourse.samples[idx]
+            let d = Float(s.distance)
+            for side: Float in [-1.0, 1.0] {
+                let shP = s.position + s.right * (side * 5.65)
+                if let hit = rapidMesh.sampleSurface(at: SIMD2<Float>(shP.x, shP.z), nearCourseDist: d, searchMargin: 60.0) {
+                    let dy = abs(hit.y - (s.position.y - 0.34))
+                    if dy > 0.22 {
+                        rapidShoulderHeightFails += 1
+                        worstRapidDY = max(worstRapidDY, dy)
+                    }
+                } else {
+                    rapidShoulderMisses += 1
+                }
+            }
+        }
+        XCTAssertEqual(rapidShoulderMisses, 0, "3h 540x10s Rapid: rendered terrain must cover every 5.65m road shoulder (misses=\(rapidShoulderMisses))")
+        XCTAssertEqual(rapidShoulderHeightFails, 0, "3h 540x10s Rapid: rendered terrain at 5.65m road shoulder must stay within 22cm (fails=\(rapidShoulderHeightFails), maxDY=\(worstRapidDY)m)")
+
+        let rapid20sIntervals: [WorkoutInterval] = (0..<270).flatMap { idx in
+            [
+                WorkoutInterval(name: "On \(idx)", duration: 20, startPowerFraction: 1.18),
+                WorkoutInterval(name: "Off \(idx)", duration: 20, startPowerFraction: 0.40)
+            ]
+        }
+        let rapid20s = Workout(name: "3h 270x20s Rapid", intervals: rapid20sIntervals)
+        let rapid20sBuild = RiverValleyMeshBuilder.build(for: CourseGenerator.generate(from: rapid20s))
+        let rapid20sMesh = rapid20sBuild.data.terrainMesh
+        let rapid20sWater = rapid20sBuild.data.waterMesh
+        let rapid20sTerrain = rapid20sBuild.terrain
+        XCTAssertLessThanOrEqual(rapid20sMesh.ringCount, 6400, "3h 270x20s workout must enforce hard 6,400-ring budget")
+        var rapid20sFloatingOuters = 0
+        let r20Rings = rapid20sWater.vertices.count / 5
+        for r in stride(from: 0, to: r20Rings, by: max(1, r20Rings / 1500)) {
+            let cVert = rapid20sWater.vertices[r * 5 + 2]
+            let cXZ = SIMD2<Float>(cVert.position.x, cVert.position.z)
+            let cDist = rapid20sTerrain.approximateCourseDistance(at: -cXZ.y)
+            if cDist < 15.0 || cDist > Float(rapid20sBuild.adaptedCourse.totalDistance) - 25.0 { continue }
+            if rapid20sTerrain.confluences.contains(where: { simd_length(cXZ - $0.position) < 68.0 }) { continue }
+            for edgeOffset in [0, 4] {
+                let eVert = rapid20sWater.vertices[r * 5 + edgeOffset]
+                let eXZ = SIMD2<Float>(eVert.position.x, eVert.position.z)
+                if let hit = rapid20sMesh.sampleSurface(at: eXZ, nearCourseDist: cDist, searchMargin: 60.0),
+                   eVert.position.y - hit.y > 0.18 {
+                    rapid20sFloatingOuters += 1
+                }
+            }
+        }
+        XCTAssertEqual(rapid20sFloatingOuters, 0, "3h 270x20s Rapid: water ribbon outer edges must stay tucked into dry banks")
+
+        // Valley-floor / hill-edge C0/C1 continuity check: 1 cm steps across xRel = rightHillFootX and leftFloorEdge must stay < 0.05 m
+        for workout in [Workout.arcadeShowcase, Workout.sweetSpotClimb] {
+            let base = CourseGenerator.generate(from: workout)
+            let rvTerrain = RiverValleyTerrain.generate(for: base)
+            let rvCourse = rvTerrain.adaptedCourse
+            var maxStepRight: Float = 0.0
+            var maxStepLeft: Float = 0.0
+            var checkedRight = 0
+            var checkedLeft = 0
+            for idx in stride(from: 4, to: rvCourse.samples.count - 4, by: max(1, rvCourse.samples.count / 120)) {
+                let s = rvCourse.samples[idx]
+                let u = -s.position.z
+                let vCenter = RiverValleyTerrain.valleyCenterX(at: u)
+                let rightEdgeX = vCenter + RiverValleyTerrain.rightHillFootX
+                if abs(s.position.x - rightEdgeX) > 65.0 {
+                    checkedRight += 1
+                    var prevY = rvTerrain.evaluateWorldPoint(sample: s, worldXZ: SIMD2<Float>(rightEdgeX - 0.10, -u)).position.y
+                    for step in -9...10 {
+                        let x = rightEdgeX + Float(step) * 0.01
+                        let y = rvTerrain.evaluateWorldPoint(sample: s, worldXZ: SIMD2<Float>(x, -u)).position.y
+                        maxStepRight = max(maxStepRight, abs(y - prevY))
+                        prevY = y
+                    }
+                }
+                // Sweep across the full leftFloorEdge range (-147 .. -133) in 1 cm steps where trail is always > 165 m away
+                checkedLeft += 1
+                let leftScanStart = vCenter - 148.0
+                var prevLY = rvTerrain.evaluateWorldPoint(sample: s, worldXZ: SIMD2<Float>(leftScanStart, -u)).position.y
+                for step in 1...1500 where step % 5 == 0 {
+                    let x = leftScanStart + Float(step) * 0.01
+                    let y = rvTerrain.evaluateWorldPoint(sample: s, worldXZ: SIMD2<Float>(x, -u)).position.y
+                    maxStepLeft = max(maxStepLeft, abs(y - prevLY) / 5.0)
+                    prevLY = y
+                }
+            }
+            XCTAssertGreaterThan(checkedRight, 10)
+            XCTAssertLessThan(maxStepRight, 0.05, "\(workout.name): right valley-floor edge must be continuous (max 1cm step=\(maxStepRight)m)")
+            XCTAssertGreaterThan(checkedLeft, 20)
+            XCTAssertLessThan(maxStepLeft, 0.05, "\(workout.name): left valley-floor edge must be continuous (max 1cm step=\(maxStepLeft)m)")
+        }
+    }
+
+    @MainActor
+    func testRiverValleyTerrainVegetationWildlifeAndGPURender() throws {
+        let baseCourse = CourseGenerator.generate(from: .arcadeShowcase)
+        let build = RiverValleyMeshBuilder.build(for: baseCourse)
+        let data = build.data
+        let terrain = build.terrain
+        let course = build.adaptedCourse
+        let mesh = data.terrainMesh
+
+        // 1. Broad valley terrain mesh + bordering left & right hills verified
+        XCTAssertGreaterThan(mesh.vertices.count, 50_000)
+        XCTAssertGreaterThan(mesh.indices.count, 100_000)
+        for v in stride(from: 0, to: mesh.vertices.count, by: 97) {
+            let p = mesh.vertices[v].position
+            XCTAssertTrue(p.x.isFinite && p.y.isFinite && p.z.isFinite)
+        }
+
+        let midS = course.sample(atTime: 170.0)
+        let midU = -midS.position.z
+        let floorY = terrain.valleyFloorY(at: midU)
+        let leftHillPt = terrain.evaluateWorldPoint(sample: midS, worldXZ: SIMD2<Float>(RiverValleyTerrain.valleyCenterX(at: midU) - 265.0, -midU))
+        let rightHillPt = terrain.evaluateWorldPoint(sample: midS, worldXZ: SIMD2<Float>(RiverValleyTerrain.valleyCenterX(at: midU) + 195.0, -midU))
+        XCTAssertGreaterThan(leftHillPt.position.y - floorY, 22.0, "Left bordering hills must rise prominently above the broad valley floor")
+        XCTAssertGreaterThan(rightHillPt.position.y - floorY, 25.0, "Right bordering hills must rise prominently above the broad valley floor")
+
+        // 2. Vegetation dispersed across valley floor & visible hills AND grounded flush onto rendered terrain triangles!
+        XCTAssertGreaterThan(data.coniferInstances.count, 400)
+        XCTAssertGreaterThan(data.broadleafInstances.count, 200)
+        XCTAssertGreaterThan(data.birchInstances.count, 150)
+        XCTAssertGreaterThan(data.shrubInstances.count, 500)
+        XCTAssertGreaterThan(data.grassInstances.count, 2000)
+        XCTAssertGreaterThan(data.wildflowerInstances.count, 100)
+        XCTAssertGreaterThan(data.boulderInstances.count, 150)
+
+        var hasValleyFloorTrees = false
+        var hasLeftHillTrees = false
+        var hasRightHillTrees = false
+        let allTrees = data.coniferInstances + data.broadleafInstances + data.birchInstances
+        for tree in allTrees {
+            let u = -tree.positionAndScale.z
+            let xRel = tree.positionAndScale.x - RiverValleyTerrain.valleyCenterX(at: u)
+            if xRel >= -125.0 && xRel <= 24.0 { hasValleyFloorTrees = true }
+            if xRel < -144.0 { hasLeftHillTrees = true }
+            if xRel > 50.0 { hasRightHillTrees = true }
+            if hasValleyFloorTrees && hasLeftHillTrees && hasRightHillTrees { break }
+        }
+        XCTAssertTrue(hasValleyFloorTrees, "Trees must populate the broad valley floor meadows")
+        XCTAssertTrue(hasLeftHillTrees, "Trees must populate the visible left bordering hills")
+        XCTAssertTrue(hasRightHillTrees, "Trees must populate the visible right bordering hills")
+
+        // Rendered-triangle grounding check for trees, shrubs, grass, and ground wildlife waypoints
+        var floatingFlora = 0
+        for inst in stride(from: 0, to: allTrees.count, by: max(1, allTrees.count / 250)).map({ allTrees[$0] }) {
+            let xz = SIMD2<Float>(inst.positionAndScale.x, inst.positionAndScale.z)
+            if let hit = mesh.sampleSurface(at: xz, nearCourseDist: inst.params.w, searchMargin: 60.0) {
+                if inst.positionAndScale.y - hit.y > 0.15 { floatingFlora += 1 }
+            }
+        }
+        for inst in stride(from: 0, to: data.shrubInstances.count, by: max(1, data.shrubInstances.count / 250)).map({ data.shrubInstances[$0] }) {
+            let xz = SIMD2<Float>(inst.positionAndScale.x, inst.positionAndScale.z)
+            if let hit = mesh.sampleSurface(at: xz, nearCourseDist: inst.params.w, searchMargin: 60.0) {
+                if inst.positionAndScale.y - hit.y > 0.15 { floatingFlora += 1 }
+            }
+        }
+        for inst in stride(from: 0, to: data.grassInstances.count, by: max(1, data.grassInstances.count / 300)).map({ data.grassInstances[$0] }) {
+            let xz = SIMD2<Float>(inst.positionAndScale.x, inst.positionAndScale.z)
+            if let hit = mesh.sampleSurface(at: xz, nearCourseDist: inst.params.w, searchMargin: 60.0) {
+                if inst.positionAndScale.y - hit.y > 0.15 { floatingFlora += 1 }
+            }
+        }
+        XCTAssertEqual(floatingFlora, 0, "Trees, shrubs, and grass must sit flush on rendered terrain triangles (floating=\(floatingFlora))")
+
+        var floatingWaypoints = 0
+        for plans in data.wildlife.walkerPlans.values {
+            for plan in plans {
+                for wp in plan.waypoints {
+                    let xz = SIMD2<Float>(wp.position.x, wp.position.z)
+                    if let hit = mesh.sampleSurface(at: xz, nearCourseDist: wp.courseDistance, searchMargin: 60.0) {
+                        if abs(wp.position.y - hit.y) > 0.20 { floatingWaypoints += 1 }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(floatingWaypoints, 0, "Ground wildlife waypoints must sit flush on rendered terrain triangles (floating=\(floatingWaypoints))")
+
+        // 3. Wildlife populated across valley floor, rivers, and hills
+        let totalWalkers = data.wildlife.walkerPlans.values.reduce(0) { $0 + $1.count }
+        let totalStaticWildlife = data.wildlife.instances.values.reduce(0) { $0 + $1.count }
+        XCTAssertGreaterThan(totalWalkers, 5)
+        XCTAssertGreaterThan(totalStaticWildlife, 20)
+
+        // 4. Headless Metal GPU render check across start, climb, descent + snapshot cache invalidation on swapped intervals
+        guard let renderer = MetalRideRenderer(engine: nil) else {
+            throw XCTSkip("Metal GPU unavailable in this test environment")
+        }
+        for elapsed in [15.0, 120.0, 355.0] {
+            let sample = baseCourse.sample(atTime: elapsed)
+            let snap = RideRenderSnapshot(
+                elapsed: elapsed,
+                distance: sample.distance,
+                physicalElevation: sample.physicalElevation,
+                grade: sample.grade,
+                speedMS: sample.speed,
+                targetWatts: 220,
+                actualWatts: 220,
+                ftp: 260,
+                cadenceRPM: 88,
+                zone: sample.zone,
+                style: .riverValley,
+                isPaused: false,
+                visualTime: 12.4,
+                wildlifeDensities: .uniform(0.85),
+                sectionMarkerStyle: .roadSign,
+                ergControlMode: .strictERG,
+                intensityBias: 1.0
+            )
+            let image = try XCTUnwrap(renderer.renderSnapshot(course: baseCourse, snapshot: snap, width: 640, height: 380))
+            let tiff = try XCTUnwrap(image.tiffRepresentation)
+            let rep = try XCTUnwrap(NSBitmapImageRep(data: tiff))
+            XCTAssertEqual(rep.pixelsWide, 640)
+            XCTAssertEqual(rep.pixelsHigh, 380)
+            var sumLuma = 0.0
+            var minLuma = 1.0
+            var maxLuma = 0.0
+            for y in stride(from: 20, to: 360, by: 20) {
+                for x in stride(from: 20, to: 620, by: 20) {
+                    if let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) {
+                        let luma = 0.2126 * c.redComponent + 0.7152 * c.greenComponent + 0.0722 * c.blueComponent
+                        sumLuma += luma
+                        minLuma = min(minLuma, luma)
+                        maxLuma = max(maxLuma, luma)
+                    }
+                }
+            }
+            XCTAssertGreaterThan(maxLuma - minLuma, 0.25)
+            XCTAssertGreaterThan(sumLuma, 50.0)
+        }
+
+        // Snapshot cache invalidation regression: same workout UUID, sample count, and identical distance bit patterns with swapped intervals!
+        let sharedID = UUID()
+        let wA = Workout(id: sharedID, name: "SwapTest", intervals: [
+            WorkoutInterval(name: "A", duration: 37, startPowerFraction: 0.65),
+            WorkoutInterval(name: "B", duration: 37, startPowerFraction: 1.00),
+            WorkoutInterval(name: "C", duration: 37, startPowerFraction: 0.65),
+            WorkoutInterval(name: "D", duration: 37, startPowerFraction: 0.45),
+            WorkoutInterval(name: "E", duration: 37, startPowerFraction: 0.65)
+        ])
+        let wB = Workout(id: sharedID, name: "SwapTest", intervals: [
+            WorkoutInterval(name: "A", duration: 37, startPowerFraction: 0.65),
+            WorkoutInterval(name: "D", duration: 37, startPowerFraction: 0.45),
+            WorkoutInterval(name: "C", duration: 37, startPowerFraction: 0.65),
+            WorkoutInterval(name: "B", duration: 37, startPowerFraction: 1.00),
+            WorkoutInterval(name: "E", duration: 37, startPowerFraction: 0.65)
+        ])
+        let cA = CourseGenerator.generate(from: wA)
+        let cB = CourseGenerator.generate(from: wB)
+        XCTAssertEqual(cA.samples.count, cB.samples.count)
+        XCTAssertEqual(cA.totalDistance.bitPattern, cB.totalDistance.bitPattern, "Swapped 37s fixture must share identical totalDistance bit pattern")
+        XCTAssertEqual(cA.workoutEndDistance.bitPattern, cB.workoutEndDistance.bitPattern, "Swapped 37s fixture must share identical workoutEndDistance bit pattern")
+
+        let probeT = 66.0
+        let sA = cA.sample(atTime: probeT)
+        let sB = cB.sample(atTime: probeT)
+        func renderSwapped(_ r: MetalRideRenderer, _ c: Course, _ s: CourseSample) throws -> [UInt8] {
+            let snap = RideRenderSnapshot(
+                elapsed: probeT, distance: s.distance, physicalElevation: s.physicalElevation,
+                grade: s.grade, speedMS: s.speed, targetWatts: 200, actualWatts: 200, ftp: 260,
+                cadenceRPM: 88, zone: s.zone, style: .riverValley, isPaused: false, visualTime: 12.0,
+                wildlifeDensities: .uniform(0.0), sectionMarkerStyle: .roadSign, ergControlMode: .strictERG, intensityBias: 1.0
+            )
+            let img = try XCTUnwrap(r.renderSnapshot(course: c, snapshot: snap, width: 320, height: 190))
+            let rep = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(img.tiffRepresentation)))
+            var out: [UInt8] = []
+            for y in stride(from: 20, to: 170, by: 15) {
+                for x in stride(from: 20, to: 300, by: 15) {
+                    if let col = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) {
+                        out.append(UInt8(max(0, min(255, Int(col.redComponent * 255.0)))))
+                        out.append(UInt8(max(0, min(255, Int(col.greenComponent * 255.0)))))
+                        out.append(UInt8(max(0, min(255, Int(col.blueComponent * 255.0)))))
+                    }
+                }
+            }
+            return out
+        }
+        let bytesA = try renderSwapped(renderer, cA, sA)
+        let bytesB = try renderSwapped(renderer, cB, sB)
+        let meanDiff = zip(bytesA, bytesB).map { abs(Int($0) - Int($1)) }.reduce(0, +) / max(1, bytesA.count)
+        XCTAssertGreaterThan(meanDiff, 3, "renderSnapshot must invalidate cached adaptedCourse/signs when workout intervals change with identical UUID/distance")
+
+        let freshRenderer = try XCTUnwrap(MetalRideRenderer(engine: nil))
+        let freshBytesB = try renderSwapped(freshRenderer, cB, sB)
+        let freshDiff = zip(bytesB, freshBytesB).map { abs(Int($0) - Int($1)) }.reduce(0, +) / max(1, bytesB.count)
+        XCTAssertLessThanOrEqual(freshDiff, 1, "Reused renderer after interval swap must match a fresh renderer for the second course")
+    }
 }

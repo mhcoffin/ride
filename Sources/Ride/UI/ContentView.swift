@@ -386,6 +386,10 @@ private struct KeyboardShortcutCatcher: View {
             }.keyboardShortcut("2", modifiers: [])
             Button("") {
                 guard !isSheetPresented, !engine.isFrozen else { return }
+                engine.visualStyle = .riverValley
+            }.keyboardShortcut("3", modifiers: [])
+            Button("") {
+                guard !isSheetPresented, !engine.isFrozen else { return }
                 engine.showMinimalHUD.toggle()
             }.keyboardShortcut("h", modifiers: [])
             Button("") {

@@ -306,7 +306,7 @@ public enum NatureMeshBuilder {
 
     // MARK: - Natural Country Road
 
-    private static func buildNaturalRoad(samples: [CourseSample], into out: inout [RideVertex]) {
+    static func buildNaturalRoad(samples: [CourseSample], into out: inout [RideVertex]) {
         guard samples.count >= 2 else { return }
         let halfRoad: Float = 4.45
         let shoulderOuter: Float = 5.65
@@ -368,7 +368,7 @@ public enum NatureMeshBuilder {
         }
     }
 
-    private static func buildNaturalRoadsidePosts(samples: [CourseSample], into out: inout [RideVertex]) {
+    static func buildNaturalRoadsidePosts(samples: [CourseSample], into out: inout [RideVertex]) {
         var nextPostDist: Double = 22.0
         for s in samples {
             if s.distance >= nextPostDist {
@@ -421,7 +421,7 @@ public enum NatureMeshBuilder {
         addFlatQuad(t0, t1, t2, t3, color: color, uv0: SIMD2<Float>(0, dist), uv1: SIMD2<Float>(1, dist), e0: extraHi, e1: extraHi, into: &out)
     }
 
-    private static func buildNaturalGates(gates: [CourseGate], into out: inout [RideVertex]) {
+    static func buildNaturalGates(gates: [CourseGate], into out: inout [RideVertex]) {
         let up = SIMD3<Float>(0, 1, 0)
         for gate in gates {
             let col = SIMD4<Float>(gate.zone.rgb, 1.0)

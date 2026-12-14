@@ -7,6 +7,7 @@ import simd
 public enum VisualStyle: Int, CaseIterable, Identifiable, Codable, Sendable {
     case forestValley = 0
     case alpineHigh = 1
+    case riverValley = 2
 
     public var id: Int { rawValue }
 
@@ -14,6 +15,7 @@ public enum VisualStyle: Int, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .forestValley: return "Forest Valley"
         case .alpineHigh: return "Alpine High"
+        case .riverValley: return "River Valley"
         }
     }
 
@@ -21,6 +23,7 @@ public enum VisualStyle: Int, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .forestValley: return "Detailed sunlit woodland, natural trees & swaying meadows"
         case .alpineHigh: return "High-alpine pass, granite peaks, meadows, lakes & stone bridges"
+        case .riverValley: return "Broad mountain valley with merging streams, waterfalls & hillside trail"
         }
     }
 
@@ -28,6 +31,7 @@ public enum VisualStyle: Int, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .forestValley: return "tree.fill"
         case .alpineHigh: return "snowflake"
+        case .riverValley: return "water.waves"
         }
     }
 
@@ -39,6 +43,7 @@ public enum VisualStyle: Int, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .forestValley: return Color(red: 0.24, green: 0.66, blue: 0.34)
         case .alpineHigh: return Color(red: 0.28, green: 0.56, blue: 0.88)
+        case .riverValley: return Color(red: 0.16, green: 0.62, blue: 0.68)
         }
     }
 }
