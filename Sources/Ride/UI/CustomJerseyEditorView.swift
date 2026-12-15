@@ -173,8 +173,12 @@ public struct CustomJerseyEditorView: View {
                                 Text("Sleeve Color")
                                     .font(.system(size: 11, weight: .semibold))
                                 Spacer()
-                                ColorPicker("", selection: sleeveColorBinding, supportsOpacity: false)
-                                    .labelsHidden()
+                                PositionedColorWell(
+                                    selection: sleeveColorBinding,
+                                    preferredSide: .trailing,
+                                    accessibilityLabel: "Sleeve color",
+                                    helpText: "Pick a solid sleeve color (\(sleeveColorBinding.wrappedValue.hexString))"
+                                )
                             }
                         }
                     }
@@ -354,16 +358,15 @@ public struct CustomJerseyEditorView: View {
         )
     }
 
-    private var sleeveColorBinding: Binding<Color> {
+    private var sleeveColorBinding: Binding<RiderColor> {
         Binding(
-            get: { Color(red: draft.sleeveRed, green: draft.sleeveGreen, blue: draft.sleeveBlue) },
+            get: { RiderColor(red: draft.sleeveRed, green: draft.sleeveGreen, blue: draft.sleeveBlue) },
             set: { newColor in
-                if let rgb = NSColor(newColor).usingColorSpace(.sRGB) {
-                    draft.sleeveRed = Double(rgb.redComponent)
-                    draft.sleeveGreen = Double(rgb.greenComponent)
-                    draft.sleeveBlue = Double(rgb.blueComponent)
-                    syncToEngine(force: false)
-                }
+                let c = newColor.clamped()
+                draft.sleeveRed = c.red
+                draft.sleeveGreen = c.green
+                draft.sleeveBlue = c.blue
+                syncToEngine(force: false)
             }
         )
     }

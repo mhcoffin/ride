@@ -7671,4 +7671,200 @@ final class RideTests: XCTestCase {
         _ = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snapPhotoOverSolid, width: 320, height: 180, enableTAA: true))
         XCTAssertGreaterThan(renderer.taaResetCount, resetsAfterPhotoOff, "Toggling customJerseyEnabled back on must reset TAA history")
     }
+
+    @MainActor
+    func testColorPanelPositionerPlacesPickerNearSettingsWindow() {
+        let panelSize = CGSize(width: 240, height: 400)
+        let screen = CGRect(x: 0, y: 40, width: 1440, height: 835) // 40pt Dock at bottom, 25pt menu bar at top
+
+        // 1. Centered 880x610 Settings window: .leading places panel 12pt left of window, vertically centered
+        let centeredSettings = CGRect(x: 280, y: 150, width: 880, height: 610)
+        let leadingOrigin = ColorPanelPositioner.targetOrigin(
+            panelSize: panelSize,
+            anchorFrame: centeredSettings,
+            visibleFrame: screen,
+            preferredSide: .leading,
+            gap: 12
+        )
+        XCTAssertEqual(leadingOrigin.x, 28, accuracy: 1.0, "Panel should sit 12pt left of the Settings window (280 - 12 - 240 = 28)")
+        XCTAssertEqual(leadingOrigin.y, 255, accuracy: 1.0, "Panel should center vertically with the Settings window (455 - 200 = 255)")
+
+        // 2. Settings window near left edge: .leading falls back to 12pt right of window
+        let leftEdgeSettings = CGRect(x: 20, y: 150, width: 880, height: 610)
+        let rightFallback = ColorPanelPositioner.targetOrigin(
+            panelSize: panelSize,
+            anchorFrame: leftEdgeSettings,
+            visibleFrame: screen,
+            preferredSide: .leading,
+            gap: 12
+        )
+        XCTAssertEqual(rightFallback.x, 912, accuracy: 1.0, "Panel should fall back to 12pt right of the window when left side lacks room")
+
+        // 3. Tight screen where neither exterior side fits: .leading tucks inside trailing edge so left-column swatches stay uncovered
+        let tightScreen = CGRect(x: 0, y: 0, width: 1000, height: 700)
+        let tightSettings = CGRect(x: 60, y: 45, width: 880, height: 610)
+        let tuckedRight = ColorPanelPositioner.targetOrigin(
+            panelSize: panelSize,
+            anchorFrame: tightSettings,
+            visibleFrame: tightScreen,
+            preferredSide: .leading,
+            gap: 12
+        )
+        XCTAssertEqual(tuckedRight.x, 688, accuracy: 1.0, "Fallback on tight screen should tuck inside right edge (940 - 240 - 12 = 688)")
+        XCTAssertGreaterThanOrEqual(tuckedRight.x, tightScreen.minX)
+        XCTAssertLessThanOrEqual(tuckedRight.x + panelSize.width, tightScreen.maxX)
+
+        // 4. .trailing prefers right of editor window, and tucks inside leading edge on tight screen
+        let editorFrame = CGRect(x: 370, y: 190, width: 700, height: 520)
+        let trailingOrigin = ColorPanelPositioner.targetOrigin(
+            panelSize: panelSize,
+            anchorFrame: editorFrame,
+            visibleFrame: screen,
+            preferredSide: .trailing,
+            gap: 12
+        )
+        XCTAssertEqual(trailingOrigin.x, 1082, accuracy: 1.0, "Trailing preference should sit 12pt right of the editor window")
+
+        let tuckedLeft = ColorPanelPositioner.targetOrigin(
+            panelSize: panelSize,
+            anchorFrame: tightSettings,
+            visibleFrame: tightScreen,
+            preferredSide: .trailing,
+            gap: 12
+        )
+        XCTAssertEqual(tuckedLeft.x, 72, accuracy: 1.0, "Trailing fallback on tight screen should tuck inside left edge (60 + 12 = 72)")
+
+        // 5. Vertical clamping respects non-zero visibleFrame (Dock/menu bar) on secondary display
+        let secondaryScreen = CGRect(x: 1440, y: 60, width: 1440, height: 800)
+        let lowAnchor = CGRect(x: 1720, y: 40, width: 880, height: 200)
+        let clampedLow = ColorPanelPositioner.targetOrigin(
+            panelSize: panelSize,
+            anchorFrame: lowAnchor,
+            visibleFrame: secondaryScreen,
+            preferredSide: .leading,
+            gap: 12
+        )
+        XCTAssertEqual(clampedLow.x, 1468, accuracy: 1.0)
+        XCTAssertEqual(clampedLow.y, 60, accuracy: 1.0, "Vertical origin must clamp to visibleFrame.minY")
+
+        // 6. Real AppKit runtime regression: factory must instantiate AnchoredColorWell (not plain NSColorWell),
+        //    performClick must position NSColorPanel near the host window (not bottom-left), and dismantling a
+        //    deactivated well's host window must hide the panel so reopening at a new window position re-anchors it.
+        let panelWasVisible = NSColorPanel.sharedColorPanelExists && NSColorPanel.shared.isVisible
+        let savedPanelFrame = NSColorPanel.sharedColorPanelExists ? NSColorPanel.shared.frame : nil
+        defer {
+            if NSColorPanel.sharedColorPanelExists {
+                if let savedPanelFrame {
+                    NSColorPanel.shared.setFrame(savedPanelFrame, display: false)
+                }
+                if !panelWasVisible {
+                    NSColorPanel.shared.orderOut(nil)
+                }
+            }
+        }
+
+        if let mainScreen = NSScreen.main {
+            let vf = mainScreen.visibleFrame
+            if NSColorPanel.sharedColorPanelExists {
+                NSColorPanel.shared.orderOut(nil)
+                NSColorPanel.shared.setFrameOrigin(CGPoint(x: vf.minX, y: vf.minY))
+            }
+
+            let well1 = PositionedColorWell.makeConfiguredWell(
+                selection: RiderAppearanceSettings.defaultJerseyColor,
+                preferredSide: .leading,
+                accessibilityLabel: "Jersey color",
+                helpText: "Pick jersey color"
+            )
+            XCTAssertTrue(type(of: well1) == AnchoredColorWell.self, "Must instantiate AnchoredColorWell subclass, not base NSColorWell")
+            XCTAssertEqual(well1.colorWellStyle, .default)
+            XCTAssertFalse(well1.supportsAlpha)
+
+            let win1Frame = CGRect(
+                x: vf.minX + max(280, (vf.width - 520) * 0.5),
+                y: vf.minY + max(120, (vf.height - 360) * 0.5),
+                width: 520,
+                height: 360
+            )
+            let win1 = NSWindow(contentRect: win1Frame, styleMask: [.titled], backing: .buffered, defer: false)
+            win1.isReleasedWhenClosed = false
+            well1.frame = NSRect(x: 20, y: 20, width: 38, height: 22)
+            win1.contentView?.addSubview(well1)
+
+            // Trigger activation through AppKit's real click path (performClick invokes _setActive: directly on macOS 26)
+            well1.performClick(nil)
+            let panel = NSColorPanel.shared
+            XCTAssertTrue(panel.isVisible, "Clicking AnchoredColorWell must show NSColorPanel")
+            let expected1 = ColorPanelPositioner.targetOrigin(
+                panelSize: panel.frame.size,
+                anchorFrame: win1.frame,
+                visibleFrame: (win1.screen ?? mainScreen).visibleFrame,
+                preferredSide: .leading
+            )
+            XCTAssertEqual(panel.frame.origin.x, expected1.x, accuracy: 2.0, "Panel X must open beside Settings window, not at bottom-left")
+            XCTAssertEqual(panel.frame.origin.y, expected1.y, accuracy: 2.0, "Panel Y must align with Settings window")
+
+            // Deactivate well (simulating clicking the well again before closing Settings), then dismantle well/window
+            well1.deactivate()
+            XCTAssertFalse(well1.isActive)
+            well1.teardownForRemoval()
+            well1.removeFromSuperview()
+            win1.orderOut(nil)
+            XCTAssertFalse(panel.isVisible, "Dismissing the Settings window must hide its owned color panel even if the well was deactivated")
+
+            // Reopen in a moved window: panel must re-anchor to the new window's position
+            let well2 = PositionedColorWell.makeConfiguredWell(
+                selection: RiderAppearanceSettings.defaultBibColor,
+                preferredSide: .trailing,
+                accessibilityLabel: "Bibs color",
+                helpText: "Pick bibs color"
+            )
+            let win2Frame = CGRect(
+                x: vf.minX + 60,
+                y: vf.minY + max(80, (vf.height - 360) * 0.3),
+                width: 520,
+                height: 360
+            )
+            let win2 = NSWindow(contentRect: win2Frame, styleMask: [.titled], backing: .buffered, defer: false)
+            win2.isReleasedWhenClosed = false
+            well2.frame = NSRect(x: 20, y: 20, width: 38, height: 22)
+            win2.contentView?.addSubview(well2)
+
+            well2.performClick(nil)
+            XCTAssertTrue(panel.isVisible)
+            let expected2 = ColorPanelPositioner.targetOrigin(
+                panelSize: panel.frame.size,
+                anchorFrame: win2.frame,
+                visibleFrame: (win2.screen ?? mainScreen).visibleFrame,
+                preferredSide: .trailing
+            )
+            XCTAssertEqual(panel.frame.origin.x, expected2.x, accuracy: 2.0, "Reopened panel must track the moved window's frame")
+            XCTAssertEqual(panel.frame.origin.y, expected2.y, accuracy: 2.0)
+
+            // Multi-well Shift-click case: closing owned panel via teardown of one active well must also deactivate
+            // any simultaneously active sibling well so the next click reopens the panel cleanly.
+            let siblingWell = PositionedColorWell.makeConfiguredWell(
+                selection: RiderAppearanceSettings.defaultSockColor,
+                preferredSide: .trailing,
+                accessibilityLabel: "Socks color",
+                helpText: "Pick socks color"
+            )
+            siblingWell.frame = NSRect(x: 70, y: 20, width: 38, height: 22)
+            win2.contentView?.addSubview(siblingWell)
+            siblingWell.activate(false)
+            XCTAssertTrue(well2.isActive && siblingWell.isActive)
+
+            well2.teardownForRemoval()
+            well2.removeFromSuperview()
+            XCTAssertFalse(panel.isVisible)
+            XCTAssertFalse(siblingWell.isActive, "Closing the panel must deactivate simultaneously active sibling wells")
+
+            siblingWell.performClick(nil)
+            XCTAssertTrue(panel.isVisible, "Next click on sibling well must reopen the color panel")
+            siblingWell.teardownForRemoval()
+            siblingWell.removeFromSuperview()
+            win2.orderOut(nil)
+            XCTAssertFalse(panel.isVisible)
+        }
+    }
 }

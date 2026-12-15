@@ -315,12 +315,16 @@ private struct JerseyCompactColorPicker: View {
             }
 
             HStack(spacing: 8) {
-                ColorPicker(selection: swiftUIBinding, supportsOpacity: false) {
-                    Text("Custom Color…")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-                .controlSize(.small)
+                Text("Custom Color…")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                PositionedColorWell(
+                    selection: $selection,
+                    preferredSide: .leading,
+                    accessibilityLabel: "Custom jersey color",
+                    helpText: "Pick any custom jersey color (\(selection.hexString))"
+                )
 
                 Spacer(minLength: 0)
 
@@ -329,17 +333,6 @@ private struct JerseyCompactColorPicker: View {
                     .foregroundStyle(.secondary)
             }
         }
-    }
-
-    private var swiftUIBinding: Binding<Color> {
-        Binding(
-            get: { selection.swiftUIColor },
-            set: { newColor in
-                if let converted = RiderColor(swiftUIColor: newColor), converted != selection {
-                    selection = converted
-                }
-            }
-        )
     }
 }
 
@@ -371,22 +364,13 @@ private struct RiderColorPickerRow: View {
 
             Spacer(minLength: 4)
 
-            ColorPicker("", selection: swiftUIBinding, supportsOpacity: false)
-                .labelsHidden()
-                .controlSize(.small)
-                .help("Pick any custom \(title.lowercased()) color (\(selection.hexString))")
+            PositionedColorWell(
+                selection: $selection,
+                preferredSide: .leading,
+                accessibilityLabel: "Custom \(title.lowercased()) color",
+                helpText: "Pick any custom \(title.lowercased()) color (\(selection.hexString))"
+            )
         }
-    }
-
-    private var swiftUIBinding: Binding<Color> {
-        Binding(
-            get: { selection.swiftUIColor },
-            set: { newColor in
-                if let converted = RiderColor(swiftUIColor: newColor), converted != selection {
-                    selection = converted
-                }
-            }
-        )
     }
 }
 
