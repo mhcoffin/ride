@@ -60,14 +60,23 @@ mkdir -p "$MACOS_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/Ride"
 chmod +x "$MACOS_DIR/Ride"
 
-rm -rf "$CONTENTS_DIR/Resources/Assets" "$CONTENTS_DIR/Resources/Textures" "$CONTENTS_DIR/Resources/Ride_Ride.bundle" "$APP_DIR/Ride_Ride.bundle"
+rm -rf "$CONTENTS_DIR/Resources/Assets" "$CONTENTS_DIR/Resources/Textures" "$CONTENTS_DIR/Resources/AppIcon.icns" "$CONTENTS_DIR/Resources/Ride_Ride.bundle" "$APP_DIR/Ride_Ride.bundle"
 if [[ -d "$ROOT_DIR/Assets" ]]; then
     mkdir -p "$CONTENTS_DIR/Resources/Assets"
     cp -R "$ROOT_DIR/Assets/." "$CONTENTS_DIR/Resources/Assets/"
+    # Avoid duplicating source icon assets inside Resources/Assets on case-insensitive APFS volumes.
+    rm -f "$CONTENTS_DIR/Resources/Assets/AppIcon.icns" "$CONTENTS_DIR/Resources/Assets/ride.jpeg"
 fi
 if [[ -d "$ROOT_DIR/Sources/Ride/Resources/Textures" ]]; then
     mkdir -p "$CONTENTS_DIR/Resources/Textures"
     cp -R "$ROOT_DIR/Sources/Ride/Resources/Textures/." "$CONTENTS_DIR/Resources/Textures/"
+fi
+
+ICON_PLIST_ENTRY=""
+if [[ -f "$ROOT_DIR/assets/AppIcon.icns" ]]; then
+    mkdir -p "$CONTENTS_DIR/Resources"
+    cp "$ROOT_DIR/assets/AppIcon.icns" "$CONTENTS_DIR/Resources/AppIcon.icns"
+    ICON_PLIST_ENTRY=$'    <key>CFBundleIconFile</key>\n    <string>AppIcon</string>'
 fi
 
 cat > "$CONTENTS_DIR/Info.plist" <<PLIST
@@ -83,6 +92,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
     <string>Ride</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
+${ICON_PLIST_ENTRY}
     <key>CFBundleShortVersionString</key>
     <string>${RIDE_VERSION}</string>
     <key>CFBundleVersion</key>
@@ -140,6 +150,7 @@ else
     codesign "${CODESIGN_ARGS[@]}" --sign - "$APP_DIR"
 fi
 
+touch "$APP_DIR"
 echo "Packaged $APP_DIR (v${RIDE_VERSION}, build ${RIDE_BUILD_NUMBER})"
 if [[ "${1:-}" != "--build-only" ]]; then
     open "$APP_DIR"
