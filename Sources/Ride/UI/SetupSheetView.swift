@@ -36,6 +36,7 @@ public struct SetupSheetView: View {
     var updater: AppUpdater?
     var onOpenJerseyEditor: () -> Void
     var onOpenUpdates: () -> Void
+    var preferredSize: CGSize
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedTab: SetupTab = .workouts
@@ -48,11 +49,24 @@ public struct SetupSheetView: View {
         ("Abundant", 1.0)
     ]
 
+    public static let defaultHostSize = CGSize(width: 1280, height: 800)
+
+    /// Computes a Settings sheet size covering ~80% of the host app window while preserving usable minimums
+    /// and staying comfortably inside the host window bounds.
+    public static func sheetSize(forHostSize hostSize: CGSize) -> CGSize {
+        let validW = (hostSize.width.isFinite && hostSize.width > 100) ? hostSize.width : defaultHostSize.width
+        let validH = (hostSize.height.isFinite && hostSize.height > 100) ? hostSize.height : defaultHostSize.height
+        let width = min((validW * 0.94).rounded(), max(820, (validW * 0.80).rounded()))
+        let height = min((validH * 0.94).rounded(), max(560, (validH * 0.80).rounded()))
+        return CGSize(width: width, height: height)
+    }
+
     public init(
         engine: RideEngine,
         strava: StravaUploader? = nil,
         updater: AppUpdater? = nil,
         initialTab: SetupTab = .workouts,
+        preferredSize: CGSize? = nil,
         onOpenJerseyEditor: @escaping () -> Void = {},
         onOpenUpdates: @escaping () -> Void = {}
     ) {
@@ -60,6 +74,7 @@ public struct SetupSheetView: View {
         self.strava = strava
         self.updater = updater
         self._selectedTab = State(initialValue: initialTab)
+        self.preferredSize = preferredSize ?? Self.sheetSize(forHostSize: Self.defaultHostSize)
         self.onOpenJerseyEditor = onOpenJerseyEditor
         self.onOpenUpdates = onOpenUpdates
     }
@@ -102,7 +117,7 @@ public struct SetupSheetView: View {
                 stravaAndRidesTab
             }
         }
-        .frame(width: 880, height: 610)
+        .frame(width: preferredSize.width, height: preferredSize.height)
     }
 
     // MARK: - Tab 1: Workouts
@@ -567,7 +582,7 @@ public struct SetupSheetView: View {
     private var worldAndGraphicsTab: some View {
         ScrollView {
             HStack(alignment: .top, spacing: 18) {
-                // Left column: Graphics & Power, Section Markers, Rider Jersey, 3D Assets
+                // Left column: Graphics & Power, Section Markers, Rider Appearance
                 VStack(alignment: .leading, spacing: 16) {
                     // Graphics & Power
                     VStack(alignment: .leading, spacing: 10) {
@@ -727,35 +742,6 @@ public struct SetupSheetView: View {
 
                     // Rider Appearance (Jersey, Bibs, Socks, Shoes, Hair, Skin)
                     RiderAppearanceCard(engine: engine, onOpenJerseyEditor: onOpenJerseyEditor)
-
-                    // Custom 3D Assets
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label("Custom 3D Assets (.usdz / .glb)", systemImage: "cube.transparent.fill")
-                            .font(.headline)
-                        Text("Drop named models (e.g. bear.usdz, stag.glb, conifer.glb) into the Assets folder to override procedural meshes with PBR textures.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        HStack(spacing: 8) {
-                            Button {
-                                let dir = AssetCatalog.userAssetsDirectory
-                                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                                NSWorkspace.shared.open(dir)
-                            } label: {
-                                Label("Open Folder", systemImage: "folder")
-                            }
-                            .controlSize(.small)
-
-                            Button {
-                                NotificationCenter.default.post(name: MetalRideRenderer.reloadAssetsNotification, object: nil)
-                            } label: {
-                                Label("Reload", systemImage: "arrow.clockwise")
-                            }
-                            .controlSize(.small)
-                        }
-                    }
-                    .padding(16)
-                    .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
                 }
                 .frame(maxWidth: .infinity)
 

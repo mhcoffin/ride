@@ -14,6 +14,7 @@ public struct ContentView: View {
     @State private var pendingOpenJerseyEditor = false
     @State private var pendingOpenUpdateSheet = false
     @State private var showJerseyEditor = false
+    @State private var hostWindowSize: CGSize = SetupSheetView.defaultHostSize
     @StateObject private var lookKeyMonitor = HoldToLookKeyMonitor()
     @AppStorage(ZwiftClickController.enabledKey) private var clickEnabled = false
 
@@ -146,6 +147,22 @@ public struct ContentView: View {
             }
         }
         .frame(minWidth: 960, minHeight: 620)
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear {
+                        if proxy.size.width > 100 && proxy.size.height > 100 {
+                            hostWindowSize = proxy.size
+                        }
+                    }
+                    .onChange(of: proxy.size) { _, newSize in
+                        if newSize.width > 100 && newSize.height > 100 && hostWindowSize != newSize {
+                            hostWindowSize = newSize
+                        }
+                    }
+            }
+            .ignoresSafeArea()
+        )
         .sheet(isPresented: $showSetupSheet, onDismiss: {
             if pendingOpenJerseyEditor {
                 pendingOpenJerseyEditor = false
@@ -165,6 +182,7 @@ public struct ContentView: View {
                 strava: strava,
                 updater: updater,
                 initialTab: setupInitialTab,
+                preferredSize: SetupSheetView.sheetSize(forHostSize: hostWindowSize),
                 onOpenJerseyEditor: {
                     pendingOpenJerseyEditor = true
                     showSetupSheet = false

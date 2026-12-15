@@ -7867,4 +7867,29 @@ final class RideTests: XCTestCase {
             XCTAssertFalse(panel.isVisible)
         }
     }
+
+    @MainActor
+    func testSetupSheetSizeCovers80PercentOfHostWindow() {
+        // Default 1280x800 app window -> 80% = 1024x640
+        let defaultSize = SetupSheetView.sheetSize(forHostSize: CGSize(width: 1280, height: 800))
+        XCTAssertEqual(defaultSize.width, 1024, accuracy: 1.0)
+        XCTAssertEqual(defaultSize.height, 640, accuracy: 1.0)
+
+        // Larger 1728x1080 full-screen app window -> 80% = 1382x864
+        let largeSize = SetupSheetView.sheetSize(forHostSize: CGSize(width: 1728, height: 1080))
+        XCTAssertEqual(largeSize.width, 1382, accuracy: 1.0)
+        XCTAssertEqual(largeSize.height, 864, accuracy: 1.0)
+
+        // Minimum 960x620 app window -> usable floor (820x560) keeps Quick Entry unclipped while staying inside host bounds
+        let minSize = SetupSheetView.sheetSize(forHostSize: CGSize(width: 960, height: 620))
+        XCTAssertEqual(minSize.width, 820, accuracy: 1.0)
+        XCTAssertEqual(minSize.height, 560, accuracy: 1.0)
+        XCTAssertLessThan(minSize.width, 960)
+        XCTAssertLessThan(minSize.height, 620)
+
+        // Degenerate/non-finite host size falls back safely to 80% of default 1280x800
+        let fallbackSize = SetupSheetView.sheetSize(forHostSize: CGSize(width: 0, height: CGFloat.nan))
+        XCTAssertEqual(fallbackSize.width, 1024, accuracy: 1.0)
+        XCTAssertEqual(fallbackSize.height, 640, accuracy: 1.0)
+    }
 }
