@@ -461,7 +461,7 @@ private struct RecoveryCheckpointBanner: View {
                             Text("· \(Int(avgW.rounded())) W avg")
                                 .monospacedDigit()
                         }
-                        Text("· \(String(format: "%.1f km", cp.liveDistanceMeters / 1000.0))")
+                        Text("· \(engine.unitSystem.formatDistance(meters: cp.liveDistanceMeters))")
                             .monospacedDigit()
                     }
                     .font(.system(size: 11, weight: .medium))

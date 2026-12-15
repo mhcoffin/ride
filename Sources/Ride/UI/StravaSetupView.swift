@@ -255,7 +255,7 @@ public struct StravaSetupView: View {
         var parts: [String] = [
             r.startedAt.formatted(date: .abbreviated, time: .shortened),
             formatTime(r.timerSeconds),
-            String(format: "%.1f km", r.distanceMeters / 1000.0)
+            engine.unitSystem.formatDistance(meters: r.distanceMeters)
         ]
         if let np = r.normalizedPower {
             parts.append("\(Int(np.rounded()))W NP")

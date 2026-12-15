@@ -116,35 +116,37 @@ public struct TopControlBar: View {
                 .buttonStyle(.plain)
                 .help("Next Interval")
 
-                Divider().frame(height: 14).overlay(.white.opacity(0.2))
+                if engine.trainerMode == .simulator {
+                    Divider().frame(height: 14).overlay(.white.opacity(0.2))
 
-                Button { engine.cyclePlaybackSpeed() } label: {
-                    Text("\(Int(engine.playbackSpeed))×")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(engine.playbackSpeed > 1 ? Color.orange.opacity(0.8) : Color.white.opacity(0.12), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .help("Preview Speed (1× / 4× / 12×)")
-
-                if engine.canFreeze {
-                    Button { engine.toggleFreeze() } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "snowflake")
-                                .font(.system(size: 11, weight: .bold))
-                            Text("Freeze")
-                                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            engine.isFrozen ? Color.cyan.opacity(0.75) : Color.white.opacity(0.12),
-                            in: Capsule()
-                        )
+                    Button { engine.cyclePlaybackSpeed() } label: {
+                        Text("\(Int(engine.playbackSpeed))×")
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(engine.playbackSpeed > 1 ? Color.orange.opacity(0.8) : Color.white.opacity(0.12), in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .help("Freeze rendering & simulation to save power (F)")
+                    .help("Preview Speed (1× / 4× / 12×)")
+
+                    if engine.canFreeze {
+                        Button { engine.toggleFreeze() } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "snowflake")
+                                    .font(.system(size: 11, weight: .bold))
+                                Text("Freeze")
+                                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(
+                                engine.isFrozen ? Color.cyan.opacity(0.75) : Color.white.opacity(0.12),
+                                in: Capsule()
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .help("Freeze rendering & simulation to save power (F)")
+                    }
                 }
             }
             .padding(.horizontal, 8)
@@ -323,7 +325,7 @@ public struct IntervalBannerHUD: View {
                             Image(systemName: "flag.fill")
                                 .font(.system(size: 11, weight: .bold))
                                 .foregroundStyle(Color.orange)
-                            Text(formatSegmentDistance(engine.segmentRemainingMeters))
+                            Text(engine.unitSystem.formatShortDistance(meters: engine.segmentRemainingMeters))
                                 .font(.system(size: 22, weight: .heavy, design: .monospaced))
                                 .monospacedDigit()
                                 .foregroundStyle(.white)
@@ -402,7 +404,7 @@ public struct IntervalBannerHUD: View {
                         Text(
                             engine.trainerMode == .bluetooth
                                 ? "PAUSED · PEDAL TO START"
-                                : "PAUSED · PEDAL TO START (SPACE)"
+                                : "SIMULATOR PAUSED · PRESS PLAY OR SPACE"
                         )
                         .font(.system(size: 11, weight: .heavy, design: .rounded))
                         .tracking(0.8)
@@ -414,7 +416,11 @@ public struct IntervalBannerHUD: View {
                     .overlay(Capsule().strokeBorder(Color.green.opacity(0.70), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
-                .help("Start pedaling on your trainer (or press Space) to begin the workout")
+                .help(
+                    engine.trainerMode == .bluetooth
+                        ? "Start pedaling on your smart trainer (or press Space) to begin the workout"
+                        : "Press Play or Space to start the Desk Simulator preview"
+                )
             } else if engine.isAutoPaused {
                 HStack(spacing: 6) {
                     Image(systemName: "pause.circle.fill")
@@ -489,10 +495,16 @@ public struct PowerAndMetricsHUD: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .firstTextBaseline, spacing: 12) {
                         VStack(alignment: .leading, spacing: 0) {
-                            Text("POWER")
-                                .font(.system(size: 10, weight: .bold, design: .rounded))
-                                .tracking(1.1)
-                                .foregroundStyle(.white.opacity(0.65))
+                            HStack(spacing: 6) {
+                                Text("POWER")
+                                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                                    .tracking(1.1)
+                                    .foregroundStyle(.white.opacity(0.65))
+                                Text(String(format: "%.2f W/kg", engine.currentWattsPerKg))
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.white.opacity(0.78))
+                            }
                             HStack(alignment: .firstTextBaseline, spacing: 3) {
                                 Text("\(Int(engine.currentWatts.rounded()))")
                                     .font(.system(size: 46, weight: .black, design: .rounded))
@@ -571,13 +583,21 @@ public struct PowerAndMetricsHUD: View {
 
             Spacer()
 
-            // Right: Cadence, HR, Speed, Distance, Elevation
+            // Right: Cadence (with optional target), HR, Speed, Climb, Elapsed
             HStack(spacing: 16) {
-                metricTile(label: "CADENCE", value: "\(Int(engine.cadenceRPM.rounded()))", unit: "RPM")
+                cadenceTile
                 metricTile(label: "HEART RATE", value: engine.heartRateBPM.map { "\($0)" } ?? "--", unit: "BPM")
                 Divider().frame(height: 30).overlay(.white.opacity(0.18))
-                metricTile(label: "SPEED", value: String(format: "%.1f", engine.currentSpeedKmh), unit: "KM/H")
-                metricTile(label: "CLIMB", value: "\(Int(engine.elevationGainedMeters.rounded()))", unit: "M")
+                metricTile(
+                    label: "SPEED",
+                    value: engine.unitSystem.formatSpeedValue(fromKmh: engine.currentSpeedKmh),
+                    unit: engine.unitSystem.speedUnitLabel
+                )
+                metricTile(
+                    label: "CLIMB",
+                    value: "\(Int(engine.unitSystem.elevationValue(fromMeters: engine.elevationGainedMeters).rounded()))",
+                    unit: engine.unitSystem.elevationUnitLabel
+                )
                 metricTile(label: "ELAPSED", value: formatTime(engine.elapsed), unit: "/ \(formatTime(engine.currentWorkout.totalDuration))")
             }
             .padding(.horizontal, 16)
@@ -597,6 +617,40 @@ public struct PowerAndMetricsHUD: View {
         if ratio >= 1.12 { return Color.orange }
         if ratio <= 0.88 { return Color(red: 0.45, green: 0.85, blue: 1.0) }
         return .white
+    }
+
+    private var cadenceTile: some View {
+        let targetCad = engine.currentTargetCadence
+        let tint: Color = {
+            guard let targetCad, !engine.isEffectivelyPaused, engine.cadenceRPM >= 5 else { return .white }
+            let delta = abs(engine.cadenceRPM - Double(targetCad))
+            if delta <= 5.0 { return .mint }
+            if delta <= 12.0 { return .white }
+            return .orange
+        }()
+        return VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 4) {
+                Text("CADENCE")
+                    .font(.system(size: 9, weight: .bold, design: .rounded))
+                    .tracking(1.0)
+                    .foregroundStyle(.white.opacity(0.6))
+                if let targetCad {
+                    Text("· TGT \(targetCad)")
+                        .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.cyan.opacity(0.9))
+                }
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text("\(Int(engine.cadenceRPM.rounded()))")
+                    .font(.system(size: 20, weight: .heavy, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(tint)
+                Text("RPM")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.6))
+            }
+        }
     }
 
     private func metricTile(label: String, value: String, unit: String, tint: Color = .white) -> some View {

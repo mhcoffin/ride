@@ -1271,9 +1271,11 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         snapshotKey: String? = nil,
         ftp: Double,
         intensityBias: Double,
-        ergMode: ErgControlMode
+        ergMode: ErgControlMode,
+        unitSystem: MeasurementUnitSystem = .metric
     ) {
-        let wattKey = Int((ftp * intensityBias * 10.0).rounded()) * 4 + ergMode.rawValue
+        let unitBit = (unitSystem == .imperial) ? 1 : 0
+        let wattKey = (Int((ftp * intensityBias * 10.0).rounded()) * 4 + ergMode.rawValue) * 2 + unitBit
         let geometryChanged = uploadedSignCourseVersion != version
             || uploadedSignUsesValleyCourse != usesValleyCourse
             || (version == -999 && uploadedSignSnapshotKey != snapshotKey)
@@ -1296,7 +1298,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 gates: course.gates,
                 ftp: ftp,
                 intensityBias: intensityBias,
-                ergControlMode: ergMode
+                ergControlMode: ergMode,
+                unitSystem: unitSystem
             )
             uploadedSignCourseVersion = version
             uploadedSignUsesValleyCourse = usesValleyCourse
@@ -1309,7 +1312,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 gates: course.gates,
                 ftp: ftp,
                 intensityBias: intensityBias,
-                ergControlMode: ergMode
+                ergControlMode: ergMode,
+                unitSystem: unitSystem
             )
             uploadedSignWattKey = wattKey
         }
@@ -1595,7 +1599,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 usesValleyCourse: engine.visualStyle == .riverValley,
                 ftp: engine.ftp,
                 intensityBias: engine.intensityBias,
-                ergMode: engine.ergControlMode
+                ergMode: engine.ergControlMode,
+                unitSystem: engine.unitSystem
             )
         }
         ensureCustomJerseyTexture(engine: engine)
@@ -1675,7 +1680,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 snapshotKey: snapKey,
                 ftp: snapshot.ftp,
                 intensityBias: snapshot.intensityBias,
-                ergMode: snapshot.ergControlMode
+                ergMode: snapshot.ergControlMode,
+                unitSystem: snapshot.unitSystem
             )
         }
 

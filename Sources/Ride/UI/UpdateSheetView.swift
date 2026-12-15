@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Modal sheet for checking, reviewing, and installing Ride updates published via iCloud Drive.
+/// Modal sheet for checking, reviewing, and installing Ride updates from GitHub Releases or a local folder.
 public struct UpdateSheetView: View {
     @ObservedObject var updater: AppUpdater
     @ObservedObject var engine: RideEngine
@@ -58,38 +58,43 @@ public struct UpdateSheetView: View {
 
                     HStack(spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Releases Folder")
+                            Text("Update Source")
                                 .font(.caption.bold())
                                 .foregroundStyle(.secondary)
                             Text(updater.displayReleasesPath)
                                 .font(.system(size: 11.5, design: .monospaced))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
-                                .help(updater.releasesDirectory.path)
+                                .help(updater.isUsingCustomFolder ? updater.releasesDirectory.path : AppUpdaterCore.defaultGitHubReleasesPageURL.absoluteString)
                         }
 
                         Spacer()
 
-                        Button("Choose…") {
-                            chooseReleasesFolder()
-                        }
-                        .controlSize(.small)
-                        .disabled(updater.state.isBusy)
-
                         if updater.isUsingCustomFolder {
-                            Button("iCloud Default") {
+                            Button("Use GitHub") {
                                 updater.setCustomReleasesFolder(nil)
                             }
                             .controlSize(.small)
                             .disabled(updater.state.isBusy)
-                        }
 
-                        if FileManager.default.fileExists(atPath: updater.releasesDirectory.path) {
-                            Button("Reveal") {
-                                NSWorkspace.shared.open(updater.releasesDirectory)
+                            if FileManager.default.fileExists(atPath: updater.releasesDirectory.path) {
+                                Button("Reveal") {
+                                    NSWorkspace.shared.open(updater.releasesDirectory)
+                                }
+                                .controlSize(.small)
+                            }
+                        } else {
+                            Button("View Releases ↗") {
+                                NSWorkspace.shared.open(AppUpdaterCore.defaultGitHubReleasesPageURL)
                             }
                             .controlSize(.small)
                         }
+
+                        Button("Local Folder…") {
+                            chooseReleasesFolder()
+                        }
+                        .controlSize(.small)
+                        .disabled(updater.state.isBusy)
                     }
                 }
             }
@@ -120,7 +125,7 @@ public struct UpdateSheetView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Checking for updates…")
                         .font(.headline)
-                    Text("Looking for latest.json in \(updater.displayReleasesPath)")
+                    Text("Checking \(updater.displayReleasesPath)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -162,7 +167,7 @@ public struct UpdateSheetView: View {
                         HStack(spacing: 8) {
                             Text("Update Available")
                                 .font(.headline)
-                            Text("v\(manifest.version) (build \(manifest.build))")
+                            Text(manifest.displayVersionLabel)
                                 .font(.system(size: 11.5, weight: .bold, design: .monospaced))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 2)
@@ -175,6 +180,12 @@ public struct UpdateSheetView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
+                    if let pageURL = manifest.releasePageURL {
+                        Button("Release Notes ↗") {
+                            NSWorkspace.shared.open(pageURL)
+                        }
+                        .controlSize(.small)
+                    }
                 }
 
                 if let notes = manifest.notes?.trimmingCharacters(in: .whitespacesAndNewlines), !notes.isEmpty {
@@ -277,13 +288,13 @@ public struct UpdateSheetView: View {
         case .folderUnavailable(let path):
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "icloud.slash")
+                    Image(systemName: "folder.badge.questionmark")
                         .font(.system(size: 22))
                         .foregroundStyle(.orange)
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Releases Folder Not Found")
                             .font(.headline)
-                        Text("Could not find \(path). Enable iCloud Drive in System Settings → Apple Account → iCloud → Drive (and run ./scripts/publish.sh on your Mac Studio), or choose a custom folder below.")
+                        Text("Could not find \(path). Choose another local folder or switch back to GitHub Releases below.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)

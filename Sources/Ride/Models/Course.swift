@@ -68,13 +68,12 @@ public struct CourseGate: Identifiable, Sendable {
     }
 
     public var formattedSignDistance: String {
+        formattedSignDistance(unitSystem: .metric)
+    }
+
+    public func formattedSignDistance(unitSystem: MeasurementUnitSystem) -> String {
         if isFinish { return "WORKOUT COMPLETE" }
-        let meters = max(10, nextSegmentDistance)
-        if meters >= 1000 {
-            return String(format: "%.2f km", meters / 1000.0)
-        }
-        let rounded = Int((meters / 10.0).rounded()) * 10
-        return "\(max(10, rounded)) m"
+        return unitSystem.formatSignDistance(meters: max(10, nextSegmentDistance))
     }
 }
 

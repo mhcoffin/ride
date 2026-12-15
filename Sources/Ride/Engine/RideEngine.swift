@@ -5,9 +5,27 @@ import Combine
 
 public enum TrainerMode: String, CaseIterable, Identifiable {
     case simulator = "Simulator"
-    case bluetooth = "Wahoo KICKR (BLE)"
+    case bluetooth = "Bluetooth Trainer"
 
     public var id: String { rawValue }
+
+    public var storageKey: String {
+        switch self {
+        case .simulator: return "simulator"
+        case .bluetooth: return "bluetooth"
+        }
+    }
+
+    public init?(storageKey: String) {
+        switch storageKey {
+        case "simulator", "Simulator":
+            self = .simulator
+        case "bluetooth", "Bluetooth Trainer", "Wahoo KICKR (BLE)":
+            self = .bluetooth
+        default:
+            return nil
+        }
+    }
 }
 
 @MainActor
@@ -18,7 +36,14 @@ public final class RideEngine: ObservableObject {
     @Published public private(set) var course: Course
 
     // Settings
-    private static let ftpDefaultsKey = "ride.userFTP"
+    public static let ftpDefaultsKey = "ride.userFTP"
+    public static let trainerModeDefaultsKey = "ride.trainerMode"
+    public static let riderWeightKgDefaultsKey = "ride.riderWeightKg"
+    public static let unitSystemDefaultsKey = "ride.unitSystem"
+    public static let intervalAudioCuesDefaultsKey = "ride.intervalAudioCuesEnabled"
+    public nonisolated static let defaultRiderWeightKg: Double = 75.0
+    public nonisolated static let minRiderWeightKg: Double = 35.0
+    public nonisolated static let maxRiderWeightKg: Double = 180.0
     private static let wildlifeDensitiesDefaultsKey = "ride.wildlifeDensities"
     private static let legacyWildlifeDensityKey = "ride.wildlifeDensity"
     private static let legacyIncludePrehistoricKey = "ride.includePrehistoricWildlife"
@@ -33,17 +58,63 @@ public final class RideEngine: ObservableObject {
 
     @Published public var ftp: Double = 260 {
         didSet {
-            UserDefaults.standard.set(ftp, forKey: Self.ftpDefaultsKey)
-            simulatedTrainer.ftp = ftp
+            let clamped = max(50.0, min(600.0, ftp.rounded()))
+            if clamped != ftp {
+                ftp = clamped
+                return
+            }
+            userDefaults.set(clamped, forKey: Self.ftpDefaultsKey)
+            simulatedTrainer.ftp = clamped
             updateDerivedState()
             pushERGTarget()
+        }
+    }
+    /// Rider body weight in kilograms (used for live W/kg and weight-aware climbing physics).
+    @Published public var riderWeightKg: Double = 75.0 {
+        didSet {
+            let clamped = max(Self.minRiderWeightKg, min(Self.maxRiderWeightKg, (riderWeightKg * 10.0).rounded() / 10.0))
+            if clamped != riderWeightKg {
+                riderWeightKg = clamped
+                return
+            }
+            userDefaults.set(clamped, forKey: Self.riderWeightKgDefaultsKey)
+        }
+    }
+    /// Preferred display unit system (metric km/h & kg vs imperial mph & lb).
+    @Published public var unitSystem: MeasurementUnitSystem = .metric {
+        didSet {
+            userDefaults.set(unitSystem.rawValue, forKey: Self.unitSystemDefaultsKey)
+        }
+    }
+    /// Enables 3-2-1 interval countdown ticks and transition chimes during active rides.
+    @Published public var intervalAudioCuesEnabled: Bool = true {
+        didSet {
+            userDefaults.set(intervalAudioCuesEnabled, forKey: Self.intervalAudioCuesDefaultsKey)
         }
     }
     @Published public var intensityBias: Double = 1.0 { // 0.70 .. 1.30
         didSet { pushERGTarget() }
     }
     @Published public var visualStyle: VisualStyle = .alpineHigh
-    @Published public var playbackSpeed: Double = 1.0   // 1x, 4x, 12x for desk preview
+    @Published public var playbackSpeed: Double = 1.0 {   // 1x, 4x, 12x for desk preview (locked to 1x in Bluetooth)
+        didSet {
+            if trainerMode == .bluetooth && playbackSpeed != 1.0 {
+                playbackSpeed = 1.0
+            }
+        }
+    }
+    /// Effective workout playback speed multiplier (always `1.0` during live Bluetooth trainer rides).
+    public var effectivePlaybackSpeed: Double {
+        trainerMode == .bluetooth ? 1.0 : playbackSpeed
+    }
+    /// Live watts per kilogram based on `currentWatts` and `riderWeightKg`.
+    public var currentWattsPerKg: Double {
+        currentWatts / max(Self.minRiderWeightKg, riderWeightKg)
+    }
+    /// Target watts per kilogram based on `targetWatts` and `riderWeightKg`.
+    public var targetWattsPerKg: Double {
+        targetWatts / max(Self.minRiderWeightKg, riderWeightKg)
+    }
     @Published public var showMinimalHUD: Bool = false
     /// Per-species wildlife density controls (0.0 = off, 1.0 = maximum density; instant GPU filtering).
     @Published public var wildlifeDensities: WildlifeDensitySettings = .default {
@@ -134,6 +205,7 @@ public final class RideEngine: ObservableObject {
                 elapsed = timelineProgressTime
                 updateDerivedState()
             }
+            syncAudioCueBaseline()
             pushTrainerControl()
         }
     }
@@ -268,6 +340,7 @@ public final class RideEngine: ObservableObject {
     @Published public private(set) var currentZone: PowerZone = .endurance
     @Published public private(set) var currentIntervalName: String = ""
     @Published public private(set) var currentIntervalIndex: Int = 0
+    @Published public private(set) var currentTargetCadence: Int? = nil
     @Published public private(set) var intervalRemaining: TimeInterval = 0
     @Published public private(set) var nextIntervalSummary: String?
 
@@ -312,21 +385,60 @@ public final class RideEngine: ObservableObject {
     public static let bluetoothTelemetryStaleSeconds: TimeInterval = 4.5
     private var lastBluetoothPowerDate: Date? = nil
     private var checkpointAccumulatedSeconds: TimeInterval = 0
+    private let userDefaults: UserDefaults
+    private let persistTrainerMode: Bool
+    private let audioCuePlayer = IntervalAudioCuePlayer()
+    private let audioCueHandler: ((IntervalAudioCue) -> Void)?
+    private var lastAudioIntervalIndex: Int = 0
+    private var lastAudioCountdownSecond: Int? = nil
+    private var didPlayWorkoutCompleteCue: Bool = false
 
     public init(
         workout: Workout = .arcadeShowcase,
         loadPersistedCustomJersey: Bool = true,
         activityRecorder: ActivityRecorder? = nil,
         bluetoothTrainer: BluetoothFTMSTrainer? = nil,
-        startPlaying: Bool = true
+        startPlaying: Bool = true,
+        persistTrainerMode: Bool = false,
+        userDefaults: UserDefaults = .standard,
+        audioCueHandler: ((IntervalAudioCue) -> Void)? = nil
     ) {
+        self.userDefaults = userDefaults
+        self.persistTrainerMode = persistTrainerMode
+        self.audioCueHandler = audioCueHandler
         self.activityRecorder = activityRecorder ?? ActivityRecorder()
-        self.bluetoothTrainer = bluetoothTrainer ?? BluetoothFTMSTrainer()
+        let resolvedBluetoothTrainer = bluetoothTrainer ?? BluetoothFTMSTrainer(userDefaults: userDefaults)
+        self.bluetoothTrainer = resolvedBluetoothTrainer
         self.currentWorkout = workout
         self.course = CourseGenerator.generate(from: workout)
-        let savedFTP = UserDefaults.standard.double(forKey: Self.ftpDefaultsKey)
+
+        let savedFTP = userDefaults.double(forKey: Self.ftpDefaultsKey)
         if savedFTP >= 50 && savedFTP <= 600 {
-            self.ftp = savedFTP
+            self._ftp = Published(initialValue: savedFTP.rounded())
+        }
+        self.simulatedTrainer.ftp = self.ftp
+
+        let savedWeight = userDefaults.double(forKey: Self.riderWeightKgDefaultsKey)
+        if savedWeight >= Self.minRiderWeightKg && savedWeight <= Self.maxRiderWeightKg {
+            self._riderWeightKg = Published(initialValue: (savedWeight * 10.0).rounded() / 10.0)
+        }
+        if let rawUnits = userDefaults.string(forKey: Self.unitSystemDefaultsKey),
+           let savedUnits = MeasurementUnitSystem(rawValue: rawUnits) {
+            self._unitSystem = Published(initialValue: savedUnits)
+        }
+        if userDefaults.object(forKey: Self.intervalAudioCuesDefaultsKey) != nil {
+            self._intervalAudioCuesEnabled = Published(initialValue: userDefaults.bool(forKey: Self.intervalAudioCuesDefaultsKey))
+        }
+        if persistTrainerMode {
+            if let savedModeRaw = userDefaults.string(forKey: Self.trainerModeDefaultsKey),
+               let savedMode = TrainerMode(storageKey: savedModeRaw) {
+                self._trainerMode = Published(initialValue: savedMode)
+                if savedModeRaw != savedMode.storageKey {
+                    userDefaults.set(savedMode.storageKey, forKey: Self.trainerModeDefaultsKey)
+                }
+            } else if resolvedBluetoothTrainer.rememberedTrainerID != nil {
+                self._trainerMode = Published(initialValue: .bluetooth)
+            }
         }
         if let data = UserDefaults.standard.data(forKey: Self.wildlifeDensitiesDefaultsKey),
            let decoded = try? JSONDecoder().decode(WildlifeDensitySettings.self, from: data) {
@@ -374,7 +486,8 @@ public final class RideEngine: ObservableObject {
         }
         loadSavedWorkouts()
         setupTrainers()
-        selectWorkout(workout, startPlaying: startPlaying)
+        let effectiveStartPlaying = (trainerMode == .bluetooth) ? false : startPlaying
+        selectWorkout(workout, startPlaying: effectiveStartPlaying)
         startClock()
         willTerminateObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
@@ -575,7 +688,16 @@ public final class RideEngine: ObservableObject {
         }
         bluetoothSensorStatus = bluetoothTrainer.sensorStatus
 
-        simulatedTrainer.start()
+        if trainerMode == .bluetooth {
+            playbackSpeed = 1.0
+            currentWatts = 0
+            cadenceRPM = 0
+            heartRateBPM = nil
+            trainerState = bluetoothTrainer.connectionState
+            bluetoothTrainer.startScanning(autoReconnectRemembered: true)
+        } else {
+            simulatedTrainer.start()
+        }
     }
 
     private func autoSaveActiveRealRideIfNeeded() {
@@ -586,6 +708,9 @@ public final class RideEngine: ObservableObject {
     }
 
     private func switchTrainerMode() {
+        if persistTrainerMode {
+            userDefaults.set(trainerMode.storageKey, forKey: Self.trainerModeDefaultsKey)
+        }
         autoSaveActiveRealRideIfNeeded()
         activityRecorder.discardCurrentRecording()
         checkpointAccumulatedSeconds = 0
@@ -606,6 +731,7 @@ public final class RideEngine: ObservableObject {
             pushERGTarget()
         case .bluetooth:
             simulatedTrainer.stop()
+            playbackSpeed = 1.0
             // Clear simulated telemetry so rides without live sensors never carry fake watts/cadence/HR.
             currentWatts = 0
             cadenceRPM = 0
@@ -689,6 +815,7 @@ public final class RideEngine: ObservableObject {
         }
         lastTickDate = Date()
         updateDerivedState()
+        syncAudioCueBaseline()
         softErgController.resetForSegment(targetWatts: targetWatts)
         syncSoftErgPublishedState()
         pushTrainerControl()
@@ -808,6 +935,7 @@ public final class RideEngine: ObservableObject {
         // Re-persist immediately in case auto-saving a live ride above cleared the checkpoint file on disk.
         activityRecorder.writeRecoveryCheckpoint(cp, sync: true)
         updateDerivedState()
+        syncAudioCueBaseline()
         softErgController.resetForSegment(targetWatts: targetWatts)
         syncSoftErgPublishedState()
         pushTrainerControl()
@@ -891,6 +1019,7 @@ public final class RideEngine: ObservableObject {
         lastTickDate = Date()
         recomputeElevationGain(upTo: min(elapsed, currentWorkout.totalDuration))
         updateDerivedState()
+        syncAudioCueBaseline()
         softErgController.resetForSegment(targetWatts: targetWatts)
         syncSoftErgPublishedState()
         pushTrainerControl()
@@ -919,6 +1048,10 @@ public final class RideEngine: ObservableObject {
     }
 
     public func cyclePlaybackSpeed() {
+        guard trainerMode != .bluetooth else {
+            playbackSpeed = 1.0
+            return
+        }
         switch playbackSpeed {
         case ..<2: playbackSpeed = 4.0
         case ..<8: playbackSpeed = 12.0
@@ -945,21 +1078,46 @@ public final class RideEngine: ObservableObject {
                 nominalSpeed: s.speed,
                 grade: s.grade,
                 actualWatts: currentWatts,
-                targetWatts: targetWatts
+                targetWatts: targetWatts,
+                riderWeightKg: riderWeightKg
             )
             updateDerivedState()
         }
     }
 
+    /// Grade-dependent speed multiplier from rider weight relative to the 75 kg reference rider (+8.5 kg bike).
+    /// Returns exactly `1.0` at `defaultRiderWeightKg` (75 kg) and on flat roads; lighter riders climb faster,
+    /// while heavier riders climb slightly slower and roll marginally faster on descents.
+    public static func weightSpeedMultiplier(
+        grade: Double,
+        riderWeightKg: Double = defaultRiderWeightKg
+    ) -> Double {
+        let clampedWeight = max(minRiderWeightKg, min(maxRiderWeightKg, riderWeightKg))
+        let referenceMass = defaultRiderWeightKg + 8.5
+        let actualMass = clampedWeight + 8.5
+        if abs(actualMass - referenceMass) < 0.001 { return 1.0 }
+        if grade > 0 {
+            let climbFactor = min(1.0, grade / 0.06)
+            let exponent = 0.78 * climbFactor
+            return max(0.65, min(1.45, pow(referenceMass / actualMass, exponent)))
+        } else if grade < 0 {
+            let descentFactor = min(1.0, abs(grade) / 0.04)
+            let exponent = 0.16 * descentFactor
+            return max(0.90, min(1.12, pow(actualMass / referenceMass, exponent)))
+        }
+        return 1.0
+    }
+
     /// Computes realistic grade-aware bicycle speed (m/s) in Soft-ERG mode when actual watts deviate from nominal target watts.
-    /// - Steep climbs: gravity dominates (speed scales ~linearly with power, exponent ~0.85).
+    /// - Steep climbs: gravity dominates (speed scales ~linearly with power, exponent ~0.85) and rider weight matters strongly.
     /// - Flats: aero drag dominates (speed scales closer to cube-root, exponent ~0.45).
     /// - Descents: gravity assists rolling even while soft-pedaling (exponent ~0.26).
     public static func computeSoftErgSpeedMS(
         nominalSpeed: Double,
         grade: Double,
         actualWatts: Double,
-        targetWatts: Double
+        targetWatts: Double,
+        riderWeightKg: Double = defaultRiderWeightKg
     ) -> Double {
         let ratio = max(0.20, min(2.35, actualWatts / max(30.0, targetWatts)))
         let exponent: Double
@@ -972,7 +1130,8 @@ public final class RideEngine: ObservableObject {
             let t = max(0.0, min(1.0, abs(grade) / 0.03))
             exponent = 0.45 - t * (0.45 - 0.26)
         }
-        return max(2.2, min(26.0, nominalSpeed * pow(ratio, exponent)))
+        let weightScale = weightSpeedMultiplier(grade: grade, riderWeightKg: riderWeightKg)
+        return max(2.2, min(26.0, nominalSpeed * pow(ratio, exponent) * weightScale))
     }
 
     public func makeRenderSnapshot(frameDelta: Double) -> RideRenderSnapshot {
@@ -983,6 +1142,7 @@ public final class RideEngine: ObservableObject {
         }
         let effectivelyPaused = isEffectivelyPaused || isFrozen
         let dtSinceTick = effectivelyPaused ? 0.0 : max(0, min(0.15, Date().timeIntervalSince(lastTickDate)))
+        let speedMultiplier = effectivePlaybackSpeed
 
         let liveElapsed: TimeInterval
         let liveDistance: Double
@@ -990,14 +1150,14 @@ public final class RideEngine: ObservableObject {
         let effectiveSpeedMS: Double
 
         if ergControlMode == .softERG {
-            liveElapsed = elapsed + dtSinceTick * playbackSpeed * coastFactor
-            let rawDist = rideDistanceMeters + dtSinceTick * liveRoadSpeedMS * playbackSpeed
+            liveElapsed = elapsed + dtSinceTick * speedMultiplier * coastFactor
+            let rawDist = rideDistanceMeters + dtSinceTick * liveRoadSpeedMS * speedMultiplier
             liveDistance = continueAfterWorkout ? rawDist : min(course.workoutEndDistance, rawDist)
             s = course.sampleForRide(atDistance: liveDistance)
             effectiveSpeedMS = effectivelyPaused ? 0.0 : liveRoadSpeedMS
         } else {
             if !effectivelyPaused {
-                let rawNext = elapsed + dtSinceTick * playbackSpeed * coastFactor
+                let rawNext = elapsed + dtSinceTick * speedMultiplier * coastFactor
                 liveElapsed = continueAfterWorkout ? rawNext : min(currentWorkout.totalDuration, rawNext)
             } else {
                 liveElapsed = elapsed
@@ -1029,7 +1189,8 @@ public final class RideEngine: ObservableObject {
             lookYaw: lookYawTarget,
             customJerseyEnabled: customJersey.isEnabled && customJerseySourceCGImage != nil,
             riderAppearance: riderAppearance,
-            renderPerformance: renderPerformance
+            renderPerformance: renderPerformance,
+            unitSystem: unitSystem
         )
     }
 
@@ -1122,21 +1283,25 @@ public final class RideEngine: ObservableObject {
             coastFactor = min(1.0, coastFactor + dt * 3.0)
         }
 
+        let wasExtended = isExtendedRide
+        let speedMultiplier = effectivePlaybackSpeed
+
         if ergControlMode == .softERG {
             let prevSample = course.sampleForRide(atDistance: rideDistanceMeters)
-            elapsed += dt * playbackSpeed * coastFactor
+            elapsed += dt * speedMultiplier * coastFactor
 
             // Compute realistic grade-aware bicycle speed from live output power vs nominal target power
             let desiredSpeed = Self.computeSoftErgSpeedMS(
                 nominalSpeed: prevSample.speed,
                 grade: prevSample.grade,
                 actualWatts: currentWatts,
-                targetWatts: targetWatts
+                targetWatts: targetWatts,
+                riderWeightKg: riderWeightKg
             ) * coastFactor
             let speedBlend = 1.0 - exp(-dt * 2.4)
             liveRoadSpeedMS += (desiredSpeed - liveRoadSpeedMS) * speedBlend
 
-            rideDistanceMeters += liveRoadSpeedMS * playbackSpeed * dt
+            rideDistanceMeters += liveRoadSpeedMS * speedMultiplier * dt
             if rideDistanceMeters >= course.workoutEndDistance {
                 if softErgFinishElapsed == nil {
                     softErgFinishElapsed = elapsed
@@ -1173,7 +1338,7 @@ public final class RideEngine: ObservableObject {
             }
         } else {
             let prevSample = course.sampleForRide(atElapsed: elapsed)
-            elapsed += dt * playbackSpeed * coastFactor
+            elapsed += dt * speedMultiplier * coastFactor
             if !continueAfterWorkout && elapsed >= currentWorkout.totalDuration {
                 elapsed = currentWorkout.totalDuration
                 isPlaying = false
@@ -1190,6 +1355,7 @@ public final class RideEngine: ObservableObject {
         }
 
         updateDerivedState()
+        evaluateIntervalAudioCues(wasExtended: wasExtended, dt: dt, speedMultiplier: speedMultiplier)
         let isActivelyRecording: Bool
         if trainerMode == .bluetooth {
             isActivelyRecording = isPlaying && !isAutoPaused && (cadenceRPM >= 5.0 || currentWatts >= 15.0)
@@ -1338,6 +1504,78 @@ public final class RideEngine: ObservableObject {
         elevationGainedMeters = gain
     }
 
+    private func syncAudioCueBaseline() {
+        lastAudioIntervalIndex = currentIntervalIndex
+        didPlayWorkoutCompleteCue = isExtendedRide
+        if !isExtendedRide && intervalRemaining > 0.01 && intervalRemaining <= 3.0 {
+            lastAudioCountdownSecond = min(3, max(1, Int(ceil(intervalRemaining))))
+        } else {
+            lastAudioCountdownSecond = nil
+        }
+    }
+
+    private func emitAudioCue(_ cue: IntervalAudioCue) {
+        guard intervalAudioCuesEnabled else { return }
+        if let handler = audioCueHandler {
+            handler(cue)
+        } else {
+            audioCuePlayer.play(cue)
+        }
+    }
+
+    private func evaluateIntervalAudioCues(wasExtended: Bool, dt: TimeInterval, speedMultiplier: Double) {
+        guard dt > 0, speedMultiplier <= 1.5 else {
+            syncAudioCueBaseline()
+            return
+        }
+
+        let reachedFinish = (!wasExtended && isExtendedRide)
+            || (!continueAfterWorkout && !isPlaying && (
+                ergControlMode == .softERG
+                    ? (course.workoutEndDistance > 1.0 && rideDistanceMeters >= course.workoutEndDistance)
+                    : (currentWorkout.totalDuration > 0 && elapsed >= currentWorkout.totalDuration)
+            ))
+
+        if reachedFinish {
+            if !didPlayWorkoutCompleteCue {
+                didPlayWorkoutCompleteCue = true
+                lastAudioCountdownSecond = nil
+                lastAudioIntervalIndex = currentIntervalIndex
+                emitAudioCue(.workoutComplete)
+            }
+            return
+        }
+
+        guard !isExtendedRide, isPlaying, !isAutoPaused else { return }
+
+        if currentIntervalIndex != lastAudioIntervalIndex {
+            let prevFrac: Double
+            if lastAudioIntervalIndex >= 0 && lastAudioIntervalIndex < currentWorkout.intervals.count {
+                prevFrac = currentWorkout.intervals[lastAudioIntervalIndex].endPowerFraction
+            } else {
+                prevFrac = 0.5
+            }
+            let nextFrac: Double
+            if currentIntervalIndex >= 0 && currentIntervalIndex < currentWorkout.intervals.count {
+                nextFrac = currentWorkout.intervals[currentIntervalIndex].startPowerFraction
+            } else {
+                nextFrac = prevFrac
+            }
+            lastAudioIntervalIndex = currentIntervalIndex
+            lastAudioCountdownSecond = nil
+            emitAudioCue(.intervalStart(isHarder: nextFrac >= prevFrac))
+            return
+        }
+
+        if intervalRemaining > 0.01 && intervalRemaining <= 3.0 {
+            let sec = min(3, max(1, Int(ceil(intervalRemaining))))
+            if sec < (lastAudioCountdownSecond ?? 4) {
+                lastAudioCountdownSecond = sec
+                emitAudioCue(.countdown(secondsRemaining: sec))
+            }
+        }
+    }
+
     private func updateDerivedState() {
         syncDisplaySleepPrevention()
         let sample: CourseSample
@@ -1367,6 +1605,7 @@ public final class RideEngine: ObservableObject {
             currentZone = PowerZone.from(ftpFraction: finalFrac)
             currentIntervalIndex = max(0, currentWorkout.intervals.count - 1)
             currentIntervalName = "Extended Ride"
+            currentTargetCadence = currentWorkout.intervals.last?.targetCadence
             intervalRemaining = extendedRideDuration
             segmentRemainingMeters = 0
             timelineProgressTime = currentWorkout.totalDuration
@@ -1376,6 +1615,7 @@ public final class RideEngine: ObservableObject {
             currentZone = PowerZone.from(ftpFraction: frac)
             currentIntervalIndex = seg.id
             currentIntervalName = seg.interval.name
+            currentTargetCadence = seg.interval.targetCadence
             let remMeters = max(0.0, seg.endDistance - rideDistanceMeters)
             segmentRemainingMeters = remMeters
             let speedForETA = max(2.0, liveRoadSpeedMS > 0.5 ? liveRoadSpeedMS : sample.speed)
@@ -1395,6 +1635,7 @@ public final class RideEngine: ObservableObject {
             currentZone = sample.zone
             currentIntervalIndex = info.index
             currentIntervalName = info.interval.name
+            currentTargetCadence = info.interval.targetCadence
             intervalRemaining = info.remaining
             timelineProgressTime = min(currentWorkout.totalDuration, elapsed)
             if info.index < course.segments.count {

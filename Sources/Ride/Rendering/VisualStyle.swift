@@ -267,6 +267,8 @@ public struct RideRenderSnapshot: Sendable {
     public var riderAppearance: RiderAppearanceSettings = .default
     /// Active graphics quality, internal render scale, and frame-rate cap.
     public var renderPerformance: RenderPerformanceSettings = .high
+    /// Active measurement unit system for 3D roadside distance signs in Soft-ERG mode.
+    public var unitSystem: MeasurementUnitSystem = .metric
 
     public var powerFraction: Double {
         targetWatts / max(1, ftp)

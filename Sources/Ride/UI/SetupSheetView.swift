@@ -238,22 +238,109 @@ public struct SetupSheetView: View {
             HStack(alignment: .top, spacing: 18) {
                 // Left column: FTP + ERG Control + Finish Behavior
                 VStack(alignment: .leading, spacing: 16) {
-                    // FTP card
-                    VStack(alignment: .leading, spacing: 10) {
-                        Label("Rider FTP", systemImage: "bolt.fill")
-                            .font(.headline)
+                    // Rider Profile card: FTP (1 W precision), Weight, Units, Audio Cues
+                    VStack(alignment: .leading, spacing: 12) {
                         HStack {
-                            Text("\(Int(engine.ftp)) W")
-                                .font(.system(size: 30, weight: .bold, design: .rounded))
-                                .monospacedDigit()
+                            Label("Rider Profile", systemImage: "bolt.fill")
+                                .font(.headline)
                             Spacer()
-                            Stepper("", value: $engine.ftp, in: 100...450, step: 5)
-                                .labelsHidden()
+                            Text(String(format: "%.2f W/kg", engine.ftp / max(RideEngine.minRiderWeightKg, engine.riderWeightKg)))
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(Color.accentColor.opacity(0.18), in: Capsule())
+                                .foregroundStyle(Color.accentColor)
                         }
-                        Slider(value: $engine.ftp, in: 100...450, step: 5)
-                        Text("Scales %FTP workout targets into ERG watts sent to your Wahoo KICKR.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+
+                        // FTP (1 W precision)
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                Text("FTP")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                TextField(
+                                    "FTP",
+                                    value: $engine.ftp,
+                                    format: .number.precision(.fractionLength(0)).grouping(.never)
+                                )
+                                .textFieldStyle(.roundedBorder)
+                                .multilineTextAlignment(.trailing)
+                                .font(.system(size: 16, weight: .bold, design: .rounded))
+                                .monospacedDigit()
+                                .frame(width: 66)
+                                Text("W")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.secondary)
+                                Stepper("", value: $engine.ftp, in: 50...600, step: 1)
+                                    .labelsHidden()
+                            }
+                            Slider(value: $engine.ftp, in: 50...600, step: 1)
+                                .controlSize(.small)
+                            Text("Scales %FTP workout targets into ERG watts sent to your smart trainer.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Divider()
+
+                        // Rider Weight
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                Text("Rider Weight")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text(engine.unitSystem.formatWeight(kg: engine.riderWeightKg))
+                                    .font(.system(size: 14, weight: .bold, design: .rounded))
+                                    .monospacedDigit()
+                                if engine.unitSystem == .metric {
+                                    Stepper("", value: $engine.riderWeightKg, in: 35...180, step: 0.5)
+                                        .labelsHidden()
+                                } else {
+                                    Stepper("", value: imperialWeightBinding, in: 77...397, step: 1)
+                                        .labelsHidden()
+                                }
+                            }
+                            if engine.unitSystem == .metric {
+                                Slider(value: $engine.riderWeightKg, in: 35...180, step: 0.5)
+                                    .controlSize(.small)
+                            } else {
+                                Slider(value: imperialWeightBinding, in: 77...397, step: 1)
+                                    .controlSize(.small)
+                            }
+                        }
+
+                        Divider()
+
+                        // Display Units
+                        HStack {
+                            Text("Display Units")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Picker("Units", selection: $engine.unitSystem) {
+                                ForEach(MeasurementUnitSystem.allCases) { system in
+                                    Text(system.title).tag(system)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(width: 170)
+                        }
+
+                        // Interval Audio Cues
+                        Toggle(isOn: $engine.intervalAudioCuesEnabled) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Interval Audio Cues")
+                                    .font(.caption.weight(.semibold))
+                                Text("3-2-1 countdown ticks and transition chimes before each interval.")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
                     }
                     .padding(16)
                     .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
@@ -393,7 +480,7 @@ public struct SetupSheetView: View {
                         }
 
                         if engine.discoveredDevices.isEmpty {
-                            Text("Spin the pedals on your Wahoo KICKR to wake it up, then click Scan BLE.")
+                            Text("Wake your FTMS smart trainer (Wahoo KICKR, Tacx, Elite, Saris, etc.) by spinning the pedals, then click Scan BLE.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .padding(.vertical, 6)
@@ -412,6 +499,18 @@ public struct SetupSheetView: View {
             }
             .padding(20)
         }
+    }
+
+    private var imperialWeightBinding: Binding<Double> {
+        Binding(
+            get: {
+                let lb = (engine.riderWeightKg * MeasurementUnitSystem.poundsPerKilogram).rounded()
+                return max(77.0, min(397.0, lb))
+            },
+            set: { newLb in
+                engine.riderWeightKg = MeasurementUnitSystem.imperial.kg(fromDisplayWeight: newLb)
+            }
+        )
     }
 
     private var connectedSensorsPanel: some View {
@@ -921,7 +1020,7 @@ private struct UpdateSettingsCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("Software Updates", systemImage: "icloud.and.arrow.down")
+                Label("Software Updates", systemImage: "arrow.down.circle")
                     .font(.headline)
                 Spacer()
                 Text(updater.currentVersion.description)
@@ -964,7 +1063,7 @@ private struct UpdateSettingsCard: View {
         case .upToDate(let checkedAt):
             return "Up to date (checked \(checkedAt.formatted(date: .omitted, time: .shortened)))."
         case .updateAvailable(let manifest):
-            return "Update ready: v\(manifest.version) (build \(manifest.build))."
+            return "Update ready: \(manifest.displayVersionLabel)."
         case .downloadingFromICloud(let manifest):
             return "Downloading v\(manifest.version) from iCloud Drive…"
         case .installing(_, let stage):

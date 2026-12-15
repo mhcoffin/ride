@@ -93,12 +93,12 @@ public struct RideFinishSheetView: View {
                             GridItem(.flexible())
                         ], spacing: 10) {
                             metricCard(title: "TIME", value: formatTime(s.timerSeconds))
-                            metricCard(title: "DISTANCE", value: String(format: "%.2f km", s.distanceMeters / 1000.0))
+                            metricCard(title: "DISTANCE", value: engine.unitSystem.formatDistance(meters: s.distanceMeters, decimals: 2))
                             metricCard(title: "AVG POWER", value: s.avgWatts.map { "\(Int($0.rounded())) W" } ?? "—")
                             metricCard(title: "NORM POWER", value: s.normalizedPower.map { "\(Int($0.rounded())) W" } ?? "—")
                             metricCard(title: "AVG HR", value: s.avgHeartRateBPM.map { "\(Int($0.rounded())) bpm" } ?? "—")
                             metricCard(title: "CADENCE", value: s.avgCadenceRPM.map { "\(Int($0.rounded())) rpm" } ?? "—")
-                            metricCard(title: "ASCENT", value: "\(Int(s.ascentMeters.rounded())) m")
+                            metricCard(title: "ASCENT", value: engine.unitSystem.formatElevation(meters: s.ascentMeters))
                             metricCard(
                                 title: s.tss != nil ? "TSS / kJ" : "ENERGY",
                                 value: s.tss.map { "\(Int($0.rounded())) · \(Int((s.totalWorkJoules / 1000.0).rounded())) kJ" }

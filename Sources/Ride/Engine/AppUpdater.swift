@@ -69,7 +69,7 @@ public struct AppVersion: Equatable, Comparable, Sendable, CustomStringConvertib
     }
 }
 
-/// JSON manifest written by `scripts/publish.sh` to `<releasesDir>/latest.json`.
+/// Release metadata parsed either from GitHub Releases or from a local `<releasesDir>/latest.json`.
 public struct AppReleaseManifest: Codable, Equatable, Sendable {
     public let schemaVersion: Int
     public let version: String
@@ -81,6 +81,80 @@ public struct AppReleaseManifest: Codable, Equatable, Sendable {
     public let sizeBytes: Int64?
     public let minimumOSVersion: String?
     public let notes: String?
+    /// Runtime-only remote asset URL populated exclusively from GitHub Releases API responses (never decoded from local JSON).
+    public let downloadURL: URL?
+    /// Runtime-only GitHub release page URL (never decoded from local JSON).
+    public let releasePageURL: URL?
+    /// Runtime-only indicator of whether a GitHub release specified an explicit integer build number (always true for local manifests).
+    public let buildSpecified: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion
+        case version
+        case build
+        case gitCommit
+        case publishedAt
+        case archiveFile
+        case sha256
+        case sizeBytes
+        case minimumOSVersion
+        case notes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try c.decode(Int.self, forKey: .schemaVersion)
+        self.version = try c.decode(String.self, forKey: .version)
+        self.build = try c.decode(Int.self, forKey: .build)
+        self.gitCommit = try c.decodeIfPresent(String.self, forKey: .gitCommit)
+        self.publishedAt = try c.decodeIfPresent(Date.self, forKey: .publishedAt)
+        self.archiveFile = try c.decode(String.self, forKey: .archiveFile)
+        self.sha256 = try c.decode(String.self, forKey: .sha256)
+        self.sizeBytes = try c.decodeIfPresent(Int64.self, forKey: .sizeBytes)
+        self.minimumOSVersion = try c.decodeIfPresent(String.self, forKey: .minimumOSVersion)
+        self.notes = try c.decodeIfPresent(String.self, forKey: .notes)
+        self.downloadURL = nil
+        self.releasePageURL = nil
+        self.buildSpecified = nil
+    }
+
+    public init(
+        schemaVersion: Int,
+        version: String,
+        build: Int,
+        gitCommit: String?,
+        publishedAt: Date?,
+        archiveFile: String,
+        sha256: String,
+        sizeBytes: Int64?,
+        minimumOSVersion: String?,
+        notes: String?,
+        downloadURL: URL? = nil,
+        releasePageURL: URL? = nil,
+        buildSpecified: Bool? = nil
+    ) {
+        self.schemaVersion = schemaVersion
+        self.version = version
+        self.build = build
+        self.gitCommit = gitCommit
+        self.publishedAt = publishedAt
+        self.archiveFile = archiveFile
+        self.sha256 = sha256
+        self.sizeBytes = sizeBytes
+        self.minimumOSVersion = minimumOSVersion
+        self.notes = notes
+        self.downloadURL = downloadURL
+        self.releasePageURL = releasePageURL
+        self.buildSpecified = buildSpecified
+    }
+
+    public var hasExplicitBuild: Bool {
+        buildSpecified ?? true
+    }
+
+    public var displayVersionLabel: String {
+        hasExplicitBuild ? "v\(version) (build \(build))" : "v\(version)"
+    }
 
     public var appVersion: AppVersion {
         AppVersion(shortVersion: version, build: build)
@@ -135,7 +209,13 @@ public struct AppReleaseManifest: Codable, Equatable, Sendable {
               !minStr.isEmpty else {
             return true
         }
-        let parts = minStr.split(separator: ".").compactMap { Int($0) }
+        return Self.isOSVersion(osVersion, atLeast: minStr)
+    }
+
+    public static func isOSVersion(_ osVersion: OperatingSystemVersion, atLeast minimumVersionString: String) -> Bool {
+        let trimmed = minimumVersionString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let parts = trimmed.split(separator: ".").compactMap { Int($0) }
         guard !parts.isEmpty else { return true }
         let reqMajor = parts[0]
         let reqMinor = parts.count > 1 ? parts[1] : 0
@@ -149,6 +229,9 @@ public struct AppReleaseManifest: Codable, Equatable, Sendable {
 public enum AppUpdaterError: LocalizedError, Equatable, Sendable {
     case releasesFolderMissing(path: String)
     case manifestMissing(path: String)
+    case noPublishedRelease
+    case networkError(reason: String)
+    case invalidDownloadURL(url: String)
     case invalidManifest(reason: String)
     case incompatibleOS(required: String)
     case archiveMissing(fileName: String)
@@ -163,19 +246,25 @@ public enum AppUpdaterError: LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .releasesFolderMissing(let path):
-            return "Releases folder not found at \(path). Make sure iCloud Drive is enabled and synced on this Mac."
+            return "Releases folder not found at \(path)."
         case .manifestMissing(let path):
-            return "No published release found yet (missing \(path)). Run ./scripts/publish.sh on your Mac Studio first."
+            return "No published release manifest found at \(path)."
+        case .noPublishedRelease:
+            return "No published GitHub release is available yet."
+        case .networkError(let reason):
+            return "Could not reach GitHub Releases: \(reason)"
+        case .invalidDownloadURL(let url):
+            return "Refused untrusted update download URL: \(url)"
         case .invalidManifest(let reason):
-            return "Release manifest is invalid: \(reason)"
+            return "Release metadata is invalid: \(reason)"
         case .incompatibleOS(let required):
             return "This update requires macOS \(required) or newer."
         case .archiveMissing(let fileName):
-            return "Release archive '\(fileName)' is not in the releases folder yet. Wait a moment for iCloud Drive to finish syncing."
+            return "Release archive '\(fileName)' is not in the releases folder yet."
         case .icloudDownloadTimedOut(let fileName):
             return "Timed out waiting for iCloud Drive to download '\(fileName)'. Check Wi-Fi and iCloud Drive status, then try again."
         case .checksumMismatch(let expected, let actual):
-            return "Archive checksum mismatch (expected \(expected.prefix(12))…, got \(actual.prefix(12))…). The file may still be syncing."
+            return "Archive checksum mismatch (expected \(expected.prefix(12))…, got \(actual.prefix(12))…)."
         case .notRunningFromAppBundle:
             return "In-app updates only apply when running a packaged Ride.app bundle (not `swift run`)."
         case .installDestinationNotWritable(let path):
@@ -283,6 +372,399 @@ public enum AppUpdaterCore {
     public static let manifestFileName = "latest.json"
     public static let stagingDirectoryPrefix = ".Ride-update-"
     public static let relaunchStageTitle = "Relaunching Ride…"
+    public static let defaultGitHubRepo = "mhcoffin/ride"
+    public static let defaultGitHubLatestReleaseURL = URL(string: "https://api.github.com/repos/mhcoffin/ride/releases/latest")!
+    public static let defaultGitHubReleasesPageURL = URL(string: "https://github.com/mhcoffin/ride/releases")!
+
+    public static var currentHostArchitecture: String {
+        #if arch(arm64)
+        return "arm64"
+        #elseif arch(x86_64)
+        return "x86_64"
+        #else
+        return "unknown"
+        #endif
+    }
+
+    /// Validates that a remote download URL uses HTTPS on an official GitHub release host.
+    public static func isAllowedRemoteDownloadURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return false
+        }
+        return host == "github.com"
+            || host == "api.github.com"
+            || host == "githubusercontent.com"
+            || host.hasSuffix(".githubusercontent.com")
+    }
+
+    private struct GitHubReleaseAssetPayload: Decodable {
+        let name: String
+        let size: Int64?
+        let browserDownloadURL: String
+
+        enum CodingKeys: String, CodingKey {
+            case name
+            case size
+            case browserDownloadURL = "browser_download_url"
+        }
+    }
+
+    private struct GitHubReleasePayload: Decodable {
+        let tagName: String
+        let name: String?
+        let body: String?
+        let draft: Bool?
+        let prerelease: Bool?
+        let publishedAt: String?
+        let htmlURL: String?
+        let assets: [GitHubReleaseAssetPayload]
+
+        enum CodingKeys: String, CodingKey {
+            case tagName = "tag_name"
+            case name
+            case body
+            case draft
+            case prerelease
+            case publishedAt = "published_at"
+            case htmlURL = "html_url"
+            case assets
+        }
+    }
+
+    /// Selects the preferred macOS zip asset compatible with `hostArchitecture` from a GitHub Release payload.
+    private static func selectMacOSZipAsset(
+        from assets: [GitHubReleaseAssetPayload],
+        version: String,
+        hostArchitecture: String = currentHostArchitecture
+    ) -> GitHubReleaseAssetPayload? {
+        let arch = hostArchitecture.lowercased()
+        let zips = assets.filter { asset in
+            let lower = asset.name.lowercased()
+            guard lower.hasSuffix(".zip") else { return false }
+            let isUniversal = lower.contains("universal")
+            if isUniversal { return true }
+            let mentionsArm = lower.contains("arm64") || lower.contains("aarch64")
+            let mentionsX64 = lower.contains("x86_64") || lower.contains("amd64") || lower.contains("intel")
+            if arch == "arm64" && mentionsX64 && !mentionsArm { return false }
+            if arch == "x86_64" && mentionsArm && !mentionsX64 { return false }
+            if arch != "arm64" && arch != "x86_64" && (mentionsArm || mentionsX64) { return false }
+            return true
+        }
+        let preferredName = "ride-\(version.lowercased())-macos-\(arch).zip"
+        if let exact = zips.first(where: { $0.name.lowercased() == preferredName }) {
+            return exact
+        }
+        if let archMatch = zips.first(where: {
+            let lower = $0.name.lowercased()
+            return lower.contains("macos") && lower.contains(arch)
+        }) {
+            return archMatch
+        }
+        if let universal = zips.first(where: {
+            let lower = $0.name.lowercased()
+            return lower.contains("macos") && lower.contains("universal")
+        }) {
+            return universal
+        }
+        if let macOS = zips.first(where: { $0.name.lowercased().contains("macos") }) {
+            return macOS
+        }
+        return zips.first(where: { $0.name.lowercased().hasPrefix("ride-") })
+    }
+
+    private static func parseISO8601Date(_ string: String?) -> Date? {
+        guard let str = string?.trimmingCharacters(in: .whitespacesAndNewlines), !str.isEmpty else {
+            return nil
+        }
+        let withFractional = ISO8601DateFormatter()
+        withFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = withFractional.date(from: str) { return date }
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+        return standard.date(from: str)
+    }
+
+    private static func firstRegexMatch(_ pattern: String, in text: String, captureGroup: Int = 1) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let range = NSRange(text.startIndex..., in: text)
+        guard let match = regex.firstMatch(in: text, options: [], range: range),
+              captureGroup < match.numberOfRanges,
+              let swiftRange = Range(match.range(at: captureGroup), in: text) else {
+            return nil
+        }
+        return String(text[swiftRange])
+    }
+
+    /// Task delegate that blocks HTTP redirects to untrusted non-GitHub hosts before following them.
+    private final class AllowedGitHubRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var _rejectedURL: String?
+
+        var rejectedURL: String? {
+            lock.lock()
+            defer { lock.unlock() }
+            return _rejectedURL
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            guard let destination = request.url,
+                  AppUpdaterCore.isAllowedRemoteDownloadURL(destination) else {
+                lock.lock()
+                _rejectedURL = request.url?.absoluteString ?? response.value(forHTTPHeaderField: "Location") ?? "<unknown>"
+                lock.unlock()
+                completionHandler(nil)
+                task.cancel()
+                return
+            }
+            completionHandler(request)
+        }
+    }
+
+    private static func extractSHA256(
+        forArchive archiveName: String,
+        from text: String,
+        allowBareDigest: Bool
+    ) -> String? {
+        let escapedName = NSRegularExpression.escapedPattern(for: archiveName)
+        // Require a full checksum line with exact archive filename boundary so other assets
+        // (e.g. `.zip.sha256` or another arch zip) never match.
+        if let exact = firstRegexMatch("(?m)^[ \\t]*([0-9a-f]{64})[ \\t]+\\*?\(escapedName)[ \\t\\r]*$", in: text) {
+            return exact.lowercased()
+        }
+        guard allowBareDigest else { return nil }
+        // Accept a bare digest only when the entire companion `.sha256` payload is that 64-hex hash.
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let bare = firstRegexMatch("^([0-9a-f]{64})$", in: trimmed) {
+            return bare.lowercased()
+        }
+        return nil
+    }
+
+    /// Returns the trusted companion `.sha256` asset URL from a GitHub Release JSON payload, if present.
+    public static func extractGitHubSHA256AssetURL(
+        from data: Data,
+        hostArchitecture: String = currentHostArchitecture
+    ) -> URL? {
+        guard let payload = try? JSONDecoder().decode(GitHubReleasePayload.self, from: data) else {
+            return nil
+        }
+        let version = payload.tagName.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "^[vV]+", with: "", options: .regularExpression)
+        guard let zipAsset = selectMacOSZipAsset(from: payload.assets, version: version, hostArchitecture: hostArchitecture) else {
+            return nil
+        }
+        let expectedChecksumName = (zipAsset.name + ".sha256").lowercased()
+        guard let shaAsset = payload.assets.first(where: { $0.name.lowercased() == expectedChecksumName }),
+              let url = URL(string: shaAsset.browserDownloadURL),
+              isAllowedRemoteDownloadURL(url) else {
+            return nil
+        }
+        return url
+    }
+
+    /// Decodes a GitHub Releases `/releases/latest` JSON payload into a validated `AppReleaseManifest`.
+    public static func parseGitHubReleaseManifest(
+        from data: Data,
+        sha256AssetText: String? = nil,
+        hostArchitecture: String = currentHostArchitecture
+    ) throws -> AppReleaseManifest {
+        let payload: GitHubReleasePayload
+        do {
+            payload = try JSONDecoder().decode(GitHubReleasePayload.self, from: data)
+        } catch {
+            throw AppUpdaterError.invalidManifest(reason: error.localizedDescription)
+        }
+
+        if payload.draft == true {
+            throw AppUpdaterError.noPublishedRelease
+        }
+
+        let cleanVersion = payload.tagName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "^[vV]+", with: "", options: .regularExpression)
+        guard !cleanVersion.isEmpty else {
+            throw AppUpdaterError.invalidManifest(reason: "GitHub release tag_name is empty.")
+        }
+
+        guard let zipAsset = selectMacOSZipAsset(from: payload.assets, version: cleanVersion, hostArchitecture: hostArchitecture) else {
+            throw AppUpdaterError.invalidManifest(
+                reason: "GitHub release '\(payload.tagName)' does not contain a macOS (\(hostArchitecture)) .zip asset."
+            )
+        }
+
+        guard let downloadURL = URL(string: zipAsset.browserDownloadURL),
+              isAllowedRemoteDownloadURL(downloadURL) else {
+            throw AppUpdaterError.invalidDownloadURL(url: zipAsset.browserDownloadURL)
+        }
+
+        let body = payload.body ?? ""
+        let sha256: String
+        if let assetText = sha256AssetText,
+           let fromAsset = extractSHA256(forArchive: zipAsset.name, from: assetText, allowBareDigest: true) {
+            sha256 = fromAsset
+        } else if let fromBody = extractSHA256(forArchive: zipAsset.name, from: body, allowBareDigest: false) {
+            sha256 = fromBody
+        } else {
+            throw AppUpdaterError.invalidManifest(reason: "Release '\(payload.tagName)' is missing a SHA-256 checksum for \(zipAsset.name).")
+        }
+
+        let parsedBuild: Int? = firstRegexMatch("\\*{0,2}Build:\\*{0,2}\\s*([0-9]+)", in: body).flatMap(Int.init)
+        let parsedCommit = firstRegexMatch("\\*{0,2}Build:\\*{0,2}\\s*[0-9]+\\s*\\(`?([0-9a-f]{6,40})`?\\)", in: body)
+        let parsedMinOS = firstRegexMatch("macOS\\s+([0-9]+(?:\\.[0-9]+){0,2})\\+", in: body)
+        let releasePageURL: URL? = payload.htmlURL
+            .flatMap(URL.init(string:))
+            .flatMap { isAllowedRemoteDownloadURL($0) ? $0 : nil }
+
+        let trimmedNotes = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let manifest = AppReleaseManifest(
+            schemaVersion: 1,
+            version: cleanVersion,
+            build: parsedBuild ?? 1,
+            gitCommit: parsedCommit,
+            publishedAt: parseISO8601Date(payload.publishedAt),
+            archiveFile: zipAsset.name,
+            sha256: sha256,
+            sizeBytes: zipAsset.size,
+            minimumOSVersion: parsedMinOS,
+            notes: trimmedNotes.isEmpty ? nil : trimmedNotes,
+            downloadURL: downloadURL,
+            releasePageURL: releasePageURL,
+            buildSpecified: parsedBuild != nil
+        )
+        try manifest.validate()
+        return manifest
+    }
+
+    public static func inspectGitHubLatestRelease(
+        apiURL: URL = defaultGitHubLatestReleaseURL,
+        currentVersion: AppVersion,
+        currentOSVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
+        hostArchitecture: String = currentHostArchitecture,
+        session: URLSession = .shared
+    ) async throws -> ManifestCheckOutcome {
+        guard isAllowedRemoteDownloadURL(apiURL) else {
+            throw AppUpdaterError.invalidDownloadURL(url: apiURL.absoluteString)
+        }
+
+        var request = URLRequest(url: apiURL)
+        request.timeoutInterval = 20
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("Ride-macOS-Updater", forHTTPHeaderField: "User-Agent")
+
+        let apiRedirectDelegate = AllowedGitHubRedirectDelegate()
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request, delegate: apiRedirectDelegate)
+        } catch is CancellationError {
+            if let rejected = apiRedirectDelegate.rejectedURL {
+                throw AppUpdaterError.invalidDownloadURL(url: rejected)
+            }
+            throw CancellationError()
+        } catch let urlErr as URLError where urlErr.code == .cancelled {
+            if let rejected = apiRedirectDelegate.rejectedURL {
+                throw AppUpdaterError.invalidDownloadURL(url: rejected)
+            }
+            throw CancellationError()
+        } catch {
+            if let rejected = apiRedirectDelegate.rejectedURL {
+                throw AppUpdaterError.invalidDownloadURL(url: rejected)
+            }
+            throw AppUpdaterError.networkError(reason: error.localizedDescription)
+        }
+
+        if let rejected = apiRedirectDelegate.rejectedURL {
+            throw AppUpdaterError.invalidDownloadURL(url: rejected)
+        }
+        if let finalAPIURL = response.url, !isAllowedRemoteDownloadURL(finalAPIURL) {
+            throw AppUpdaterError.invalidDownloadURL(url: finalAPIURL.absoluteString)
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            throw AppUpdaterError.networkError(reason: "Unexpected response from GitHub.")
+        }
+        if http.statusCode == 404 {
+            throw AppUpdaterError.noPublishedRelease
+        }
+        if http.statusCode == 403 || http.statusCode == 429 {
+            throw AppUpdaterError.networkError(reason: "GitHub API rate limit reached (HTTP \(http.statusCode)). Try again shortly.")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw AppUpdaterError.networkError(reason: "HTTP \(http.statusCode)")
+        }
+
+        let manifest: AppReleaseManifest
+        do {
+            manifest = try parseGitHubReleaseManifest(from: data, hostArchitecture: hostArchitecture)
+        } catch let initialError as AppUpdaterError {
+            if case .invalidManifest = initialError,
+               let shaURL = extractGitHubSHA256AssetURL(from: data, hostArchitecture: hostArchitecture) {
+                var shaReq = URLRequest(url: shaURL)
+                shaReq.timeoutInterval = 15
+                shaReq.cachePolicy = .reloadIgnoringLocalCacheData
+                shaReq.setValue("Ride-macOS-Updater", forHTTPHeaderField: "User-Agent")
+                let shaRedirectDelegate = AllowedGitHubRedirectDelegate()
+                let shaData: Data
+                let shaResp: URLResponse
+                do {
+                    (shaData, shaResp) = try await session.data(for: shaReq, delegate: shaRedirectDelegate)
+                } catch is CancellationError {
+                    if let rejected = shaRedirectDelegate.rejectedURL {
+                        throw AppUpdaterError.invalidDownloadURL(url: rejected)
+                    }
+                    throw CancellationError()
+                } catch let urlErr as URLError where urlErr.code == .cancelled {
+                    if let rejected = shaRedirectDelegate.rejectedURL {
+                        throw AppUpdaterError.invalidDownloadURL(url: rejected)
+                    }
+                    throw CancellationError()
+                } catch {
+                    if let rejected = shaRedirectDelegate.rejectedURL {
+                        throw AppUpdaterError.invalidDownloadURL(url: rejected)
+                    }
+                    throw AppUpdaterError.networkError(reason: error.localizedDescription)
+                }
+                if let rejected = shaRedirectDelegate.rejectedURL {
+                    throw AppUpdaterError.invalidDownloadURL(url: rejected)
+                }
+                if let finalShaURL = shaResp.url, !isAllowedRemoteDownloadURL(finalShaURL) {
+                    throw AppUpdaterError.invalidDownloadURL(url: finalShaURL.absoluteString)
+                }
+                guard let shaHTTP = shaResp as? HTTPURLResponse,
+                      (200...299).contains(shaHTTP.statusCode),
+                      let shaText = String(data: shaData, encoding: .utf8) else {
+                    throw AppUpdaterError.invalidManifest(reason: "Failed to download release SHA-256 checksum asset.")
+                }
+                manifest = try parseGitHubReleaseManifest(
+                    from: data,
+                    sha256AssetText: shaText,
+                    hostArchitecture: hostArchitecture
+                )
+            } else {
+                throw initialError
+            }
+        }
+
+        if manifest.appVersion > currentVersion {
+            if let required = manifest.minimumOSVersion, !manifest.isCompatible(with: currentOSVersion) {
+                throw AppUpdaterError.incompatibleOS(required: required)
+            }
+            return .updateAvailable(manifest)
+        } else {
+            return .upToDate(manifest)
+        }
+    }
 
     public static func defaultICloudReleasesDirectory(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
@@ -539,7 +1021,6 @@ public enum AppUpdaterCore {
         let tempExtractDir = fm.temporaryDirectory.appendingPathComponent("ride-extract-\(uuid)", isDirectory: true)
         try fm.createDirectory(at: tempExtractDir, withIntermediateDirectories: true)
 
-        var siblingStagingRoot: URL?
         do {
             // Copy archive into local temp first so hashing and extraction read the exact same immutable file.
             if let onStage { await onStage("Copying archive…") }
@@ -548,6 +1029,132 @@ public enum AppUpdaterCore {
                 try FileManager.default.copyItem(at: archiveURL, to: localArchiveURL)
             }.value
 
+            return try await verifyAndStageLocalArchive(
+                localArchiveURL: localArchiveURL,
+                tempExtractDir: tempExtractDir,
+                manifest: manifest,
+                resolvedTarget: resolvedTarget,
+                expectedBundleID: expectedBundleID,
+                currentOSVersion: currentOSVersion,
+                onStage: onStage
+            )
+        } catch {
+            try? fm.removeItem(at: tempExtractDir)
+            throw error
+        }
+    }
+
+    /// Downloads a verified release zip from GitHub Releases, verifies SHA-256, extracts with `ditto`,
+    /// validates bundle metadata & code signature, strips quarantine attributes, and stages `Ride.app`
+    /// into a sibling directory on the same filesystem as `targetAppURL`.
+    public static func stageVerifiedRemoteUpdate(
+        manifest: AppReleaseManifest,
+        targetAppURL: URL,
+        session: URLSession = .shared,
+        expectedBundleID: String = expectedBundleIdentifier,
+        currentOSVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
+        onStage: (@MainActor @Sendable (String) -> Void)? = nil
+    ) async throws -> StagedAppUpdate {
+        try manifest.validate()
+        if let required = manifest.minimumOSVersion, !manifest.isCompatible(with: currentOSVersion) {
+            throw AppUpdaterError.incompatibleOS(required: required)
+        }
+        guard let downloadURL = manifest.downloadURL, isAllowedRemoteDownloadURL(downloadURL) else {
+            throw AppUpdaterError.invalidDownloadURL(url: manifest.downloadURL?.absoluteString ?? "<missing>")
+        }
+
+        let resolvedTarget = targetAppURL.standardizedFileURL
+        guard resolvedTarget.pathExtension.lowercased() == "app" else {
+            throw AppUpdaterError.notRunningFromAppBundle
+        }
+
+        let fm = FileManager.default
+        let targetParent = resolvedTarget.deletingLastPathComponent()
+        guard fm.isWritableFile(atPath: targetParent.path) else {
+            throw AppUpdaterError.installDestinationNotWritable(path: targetParent.path)
+        }
+
+        let uuid = UUID().uuidString
+        let tempExtractDir = fm.temporaryDirectory.appendingPathComponent("ride-extract-\(uuid)", isDirectory: true)
+        try fm.createDirectory(at: tempExtractDir, withIntermediateDirectories: true)
+
+        do {
+            try Task.checkCancellation()
+            if let onStage { await onStage("Downloading \(manifest.archiveFile)…") }
+            var request = URLRequest(url: downloadURL)
+            request.timeoutInterval = 300
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.setValue("Ride-macOS-Updater", forHTTPHeaderField: "User-Agent")
+
+            let downloadRedirectDelegate = AllowedGitHubRedirectDelegate()
+            let downloadedTempURL: URL
+            let response: URLResponse
+            do {
+                (downloadedTempURL, response) = try await session.download(for: request, delegate: downloadRedirectDelegate)
+            } catch is CancellationError {
+                if let rejected = downloadRedirectDelegate.rejectedURL {
+                    throw AppUpdaterError.invalidDownloadURL(url: rejected)
+                }
+                throw CancellationError()
+            } catch let urlErr as URLError where urlErr.code == .cancelled {
+                if let rejected = downloadRedirectDelegate.rejectedURL {
+                    throw AppUpdaterError.invalidDownloadURL(url: rejected)
+                }
+                throw CancellationError()
+            } catch {
+                if let rejected = downloadRedirectDelegate.rejectedURL {
+                    throw AppUpdaterError.invalidDownloadURL(url: rejected)
+                }
+                throw AppUpdaterError.networkError(reason: error.localizedDescription)
+            }
+
+            defer {
+                try? FileManager.default.removeItem(at: downloadedTempURL)
+            }
+
+            if let rejected = downloadRedirectDelegate.rejectedURL {
+                throw AppUpdaterError.invalidDownloadURL(url: rejected)
+            }
+            if let finalURL = response.url, !isAllowedRemoteDownloadURL(finalURL) {
+                throw AppUpdaterError.invalidDownloadURL(url: finalURL.absoluteString)
+            }
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+                throw AppUpdaterError.networkError(reason: "Download failed (HTTP \(code)).")
+            }
+
+            let localArchiveURL = tempExtractDir.appendingPathComponent("archive.zip", isDirectory: false)
+            try fm.moveItem(at: downloadedTempURL, to: localArchiveURL)
+
+            return try await verifyAndStageLocalArchive(
+                localArchiveURL: localArchiveURL,
+                tempExtractDir: tempExtractDir,
+                manifest: manifest,
+                resolvedTarget: resolvedTarget,
+                expectedBundleID: expectedBundleID,
+                currentOSVersion: currentOSVersion,
+                onStage: onStage
+            )
+        } catch {
+            try? fm.removeItem(at: tempExtractDir)
+            throw error
+        }
+    }
+
+    private static func verifyAndStageLocalArchive(
+        localArchiveURL: URL,
+        tempExtractDir: URL,
+        manifest: AppReleaseManifest,
+        resolvedTarget: URL,
+        expectedBundleID: String,
+        currentOSVersion: OperatingSystemVersion,
+        onStage: (@MainActor @Sendable (String) -> Void)?
+    ) async throws -> StagedAppUpdate {
+        let fm = FileManager.default
+        let targetParent = resolvedTarget.deletingLastPathComponent()
+        let uuid = UUID().uuidString
+        var siblingStagingRoot: URL?
+        do {
             try Task.checkCancellation()
             if let onStage { await onStage("Verifying checksum…") }
             let actualHash = try await Task.detached(priority: .userInitiated) {
@@ -575,7 +1182,8 @@ public enum AppUpdaterCore {
             let extractedApp = try locateAndValidateExtractedApp(
                 in: tempExtractDir,
                 expectedManifest: manifest,
-                expectedBundleID: expectedBundleID
+                expectedBundleID: expectedBundleID,
+                currentOSVersion: currentOSVersion
             )
 
             // Verify code signature integrity if the extracted bundle (or installed bundle) carries a signature.
@@ -596,7 +1204,7 @@ public enum AppUpdaterCore {
                 }
             }
 
-            // Strip any quarantine attributes that Finder/iCloud may have attached.
+            // Strip any quarantine attributes that Finder/iCloud/browser may have attached.
             _ = try? await runProcess(
                 executablePath: "/usr/bin/xattr",
                 arguments: ["-dr", "com.apple.quarantine", extractedApp.path]
@@ -643,7 +1251,8 @@ public enum AppUpdaterCore {
     private static func locateAndValidateExtractedApp(
         in directory: URL,
         expectedManifest: AppReleaseManifest,
-        expectedBundleID: String
+        expectedBundleID: String,
+        currentOSVersion: OperatingSystemVersion
     ) throws -> URL {
         let fm = FileManager.default
         let candidate = directory.appendingPathComponent("Ride.app", isDirectory: true)
@@ -661,6 +1270,13 @@ public enum AppUpdaterCore {
             throw AppUpdaterError.invalidAppBundle(reason: "Missing or unreadable Contents/Info.plist.")
         }
 
+        if let minOS = (info["LSMinimumSystemVersion"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !minOS.isEmpty,
+           !AppReleaseManifest.isOSVersion(currentOSVersion, atLeast: minOS) {
+            throw AppUpdaterError.incompatibleOS(required: minOS)
+        }
+
         guard let bundleID = info["CFBundleIdentifier"] as? String, bundleID == expectedBundleID else {
             throw AppUpdaterError.invalidAppBundle(
                 reason: "Unexpected bundle identifier '\(info["CFBundleIdentifier"] as? String ?? "<missing>")'."
@@ -675,10 +1291,18 @@ public enum AppUpdaterCore {
         }
 
         let extractedBuild = (info["CFBundleVersion"] as? String).flatMap(Int.init)
-        guard extractedBuild == expectedManifest.build else {
-            throw AppUpdaterError.invalidAppBundle(
-                reason: "Extracted build '\(info["CFBundleVersion"] as? String ?? "<missing>")' did not match manifest '\(expectedManifest.build)'."
-            )
+        if expectedManifest.hasExplicitBuild {
+            guard extractedBuild == expectedManifest.build else {
+                throw AppUpdaterError.invalidAppBundle(
+                    reason: "Extracted build '\(info["CFBundleVersion"] as? String ?? "<missing>")' did not match manifest '\(expectedManifest.build)'."
+                )
+            }
+        } else {
+            guard let extractedBuild, extractedBuild >= 1 else {
+                throw AppUpdaterError.invalidAppBundle(
+                    reason: "Extracted build '\(info["CFBundleVersion"] as? String ?? "<missing>")' is missing or invalid."
+                )
+            }
         }
 
         guard let execName = info["CFBundleExecutable"] as? String, !execName.isEmpty else {
@@ -913,6 +1537,8 @@ public final class AppUpdater: ObservableObject {
 
     private let bundle: Bundle
     private let userDefaults: UserDefaults
+    private let urlSession: URLSession
+    private let gitHubLatestReleaseURL: URL
     private let terminateHandler: @MainActor () -> Void
     private var hasPerformedStartupCheck = false
     private var activeTask: Task<Void, Never>?
@@ -921,10 +1547,14 @@ public final class AppUpdater: ObservableObject {
     public init(
         bundle: Bundle = .main,
         userDefaults: UserDefaults = .standard,
+        urlSession: URLSession = .shared,
+        gitHubLatestReleaseURL: URL = AppUpdaterCore.defaultGitHubLatestReleaseURL,
         terminateHandler: (@MainActor () -> Void)? = nil
     ) {
         self.bundle = bundle
         self.userDefaults = userDefaults
+        self.urlSession = urlSession
+        self.gitHubLatestReleaseURL = gitHubLatestReleaseURL
         self.terminateHandler = terminateHandler ?? AppUpdater.terminateApplicationForUpdate
         self.currentVersion = AppVersion.current(bundle: bundle)
         self.currentGitCommit = AppVersion.currentGitCommit(bundle: bundle)
@@ -951,7 +1581,14 @@ public final class AppUpdater: ObservableObject {
         customReleasesFolderPath != nil
     }
 
+    public var isUsingGitHubReleases: Bool {
+        customReleasesFolderPath == nil
+    }
+
     public var displayReleasesPath: String {
+        if !isUsingCustomFolder {
+            return "GitHub Releases (\(AppUpdaterCore.defaultGitHubRepo))"
+        }
         let path = releasesDirectory.standardizedFileURL.path
         let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
         let defaultICloud = AppUpdaterCore.defaultICloudReleasesDirectory().standardizedFileURL.path
@@ -1039,15 +1676,27 @@ public final class AppUpdater: ObservableObject {
     }
 
     private func runCheck(operationID: UUID, userInitiated: Bool) async {
+        let useCustomFolder = isUsingCustomFolder
         let dir = releasesDirectory
         let version = currentVersion
+        let session = urlSession
+        let apiURL = gitHubLatestReleaseURL
         state = .checking
 
         do {
-            let outcome = try await AppUpdaterCore.inspectManifest(
-                in: dir,
-                currentVersion: version
-            )
+            let outcome: ManifestCheckOutcome
+            if useCustomFolder {
+                outcome = try await AppUpdaterCore.inspectManifest(
+                    in: dir,
+                    currentVersion: version
+                )
+            } else {
+                outcome = try await AppUpdaterCore.inspectGitHubLatestRelease(
+                    apiURL: apiURL,
+                    currentVersion: version,
+                    session: session
+                )
+            }
             guard !Task.isCancelled, activeOperationID == operationID else { return }
             switch outcome {
             case .updateAvailable(let manifest):
@@ -1081,8 +1730,10 @@ public final class AppUpdater: ObservableObject {
 
     public func installAvailableUpdate() {
         guard let manifest = state.availableRelease, !state.isBusy else { return }
+        let useRemoteSource = isUsingGitHubReleases
         let dir = releasesDirectory
         let targetAppURL = bundle.bundleURL
+        let session = urlSession
         let opID = UUID()
         activeOperationID = opID
 
@@ -1093,20 +1744,33 @@ public final class AppUpdater: ObservableObject {
 
             var stagedUpdate: StagedAppUpdate?
             do {
-                let staged = try await AppUpdaterCore.stageVerifiedUpdate(
-                    manifest: manifest,
-                    releasesDirectory: dir,
-                    targetAppURL: targetAppURL,
-                    missingGracePeriod: 8.0,
-                    onWaitingForICloud: { [weak self] in
-                        guard let self, self.activeOperationID == opID, self.state.isBusy else { return }
-                        self.state = .downloadingFromICloud(manifest)
-                    },
-                    onStage: { [weak self] stage in
-                        guard let self, self.activeOperationID == opID, self.state.isBusy else { return }
-                        self.state = .installing(manifest, stage: stage)
-                    }
-                )
+                let staged: StagedAppUpdate
+                if useRemoteSource {
+                    staged = try await AppUpdaterCore.stageVerifiedRemoteUpdate(
+                        manifest: manifest,
+                        targetAppURL: targetAppURL,
+                        session: session,
+                        onStage: { [weak self] stage in
+                            guard let self, self.activeOperationID == opID, self.state.isBusy else { return }
+                            self.state = .installing(manifest, stage: stage)
+                        }
+                    )
+                } else {
+                    staged = try await AppUpdaterCore.stageVerifiedUpdate(
+                        manifest: manifest,
+                        releasesDirectory: dir,
+                        targetAppURL: targetAppURL,
+                        missingGracePeriod: 8.0,
+                        onWaitingForICloud: { [weak self] in
+                            guard let self, self.activeOperationID == opID, self.state.isBusy else { return }
+                            self.state = .downloadingFromICloud(manifest)
+                        },
+                        onStage: { [weak self] stage in
+                            guard let self, self.activeOperationID == opID, self.state.isBusy else { return }
+                            self.state = .installing(manifest, stage: stage)
+                        }
+                    )
+                }
                 stagedUpdate = staged
 
                 guard !Task.isCancelled, self.activeOperationID == opID else {

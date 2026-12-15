@@ -156,7 +156,8 @@ public enum SectionSignBuilder {
         gates: [CourseGate],
         ftp: Double,
         intensityBias: Double,
-        ergControlMode: ErgControlMode = .strictERG
+        ergControlMode: ErgControlMode = .strictERG,
+        unitSystem: MeasurementUnitSystem = .metric
     ) -> MTLTexture? {
         guard !gates.isEmpty else { return nil }
 
@@ -188,7 +189,14 @@ public enum SectionSignBuilder {
                         space: colorSpace,
                         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
                       ) else { return }
-                drawSignFace(into: ctx, gate: gate, ftp: ftp, intensityBias: intensityBias, ergControlMode: ergControlMode)
+                drawSignFace(
+                    into: ctx,
+                    gate: gate,
+                    ftp: ftp,
+                    intensityBias: intensityBias,
+                    ergControlMode: ergControlMode,
+                    unitSystem: unitSystem
+                )
             }
 
             texture.replace(
@@ -221,7 +229,8 @@ public enum SectionSignBuilder {
         gate: CourseGate,
         ftp: Double,
         intensityBias: Double,
-        ergControlMode: ErgControlMode = .strictERG
+        ergControlMode: ErgControlMode = .strictERG,
+        unitSystem: MeasurementUnitSystem = .metric
     ) {
         let w = CGFloat(textureWidth)
         let h = CGFloat(textureHeight)
@@ -351,7 +360,7 @@ public enum SectionSignBuilder {
 
             // Bottom Goal Row: Duration (Strict ERG) or Physical Segment Distance (Soft-ERG) + optional ramp wedge!
             let isLocationMode = (ergControlMode == .softERG)
-            let goalStr = isLocationMode ? gate.formattedSignDistance : gate.formattedSignDuration
+            let goalStr = isLocationMode ? gate.formattedSignDistance(unitSystem: unitSystem) : gate.formattedSignDuration
             let timeFont = NSFont.monospacedDigitSystemFont(ofSize: isLocationMode ? 54 : 60, weight: .heavy)
             let timeAttrs: [NSAttributedString.Key: Any] = [
                 .font: timeFont,

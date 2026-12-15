@@ -7892,4 +7892,375 @@ final class RideTests: XCTestCase {
         XCTAssertEqual(fallbackSize.width, 1024, accuracy: 1.0)
         XCTAssertEqual(fallbackSize.height, 640, accuracy: 1.0)
     }
+
+    @MainActor
+    func testTrainerModePersistenceAndRememberedTrainerOnboarding() throws {
+        XCTAssertEqual(TrainerMode.bluetooth.rawValue, "Bluetooth Trainer")
+        XCTAssertEqual(TrainerMode(storageKey: "Wahoo KICKR (BLE)"), .bluetooth)
+        XCTAssertEqual(TrainerMode(storageKey: "bluetooth"), .bluetooth)
+        XCTAssertEqual(TrainerMode(storageKey: "simulator"), .simulator)
+
+        let suiteName = "com.ride.tests.trainer-mode.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 1. Fresh install with no remembered trainer defaults to Desk Simulator
+        let freshTrainer = BluetoothFTMSTrainer(userDefaults: defaults)
+        let engine1 = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            bluetoothTrainer: freshTrainer,
+            startPlaying: false,
+            persistTrainerMode: true,
+            userDefaults: defaults
+        )
+        XCTAssertEqual(engine1.trainerMode, .simulator)
+
+        // 2. Switching to Bluetooth Trainer persists across launches and starts paused waiting to pedal
+        engine1.trainerMode = .bluetooth
+        XCTAssertEqual(defaults.string(forKey: RideEngine.trainerModeDefaultsKey), "bluetooth")
+
+        let engine2 = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: defaults),
+            startPlaying: true,
+            persistTrainerMode: true,
+            userDefaults: defaults
+        )
+        XCTAssertEqual(engine2.trainerMode, .bluetooth)
+        XCTAssertTrue(engine2.isWaitingToStart, "Restored Bluetooth session should wait for pedaling on launch")
+        XCTAssertFalse(engine2.isPlaying)
+
+        // 3. Explicit Simulator choice overrides even a remembered trainer
+        let rememberedSuite = "com.ride.tests.remembered-trainer.\(UUID().uuidString)"
+        let rememberedDefaults = try XCTUnwrap(UserDefaults(suiteName: rememberedSuite))
+        defer { rememberedDefaults.removePersistentDomain(forName: rememberedSuite) }
+        rememberedDefaults.set(UUID().uuidString, forKey: "ride.ble.lastTrainerID")
+        rememberedDefaults.set("Tacx NEO 2T", forKey: "ride.ble.lastTrainerName")
+
+        let autoBleEngine = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: rememberedDefaults),
+            startPlaying: false,
+            persistTrainerMode: true,
+            userDefaults: rememberedDefaults
+        )
+        XCTAssertEqual(autoBleEngine.trainerMode, .bluetooth, "Remembered trainer with no saved mode should default to Bluetooth")
+
+        autoBleEngine.trainerMode = .simulator
+        let explicitSimEngine = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: rememberedDefaults),
+            startPlaying: false,
+            persistTrainerMode: true,
+            userDefaults: rememberedDefaults
+        )
+        XCTAssertEqual(explicitSimEngine.trainerMode, .simulator)
+
+        // 4. persistTrainerMode: false must remain hermetic in Simulator even if defaults hold "bluetooth"
+        let hermeticEngine = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: defaults),
+            startPlaying: false,
+            persistTrainerMode: false,
+            userDefaults: defaults
+        )
+        XCTAssertEqual(hermeticEngine.trainerMode, .simulator)
+
+        // 5. Legacy "Wahoo KICKR (BLE)" stored value migrates cleanly to "bluetooth" on init
+        let legacySuite = "com.ride.tests.legacy-trainer.\(UUID().uuidString)"
+        let legacyDefaults = try XCTUnwrap(UserDefaults(suiteName: legacySuite))
+        defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
+        legacyDefaults.set("Wahoo KICKR (BLE)", forKey: RideEngine.trainerModeDefaultsKey)
+        let migratedEngine = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: legacyDefaults),
+            startPlaying: false,
+            persistTrainerMode: true,
+            userDefaults: legacyDefaults
+        )
+        XCTAssertEqual(migratedEngine.trainerMode, .bluetooth)
+        XCTAssertEqual(legacyDefaults.string(forKey: RideEngine.trainerModeDefaultsKey), "bluetooth")
+    }
+
+    @MainActor
+    func testLiveBluetoothLocksPlaybackSpeedAt1x() throws {
+        let suiteName = "com.ride.tests.ble-speed.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let engine = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: defaults),
+            startPlaying: true,
+            userDefaults: defaults
+        )
+        engine.cyclePlaybackSpeed()
+        XCTAssertEqual(engine.playbackSpeed, 4.0)
+        XCTAssertEqual(engine.effectivePlaybackSpeed, 4.0)
+
+        engine.trainerMode = .bluetooth
+        XCTAssertEqual(engine.playbackSpeed, 1.0, "Switching to Bluetooth must reset preview speed to 1x")
+        XCTAssertEqual(engine.effectivePlaybackSpeed, 1.0)
+
+        engine.cyclePlaybackSpeed()
+        XCTAssertEqual(engine.playbackSpeed, 1.0, "cyclePlaybackSpeed must be a no-op in Bluetooth mode")
+
+        engine.playbackSpeed = 12.0
+        XCTAssertEqual(engine.playbackSpeed, 1.0, "Direct playbackSpeed mutation must stay clamped to 1x in Bluetooth mode")
+
+        let now = Date()
+        engine.injectTelemetryForTesting(TrainerTelemetry(watts: 200, cadenceRPM: 90, heartRateBPM: 140, timestamp: now))
+        engine.advanceClock(dt: 1.0, now: now.addingTimeInterval(1.0))
+        XCTAssertLessThanOrEqual(engine.elapsed, 1.05, "Live Bluetooth ride elapsed time must never advance faster than real time")
+    }
+
+    @MainActor
+    func testTargetCadenceAndIntervalAudioCues() throws {
+        let suiteName = "com.ride.tests.audio-cues.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let workout = Workout(
+            name: "Cue Test",
+            subtitle: "3 short intervals with cadence targets",
+            category: "Intervals",
+            intervals: [
+                WorkoutInterval(name: "Warmup", duration: 10, startPowerFraction: 0.60, targetCadence: 85),
+                WorkoutInterval(name: "Surge", duration: 10, startPowerFraction: 1.05, targetCadence: 95),
+                WorkoutInterval(name: "Cool Down", duration: 10, startPowerFraction: 0.50, targetCadence: nil)
+            ]
+        )
+
+        let savedContinue = UserDefaults.standard.object(forKey: "ride.continueAfterWorkout")
+        let savedErg = UserDefaults.standard.object(forKey: "ride.ergControlMode")
+        defer {
+            if let savedContinue {
+                UserDefaults.standard.set(savedContinue, forKey: "ride.continueAfterWorkout")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "ride.continueAfterWorkout")
+            }
+            if let savedErg {
+                UserDefaults.standard.set(savedErg, forKey: "ride.ergControlMode")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "ride.ergControlMode")
+            }
+        }
+
+        var cues: [IntervalAudioCue] = []
+        let engine = RideEngine(
+            workout: workout,
+            loadPersistedCustomJersey: false,
+            bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: defaults),
+            startPlaying: true,
+            userDefaults: defaults,
+            audioCueHandler: { cues.append($0) }
+        )
+        engine.ergControlMode = .strictERG
+        engine.continueAfterWorkout = false
+        XCTAssertEqual(engine.currentTargetCadence, 85)
+
+        var t = Date()
+        var sawSurgeCadence = false
+        var sawCooldownNilCadence = false
+        for _ in 0..<62 {
+            t = t.addingTimeInterval(0.5)
+            engine.advanceClock(dt: 0.5, now: t)
+            if engine.currentIntervalIndex == 1 && engine.currentTargetCadence == 95 {
+                sawSurgeCadence = true
+            }
+            if engine.currentIntervalIndex == 2 && !engine.isExtendedRide && engine.currentTargetCadence == nil {
+                sawCooldownNilCadence = true
+            }
+        }
+
+        XCTAssertTrue(sawSurgeCadence)
+        XCTAssertTrue(sawCooldownNilCadence)
+        XCTAssertEqual(cues, [
+            .countdown(secondsRemaining: 3),
+            .countdown(secondsRemaining: 2),
+            .countdown(secondsRemaining: 1),
+            .intervalStart(isHarder: true),
+            .countdown(secondsRemaining: 3),
+            .countdown(secondsRemaining: 2),
+            .countdown(secondsRemaining: 1),
+            .intervalStart(isHarder: false),
+            .countdown(secondsRemaining: 3),
+            .countdown(secondsRemaining: 2),
+            .countdown(secondsRemaining: 1),
+            .workoutComplete
+        ])
+
+        // Seeking & paused ticks must not emit cues, and disabling audio cues or fast-forwarding at 4x must stay silent
+        cues.removeAll()
+        engine.selectWorkout(workout, startPlaying: true)
+        engine.seek(to: 15.0)
+        XCTAssertTrue(cues.isEmpty)
+
+        engine.seek(to: 7.5)
+        engine.pause()
+        engine.advanceClock(dt: 1.0, now: t.addingTimeInterval(0.5))
+        XCTAssertTrue(cues.isEmpty, "Paused ticks must not emit countdown cues")
+
+        engine.intervalAudioCuesEnabled = false
+        engine.togglePlayPause()
+        engine.advanceClock(dt: 1.0, now: t.addingTimeInterval(1.0))
+        engine.advanceClock(dt: 2.0, now: t.addingTimeInterval(3.0))
+        XCTAssertTrue(cues.isEmpty, "Disabled audio cues must not fire")
+
+        // Verify audio-cue preference persists across relaunch
+        let restoredAudioEngine = RideEngine(
+            workout: workout,
+            loadPersistedCustomJersey: false,
+            bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: defaults),
+            startPlaying: false,
+            userDefaults: defaults
+        )
+        XCTAssertFalse(restoredAudioEngine.intervalAudioCuesEnabled)
+
+        engine.intervalAudioCuesEnabled = true
+        engine.playbackSpeed = 4.0
+        engine.seek(to: 6.0)
+        engine.advanceClock(dt: 1.5, now: t.addingTimeInterval(4.5))
+        XCTAssertTrue(cues.isEmpty, "Fast-forward desk previews must not emit audio cues")
+
+        // Soft-ERG variable-power drop mid-countdown must never repeat countdown second 3
+        cues.removeAll()
+        engine.playbackSpeed = 1.0
+        engine.ergControlMode = .softERG
+        engine.ftp = 260
+        engine.selectWorkout(
+            Workout(
+                name: "SoftERG Countdown",
+                subtitle: "",
+                category: "Intervals",
+                intervals: [
+                    WorkoutInterval(name: "Threshold", duration: 10, startPowerFraction: 1.0),
+                    WorkoutInterval(name: "Recovery", duration: 10, startPowerFraction: 0.5)
+                ]
+            ),
+            startPlaying: true
+        )
+        var softT = Date()
+        for step in 0..<320 {
+            let watts: Double = step < 142 ? 260 : 120
+            engine.snapSimulatedTelemetryToTarget(cadenceOverride: 90, wattsOverride: watts)
+            softT = softT.addingTimeInterval(0.05)
+            engine.advanceClock(dt: 0.05, now: softT)
+            if engine.currentIntervalIndex == 1 { break }
+        }
+        let countdownThrees = cues.filter { $0 == .countdown(secondsRemaining: 3) }
+        XCTAssertEqual(countdownThrees.count, 1, "Soft-ERG power drop mid-countdown must not repeat countdown 3")
+
+        // Synthesized WAV buffer sanity check
+        let wav = IntervalAudioCuePlayer.synthesizeWAV(notes: [(frequency: 660, duration: 0.08, amplitude: 0.25)])
+        XCTAssertGreaterThan(wav.count, 44)
+        XCTAssertEqual(String(data: wav.subdata(in: 0..<4), encoding: .ascii), "RIFF")
+        XCTAssertEqual(String(data: wav.subdata(in: 8..<12), encoding: .ascii), "WAVE")
+    }
+
+    @MainActor
+    func testUnitsRiderWeightWattsPerKgAnd1WattFTP() throws {
+        // Unit conversion & formatting checks
+        XCTAssertEqual(MeasurementUnitSystem.metric.speedValue(fromKmh: 32.18688), 32.18688, accuracy: 0.001)
+        XCTAssertEqual(MeasurementUnitSystem.imperial.speedValue(fromKmh: 32.18688), 20.0, accuracy: 0.01)
+        XCTAssertEqual(MeasurementUnitSystem.metric.formatDistance(meters: 16093.44), "16.1 km")
+        XCTAssertEqual(MeasurementUnitSystem.imperial.formatDistance(meters: 16093.44), "10.0 mi")
+        XCTAssertEqual(MeasurementUnitSystem.metric.formatElevation(meters: 100), "100 m")
+        XCTAssertEqual(MeasurementUnitSystem.imperial.formatElevation(meters: 100), "328 ft")
+        XCTAssertEqual(MeasurementUnitSystem.metric.formatShortDistance(meters: 250), "250 m")
+        XCTAssertEqual(MeasurementUnitSystem.metric.formatShortDistance(meters: 1), "1 m")
+        XCTAssertEqual(MeasurementUnitSystem.metric.formatShortDistance(meters: 0), "0 m")
+        XCTAssertEqual(MeasurementUnitSystem.imperial.formatShortDistance(meters: 250), "820 ft")
+        XCTAssertEqual(MeasurementUnitSystem.imperial.formatShortDistance(meters: 1), "3 ft")
+        XCTAssertEqual(MeasurementUnitSystem.imperial.formatShortDistance(meters: 0), "0 ft")
+        XCTAssertEqual(MeasurementUnitSystem.imperial.formatShortDistance(meters: 1609.344), "1.00 mi")
+        XCTAssertEqual(MeasurementUnitSystem.metric.formatSignDistance(meters: 12000), "12.00 km")
+        XCTAssertEqual(MeasurementUnitSystem.metric.formatWeight(kg: 75.0), "75.0 kg")
+        XCTAssertEqual(MeasurementUnitSystem.imperial.formatWeight(kg: 75.0), "165 lb")
+
+        // Weight-aware climbing speed multiplier checks
+        XCTAssertEqual(RideEngine.weightSpeedMultiplier(grade: 0.08, riderWeightKg: 75.0), 1.0, accuracy: 1e-9)
+        XCTAssertEqual(RideEngine.weightSpeedMultiplier(grade: 0.0, riderWeightKg: 60.0), 1.0, accuracy: 1e-9)
+        let lightClimb = RideEngine.computeSoftErgSpeedMS(nominalSpeed: 8.5, grade: 0.08, actualWatts: 250, targetWatts: 250, riderWeightKg: 60.0)
+        let refClimb = RideEngine.computeSoftErgSpeedMS(nominalSpeed: 8.5, grade: 0.08, actualWatts: 250, targetWatts: 250, riderWeightKg: 75.0)
+        let heavyClimb = RideEngine.computeSoftErgSpeedMS(nominalSpeed: 8.5, grade: 0.08, actualWatts: 250, targetWatts: 250, riderWeightKg: 95.0)
+        XCTAssertGreaterThan(lightClimb, refClimb)
+        XCTAssertLessThan(heavyClimb, refClimb)
+
+        // 1 W FTP precision, rider weight, W/kg, and unit system persistence
+        let suiteName = "com.ride.tests.units-weight.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let engine1 = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: defaults),
+            startPlaying: false,
+            userDefaults: defaults
+        )
+        engine1.ftp = 263
+        engine1.riderWeightKg = 64.5
+        engine1.unitSystem = .imperial
+        engine1.snapSimulatedTelemetryToTarget(wattsOverride: 258)
+        XCTAssertEqual(engine1.ftp, 263)
+        XCTAssertEqual(engine1.currentWattsPerKg, 258.0 / 64.5, accuracy: 0.001)
+        XCTAssertEqual(engine1.makeRenderSnapshot(frameDelta: 0.016).unitSystem, .imperial)
+
+        // Clamping bounds
+        engine1.ftp = 10
+        XCTAssertEqual(engine1.ftp, 50)
+        engine1.ftp = 999
+        XCTAssertEqual(engine1.ftp, 600)
+        engine1.ftp = 263
+        engine1.riderWeightKg = 10
+        XCTAssertEqual(engine1.riderWeightKg, 35.0)
+        engine1.riderWeightKg = 300
+        XCTAssertEqual(engine1.riderWeightKg, 180.0)
+        engine1.riderWeightKg = 64.5
+
+        let engine2 = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: defaults),
+            startPlaying: false,
+            userDefaults: defaults
+        )
+        XCTAssertEqual(engine2.ftp, 263)
+        XCTAssertEqual(engine2.riderWeightKg, 64.5, accuracy: 0.01)
+        XCTAssertEqual(engine2.unitSystem, .imperial)
+
+        // Roadside sign formatting & Soft-ERG sign rendering differ cleanly between metric and imperial
+        let course = CourseGenerator.generate(from: .arcadeShowcase)
+        let intervalGate = try XCTUnwrap(course.gates.first(where: { !$0.isFinish }))
+        let metricSign = intervalGate.formattedSignDistance(unitSystem: .metric)
+        let imperialSign = intervalGate.formattedSignDistance(unitSystem: .imperial)
+        XCTAssertTrue(metricSign.hasSuffix("m") || metricSign.hasSuffix("km"))
+        XCTAssertTrue(imperialSign.hasSuffix("ft") || imperialSign.hasSuffix("mi"))
+        XCTAssertNotEqual(metricSign, imperialSign)
+
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let w = SectionSignBuilder.textureWidth
+        let h = SectionSignBuilder.textureHeight
+        var metricBuf = [UInt8](repeating: 0, count: w * h * 4)
+        var imperialBuf = [UInt8](repeating: 0, count: w * h * 4)
+        metricBuf.withUnsafeMutableBytes { raw in
+            if let ctx = CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                SectionSignBuilder.drawSignFace(into: ctx, gate: intervalGate, ftp: 260, intensityBias: 1.0, ergControlMode: .softERG, unitSystem: .metric)
+            }
+        }
+        imperialBuf.withUnsafeMutableBytes { raw in
+            if let ctx = CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                SectionSignBuilder.drawSignFace(into: ctx, gate: intervalGate, ftp: 260, intensityBias: 1.0, ergControlMode: .softERG, unitSystem: .imperial)
+            }
+        }
+        XCTAssertNotEqual(metricBuf, imperialBuf, "Soft-ERG roadside sign texture must redraw differently for imperial units")
+    }
 }

@@ -56,7 +56,7 @@ if let flagIdx = CommandLine.arguments.firstIndex(of: "--snapshot") {
 }
 
 struct RideGUIApp: App {
-    @StateObject private var engine = RideEngine(workout: .arcadeShowcase, startPlaying: false)
+    @StateObject private var engine = RideEngine(workout: .arcadeShowcase, startPlaying: false, persistTrainerMode: true)
     @StateObject private var updater = AppUpdater()
     @StateObject private var strava = StravaUploader()
     @State private var showUpdateSheet = false
