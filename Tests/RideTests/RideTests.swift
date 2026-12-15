@@ -7402,4 +7402,273 @@ final class RideTests: XCTestCase {
         let freshDiff = zip(bytesB, freshBytesB).map { abs(Int($0) - Int($1)) }.reduce(0, +) / max(1, bytesB.count)
         XCTAssertLessThanOrEqual(freshDiff, 1, "Reused renderer after interval swap must match a fresh renderer for the second course")
     }
+
+    @MainActor
+    func testRiderAppearanceColorsPersistenceMeshAndMetalRender() throws {
+        let savedDefaults = UserDefaults.standard.object(forKey: "ride.riderAppearanceSettings")
+        let savedJerseyDefaults = UserDefaults.standard.object(forKey: "ride.customJerseySettings")
+        defer {
+            if let savedDefaults {
+                UserDefaults.standard.set(savedDefaults, forKey: "ride.riderAppearanceSettings")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "ride.riderAppearanceSettings")
+            }
+            if let savedJerseyDefaults {
+                UserDefaults.standard.set(savedJerseyDefaults, forKey: "ride.customJerseySettings")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "ride.customJerseySettings")
+            }
+        }
+        UserDefaults.standard.removeObject(forKey: "ride.riderAppearanceSettings")
+
+        // 1. RiderColor clamping, NaN/Inf safety, hex formatting, and SwiftUI sRGB round-trip
+        let extremeColor = RiderColor(red: 2.5, green: -0.4, blue: .nan)
+            .clamped(fallback: RiderColor(red: 0.2, green: 0.3, blue: 0.4))
+        XCTAssertEqual(extremeColor.red, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(extremeColor.green, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(extremeColor.blue, 0.4, accuracy: 1e-6)
+        XCTAssertEqual(RiderColor(red: 1.0, green: 0.5, blue: 0.0).hexString, "#FF8000")
+        let roundTripped = try XCTUnwrap(RiderColor(swiftUIColor: RiderColor(red: 0.24, green: 0.62, blue: 0.88).swiftUIColor))
+        XCTAssertTrue(roundTripped.isClose(to: RiderColor(red: 0.24, green: 0.62, blue: 0.88), tolerance: 0.01))
+
+        // 2. RiderAppearanceSettings Codable round-trip, partial JSON fallback, and clamping
+        let custom = RiderAppearanceSettings(
+            useCustomJerseyColor: true,
+            jerseyColor: RiderColor(red: 0.92, green: 0.14, blue: 0.18),
+            bibColor: RiderColor(red: 0.12, green: 0.24, blue: 0.68),
+            sockColor: RiderColor(red: 0.14, green: 0.88, blue: 0.32),
+            shoeColor: RiderColor(red: 0.96, green: 0.82, blue: 0.12),
+            hairColor: RiderColor(red: 0.86, green: 0.64, blue: 0.22),
+            skinColor: RiderColor(red: 0.34, green: 0.21, blue: 0.14)
+        )
+        let encoded = try JSONEncoder().encode(custom)
+        let decoded = try JSONDecoder().decode(RiderAppearanceSettings.self, from: encoded)
+        XCTAssertEqual(decoded, custom)
+
+        // Partial JSON missing newer keys should decode safely to defaults
+        let partialJSON = Data("{\"useCustomJerseyColor\":true}".utf8)
+        let partialDecoded = try JSONDecoder().decode(RiderAppearanceSettings.self, from: partialJSON)
+        XCTAssertTrue(partialDecoded.useCustomJerseyColor)
+        XCTAssertEqual(partialDecoded.bibColor, RiderAppearanceSettings.defaultBibColor)
+        XCTAssertEqual(partialDecoded.sockColor, RiderAppearanceSettings.defaultSockColor)
+        XCTAssertEqual(partialDecoded.shoeColor, RiderAppearanceSettings.defaultShoeColor)
+        XCTAssertEqual(partialDecoded.hairColor, RiderAppearanceSettings.defaultHairColor)
+        XCTAssertEqual(partialDecoded.skinColor, RiderAppearanceSettings.defaultSkinColor)
+
+        // 3. RiderMeshBuilder applies all 6 customizable colors to the expected rider vertices
+        let pose = RiderAnimator.snapPose(cadenceRPM: 88, speedMS: 10.0, curvature: 0.0, powerFraction: 0.8)
+        var verts: [RideVertex] = []
+        RiderMeshBuilder.build(pose: pose, appearance: custom, into: &verts)
+
+        func matchesColor(_ v: RideVertex, _ target: RiderColor, tol: Float = 0.02) -> Bool {
+            abs(v.color.x - Float(target.red)) < tol &&
+            abs(v.color.y - Float(target.green)) < tol &&
+            abs(v.color.z - Float(target.blue)) < tol
+        }
+
+        // Jersey cloth gets custom jersey color while helmet dorsal stripe stays neutral (zone-colored)
+        let jerseyCloth = verts.filter { $0.extra.w > 0.62 && $0.extra.w < 0.88 && $0.extra.z > 1.5 }
+        let helmetStripe = verts.filter { $0.extra.w > 0.62 && $0.extra.w < 0.88 && $0.extra.z < 1.5 }
+        XCTAssertTrue(jerseyCloth.contains(where: { matchesColor($0, custom.jerseyColor) }), "Jersey cloth must carry custom jerseyColor")
+        XCTAssertTrue(helmetStripe.allSatisfy { abs($0.color.x - 0.95) < 0.02 && abs($0.color.y - 0.95) < 0.02 && abs($0.color.z - 0.95) < 0.02 }, "Helmet dorsal stripe must stay neutral for zone tinting")
+
+        // Bibs (matBib = 0.10), Skin (matSkin = 0.25), Socks (matMatte = 0.00), Shoes (matGloss = 0.54, extra.y > 1.5), Hair (matMatte = 0.00)
+        XCTAssertGreaterThan(verts.filter { $0.extra.w > 0.06 && $0.extra.w < 0.16 && matchesColor($0, custom.bibColor) }.count, 100, "Bib vertices must carry custom bibColor")
+        XCTAssertGreaterThan(verts.filter { $0.extra.w > 0.16 && $0.extra.w < 0.34 && matchesColor($0, custom.skinColor) }.count, 100, "Skin vertices must carry custom skinColor")
+        XCTAssertGreaterThan(verts.filter { $0.extra.w < 0.06 && matchesColor($0, custom.sockColor) }.count, 30, "Sock vertices must carry custom sockColor")
+        let shoeVerts = verts.filter { $0.extra.w > 0.46 && $0.extra.w < 0.62 && matchesColor($0, custom.shoeColor) }
+        XCTAssertGreaterThan(shoeVerts.count, 30, "Shoe vertices must carry custom shoeColor")
+        XCTAssertTrue(shoeVerts.allSatisfy { $0.extra.y > 1.5 }, "Shoe upper vertices must bypass the carbon-frame luminance threshold")
+        XCTAssertGreaterThan(verts.filter { $0.extra.w < 0.06 && matchesColor($0, custom.hairColor) }.count, 30, "Hair vertices must carry custom hairColor")
+
+        // Verify preview sleeve color sampling follows sleeveMode (solid pink only in .solidColor; photo shoulders in .fromShoulders)
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let sw = 64, sh = 64
+        var splitRGBA = [UInt8](repeating: 255, count: sw * sh * 4)
+        for y in 0..<sh {
+            for x in 0..<sw {
+                let idx = (y * sw + x) * 4
+                if x < sw / 2 {
+                    splitRGBA[idx] = 235; splitRGBA[idx + 1] = 30; splitRGBA[idx + 2] = 30 // Red left shoulder
+                } else {
+                    splitRGBA[idx] = 30; splitRGBA[idx + 1] = 225; splitRGBA[idx + 2] = 40 // Green right shoulder
+                }
+            }
+        }
+        let splitProv = try XCTUnwrap(CGDataProvider(data: Data(splitRGBA) as CFData))
+        let splitCG = try XCTUnwrap(CGImage(
+            width: sw, height: sh, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: sw * 4, space: srgb,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: splitProv, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+        ))
+        var previewSettings = CustomJerseySettings(
+            isEnabled: true,
+            sleeveMode: .solidColor,
+            sleeveRed: 0.92, sleeveGreen: 0.25, sleeveBlue: 0.65
+        )
+        let solidSleeves = CustomJerseyTextureBuilder.samplePreviewSleeveColors(source: splitCG, settings: previewSettings)
+        XCTAssertTrue(solidSleeves.left.isClose(to: RiderColor(red: 0.92, green: 0.25, blue: 0.65), tolerance: 0.02))
+        XCTAssertTrue(solidSleeves.right.isClose(to: RiderColor(red: 0.92, green: 0.25, blue: 0.65), tolerance: 0.02))
+        previewSettings.sleeveMode = .fromShoulders
+        let shoulderSleeves = CustomJerseyTextureBuilder.samplePreviewSleeveColors(source: splitCG, settings: previewSettings)
+        XCTAssertGreaterThan(shoulderSleeves.left.red, 0.75, "fromShoulders left preview sleeve must sample photo left shoulder (red), not stale solid pink")
+        XCTAssertLessThan(shoulderSleeves.left.blue, 0.25)
+        XCTAssertGreaterThan(shoulderSleeves.right.green, 0.75, "fromShoulders right preview sleeve must sample photo right shoulder (green)")
+        XCTAssertLessThan(shoulderSleeves.right.red, 0.25)
+
+        // 4. Hermetic RideEngine clamping, UserDefaults persistence, and snapshot forwarding
+        let engine = RideEngine(workout: .arcadeShowcase, loadPersistedCustomJersey: false)
+        var dirty = custom
+        dirty.sockColor = RiderColor(red: 5.0, green: -1.0, blue: 0.5)
+        engine.riderAppearance = dirty
+        XCTAssertEqual(engine.riderAppearance.sockColor.red, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(engine.riderAppearance.sockColor.green, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(engine.makeRenderSnapshot(frameDelta: 0.016).riderAppearance, engine.riderAppearance)
+
+        let savedData = try XCTUnwrap(UserDefaults.standard.data(forKey: "ride.riderAppearanceSettings"))
+        let reloaded = try JSONDecoder().decode(RiderAppearanceSettings.self, from: savedData)
+        XCTAssertEqual(reloaded, engine.riderAppearance)
+
+        // Fresh engine reloads persisted riderAppearance from UserDefaults
+        let engine2 = RideEngine(workout: .arcadeShowcase, loadPersistedCustomJersey: false)
+        XCTAssertEqual(engine2.riderAppearance, engine.riderAppearance)
+
+        // 5. End-to-end Metal GPU render verification at 640x380: each of the 6 customizable colors changes multiple pixels!
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            throw XCTSkip("No Metal GPU available in this environment")
+        }
+        let renderer = try XCTUnwrap(MetalRideRenderer(loadCustomAssets: false))
+        let course = CourseGenerator.generate(from: .arcadeShowcase)
+        let sample = course.sample(atTime: 60.0)
+        let renderW = 640
+        let renderH = 380
+        let baseSnap = RideRenderSnapshot(
+            elapsed: 60.0, distance: sample.distance, physicalElevation: sample.physicalElevation,
+            grade: sample.grade, speedMS: sample.speed, targetWatts: 180, actualWatts: 180, ftp: 250,
+            cadenceRPM: 88, zone: .endurance, style: .alpineHigh, isPaused: false, visualTime: 12.0,
+            wildlifeDensities: .uniform(0.0), customJerseyEnabled: false, riderAppearance: .default
+        )
+
+        func bitmapPixels(_ image: NSImage) throws -> [UInt8] {
+            let rep = try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(image.tiffRepresentation)))
+            var out = [UInt8](repeating: 0, count: rep.pixelsWide * rep.pixelsHigh * 3)
+            var idx = 0
+            for y in 0..<rep.pixelsHigh {
+                for x in 0..<rep.pixelsWide {
+                    if let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) {
+                        out[idx]     = UInt8(max(0, min(255, Int((c.redComponent * 255.0).rounded()))))
+                        out[idx + 1] = UInt8(max(0, min(255, Int((c.greenComponent * 255.0).rounded()))))
+                        out[idx + 2] = UInt8(max(0, min(255, Int((c.blueComponent * 255.0).rounded()))))
+                    }
+                    idx += 3
+                }
+            }
+            return out
+        }
+
+        func changedPixelCount(_ a: [UInt8], _ b: [UInt8], threshold: Int = 18) -> Int {
+            var count = 0
+            for i in stride(from: 0, to: min(a.count, b.count), by: 3) {
+                let d = abs(Int(a[i]) - Int(b[i])) + abs(Int(a[i + 1]) - Int(b[i + 1])) + abs(Int(a[i + 2]) - Int(b[i + 2]))
+                if d >= threshold { count += 1 }
+            }
+            return count
+        }
+
+        let basePixels = try bitmapPixels(try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: baseSnap, width: renderW, height: renderH)))
+
+        let variants: [(String, Int, (inout RiderAppearanceSettings) -> Void)] = [
+            ("Solid Jersey", 100, { $0.useCustomJerseyColor = true; $0.jerseyColor = RiderColor(red: 0.94, green: 0.14, blue: 0.16) }),
+            ("Bibs",         60,  { $0.bibColor = RiderColor(red: 0.90, green: 0.18, blue: 0.20) }),
+            ("Socks",        15,  { $0.sockColor = RiderColor(red: 0.92, green: 0.12, blue: 0.56) }),
+            ("Shoes",        8,   { $0.shoeColor = RiderColor(red: 0.10, green: 0.10, blue: 0.12) }),
+            ("Hair",         10,  { $0.hairColor = RiderColor(red: 0.96, green: 0.88, blue: 0.20) }),
+            ("Skin",         60,  { $0.skinColor = RiderColor(red: 0.26, green: 0.16, blue: 0.11) })
+        ]
+        for (name, minPixels, mutate) in variants {
+            var snap = baseSnap
+            mutate(&snap.riderAppearance)
+            let px = try bitmapPixels(try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snap, width: renderW, height: renderH)))
+            let diffCount = changedPixelCount(basePixels, px)
+            XCTAssertGreaterThanOrEqual(diffCount, minPixels, "Changing \(name) color must visibly change at least \(minPixels) pixels (got \(diffCount))")
+        }
+
+        // 6. Derive exact jersey cloth mask from contrasting solid red vs solid blue renders (same zone!),
+        //    then verify: (a) solid red stays red across power zones, and (b) custom photo overrides solid color.
+        var snapSolidRed = baseSnap
+        snapSolidRed.zone = .recovery
+        snapSolidRed.riderAppearance.useCustomJerseyColor = true
+        snapSolidRed.riderAppearance.jerseyColor = RiderColor(red: 0.90, green: 0.12, blue: 0.14)
+
+        var snapSolidBlue = snapSolidRed
+        snapSolidBlue.riderAppearance.jerseyColor = RiderColor(red: 0.12, green: 0.22, blue: 0.92)
+
+        let pxRedZ1  = try bitmapPixels(try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snapSolidRed, width: renderW, height: renderH)))
+        let pxBlueZ1 = try bitmapPixels(try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snapSolidBlue, width: renderW, height: renderH)))
+
+        var jerseyMaskIndices: [Int] = []
+        for i in stride(from: 0, to: pxRedZ1.count, by: 3) {
+            let rDiff = Int(pxRedZ1[i]) - Int(pxBlueZ1[i])
+            let bDiff = Int(pxBlueZ1[i + 2]) - Int(pxRedZ1[i + 2])
+            if rDiff > 45 && bDiff > 45 {
+                jerseyMaskIndices.append(i)
+            }
+        }
+        XCTAssertGreaterThan(jerseyMaskIndices.count, 100, "Contrasting solid red vs blue jerseys must isolate a clean jersey cloth pixel mask")
+
+        // (a) Solid red jersey stays invariant across power zones (.recovery vs .vo2Max)
+        var snapSolidRedZ5 = snapSolidRed
+        snapSolidRedZ5.zone = .vo2Max
+        let pxRedZ5 = try bitmapPixels(try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snapSolidRedZ5, width: renderW, height: renderH)))
+        var zoneDriftSum = 0
+        var redDominantOnMask = 0
+        for i in jerseyMaskIndices {
+            zoneDriftSum += abs(Int(pxRedZ1[i]) - Int(pxRedZ5[i]))
+                + abs(Int(pxRedZ1[i + 1]) - Int(pxRedZ5[i + 1]))
+                + abs(Int(pxRedZ1[i + 2]) - Int(pxRedZ5[i + 2]))
+            if Int(pxRedZ5[i]) > Int(pxRedZ5[i + 2]) + 40 {
+                redDominantOnMask += 1
+            }
+        }
+        let meanZoneDrift = Double(zoneDriftSum) / Double(jerseyMaskIndices.count * 3)
+        XCTAssertLessThan(meanZoneDrift, 4.0, "Solid jersey cloth pixels must stay invariant across power zones")
+        XCTAssertGreaterThan(Double(redDominantOnMask) / Double(jerseyMaskIndices.count), 0.90, "Solid red jersey mask must remain strongly red in VO2 Max zone")
+
+        // (b) Custom jersey photo takes precedence over solid jersey color when both are enabled
+        let greenRGBA = [UInt8](repeating: 0, count: 64 * 64 * 4)
+        var mutableGreen = greenRGBA
+        for i in stride(from: 0, to: mutableGreen.count, by: 4) {
+            mutableGreen[i] = 25; mutableGreen[i + 1] = 235; mutableGreen[i + 2] = 35; mutableGreen[i + 3] = 255
+        }
+        let greenProv = try XCTUnwrap(CGDataProvider(data: Data(mutableGreen) as CFData))
+        let greenCG = try XCTUnwrap(CGImage(
+            width: 64, height: 64, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: 64 * 4, space: srgb,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: greenProv, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+        ))
+        let greenPhotoSettings = CustomJerseySettings(isEnabled: true, sleeveMode: .fromShoulders)
+        renderer.setCustomJerseyImage(greenCG, settings: greenPhotoSettings)
+
+        var snapPhotoOverSolid = snapSolidRed
+        snapPhotoOverSolid.customJerseyEnabled = true
+        let pxPhoto = try bitmapPixels(try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snapPhotoOverSolid, width: renderW, height: renderH)))
+        var greenDominantOnMask = 0
+        for i in jerseyMaskIndices {
+            if Int(pxPhoto[i + 1]) > Int(pxPhoto[i]) + 40 {
+                greenDominantOnMask += 1
+            }
+        }
+        XCTAssertGreaterThan(Double(greenDominantOnMask) / Double(jerseyMaskIndices.count), 0.85, "Custom jersey photo must override solid jersey color on jersey cloth pixels")
+
+        // (c) Offscreen TAA resets history cleanly when toggling customJerseyEnabled with constant riderAppearance
+        _ = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snapPhotoOverSolid, width: 320, height: 180, enableTAA: true))
+        let resetsAfterPhotoOn = renderer.taaResetCount
+        _ = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snapSolidRed, width: 320, height: 180, enableTAA: true))
+        XCTAssertGreaterThan(renderer.taaResetCount, resetsAfterPhotoOn, "Toggling customJerseyEnabled off must reset TAA history")
+        let resetsAfterPhotoOff = renderer.taaResetCount
+        _ = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snapPhotoOverSolid, width: 320, height: 180, enableTAA: true))
+        XCTAssertGreaterThan(renderer.taaResetCount, resetsAfterPhotoOff, "Toggling customJerseyEnabled back on must reset TAA history")
+    }
 }

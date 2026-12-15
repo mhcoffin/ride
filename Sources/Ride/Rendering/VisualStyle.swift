@@ -263,6 +263,8 @@ public struct RideRenderSnapshot: Sendable {
     public var lookYaw: Float = 0.0
     /// True when the cyclist's jersey should sample the user's custom photo atlas instead of active zone color.
     public var customJerseyEnabled: Bool = false
+    /// Customizable cyclist kit and physical appearance colors (jersey solid color, bibs, socks, shoes, hair, skin).
+    public var riderAppearance: RiderAppearanceSettings = .default
     /// Active graphics quality, internal render scale, and frame-rate cap.
     public var renderPerformance: RenderPerformanceSettings = .high
 

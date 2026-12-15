@@ -28,6 +28,7 @@ public final class RideEngine: ObservableObject {
     private static let softErgPreferredCadenceDefaultsKey = "ride.softErgPreferredCadence"
     private static let softErgDrivetrainScaleDefaultsKey = "ride.softErgDrivetrainScale"
     private static let customJerseyDefaultsKey = "ride.customJerseySettings"
+    private static let riderAppearanceDefaultsKey = "ride.riderAppearanceSettings"
     private static let renderPerformanceDefaultsKey = "ride.renderPerformanceSettings"
 
     @Published public var ftp: Double = 260 {
@@ -63,9 +64,23 @@ public final class RideEngine: ObservableObject {
             let clamped = customJersey.clamped()
             if clamped != customJersey {
                 customJersey = clamped
+                return
             }
             if let data = try? JSONEncoder().encode(clamped) {
                 UserDefaults.standard.set(data, forKey: Self.customJerseyDefaultsKey)
+            }
+        }
+    }
+    /// User-customized rider kit & appearance colors (solid jersey, bibs, socks, shoes, hair, skin).
+    @Published public var riderAppearance: RiderAppearanceSettings = .default {
+        didSet {
+            let clamped = riderAppearance.clamped()
+            if clamped != riderAppearance {
+                riderAppearance = clamped
+                return
+            }
+            if let data = try? JSONEncoder().encode(clamped) {
+                UserDefaults.standard.set(data, forKey: Self.riderAppearanceDefaultsKey)
             }
         }
     }
@@ -350,6 +365,10 @@ public final class RideEngine: ObservableObject {
            let decoded = try? JSONDecoder().decode(RenderPerformanceSettings.self, from: data) {
             self.renderPerformance = decoded.clamped()
         }
+        if let data = UserDefaults.standard.data(forKey: Self.riderAppearanceDefaultsKey),
+           let decoded = try? JSONDecoder().decode(RiderAppearanceSettings.self, from: data) {
+            self.riderAppearance = decoded.clamped()
+        }
         if loadPersistedCustomJersey {
             loadSavedCustomJersey()
         }
@@ -482,7 +501,7 @@ public final class RideEngine: ObservableObject {
         customJersey = next
     }
 
-    /// Removes the imported jersey photo and returns to dynamic zone-colored cycling kit.
+    /// Removes the imported jersey photo and returns to the active solid jersey color or dynamic zone-colored kit.
     public func clearCustomJerseyPhoto(removePersistedFile: Bool = true) {
         customJerseyError = nil
         customJerseySourceCGImage = nil
@@ -1009,6 +1028,7 @@ public final class RideEngine: ObservableObject {
             intensityBias: intensityBias,
             lookYaw: lookYawTarget,
             customJerseyEnabled: customJersey.isEnabled && customJerseySourceCGImage != nil,
+            riderAppearance: riderAppearance,
             renderPerformance: renderPerformance
         )
     }

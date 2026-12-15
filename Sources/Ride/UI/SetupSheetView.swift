@@ -40,7 +40,6 @@ public struct SetupSheetView: View {
 
     @State private var selectedTab: SetupTab = .workouts
     @State private var workoutSubTab: WorkoutSubTab = .library
-    @State private var cachedJerseyPreview: NSImage? = nil
 
     private let wildlifePresets: [(label: String, value: Double)] = [
         ("All Off", 0.0),
@@ -726,125 +725,8 @@ public struct SetupSheetView: View {
                     .padding(16)
                     .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
 
-                    // Rider Jersey
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label("Rider Jersey", systemImage: "tshirt.fill")
-                            .font(.headline)
-
-                        HStack(spacing: 6) {
-                            let usingCustom = engine.customJersey.isEnabled && engine.hasCustomJerseyPhoto
-                            Button {
-                                engine.customJersey.isEnabled = false
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "flame.fill")
-                                        .font(.system(size: 11, weight: .semibold))
-                                    Text("Zone Color")
-                                        .font(.system(size: 12, weight: !usingCustom ? .bold : .medium))
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
-                                .background(
-                                    !usingCustom ? Color.accentColor.opacity(0.24) : Color.primary.opacity(0.06),
-                                    in: RoundedRectangle(cornerRadius: 8)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .strokeBorder(!usingCustom ? Color.accentColor.opacity(0.70) : Color.clear, lineWidth: 1)
-                                )
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                if engine.hasCustomJerseyPhoto {
-                                    engine.customJersey.isEnabled = true
-                                } else {
-                                    presentCustomJerseyOpenPanel(for: engine) {
-                                        onOpenJerseyEditor()
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "photo.fill")
-                                        .font(.system(size: 11, weight: .semibold))
-                                    Text("Custom Photo")
-                                        .font(.system(size: 12, weight: usingCustom ? .bold : .medium))
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
-                                .background(
-                                    usingCustom ? Color.accentColor.opacity(0.24) : Color.primary.opacity(0.06),
-                                    in: RoundedRectangle(cornerRadius: 8)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .strokeBorder(usingCustom ? Color.accentColor.opacity(0.70) : Color.clear, lineWidth: 1)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        if engine.hasCustomJerseyPhoto {
-                            HStack(spacing: 10) {
-                                if let preview = cachedJerseyPreview {
-                                    Image(nsImage: preview)
-                                        .resizable()
-                                        .aspectRatio(contentMode: .fill)
-                                        .frame(width: 46, height: 54)
-                                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                                .strokeBorder(Color.primary.opacity(0.18), lineWidth: 1)
-                                        )
-                                }
-
-                                VStack(alignment: .leading, spacing: 5) {
-                                    HStack(spacing: 6) {
-                                        Button("Adjust Fit…") {
-                                            engine.customJersey.isEnabled = true
-                                            onOpenJerseyEditor()
-                                        }
-                                        .controlSize(.small)
-
-                                        Button("Replace…") {
-                                            presentCustomJerseyOpenPanel(for: engine) {
-                                                onOpenJerseyEditor()
-                                            }
-                                        }
-                                        .controlSize(.small)
-                                    }
-
-                                    Button(role: .destructive) {
-                                        engine.clearCustomJerseyPhoto()
-                                    } label: {
-                                        Text("Remove Photo")
-                                            .font(.caption2.weight(.medium))
-                                    }
-                                    .buttonStyle(.plain)
-                                    .foregroundStyle(.secondary)
-                                }
-                                Spacer(minLength: 0)
-                            }
-                            .padding(8)
-                            .background(.background.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
-                        } else {
-                            Text("Pick a flat-lay photo of the back of your jersey to wear it on the 3D cyclist.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-
-                        if let err = engine.customJerseyError {
-                            Text(err)
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                        }
-                    }
-                    .padding(16)
-                    .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
-                    .onAppear { refreshJerseyPreview() }
-                    .onChange(of: engine.customJerseyPhotoID) { _, _ in refreshJerseyPreview() }
-                    .onChange(of: engine.customJersey) { _, _ in refreshJerseyPreview() }
+                    // Rider Appearance (Jersey, Bibs, Socks, Shoes, Hair, Skin)
+                    RiderAppearanceCard(engine: engine, onOpenJerseyEditor: onOpenJerseyEditor)
 
                     // Custom 3D Assets
                     VStack(alignment: .leading, spacing: 8) {
@@ -992,19 +874,6 @@ public struct SetupSheetView: View {
         if !engine.wildlifeDensities.anyEnabled { return "All Off" }
         let activeCount = WildlifeSpecies.allCases.filter { engine.wildlifeDensities[$0] > 0.005 }.count
         return "\(activeCount)/\(WildlifeSpecies.allCases.count) active"
-    }
-
-    private func refreshJerseyPreview() {
-        guard let cgSrc = engine.customJerseySourceCGImage else {
-            cachedJerseyPreview = nil
-            return
-        }
-        cachedJerseyPreview = CustomJerseyTextureBuilder.makeTorsoPreviewImage(
-            source: cgSrc,
-            settings: engine.customJersey,
-            width: 84,
-            height: 98
-        )
     }
 
     @ViewBuilder

@@ -333,6 +333,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private var prevRiderModelMatrix: simd_float4x4 = matrix_identity_float4x4
     private var prevTAAStyle: VisualStyle?
     private var prevTAACourseVersion: Int = -1
+    private var prevTAARiderAppearance: RiderAppearanceSettings?
+    private var prevTAAJerseyMode: Float?
 
     private let emptyWaterObstacleBuffer: MTLBuffer
 
@@ -1979,7 +1981,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         )
 
         // Build articulated cyclist + bicycle geometry using the synchronized frame pose so it casts real shadows AND renders cleanly.
-        RiderMeshBuilder.build(pose: pose, into: &riderScratchVerts)
+        RiderMeshBuilder.build(pose: pose, appearance: snapshot.riderAppearance, into: &riderScratchVerts)
         // Forward rider unclip & lean into wildlifeParams.zw so the road shader adds crisp ground contact occlusion under tires & planted shoe!
         uniforms.wildlifeParams.z = pose.unclipAmount * pose.unclipAmount * (3.0 - 2.0 * pose.unclipAmount)
         uniforms.wildlifeParams.w = pose.totalBikeLean
@@ -2011,7 +2013,13 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             ))
             // Tag rider/bike pixels in HDR alpha (0.0 vs. 1.0 static world) for exact TAA rider motion reprojection
             riderUniforms.markerParams.z = 1.0
-            riderUniforms.markerParams.w = (snapshot.customJerseyEnabled && customJerseyTexture != nil) ? 1.0 : 0.0
+            if snapshot.customJerseyEnabled && customJerseyTexture != nil {
+                riderUniforms.markerParams.w = 1.0
+            } else if snapshot.riderAppearance.useCustomJerseyColor {
+                riderUniforms.markerParams.w = 2.0
+            } else {
+                riderUniforms.markerParams.w = 0.0
+            }
             riderBufForFrame = riderBuf
         }
 
@@ -2643,7 +2651,9 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         if enableTAA, targets.taaHistoryTextures.count == 2 {
             let currentCourseVer = engine?.courseVersion ?? -999
             let cameraCut = simd_length(camPos - prevCameraPos) > 8.0 || simd_dot(forward, prevCameraForward) < 0.85
-            let shouldResetTAA = !taaHistoryValid || ssLightingChanged || prevTAAStyle != snapshot.style || prevTAACourseVersion != currentCourseVer || cameraCut
+            let appearanceChanged = (prevTAARiderAppearance != nil && prevTAARiderAppearance != snapshot.riderAppearance)
+                || (prevTAAJerseyMode != nil && prevTAAJerseyMode != riderUniforms.markerParams.w)
+            let shouldResetTAA = !taaHistoryValid || ssLightingChanged || prevTAAStyle != snapshot.style || prevTAACourseVersion != currentCourseVer || cameraCut || appearanceChanged
 
             let readIdx = taaHistoryIndex
             let writeIdx = 1 - taaHistoryIndex
@@ -2719,6 +2729,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 prevRiderModelMatrix = riderUniforms.modelMatrix
                 prevTAAStyle = snapshot.style
                 prevTAACourseVersion = currentCourseVer
+                prevTAARiderAppearance = snapshot.riderAppearance
+                prevTAAJerseyMode = riderUniforms.markerParams.w
                 resolvedHDRTex = historyWriteTex
             }
         }

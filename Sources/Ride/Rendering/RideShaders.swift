@@ -20,7 +20,7 @@ public enum RideShaders {
         float4 rideParams;      // x = riderDistance, y = speedMS, z = cadenceRPM, w = ergCompliance
         float4 sunDir;          // xyz = normalized sun direction, w = grade
         float4 wildlifeParams;  // x = density (0..1), y = includePrehistoric (0/1), z = riderUnclip (or wildlife mode), w = riderBikeLean (or swingAmp)
-        float4 markerParams;    // x = sectionMarkerStyle (0 = roadSign, 1 = overheadGate), y = gateCount, z = riderTAAMask, w = customJerseyEnabled
+        float4 markerParams;    // x = sectionMarkerStyle (0 = roadSign, 1 = overheadGate), y = gateCount, z = riderTAAMask, w = jerseyMode (0 = zone, 1 = customPhoto, 2 = customSolidColor)
         float4 wildlifeLegIK;   // x = frontHipY, y = frontHipZ, z = signedRearHipY (+knee / -hock), w = rearHipZ
         float4 wildlifeGaitParams; // x = walkDuty, y = runDuty, z = runStrideBoost, w = swingAmp
     };
@@ -2270,14 +2270,16 @@ public enum RideShaders {
         float microAO = 1.0;
 
         if (part > 0.62) {
-            // Technical cycling jersey (custom photo texture when enabled, or active training zone color)
+            // Technical cycling jersey (custom photo texture, solid custom color, or active training zone color)
             bool isCloth = (in.extra.z > 1.5);
             if (isCloth) {
-                if (u.markerParams.w > 0.5) {
+                if (u.markerParams.w > 0.5 && u.markerParams.w < 1.5) {
                     constexpr sampler jSamp(address::clamp_to_edge, filter::linear, mip_filter::linear, max_anisotropy(8));
                     albedo = customJerseyTex.sample(jSamp, in.uv).rgb;
                 } else {
-                    float3 zoneSRGB = mix(in.color.rgb * 0.86, activeZoneCol, isAlpine ? 0.80 : 0.78);
+                    float3 jerseySRGB = (u.markerParams.w > 1.5)
+                        ? in.color.rgb
+                        : mix(in.color.rgb * 0.86, activeZoneCol, isAlpine ? 0.80 : 0.78);
                     // Subtle sewn vertical pocket divider seams & reflective top lip in rider-local space (heading-invariant!)
                     float backFacing = smoothstep(0.18, 0.58, nLocal.z);
                     float seamX = abs(abs(lp.x) - 0.056);
@@ -2285,9 +2287,9 @@ public enum RideShaders {
                     float pocketStitch = (1.0 - smoothstep(0.002, 0.008, seamX)) * pocketBand * backFacing;
                     // Razor-thin reflective micro-piping right along the interpolated rear pocket top lip (t == 0.34)
                     float pocketLip = exp(-pow((in.extra.y - 0.34) / 0.007, 2.0)) * smoothstep(0.115, 0.065, abs(lp.x)) * smoothstep(0.28, 0.65, nLocal.z);
-                    zoneSRGB *= (1.0 - pocketStitch * 0.22);
-                    zoneSRGB = mix(zoneSRGB, float3(0.92, 0.94, 0.98), pocketLip * 0.38);
-                    albedo = srgbToLinear(zoneSRGB);
+                    jerseySRGB *= (1.0 - pocketStitch * 0.22);
+                    jerseySRGB = mix(jerseySRGB, float3(0.92, 0.94, 0.98), pocketLip * 0.38);
+                    albedo = srgbToLinear(jerseySRGB);
                 }
                 // Garment-UV-locked breathable jersey micro-knit texture (never swims or rotates with course heading!)
                 float weaveU = sin(in.uv.x * 420.0);
@@ -2309,7 +2311,7 @@ public enum RideShaders {
         } else if (part > 0.46) {
             // Clearcoat gloss polycarbonate helmet, painted aero carbon frame, rims, shoes & sunglasses
             float lum = dot(baseLin, float3(0.2126, 0.7152, 0.0722));
-            bool isCarbonFrame = (lum < 0.16);
+            bool isCarbonFrame = (in.extra.y < 1.5) && (lum < 0.16);
             if (isCarbonFrame) {
                 // Subtle 2x2 twill carbon-fiber micro-weave shimmer on dark aero frame & deep rims
                 float twill = sin((lp.x + lp.y) * 210.0) * sin((lp.z - lp.y) * 210.0);
@@ -2331,7 +2333,7 @@ public enum RideShaders {
         } else if (part > 0.16) {
             // Natural warm human skin (muscular calves/arms/neck: dual-lobe SSS + subtle healthy skin sheen!)
             float skinMicro = (vnoise3(lp * 42.0) - 0.5) * 0.04;
-            albedo = max(float3(0.02), baseLin * (1.0 + skinMicro));
+            albedo = max(float3(0.004), baseLin * (1.0 + skinMicro));
             roughness = 0.48;
             sssWeight = 1.0;
         } else if (part > 0.06) {
@@ -2349,9 +2351,9 @@ public enum RideShaders {
             float innerCrease = smoothstep(0.06, 0.0, abs(lp.x)) * smoothstep(0.0, -0.55, nLocal.y);
             microAO = 1.0 - innerCrease * 0.28;
         } else {
-            // Matte rubber tires, bar tape, saddle shell, gloves, helmet EPS vents/cradle, hair
+            // Matte rubber tires, bar tape, saddle shell, gloves, helmet EPS vents/cradle, hair, socks
             float grip = (vnoise3(lp * 80.0) - 0.5) * 0.08;
-            albedo = max(float3(0.01), baseLin * (1.0 + grip));
+            albedo = max(float3(0.004), baseLin * (1.0 + grip));
             roughness = 0.82;
         }
 

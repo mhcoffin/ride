@@ -564,6 +564,53 @@ public enum CustomJerseyTextureBuilder {
         return NSImage(cgImage: cgImg, size: NSSize(width: width, height: height))
     }
 
+    /// Samples representative left and right sleeve sRGB colors matching `settings.sleeveMode` for UI previews.
+    public static func samplePreviewSleeveColors(
+        source: CGImage,
+        settings rawSettings: CustomJerseySettings
+    ) -> (left: RiderColor, right: RiderColor) {
+        let settings = rawSettings.clamped()
+        let solid = RiderColor(red: settings.sleeveRed, green: settings.sleeveGreen, blue: settings.sleeveBlue)
+
+        let leftRect: CGRect
+        let rightRect: CGRect
+        switch settings.sleeveMode {
+        case .solidColor:
+            return (solid, solid)
+        case .fromShoulders:
+            leftRect = CGRect(x: 0.03, y: 0.08, width: 0.24, height: 0.36)
+            rightRect = CGRect(x: 0.73, y: 0.08, width: 0.24, height: 0.36)
+        case .fromPhotoSleeves:
+            leftRect = CGRect(x: -0.34, y: 0.06, width: 0.32, height: 0.34)
+            rightRect = CGRect(x: 1.02, y: 0.06, width: 0.32, height: 0.34)
+        }
+
+        let adjusted = applyColorAdjustments(to: source, brightness: settings.brightness, saturation: settings.saturation)
+        func avgColor(in rect: CGRect) -> RiderColor {
+            guard let pixels = renderFramedRegion(
+                source: adjusted,
+                settings: settings,
+                regionInTorsoFrame: rect,
+                outputWidth: 16,
+                outputHeight: 16,
+                outputQuarterTurns: 0,
+                applyColorAdjustment: false
+            ), !pixels.isEmpty else {
+                return solid
+            }
+            var rSum = 0.0, gSum = 0.0, bSum = 0.0
+            let count = Double(pixels.count / 4)
+            for i in stride(from: 0, to: pixels.count, by: 4) {
+                rSum += Double(pixels[i]) / 255.0
+                gSum += Double(pixels[i + 1]) / 255.0
+                bSum += Double(pixels[i + 2]) / 255.0
+            }
+            return RiderColor(red: rSum / count, green: gSum / count, blue: bSum / count).clamped()
+        }
+
+        return (avgColor(in: leftRect), avgColor(in: rightRect))
+    }
+
     // MARK: - Helpers
 
     private static func applyColorAdjustments(to source: CGImage, brightness: Double, saturation: Double) -> CGImage {

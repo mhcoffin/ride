@@ -264,8 +264,13 @@ public enum RiderMeshBuilder {
     /// Overall heroic scale factor so rider details read clearly from the chase camera.
     private static let riderScale: Float = 1.16
 
-    public static func build(pose: RiderPoseState, into out: inout [RideVertex]) {
+    public static func build(
+        pose: RiderPoseState,
+        appearance: RiderAppearanceSettings = .default,
+        into out: inout [RideVertex]
+    ) {
         out.removeAll(keepingCapacity: true)
+        let appearance = appearance.clamped()
 
         // Physically calibrated sRGB colors for crisp rear-view contrast & material separation
         let tireCol      = SIMD4<Float>(0.11, 0.11, 0.12, 1.0)
@@ -281,17 +286,22 @@ public enum RiderMeshBuilder {
         let bottleCol    = SIMD4<Float>(0.84, 0.87, 0.90, 1.0)
         let taillightCol = SIMD4<Float>(0.98, 0.16, 0.14, 1.0)
 
-        let bibCol       = SIMD4<Float>(0.16, 0.17, 0.20, 1.0) // deep charcoal Lycra (avoids flat black crush!)
-        let jerseyCol    = SIMD4<Float>(0.95, 0.95, 0.95, 1.0) // tinted by active zone in shader
+        let bibCol       = appearance.bibColor.simd4
+        let bibLum       = bibCol.x * 0.2126 + bibCol.y * 0.7152 + bibCol.z * 0.0722
+        let bibCuffCol: SIMD4<Float> = bibLum < 0.22
+            ? SIMD4<Float>(min(1.0, bibCol.x + 0.025), min(1.0, bibCol.y + 0.03), min(1.0, bibCol.z + 0.04), 1.0)
+            : SIMD4<Float>(bibCol.x * 0.80, bibCol.y * 0.80, bibCol.z * 0.82, 1.0)
+        let zoneBaseCol  = SIMD4<Float>(0.95, 0.95, 0.95, 1.0) // tinted by active zone in shader
+        let jerseyCol    = appearance.useCustomJerseyColor ? appearance.jerseyColor.simd4 : zoneBaseCol
         let jerseyTrim   = SIMD4<Float>(0.18, 0.20, 0.24, 1.0)
-        let skinCol      = SIMD4<Float>(0.83, 0.66, 0.54, 1.0)
-        let sockCol      = SIMD4<Float>(0.93, 0.94, 0.95, 1.0)
-        let shoeCol      = SIMD4<Float>(0.92, 0.93, 0.95, 1.0)
+        let skinCol      = appearance.skinColor.simd4
+        let sockCol      = appearance.sockColor.simd4
+        let shoeCol      = appearance.shoeColor.simd4
         let shoeSoleCol  = SIMD4<Float>(0.15, 0.16, 0.18, 1.0)
         let gloveCol     = SIMD4<Float>(0.16, 0.17, 0.20, 1.0)
         let helmetCol    = SIMD4<Float>(0.93, 0.94, 0.96, 1.0)
         let helmetCradle = SIMD4<Float>(0.16, 0.17, 0.20, 1.0)
-        let hairCol      = SIMD4<Float>(0.22, 0.17, 0.13, 1.0)
+        let hairCol      = appearance.hairColor.simd4
         let visorCol     = SIMD4<Float>(0.12, 0.16, 0.22, 1.0)
 
         // Smooth ease on standAmount & unclipAmount for natural biomechanics
@@ -591,7 +601,7 @@ public enum RiderMeshBuilder {
             headRight: headRight,
             helmetCol: helmetCol,
             helmetCradle: helmetCradle,
-            jerseyCol: jerseyCol,
+            jerseyCol: zoneBaseCol,
             visorCol: visorCol,
             into: &out
         )
@@ -672,7 +682,7 @@ public enum RiderMeshBuilder {
                     (pos: hipJoint + SIMD3<Float>(0, 0.022, 0.012), rx: 0.089, ry: 0.095, color: bibCol, mat: matBib),
                     (pos: thighMid, rx: 0.080, ry: 0.086, color: bibCol, mat: matBib),
                     (pos: bibEnd, rx: 0.070, ry: 0.074, color: bibCol, mat: matBib),
-                    (pos: cuffEnd, rx: 0.068, ry: 0.072, color: jerseyTrim, mat: matBib)
+                    (pos: cuffEnd, rx: 0.068, ry: 0.072, color: bibCuffCol, mat: matBib)
                 ],
                 refUp: SIMD3<Float>(0, 0, -1),
                 sides: 16,
@@ -718,7 +728,7 @@ public enum RiderMeshBuilder {
                 forward: footFwd,
                 up: footUp,
                 rings: 6, segs: 12,
-                color: shoeCol, mat: matGloss, into: &out
+                color: shoeCol, mat: matGloss, extraY: 2.0, into: &out
             )
             addEllipsoid(
                 center: shoeCenter - footFwd * 0.088 + footUp * 0.008,
@@ -1544,12 +1554,13 @@ public enum RiderMeshBuilder {
         segs: Int,
         color: SIMD4<Float>,
         mat: Float,
+        extraY: Float = 0.5,
         into out: inout [RideVertex]
     ) {
         let f = simd_normalize(forward)
         let r = simd_normalize(simd_cross(f, up))
         let u = simd_normalize(simd_cross(r, f))
-        let ex = SIMD4<Float>(RideMaterialID.rider.rawValue, 0.5, 1.0, mat)
+        let ex = SIMD4<Float>(RideMaterialID.rider.rawValue, extraY, 1.0, mat)
 
         for ri in 0..<rings {
             let v0 = -Float.pi * 0.5 + Float(ri) / Float(rings) * .pi
