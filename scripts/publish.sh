@@ -189,7 +189,10 @@ if [[ "$SKIP_TESTS" != true ]]; then
     swift test --package-path "$ROOT_DIR" -c release
 fi
 
+APP_DIR="$ROOT_DIR/build/Ride.app"
+
 # Build & package build/Ride.app via run.sh so bundling stays single-sourced.
+RIDE_APP_DIR="$APP_DIR" \
 RIDE_VERSION="$RIDE_VERSION" \
 RIDE_BUILD_NUMBER="$RIDE_BUILD_NUMBER" \
 RIDE_GIT_COMMIT="$GIT_COMMIT" \
@@ -206,7 +209,6 @@ if [[ -z "${RIDE_SIGN_IDENTITY:-}" ]] && ! security find-identity -v -p codesign
     echo "         Create a self-signed \"Ride Local Signing\" cert in Keychain Access (or set RIDE_SIGN_IDENTITY) to avoid this." >&2
 fi
 
-APP_DIR="$ROOT_DIR/build/Ride.app"
 ARCHIVE_NAME="Ride-${RIDE_VERSION}-b${RIDE_BUILD_NUMBER}.zip"
 ARCHIVE_DEST="$RELEASES_DIR/$ARCHIVE_NAME"
 

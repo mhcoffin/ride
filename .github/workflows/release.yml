@@ -1,0 +1,106 @@
+name: Release Ride (macOS)
+
+on:
+  push:
+    tags:
+      - "v[0-9]*.[0-9]*"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos:
+    name: Build & Publish macOS arm64 Release
+    runs-on: macos-15
+
+    steps:
+      - name: Validate tag and check existing release
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^v([0-9]+\.[0-9]+(\.[0-9]+)?)$ ]]; then
+            echo "Error: Tag '$TAG' does not match semantic version format vX.Y or vX.Y.Z." >&2
+            exit 1
+          fi
+          VERSION="${BASH_REMATCH[1]}"
+          ARCHIVE_NAME="Ride-${VERSION}-macos-arm64.zip"
+          CHECKSUM_NAME="${ARCHIVE_NAME}.sha256"
+          NOTES_FILENAME="Ride-${VERSION}-release-notes.md"
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "archive_name=${ARCHIVE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "checksum_name=${CHECKSUM_NAME}" >> "$GITHUB_OUTPUT"
+          echo "notes_filename=${NOTES_FILENAME}" >> "$GITHUB_OUTPUT"
+
+          if gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name' 2>/dev/null | grep -Fxq "$ARCHIVE_NAME"; then
+            echo "Release ${TAG} already contains ${ARCHIVE_NAME}; skipping duplicate build."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.meta.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify VERSION matches tag
+        if: steps.meta.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          FILE_VERSION="$(tr -d '[:space:]' < VERSION)"
+          if [[ "$FILE_VERSION" != "$VERSION" ]]; then
+            echo "Error: Tag ${TAG} (${VERSION}) does not match VERSION file (${FILE_VERSION})." >&2
+            exit 1
+          fi
+
+      - name: Run release test suite
+        if: steps.meta.outputs.skip != 'true'
+        run: swift test -c release
+
+      - name: Build and package Ride.app (arm64)
+        if: steps.meta.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          RIDE_SIGN_IDENTITY: "-"
+        run: ./scripts/publish-github.sh "$VERSION" --package-only dist --skip-tests
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ARCHIVE_NAME: ${{ steps.meta.outputs.archive_name }}
+          CHECKSUM_NAME: ${{ steps.meta.outputs.checksum_name }}
+          NOTES_FILENAME: ${{ steps.meta.outputs.notes_filename }}
+        run: |
+          set -euo pipefail
+          if EXISTING_ASSETS="$(gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null)"; then
+            if printf '%s\n' "$EXISTING_ASSETS" | grep -Fxq "$ARCHIVE_NAME"; then
+              echo "Release ${TAG} already contains ${ARCHIVE_NAME}; skipping duplicate upload."
+              exit 0
+            fi
+            gh release upload "$TAG" \
+              "dist/${ARCHIVE_NAME}" \
+              "dist/${CHECKSUM_NAME}"
+          else
+            gh release create "$TAG" \
+              "dist/${ARCHIVE_NAME}" \
+              "dist/${CHECKSUM_NAME}" \
+              --verify-tag \
+              --title "Ride ${TAG}" \
+              --notes-file "dist/${NOTES_FILENAME}"
+          fi

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_DIR="$ROOT_DIR/build/Ride.app"
+APP_DIR="${RIDE_APP_DIR:-$ROOT_DIR/build/Ride.app}"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 
@@ -42,10 +42,20 @@ if ! [[ "$RIDE_GIT_COMMIT" =~ ^[A-Za-z0-9._-]+$ ]]; then
     exit 1
 fi
 
-echo "Building Ride v${RIDE_VERSION} (build ${RIDE_BUILD_NUMBER}, ${RIDE_GIT_COMMIT})..."
-swift build --package-path "$ROOT_DIR" -c release
+SWIFT_ARCH_ARGS=()
+if [[ -n "${RIDE_ARCH:-}" ]]; then
+    if [[ "$RIDE_ARCH" != "arm64" && "$RIDE_ARCH" != "x86_64" ]]; then
+        echo "Error: Invalid RIDE_ARCH '$RIDE_ARCH' (expected 'arm64' or 'x86_64')." >&2
+        exit 1
+    fi
+    SWIFT_ARCH_ARGS=(--arch "$RIDE_ARCH")
+fi
 
-BIN_PATH="$ROOT_DIR/.build/release/Ride"
+echo "Building Ride v${RIDE_VERSION} (build ${RIDE_BUILD_NUMBER}, ${RIDE_GIT_COMMIT})..."
+swift build --package-path "$ROOT_DIR" -c release ${SWIFT_ARCH_ARGS[@]+"${SWIFT_ARCH_ARGS[@]}"}
+
+BIN_DIR="$(swift build --package-path "$ROOT_DIR" -c release ${SWIFT_ARCH_ARGS[@]+"${SWIFT_ARCH_ARGS[@]}"} --show-bin-path)"
+BIN_PATH="$BIN_DIR/Ride"
 mkdir -p "$MACOS_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/Ride"
 chmod +x "$MACOS_DIR/Ride"
@@ -100,17 +110,25 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Optional code signing: use RIDE_SIGN_IDENTITY if set, or auto-use "Ride Local Signing" if present in Keychain.
+# Code signing:
+# - If RIDE_SIGN_IDENTITY is explicitly set (including "-" for ad-hoc), use it.
+# - Otherwise auto-use "Ride Local Signing" if present in Keychain (preserves local Bluetooth TCC).
+# - Otherwise ad-hoc sign the full app bundle so Apple Silicon macOS launches cleanly.
 SIGN_IDENTITY="${RIDE_SIGN_IDENTITY:-}"
 if [[ -z "$SIGN_IDENTITY" ]] && security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"Ride Local Signing"'; then
     SIGN_IDENTITY="Ride Local Signing"
 fi
 
 if [[ -n "$SIGN_IDENTITY" ]]; then
-    echo "Signing $APP_DIR with identity: $SIGN_IDENTITY"
+    if [[ "$SIGN_IDENTITY" == "-" ]]; then
+        echo "Signing $APP_DIR with ad-hoc signature..."
+    else
+        echo "Signing $APP_DIR with identity: $SIGN_IDENTITY"
+    fi
     codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
 else
-    echo "Note: No code-signing identity found (ad-hoc linker signature only)."
+    echo "No code-signing identity found; signing $APP_DIR with ad-hoc signature..."
+    codesign --force --deep --sign - "$APP_DIR"
 fi
 
 echo "Packaged $APP_DIR (v${RIDE_VERSION}, build ${RIDE_BUILD_NUMBER})"
