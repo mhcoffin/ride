@@ -114,21 +114,30 @@ PLIST
 # - If RIDE_SIGN_IDENTITY is explicitly set (including "-" for ad-hoc), use it.
 # - Otherwise auto-use "Ride Local Signing" if present in Keychain (preserves local Bluetooth TCC).
 # - Otherwise ad-hoc sign the full app bundle so Apple Silicon macOS launches cleanly.
+# - Developer ID Application identities (or RIDE_HARDENED_RUNTIME=1) enable Hardened Runtime + timestamp.
 SIGN_IDENTITY="${RIDE_SIGN_IDENTITY:-}"
 if [[ -z "$SIGN_IDENTITY" ]] && security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"Ride Local Signing"'; then
     SIGN_IDENTITY="Ride Local Signing"
 fi
 
+CODESIGN_ARGS=(--force --deep)
+if [[ -n "${RIDE_SIGN_KEYCHAIN:-}" ]]; then
+    CODESIGN_ARGS+=(--keychain "$RIDE_SIGN_KEYCHAIN")
+fi
+
 if [[ -n "$SIGN_IDENTITY" ]]; then
     if [[ "$SIGN_IDENTITY" == "-" ]]; then
         echo "Signing $APP_DIR with ad-hoc signature..."
+    elif [[ "$SIGN_IDENTITY" == "Developer ID Application:"* || "${RIDE_HARDENED_RUNTIME:-0}" == "1" ]]; then
+        CODESIGN_ARGS+=(--options runtime --timestamp)
+        echo "Signing $APP_DIR with identity: $SIGN_IDENTITY (Hardened Runtime + timestamp)"
     else
         echo "Signing $APP_DIR with identity: $SIGN_IDENTITY"
     fi
-    codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
+    codesign "${CODESIGN_ARGS[@]}" --sign "$SIGN_IDENTITY" "$APP_DIR"
 else
     echo "No code-signing identity found; signing $APP_DIR with ad-hoc signature..."
-    codesign --force --deep --sign - "$APP_DIR"
+    codesign "${CODESIGN_ARGS[@]}" --sign - "$APP_DIR"
 fi
 
 echo "Packaged $APP_DIR (v${RIDE_VERSION}, build ${RIDE_BUILD_NUMBER})"
