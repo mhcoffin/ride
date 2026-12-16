@@ -112,6 +112,18 @@ public enum NatureMaterialID: Float {
 
 public enum NatureMeshBuilder {
 
+    /// Cached per-variant maximum horizontal woody-bark radius derived directly from generated conifer meshes,
+    /// ensuring wildlife tree footprints stay pinned to actual rendered branch geometry.
+    internal static let coniferWoodyBarkRadii: [Float] = (0..<3).map { variant in
+        let barkMat = NatureMaterialID.barkDark.rawValue
+        var maxR: Float = 0.0
+        for v in buildConiferTreeMesh(variant: variant) where v.extra.x == barkMat {
+            let r = hypot(v.position.x, v.position.z)
+            if r > maxR { maxR = r }
+        }
+        return maxR
+    }
+
     // MARK: - Build Archetype Meshes (Once at Startup)
 
     public static func buildArchetypes() -> NatureArchetypeMeshes {
@@ -206,6 +218,11 @@ public enum NatureMeshBuilder {
             shrubs: shrubs
         )
         let obstacleFootprints = WildlifeSystem.extractObstacleFootprints(boulders: boulders)
+        let treeFootprints = WildlifeSystem.extractTreeFootprints(
+            conifers: conifers,
+            broadleaves: broadleaves,
+            birches: birches
+        )
         let wildlifeQuery = WildlifeTerrainQuery(
             evaluate: { s, side, lat in
                 let dir = terrainLateralDir(sampleRight: s.right, lat: lat)
@@ -234,7 +251,8 @@ public enum NatureMeshBuilder {
             hasRoadsidePosts: true,
             perchSites: perchSites,
             waterChannels: hydrology.extractWildlifeWaterChannels(),
-            obstacleFootprints: obstacleFootprints
+            obstacleFootprints: obstacleFootprints,
+            treeFootprints: treeFootprints
         )
         let wildlife = WildlifeSystem.populate(course: course, query: wildlifeQuery, terrainMesh: terrainMesh)
 

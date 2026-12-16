@@ -3475,12 +3475,12 @@ final class RideTests: XCTestCase {
                       worldTime: worldT, dt: 0.05, minDist: bD0 - 180, maxDist: bD0 + 180, density: 0.0, into: &out)
         XCTAssertTrue(out.isEmpty, "density=0 must cull ground animals on CPU before GPU upload")
         let laterWorldT = worldT + 18.0
-        let farLaterD = max(5.0, bD0 - 150.0)
+        let expectedHome = WildlifeGroundWalkerEvaluator.evaluatePlan(testBrach, at: laterWorldT)
+        let farLaterD = (bD0 > 240.0) ? (bD0 - 220.0) : min(Float(course.totalDistance) - 10.0, bD0 + 240.0)
         multiSim.step(species: .brachiosaurus, plans: [testBrach], course: course, terrainQuery: terrainQuery,
                       riderPos: course.sample(atDistance: Double(farLaterD)).position, riderDist: farLaterD, riderSpeed: 8.0,
                       worldTime: laterWorldT, dt: 0.05, minDist: bD0 - 180, maxDist: bD0 + 180, density: 1.0, into: &out)
         let reappeared = try XCTUnwrap(out.first)
-        let expectedHome = WildlifeGroundWalkerEvaluator.evaluatePlan(testBrach, at: laterWorldT)
         let reAppearErr = hypot(reappeared.positionAndScale.x - expectedHome.positionAndScale.x,
                                 reappeared.positionAndScale.z - expectedHome.positionAndScale.z)
         XCTAssertLessThan(reAppearErr, 0.25, "Re-enabling density must re-seed animal at its current world path with zero stale slide")
@@ -6199,12 +6199,41 @@ final class RideTests: XCTestCase {
             (6795.0, true, [30, 60]),
             (1170.0, true, [60])
         ]
+        let tricSpawnZones = WildlifeSpecies.triceratops.longitudinalTreeZones(scale: 1.05)
         for fx in tricFixtures {
             let tricD = fx.d
             let sT = course.sample(atDistance: Double(tricD))
             let tStart = query.evaluate(sT, -1.0, 15.5)
             let tYaw = fx.reversed ? atan2(-sT.tangent.x, sT.tangent.z) : atan2(sT.tangent.x, -sT.tangent.z)
             let tPlan = makeStationaryPlan(species: .triceratops, pos: tStart.position, yaw: tYaw, d: tricD, scale: 1.05)
+            // Keep all real Forest Valley trees except any trunk directly overlapping this hardcoded synthetic
+            // spawn's initial body/tail pose (real gameplay spawns enforce longitudinal tree clearance at placement).
+            let tStartXZ = SIMD2<Float>(tStart.position.x, tStart.position.z)
+            let tFwd = SIMD2<Float>(sin(tYaw), -cos(tYaw))
+            let tRight = SIMD2<Float>(cos(tYaw), sin(tYaw))
+            let fxTrees = query.treeFootprints.filter { tree in
+                if hypot(tStartXZ.x - tree.x, tStartXZ.y - tree.z) < WildlifeSpecies.triceratops.treeClearanceRadius(for: tree, scale: 1.05) {
+                    return false
+                }
+                for zone in tricSpawnZones {
+                    let zPos = tStartXZ + zone.worldOffset(forward: tFwd, right: tRight)
+                    if hypot(zPos.x - tree.x, zPos.y - tree.z) < zone.clearanceRadius(for: tree) {
+                        return false
+                    }
+                }
+                return true
+            }
+            let fxQuery = WildlifeTerrainQuery(
+                evaluate: query.evaluate,
+                evaluateWorldPoint: query.evaluateWorldPoint,
+                bridgeCrossings: query.bridgeCrossings,
+                tarns: query.tarns,
+                hasRoadsidePosts: query.hasRoadsidePosts,
+                perchSites: query.perchSites,
+                waterChannels: query.waterChannels,
+                obstacleFootprints: query.obstacleFootprints,
+                treeFootprints: fxTrees
+            )
 
             for fps in fx.fpsList {
                 let sim = WildlifeGroundAnimalSimulator()
@@ -6232,7 +6261,7 @@ final class RideTests: XCTestCase {
                     let rD = tricD - 28.0 + Float(k) * stepDt * 8.5
                     let rS = course.sample(atDistance: Double(max(0, min(Float(course.totalDistance), rD))))
                     sim.stepWithRig(
-                        species: .triceratops, plans: [tPlan], course: course, terrainQuery: query,
+                        species: .triceratops, plans: [tPlan], course: course, terrainQuery: fxQuery,
                         riderPos: rS.position, riderDist: rD, riderSpeed: 8.5,
                         worldTime: wt, dt: stepDt, minDist: rD - 180, maxDist: rD + 260,
                         into: &outInst, outRigBones: &rigBones, emitRigBones: true
@@ -8262,5 +8291,2558 @@ final class RideTests: XCTestCase {
             }
         }
         XCTAssertNotEqual(metricBuf, imperialBuf, "Soft-ERG roadside sign texture must redraw differently for imperial units")
+    }
+
+    func testLargeAnimalsAvoidTreesWhenWalkingAndFleeing() throws {
+        let course = CourseGenerator.generate(from: .arcadeShowcase)
+        let alpineData = AlpineHighMeshBuilder.buildCourseData(course: course)
+        let forestData = NatureMeshBuilder.buildCourseData(course: course)
+        let valleyData = RiverValleyMeshBuilder.buildCourseData(course: course)
+
+        let groundSpecies: [WildlifeSpecies] = [.brachiosaurus, .triceratops, .bear, .stag, .ibex, .walkingBird]
+        let worlds: [(name: String, data: NatureCourseData)] = [
+            ("AlpineHigh", alpineData),
+            ("ForestValley", forestData),
+            ("RiverValley", valleyData)
+        ]
+
+        // 1. All three worlds extract sorted tree footprints matching placed trees; every ground walker's
+        //    waypoints, mid-segments, and longitudinal body/neck/tail zones clear every nearby tree;
+        //    and walking plans remain plentiful rather than collapsing into stationary fallbacks.
+        for (name, data) in worlds {
+            let query = try XCTUnwrap(data.wildlife.terrainQuery, "\(name) must expose terrainQuery")
+            let expectedTreeCount = data.coniferInstances.count + data.broadleafInstances.count + data.birchInstances.count
+            XCTAssertEqual(query.treeFootprints.count, expectedTreeCount, "\(name) treeFootprints count must match placed trees")
+            XCTAssertGreaterThan(query.treeFootprints.count, 100, "\(name) should have substantial tree coverage")
+            for i in 1..<query.treeFootprints.count {
+                XCTAssertLessThanOrEqual(query.treeFootprints[i - 1].courseDistance, query.treeFootprints[i].courseDistance)
+            }
+
+            let trees = query.treeFootprints
+            for sp in groundSpecies {
+                let plans = data.wildlife.walkerPlans[sp] ?? []
+                if sp != .walkingBird {
+                    XCTAssertGreaterThan(plans.count, 0, "\(name) must still spawn \(sp) with tree avoidance enabled")
+                }
+                for plan in plans {
+                    let zones = sp.longitudinalTreeZones(scale: plan.scale)
+                    let checkWaypoint: (SIMD3<Float>, Float, Float) -> Void = { pos, yaw, cd in
+                        let loD = cd - 72.0, hiD = cd + 72.0
+                        var lo = 0, hi = trees.count
+                        while lo < hi {
+                            let mid = (lo + hi) >> 1
+                            if trees[mid].courseDistance < loD { lo = mid + 1 } else { hi = mid }
+                        }
+                        let fwd = SIMD2<Float>(sin(yaw), -cos(yaw))
+                        let right = SIMD2<Float>(cos(yaw), sin(yaw))
+                        var idx = lo
+                        while idx < trees.count && trees[idx].courseDistance <= hiD {
+                            let tree = trees[idx]
+                            let minClear = sp.treeClearanceRadius(for: tree, scale: plan.scale)
+                            let dist = hypot(pos.x - tree.x, pos.z - tree.z)
+                            XCTAssertGreaterThanOrEqual(
+                                dist,
+                                minClear - 0.01,
+                                "\(name) \(sp) waypoint at d=\(cd) penetrates tree at (\(tree.x),\(tree.z)): dist=\(dist) < minClear=\(minClear)"
+                            )
+                            for zone in zones {
+                                let zp = SIMD2<Float>(pos.x, pos.z) + zone.worldOffset(forward: fwd, right: right)
+                                let zDist = hypot(zp.x - tree.x, zp.y - tree.z)
+                                let zClear = zone.clearanceRadius(for: tree)
+                                XCTAssertGreaterThanOrEqual(
+                                    zDist,
+                                    zClear - 0.01,
+                                    "\(name) \(sp) longitudinal zone off=(\(zone.forwardOffset),\(zone.lateralOffset)) at d=\(cd) penetrates tree: dist=\(zDist) < clear=\(zClear)"
+                                )
+                            }
+                            idx += 1
+                        }
+                    }
+                    for wp in plan.waypoints {
+                        checkWaypoint(wp.position, wp.yaw, wp.courseDistance)
+                    }
+                    // Also check segment chords between consecutive waypoints
+                    if plan.waypoints.count >= 2 {
+                        let segCount = plan.isClosedLoop ? plan.waypoints.count : (plan.waypoints.count - 1)
+                        for k in 0..<segCount {
+                            let a = plan.waypoints[k]
+                            let b = plan.waypoints[(k + 1) % plan.waypoints.count]
+                            let pA = SIMD2<Float>(a.position.x, a.position.z)
+                            let pB = SIMD2<Float>(b.position.x, b.position.z)
+                            let ab = pB - pA
+                            let lenSq = simd_dot(ab, ab)
+                            let cd = 0.5 * (a.courseDistance + b.courseDistance)
+                            let loD = cd - 72.0, hiD = cd + 72.0
+                            var lo = 0, hi = trees.count
+                            while lo < hi {
+                                let mid = (lo + hi) >> 1
+                                if trees[mid].courseDistance < loD { lo = mid + 1 } else { hi = mid }
+                            }
+                            var idx = lo
+                            while idx < trees.count && trees[idx].courseDistance <= hiD {
+                                let tree = trees[idx]
+                                let c = SIMD2<Float>(tree.x, tree.z)
+                                let t: Float = lenSq > 1e-6 ? max(0, min(1, simd_dot(c - pA, ab) / lenSq)) : 0.0
+                                let segDist = simd_length(c - (pA + ab * t))
+                                let minClear = sp.treeClearanceRadius(for: tree, scale: plan.scale)
+                                XCTAssertGreaterThanOrEqual(
+                                    segDist,
+                                    minClear - 0.02,
+                                    "\(name) \(sp) segment \(k) at d=\(cd) slices tree: segDist=\(segDist) < minClear=\(minClear)"
+                                )
+                                idx += 1
+                            }
+                            // Corridor segments must never bridge across wet terrain midpoints
+                            if !plan.isClosedLoop, let evalWorld = query.evaluateWorldPoint {
+                                let midXZ = 0.5 * (pA + pB)
+                                let sMid = course.sample(atDistance: Double(max(5.0, min(Float(course.totalDistance - 5.0), cd))))
+                                let evMid = evalWorld(sMid, midXZ)
+                                XCTAssertFalse(
+                                    evMid.isWetOrWater,
+                                    "\(name) \(sp) corridor segment \(k) at d=\(cd) bridged across wet ground"
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify healthy walking-plan counts across all 3 worlds (tree-safe corridor smoothing & tarn nudges)
+        let alpineBrachWalk = (alpineData.wildlife.walkerPlans[.brachiosaurus] ?? []).filter(\.isWalking).count
+        let forestBrachWalk = (forestData.wildlife.walkerPlans[.brachiosaurus] ?? []).filter(\.isWalking).count
+        let forestBearWalk = (forestData.wildlife.walkerPlans[.bear] ?? []).filter(\.isWalking).count
+        let valleyBrachWalk = (valleyData.wildlife.walkerPlans[.brachiosaurus] ?? []).filter(\.isWalking).count
+        XCTAssertGreaterThanOrEqual(alpineBrachWalk, 10, "AlpineHigh should retain plentiful walking Brachiosauruses (got \(alpineBrachWalk))")
+        XCTAssertGreaterThanOrEqual(forestBrachWalk, 10, "ForestValley should retain plentiful walking Brachiosauruses (got \(forestBrachWalk))")
+        XCTAssertGreaterThanOrEqual(forestBearWalk, 8, "ForestValley should retain plentiful walking Bears (got \(forestBearWalk))")
+        XCTAssertGreaterThanOrEqual(valleyBrachWalk, 12, "RiverValley should retain plentiful walking Brachiosauruses (got \(valleyBrachWalk))")
+
+        // 2. Soft tree repulsion penalty: monotonic from outer edge to hard clearance, capped below turn-lock
+        //    hysteresis (2.40), and zero when moving strictly away from a nearby tree.
+        let probeTree = WildlifeTreeFootprint(
+            x: 0.0, z: 0.0,
+            trunkRadius: 0.48, groundRadius: 1.95, canopyRadius: 2.65,
+            courseDistance: 200.0
+        )
+        for (sp, scale, softMargin) in [
+            (WildlifeSpecies.brachiosaurus, Float(1.10), Float(2.4)),
+            (WildlifeSpecies.triceratops, Float(1.05), Float(1.3))
+        ] {
+            let minClear = sp.treeClearanceRadius(for: probeTree, scale: scale)
+            let pOutside = WildlifeGroundAnimalSimulator.treeProximityPenalty(
+                from: SIMD2<Float>(minClear + softMargin + 0.5, -5.0),
+                to: SIMD2<Float>(minClear + softMargin + 0.5, 5.0),
+                trees: [probeTree], species: sp, scale: scale, nearCourseD: 200.0
+            )
+            let pMid = WildlifeGroundAnimalSimulator.treeProximityPenalty(
+                from: SIMD2<Float>(minClear + softMargin * 0.5, -5.0),
+                to: SIMD2<Float>(minClear + softMargin * 0.5, 5.0),
+                trees: [probeTree], species: sp, scale: scale, nearCourseD: 200.0
+            )
+            let pHard = WildlifeGroundAnimalSimulator.treeProximityPenalty(
+                from: SIMD2<Float>(minClear, -5.0),
+                to: SIMD2<Float>(minClear, 5.0),
+                trees: [probeTree], species: sp, scale: scale, nearCourseD: 200.0
+            )
+            let pMovingAway = WildlifeGroundAnimalSimulator.treeProximityPenalty(
+                from: SIMD2<Float>(minClear + softMargin * 0.3, 0.0),
+                to: SIMD2<Float>(minClear + softMargin + 3.0, 0.0),
+                trees: [probeTree], species: sp, scale: scale, nearCourseD: 200.0
+            )
+            XCTAssertEqual(pOutside, 0.0, accuracy: 1e-5, "\(sp) outside soft margin must have 0 penalty")
+            XCTAssertGreaterThan(pMid, 0.05, "\(sp) midpoint inside soft margin must produce positive soft repulsion")
+            XCTAssertGreaterThan(pHard, pMid, "\(sp) hard boundary penalty must exceed midpoint penalty")
+            XCTAssertGreaterThan(pHard, 0.5, "\(sp) hard boundary penalty should be meaningful")
+            XCTAssertLessThanOrEqual(pHard, 1.35 + 1e-5, "\(sp) penalty must cap below turn-lock hysteresis")
+            XCTAssertEqual(pMovingAway, 0.0, accuracy: 1e-5, "\(sp) moving strictly away from a nearby tree must not be penalized")
+        }
+
+        // 3. Direct fleeing obstacle tests:
+        //    (a) Single conifer dead-center along the escape vector
+        //    (b) Two conifers forming a ±0.94 rad V-wedge right ahead of the animal (rearward escape fan)
+        let flatCourse = CourseGenerator.generate(from: Workout(
+            name: "Flat Meadow",
+            subtitle: "",
+            category: "Test",
+            intervals: [WorkoutInterval(name: "Endurance", duration: 90, startPowerFraction: 0.65)]
+        ))
+        let anchorD: Float = 260.0
+        let s0 = flatCourse.sample(atDistance: Double(anchorD))
+        let right2 = simd_normalize(SIMD2<Float>(s0.right.x, s0.right.z))
+        let tangent2 = simd_normalize(SIMD2<Float>(s0.tangent.x, s0.tangent.z))
+
+        for (sp, scale, startLat, treeAheadOffset) in [
+            (WildlifeSpecies.brachiosaurus, Float(1.15), Float(20.0), Float(9.0)),
+            (WildlifeSpecies.triceratops, Float(1.05), Float(15.0), Float(7.0))
+        ] {
+            let startPos = s0.position + s0.right * startLat
+            let treeWorldXZ = SIMD2<Float>(startPos.x, startPos.z) + right2 * treeAheadOffset
+            let blockingTree = WildlifeTreeFootprint(
+                x: treeWorldXZ.x,
+                z: treeWorldXZ.y,
+                trunkRadius: 0.48,
+                groundRadius: 1.95,
+                canopyRadius: 2.65,
+                courseDistance: anchorD
+            )
+            let minClear = sp.treeClearanceRadius(for: blockingTree, scale: scale)
+
+            let query = WildlifeTerrainQuery(
+                evaluate: { sample, side, lat in
+                    let p = sample.position + sample.right * (side * lat)
+                    return (p, 0.0, false, 0.0, 0.0)
+                },
+                bridgeCrossings: [],
+                tarns: [],
+                hasRoadsidePosts: false,
+                treeFootprints: [blockingTree]
+            )
+            let spec = try XCTUnwrap(sp.groundWalkSpec)
+            let anchorWP = GroundWalkWaypoint(
+                position: startPos,
+                yaw: atan2(right2.x, -right2.y), // facing directly into the blocking tree!
+                pitch: 0,
+                crossSlope: 0,
+                curvature: 0,
+                arcLength: 0,
+                courseDistance: anchorD
+            )
+            let plan = GroundWalkPlan(
+                species: sp,
+                waypoints: [anchorWP],
+                isClosedLoop: false,
+                totalLength: 0,
+                courseDistance: anchorD,
+                minCourseDistance: anchorD,
+                maxCourseDistance: anchorD,
+                scale: scale,
+                cruiseSpeed: spec.cruiseSpeed,
+                swingAmp: spec.swingAmp,
+                duty: spec.duty,
+                turnRefRadius: spec.turnRefRadius,
+                turnFootRadius: hypot(spec.halfStanceX, spec.wheelbase * 0.5) * scale,
+                maxTurnYawRate: 0.3,
+                startArcOffset: 0,
+                timeOffset: 0,
+                boutWalkDuration: 0,
+                boutPauseDuration: 10,
+                rampDuration: 1,
+                densityThreshold: 0.05,
+                hueShift: 0,
+                phaseSeed: 0
+            )
+
+            let sim = WildlifeGroundAnimalSimulator()
+            var out: [WildlifeInstance] = []
+            var minDistToTree: Float = .greatestFiniteMagnitude
+            var maxTravelDist: Float = 0.0
+            var sawFlee = false
+            var prevXZ = SIMD2<Float>(startPos.x, startPos.z)
+            let dt: Float = 1.0 / 60.0
+            for step in 0..<600 {
+                let wt = Double(step) * Double(dt)
+                let riderD = anchorD - 22.0 + Float(step) * dt * 2.2
+                let rS = flatCourse.sample(atDistance: Double(max(5.0, min(Float(flatCourse.totalDistance - 5.0), riderD))))
+                sim.step(
+                    species: sp,
+                    plans: [plan],
+                    course: flatCourse,
+                    terrainQuery: query,
+                    riderPos: rS.position,
+                    riderDist: riderD,
+                    riderSpeed: 10.0,
+                    worldTime: wt,
+                    dt: dt,
+                    minDist: riderD - 180,
+                    maxDist: riderD + 220,
+                    density: 1.0,
+                    into: &out
+                )
+                if sim.phases(for: sp).first == .fleeing { sawFlee = true }
+                if let inst = out.first {
+                    let curXZ = SIMD2<Float>(inst.positionAndScale.x, inst.positionAndScale.z)
+                    let ab = curXZ - prevXZ
+                    let lenSq = simd_dot(ab, ab)
+                    let t: Float = lenSq > 1e-8 ? max(0, min(1, simd_dot(treeWorldXZ - prevXZ, ab) / lenSq)) : 1.0
+                    let segDist = simd_length(treeWorldXZ - (prevXZ + ab * t))
+                    minDistToTree = min(minDistToTree, segDist)
+                    maxTravelDist = max(maxTravelDist, hypot(curXZ.x - startPos.x, curXZ.y - startPos.z))
+                    prevXZ = curXZ
+                }
+            }
+
+            XCTAssertTrue(sawFlee, "\(sp) should enter .fleeing phase when rider approaches")
+            XCTAssertGreaterThan(maxTravelDist, 10.0, "\(sp) should actively steer around the tree rather than getting stuck (traveled \(maxTravelDist)m)")
+            XCTAssertGreaterThanOrEqual(
+                minDistToTree,
+                minClear - 0.02,
+                "\(sp) clipped into blocking tree while fleeing: minDist=\(minDistToTree)m < minClear=\(minClear)m"
+            )
+
+            // (b) Multi-angle two-tree V-wedge tests with solved rig bones:
+            //     - Escapable wedges (0.94 rad, 0.88 rad with room for body length to pivot) must escape cleanly via rearward fan.
+            //     - Tight dead-end pocket (0.68 rad where turning would swing rigid head into a trunk) must never clip trunks!
+            let rigChecksForSp: [(bone: LandAnimalBone, bind: SIMD4<Float>, label: String)] = (sp == .brachiosaurus)
+                ? [(.head, SIMD4<Float>(0, 12.22, -7.08, 1), "head"), (.neck1, SIMD4<Float>(0, 9.12, -4.62, 1), "neck"), (.tail2, SIMD4<Float>(0, 2.15, 10.45, 1), "tailTip")]
+                : [(.head, SIMD4<Float>(0, 1.24, -3.68, 1), "snout"), (.head, SIMD4<Float>(0, 1.98, -2.34, 1), "frill"), (.tail2, SIMD4<Float>(0, 0.96, 5.18, 1), "tailTip")]
+            let escapableRadius: Float = (sp == .brachiosaurus) ? (minClear + 4.4) : (minClear + 2.4)
+            let wedgeCases: [(angle: Float, radius: Float, mustEscape: Bool)] = [
+                (0.94, escapableRadius, true),
+                (0.88, escapableRadius, true),
+                (0.68, minClear + 0.80, false),
+                (0.50, minClear + 1.05, false)
+            ]
+            for wCase in wedgeCases {
+                let cW = cos(wCase.angle), sW = sin(wCase.angle)
+                let treeXZLeft = SIMD2<Float>(startPos.x, startPos.z) + (right2 * cW + tangent2 * sW) * wCase.radius
+                let treeXZRight = SIMD2<Float>(startPos.x, startPos.z) + (right2 * cW - tangent2 * sW) * wCase.radius
+                let wedgeTrees = [
+                    WildlifeTreeFootprint(x: treeXZLeft.x, z: treeXZLeft.y, trunkRadius: 0.48, groundRadius: 1.95, canopyRadius: 2.65, courseDistance: anchorD - 2.0),
+                    WildlifeTreeFootprint(x: treeXZRight.x, z: treeXZRight.y, trunkRadius: 0.48, groundRadius: 1.95, canopyRadius: 2.65, courseDistance: anchorD + 2.0)
+                ]
+                let wedgeQuery = WildlifeTerrainQuery(
+                    evaluate: { sample, side, lat in
+                        let p = sample.position + sample.right * (side * lat)
+                        return (p, 0.0, false, 0.0, 0.0)
+                    },
+                    bridgeCrossings: [],
+                    tarns: [],
+                    hasRoadsidePosts: false,
+                    treeFootprints: wedgeTrees
+                )
+                let wedgeSim = WildlifeGroundAnimalSimulator()
+                var wedgeOut: [WildlifeInstance] = []
+                var wedgeRigBones: [simd_float4x4] = []
+                var wedgeMinDist: Float = .greatestFiniteMagnitude
+                var wedgeMinBoneDist: Float = .greatestFiniteMagnitude
+                var wedgeMaxTravel: Float = 0.0
+                var wedgeSawFlee = false
+                var wedgePrevXZ = SIMD2<Float>(startPos.x, startPos.z)
+                for step in 0..<960 {
+                    let wt = Double(step) * Double(dt)
+                    let riderD = anchorD - 16.0 + Float(step) * dt * 2.5
+                    let rS = flatCourse.sample(atDistance: Double(max(5.0, min(Float(flatCourse.totalDistance - 5.0), riderD))))
+                    wedgeSim.stepWithRig(
+                        species: sp,
+                        plans: [plan],
+                        course: flatCourse,
+                        terrainQuery: wedgeQuery,
+                        riderPos: rS.position,
+                        riderDist: riderD,
+                        riderSpeed: 10.0,
+                        worldTime: wt,
+                        dt: dt,
+                        minDist: riderD - 180,
+                        maxDist: riderD + 220,
+                        density: 1.0,
+                        into: &wedgeOut,
+                        outRigBones: &wedgeRigBones,
+                        emitRigBones: true
+                    )
+                    if wedgeSim.phases(for: sp).first == .fleeing { wedgeSawFlee = true }
+                    if let inst = wedgeOut.first {
+                        let curXZ = SIMD2<Float>(inst.positionAndScale.x, inst.positionAndScale.z)
+                        let ab = curXZ - wedgePrevXZ
+                        let lenSq = simd_dot(ab, ab)
+                        let yaw = inst.motionParams.x
+                        let cosY = cos(yaw), sinY = sin(yaw)
+                        let sc = inst.positionAndScale.w
+                        for wtTree in wedgeTrees {
+                            let c = SIMD2<Float>(wtTree.x, wtTree.z)
+                            let t: Float = lenSq > 1e-8 ? max(0, min(1, simd_dot(c - wedgePrevXZ, ab) / lenSq)) : 1.0
+                            wedgeMinDist = min(wedgeMinDist, simd_length(c - (wedgePrevXZ + ab * t)))
+                            if wedgeRigBones.count >= LandAnimalRigSolver.boneCount {
+                                for check in rigChecksForSp {
+                                    let localPt = wedgeRigBones[check.bone.rawValue] * check.bind
+                                    let wx = inst.positionAndScale.x + (localPt.x * cosY - localPt.z * sinY) * sc
+                                    let wz = inst.positionAndScale.z + (localPt.x * sinY + localPt.z * cosY) * sc
+                                    wedgeMinBoneDist = min(wedgeMinBoneDist, hypot(wx - wtTree.x, wz - wtTree.z))
+                                }
+                            }
+                        }
+                        wedgeMaxTravel = max(wedgeMaxTravel, hypot(curXZ.x - startPos.x, curXZ.y - startPos.z))
+                        wedgePrevXZ = curXZ
+                    }
+                }
+                XCTAssertTrue(wedgeSawFlee, "\(sp) should enter .fleeing phase inside ±\(wCase.angle) rad V-wedge")
+                if wCase.mustEscape {
+                    XCTAssertGreaterThan(wedgeMaxTravel, 6.0, "\(sp) must escape ±\(wCase.angle) rad V-wedge via rearward fan (traveled \(wedgeMaxTravel)m)")
+                }
+                XCTAssertGreaterThanOrEqual(
+                    wedgeMinDist,
+                    minClear - 0.02,
+                    "\(sp) clipped into ±\(wCase.angle) rad V-wedge tree: minDist=\(wedgeMinDist)m < minClear=\(minClear)m"
+                )
+                XCTAssertGreaterThanOrEqual(
+                    wedgeMinBoneDist,
+                    0.48 - 0.02,
+                    "\(sp) solved head/tail clipped ±\(wCase.angle) rad V-wedge trunk: minBoneDist=\(wedgeMinBoneDist)m < trunkRadius=0.48m"
+                )
+            }
+        }
+
+        // 4. Real full-course fleeing ride-bys across all three worlds with solved rig bones:
+        //    neither body centers nor solved head/neck/tail extremities clip into tree trunks!
+        let brachRigChecks: [(bone: LandAnimalBone, bind: SIMD4<Float>, pad: Float, label: String)] = [
+            (.thorax, SIMD4<Float>( 0.00,  4.95, -2.90, 1), 0.25, "shoulder"),
+            (.head,   SIMD4<Float>( 0.00, 12.22, -7.08, 1), 0.15, "head"),
+            (.neck1,  SIMD4<Float>( 0.00,  9.12, -4.62, 1), 0.25, "neck"),
+            (.pelvis, SIMD4<Float>( 0.00,  3.80,  1.95, 1), 0.90, "rearTorso"),
+            (.tail0,  SIMD4<Float>( 0.00,  3.65,  2.95, 1), 0.65, "tailBase"),
+            (.tail1,  SIMD4<Float>( 0.00,  2.55,  7.05, 1), 0.18, "tailMid"),
+            (.tail2,  SIMD4<Float>(-0.22,  2.32,  8.35, 1), 0.05, "tail2L"),
+            (.tail2,  SIMD4<Float>( 0.22,  2.32,  8.35, 1), 0.05, "tail2R"),
+            (.tail2,  SIMD4<Float>( 0.00,  2.15, 10.45, 1), 0.05, "tailTip")
+        ]
+        let tricRigChecks: [(bone: LandAnimalBone, bind: SIMD4<Float>, pad: Float, label: String)] = [
+            (.head,  SIMD4<Float>( 0.00, 1.24, -3.68, 1), 0.06, "snout"),
+            (.head,  SIMD4<Float>(-0.48, 2.34, -3.76, 1), 0.04, "browHornL"),
+            (.head,  SIMD4<Float>( 0.48, 2.34, -3.76, 1), 0.04, "browHornR"),
+            (.head,  SIMD4<Float>( 0.00, 1.98, -2.34, 1), 0.12, "frill"),
+            (.head,  SIMD4<Float>(-1.39, 2.82, -1.84, 1), 0.04, "frillTipL"),
+            (.head,  SIMD4<Float>( 1.39, 2.82, -1.84, 1), 0.04, "frillTipR"),
+            (.tail1, SIMD4<Float>( 0.00, 1.12,  3.88, 1), 0.08, "tailMid"),
+            (.tail2, SIMD4<Float>( 0.00, 0.96,  5.18, 1), 0.05, "tailTip")
+        ]
+
+        var totalFleeEvents = 0
+        for (worldName, worldData) in worlds {
+            let worldQuery = try XCTUnwrap(worldData.wildlife.terrainQuery)
+            let worldTrees = worldQuery.treeFootprints
+            for (sp, rigChecks) in [
+                (WildlifeSpecies.brachiosaurus, brachRigChecks),
+                (WildlifeSpecies.triceratops, tricRigChecks)
+            ] {
+                let plans = worldData.wildlife.walkerPlans[sp] ?? []
+                guard !plans.isEmpty else { continue }
+                let sim = WildlifeGroundAnimalSimulator()
+                var outInsts: [WildlifeInstance] = []
+                var rigBones: [simd_float4x4] = []
+                var sawWorldFlee = false
+                let rideDt: Float = 0.05
+                var riderD: Float = 15.0
+                var worldT: Double = 0.0
+                while riderD < Float(course.totalDistance) - 30.0 {
+                    let rS = course.sample(atDistance: Double(riderD))
+                    sim.stepWithRig(
+                        species: sp,
+                        plans: plans,
+                        course: course,
+                        terrainQuery: worldQuery,
+                        riderPos: rS.position,
+                        riderDist: riderD,
+                        riderSpeed: 10.5,
+                        worldTime: worldT,
+                        dt: rideDt,
+                        minDist: riderD - 140,
+                        maxDist: riderD + 220,
+                        density: 1.0,
+                        into: &outInsts,
+                        outRigBones: &rigBones,
+                        emitRigBones: true
+                    )
+                    if sim.phases(for: sp).contains(.fleeing) { sawWorldFlee = true }
+                    for (instIdx, inst) in outInsts.enumerated() {
+                        let cd = inst.motionParams.w
+                        let sc = inst.positionAndScale.w
+                        let yaw = inst.motionParams.x
+                        let cosY = cos(yaw), sinY = sin(yaw)
+                        let baseBoneIdx = instIdx * LandAnimalRigSolver.boneCount
+                        let loD = cd - 72.0, hiD = cd + 72.0
+                        var lo = 0, hi = worldTrees.count
+                        while lo < hi {
+                            let mid = (lo + hi) >> 1
+                            if worldTrees[mid].courseDistance < loD { lo = mid + 1 } else { hi = mid }
+                        }
+                        var idx = lo
+                        while idx < worldTrees.count && worldTrees[idx].courseDistance <= hiD {
+                            let tree = worldTrees[idx]
+                            let minClear = sp.treeClearanceRadius(for: tree, scale: sc)
+                            let dist = hypot(inst.positionAndScale.x - tree.x, inst.positionAndScale.z - tree.z)
+                            XCTAssertGreaterThanOrEqual(
+                                dist,
+                                minClear - 0.02,
+                                "\(worldName) \(sp) center at d=\(cd) penetrated tree during ride-by: dist=\(dist) < minClear=\(minClear)"
+                            )
+                            if dist < 26.0 && baseBoneIdx + LandAnimalRigSolver.boneCount <= rigBones.count {
+                                for check in rigChecks {
+                                    let localPt = rigBones[baseBoneIdx + check.bone.rawValue] * check.bind
+                                    let wx = inst.positionAndScale.x + (localPt.x * cosY - localPt.z * sinY) * sc
+                                    let wz = inst.positionAndScale.z + (localPt.x * sinY + localPt.z * cosY) * sc
+                                    let trunkDist = hypot(wx - tree.x, wz - tree.z)
+                                    XCTAssertGreaterThanOrEqual(
+                                        trunkDist,
+                                        tree.trunkRadius + check.pad * sc - 0.05,
+                                        "\(worldName) \(sp) \(check.label) at d=\(cd) t=\(String(format: "%.2f", worldT)) yaw=\(String(format: "%.2f", yaw)) look=\(String(format: "%.2f", inst.poseParams.x)) run=\(String(format: "%.2f", inst.poseParams.z)) clipped trunk: dist=\(trunkDist) < \(tree.trunkRadius + check.pad * sc)"
+                                    )
+                                }
+                            }
+                            idx += 1
+                        }
+                    }
+                    riderD += 10.5 * rideDt
+                    worldT += Double(rideDt)
+                }
+                if sawWorldFlee { totalFleeEvents += 1 }
+            }
+        }
+        XCTAssertGreaterThanOrEqual(totalFleeEvents, 4, "Expected real fleeing encounters across worlds for Brachiosaurus & Triceratops")
+
+        // 5. Focused 60 fps (10.5 m/s, 5.0 m/s, 2.5 m/s) & 20 fps (5.0 m/s) Forest Valley rig regressions
+        //    (curved tail, curved head/neck bend into hard turns, and pivot trunk safety),
+        //    returning-alignment trunk safety in a Brachiosaurus wedge, plus post-return roaming yaw continuity.
+        // Pin extracted tree footprints directly against generated mesh woody-bark vertex envelopes across all variants,
+        // using MetalRideRenderer.partitionVariantInstances so the test is tied to the real draw bucketing path.
+        do {
+            let archetypes = NatureMeshBuilder.buildArchetypes()
+            let barkDark = NatureMaterialID.barkDark.rawValue
+            let barkBirch = NatureMaterialID.barkBirch.rawValue
+            func probeInstanceForBucket(_ targetBucket: Int, variantCount: Int) -> NatureInstance {
+                var probeX: Float = 1.0
+                while true {
+                    let candidate = NatureInstance(position: SIMD3<Float>(probeX, 0, 3.0), scale: 1.0, yaw: 0, hueShift: 0, swayPhase: 0, courseDistance: 100)
+                    let buckets = MainActor.assumeIsolated {
+                        MetalRideRenderer.partitionVariantInstances([candidate], variantCount: variantCount)
+                    }
+                    if targetBucket < buckets.count && !buckets[targetBucket].isEmpty {
+                        return candidate
+                    }
+                    probeX += 1.0
+                }
+            }
+            for variant in 0..<archetypes.coniferVariants.count {
+                let maxBarkR = archetypes.coniferVariants[variant]
+                    .filter { $0.extra.x == barkDark }
+                    .map { hypot($0.position.x, $0.position.z) }
+                    .max() ?? 0.0
+                let inst = probeInstanceForBucket(variant, variantCount: archetypes.coniferVariants.count)
+                let fp = try XCTUnwrap(WildlifeSystem.extractTreeFootprints(conifers: [inst], broadleaves: [], birches: []).first)
+                XCTAssertGreaterThanOrEqual(fp.groundRadius, maxBarkR - 1e-4, "Conifer variant \(variant) groundRadius (\(fp.groundRadius)) must cover actual mesh woody bark radius (\(maxBarkR))")
+                XCTAssertGreaterThanOrEqual(fp.canopyRadius, maxBarkR - 1e-4, "Conifer variant \(variant) canopyRadius (\(fp.canopyRadius)) must cover actual mesh woody bark radius (\(maxBarkR))")
+            }
+            for variant in 0..<archetypes.birchVariants.count {
+                let maxLowBarkR = archetypes.birchVariants[variant]
+                    .filter { $0.extra.x == barkBirch && $0.position.y <= 3.5 }
+                    .map { hypot($0.position.x, $0.position.z) }
+                    .max() ?? 0.0
+                let inst = probeInstanceForBucket(variant, variantCount: archetypes.birchVariants.count)
+                let fp = try XCTUnwrap(WildlifeSystem.extractTreeFootprints(conifers: [], broadleaves: [], birches: [inst]).first)
+                XCTAssertGreaterThanOrEqual(fp.trunkRadius, maxLowBarkR - 1e-4, "Birch variant \(variant) trunkRadius (\(fp.trunkRadius)) must cover lower bark reach (\(maxLowBarkR))")
+            }
+            for variant in 0..<archetypes.broadleafVariants.count {
+                let maxBarkR = archetypes.broadleafVariants[variant]
+                    .filter { $0.extra.x == barkDark }
+                    .map { hypot($0.position.x, $0.position.z) }
+                    .max() ?? 0.0
+                let inst = probeInstanceForBucket(variant, variantCount: archetypes.broadleafVariants.count)
+                let fp = try XCTUnwrap(WildlifeSystem.extractTreeFootprints(conifers: [], broadleaves: [inst], birches: []).first)
+                XCTAssertGreaterThanOrEqual(fp.canopyRadius, maxBarkR - 1e-4, "Broadleaf variant \(variant) canopyRadius (\(fp.canopyRadius)) must cover actual bark limb reach (\(maxBarkR))")
+            }
+        }
+
+        let forestQuery = try XCTUnwrap(forestData.wildlife.terrainQuery)
+        let forestTrees = forestQuery.treeFootprints
+        for (label, dtStep, speedMS, startD, endD, minOff, maxOff) in [
+            ("60fps_10.5ms", Float(1.0 / 60.0), Float(10.5), Float(15.0),   Float(780.0),  Float(140.0), Float(220.0)),
+            ("60fps_5.0ms",  Float(1.0 / 60.0), Float(5.0),  Float(120.0),  Float(260.0),  Float(140.0), Float(220.0)),
+            ("60fps_2.5ms",  Float(1.0 / 60.0), Float(2.5),  Float(180.0),  Float(260.0),  Float(140.0), Float(220.0)),
+            ("20fps_5.0ms",  Float(1.0 / 20.0), Float(5.0),  Float(120.0),  Float(320.0),  Float(140.0), Float(220.0)),
+            ("20fps_10.5ms_650",  Float(1.0 / 20.0), Float(10.5), Float(580.0),  Float(760.0),  Float(120.0), Float(680.0)),
+            ("20fps_10.5ms_6165", Float(1.0 / 20.0), Float(10.5), Float(6100.0), Float(6230.0), Float(120.0), Float(680.0)),
+            ("30fps_8.0ms_birch",   Float(1.0 / 30.0), Float(8.0), Float(8220.0), Float(8340.0), Float(120.0), Float(680.0)),
+            ("30fps_8.0ms_conifer", Float(1.0 / 30.0), Float(8.0), Float(9360.0), Float(9490.0), Float(120.0), Float(680.0))
+        ] {
+            for (sp, rigChecks) in [
+                (WildlifeSpecies.brachiosaurus, brachRigChecks),
+                (WildlifeSpecies.triceratops, tricRigChecks)
+            ] {
+                let plans = forestData.wildlife.walkerPlans[sp] ?? []
+                guard !plans.isEmpty else { continue }
+                let sim = WildlifeGroundAnimalSimulator()
+                var outInsts: [WildlifeInstance] = []
+                var rigBones: [simd_float4x4] = []
+                var rD = startD
+                var wt: Double = 0.0
+                while rD < endD {
+                    let rS = course.sample(atDistance: Double(rD))
+                    sim.stepWithRig(
+                        species: sp,
+                        plans: plans,
+                        course: course,
+                        terrainQuery: forestQuery,
+                        riderPos: rS.position,
+                        riderDist: rD,
+                        riderSpeed: speedMS,
+                        worldTime: wt,
+                        dt: dtStep,
+                        minDist: rD - minOff,
+                        maxDist: rD + maxOff,
+                        density: 1.0,
+                        into: &outInsts,
+                        outRigBones: &rigBones,
+                        emitRigBones: true
+                    )
+                    for (instIdx, inst) in outInsts.enumerated() {
+                        let cd = inst.motionParams.w
+                        let sc = inst.positionAndScale.w
+                        let yaw = inst.motionParams.x
+                        let cosY = cos(yaw), sinY = sin(yaw)
+                        let baseBoneIdx = instIdx * LandAnimalRigSolver.boneCount
+                        let loD = cd - 72.0, hiD = cd + 72.0
+                        var lo = 0, hi = forestTrees.count
+                        while lo < hi {
+                            let mid = (lo + hi) >> 1
+                            if forestTrees[mid].courseDistance < loD { lo = mid + 1 } else { hi = mid }
+                        }
+                        var idx = lo
+                        while idx < forestTrees.count && forestTrees[idx].courseDistance <= hiD {
+                            let tree = forestTrees[idx]
+                            let dist = hypot(inst.positionAndScale.x - tree.x, inst.positionAndScale.z - tree.z)
+                            if dist < 26.0 && baseBoneIdx + LandAnimalRigSolver.boneCount <= rigBones.count {
+                                for check in rigChecks {
+                                    let localPt = rigBones[baseBoneIdx + check.bone.rawValue] * check.bind
+                                    let wx = inst.positionAndScale.x + (localPt.x * cosY - localPt.z * sinY) * sc
+                                    let wz = inst.positionAndScale.z + (localPt.x * sinY + localPt.z * cosY) * sc
+                                    let trunkDist = hypot(wx - tree.x, wz - tree.z)
+                                    XCTAssertGreaterThanOrEqual(
+                                        trunkDist,
+                                        tree.trunkRadius + check.pad * sc - 0.05,
+                                        "ForestValley \(label) \(sp) \(check.label) at d=\(cd) riderD=\(rD) clipped trunk: dist=\(trunkDist) < \(tree.trunkRadius + check.pad * sc)"
+                                    )
+                                    if sp == .brachiosaurus && check.label == "shoulder" {
+                                        let minShoulderCanopyClear = tree.canopyRadius + 0.05 * sc
+                                        XCTAssertGreaterThanOrEqual(
+                                            trunkDist,
+                                            minShoulderCanopyClear,
+                                            "ForestValley \(label) brachiosaurus shoulder at d=\(cd) riderD=\(rD) clipped broadleaf/conifer branches: dist=\(trunkDist) < \(minShoulderCanopyClear)"
+                                        )
+                                    }
+                                    if sp == .triceratops && (check.label == "frill" || check.label == "snout") && tree.groundRadius > tree.trunkRadius + 0.5 {
+                                        let pad: Float = (check.label == "frill") ? 0.52 : 0.45
+                                        let minConiferBranchClear = tree.groundRadius + pad * sc - 0.35
+                                        XCTAssertGreaterThanOrEqual(
+                                            trunkDist,
+                                            minConiferBranchClear,
+                                            "ForestValley \(label) triceratops \(check.label) at d=\(cd) riderD=\(rD) clipped conifer woody branches: dist=\(trunkDist) < \(minConiferBranchClear)"
+                                        )
+                                    }
+                                }
+                            }
+                            idx += 1
+                        }
+                    }
+                    rD += speedMS * dtStep
+                    wt += Double(dtStep)
+                }
+            }
+        }
+        // Focused dinosaur tail vs conifer woody-branch regressions (including corridor turnarounds & Alpine fleeing):
+        //   - River Valley Triceratops: startD = 6246 m, worldTime = 779 s, 8 m/s, 30 fps, -120/+680 window
+        //   - Forest Valley Brachiosaurus: startD = 9027 m, worldTime = 751 s, 12 m/s, 20 fps, -120/+680 window
+        //   - Alpine High Brachiosaurus fleeing: startD = 1255 m, worldTime = 155 s, 8 m/s, 30 fps, -120/+680 window
+        let valleyQuery = try XCTUnwrap(valleyData.wildlife.terrainQuery)
+        let alpineQuery = try XCTUnwrap(alpineData.wildlife.terrainQuery)
+        let tailBranchCases: [(String, WildlifeCourseData, WildlifeTerrainQuery, WildlifeSpecies, [(bone: LandAnimalBone, bind: SIMD4<Float>, pad: Float, label: String)], Float, Float, Double, Float, Float)] = [
+            ("RiverValley_tric_turnaround", valleyData.wildlife, valleyQuery, .triceratops, tricRigChecks, 6246.0, 6365.0, 779.0, 8.0, 1.0 / 30.0),
+            ("ForestValley_brach_tail",     forestData.wildlife, forestQuery, .brachiosaurus, brachRigChecks, 9027.0, 9210.0, 751.0, 12.0, 1.0 / 20.0),
+            ("AlpineHigh_brach_flee_tail",  alpineData.wildlife, alpineQuery, .brachiosaurus, brachRigChecks, 1255.0, 1430.0, 155.0, 8.0, 1.0 / 30.0)
+        ]
+        for (caseLabel, wData, wQuery, sp, rigChecks, startD, endD, startWT, speedMS, dtStep) in tailBranchCases {
+            let plans = wData.walkerPlans[sp] ?? []
+            let trees = wQuery.treeFootprints
+            let sim = WildlifeGroundAnimalSimulator()
+            var outInsts: [WildlifeInstance] = []
+            var rigBones: [simd_float4x4] = []
+            var rD = startD
+            var wt = startWT
+            while rD < endD {
+                let rS = course.sample(atDistance: Double(rD))
+                sim.stepWithRig(
+                    species: sp, plans: plans, course: course, terrainQuery: wQuery,
+                    riderPos: rS.position, riderDist: rD, riderSpeed: speedMS, worldTime: wt, dt: dtStep,
+                    minDist: rD - 120.0, maxDist: rD + 680.0, density: 1.0,
+                    into: &outInsts, outRigBones: &rigBones, emitRigBones: true
+                )
+                for (instIdx, inst) in outInsts.enumerated() {
+                    let cd = inst.motionParams.w, sc = inst.positionAndScale.w, yaw = inst.motionParams.x
+                    let cosY = cos(yaw), sinY = sin(yaw)
+                    let baseBoneIdx = instIdx * LandAnimalRigSolver.boneCount
+                    for tree in trees where abs(tree.courseDistance - cd) <= 72.0 {
+                        let dist = hypot(inst.positionAndScale.x - tree.x, inst.positionAndScale.z - tree.z)
+                        if dist < 26.0 && baseBoneIdx + LandAnimalRigSolver.boneCount <= rigBones.count {
+                            let isConifer = tree.groundRadius > tree.trunkRadius + 0.5
+                            for check in rigChecks where check.label == "tailMid" || check.label == "tailTip" {
+                                let lp = rigBones[baseBoneIdx + check.bone.rawValue] * check.bind
+                                let wx = inst.positionAndScale.x + (lp.x * cosY - lp.z * sinY) * sc
+                                let wz = inst.positionAndScale.z + (lp.x * sinY + lp.z * cosY) * sc
+                                let bDist = hypot(wx - tree.x, wz - tree.z)
+                                let minAllowed = isConifer ? (tree.groundRadius - 0.15) : (tree.trunkRadius + check.pad * sc - 0.05)
+                                XCTAssertGreaterThanOrEqual(
+                                    bDist, minAllowed,
+                                    "\(caseLabel) \(sp) \(check.label) at d=\(cd) riderD=\(rD) wt=\(wt) clipped conifer/tree: dist=\(bDist) < \(minAllowed)"
+                                )
+                            }
+                        }
+                    }
+                }
+                rD += speedMS * dtStep
+                wt += Double(dtStep)
+            }
+        }
+
+        // Stag vs conifer woody branch clearance regression (Forest Valley 20 fps, 10.5 m/s, d = 9000..9140 m, -120/+680 window)
+        do {
+            let stagPlans = forestData.wildlife.walkerPlans[.stag] ?? []
+            let stagSim = WildlifeGroundAnimalSimulator()
+            var stagInsts: [WildlifeInstance] = []
+            var rD: Float = 9000.0
+            var wt: Double = 0.0
+            while rD < 9140.0 {
+                let rS = course.sample(atDistance: Double(rD))
+                stagSim.step(
+                    species: .stag, plans: stagPlans, course: course, terrainQuery: forestQuery,
+                    riderPos: rS.position, riderDist: rD, riderSpeed: 10.5, worldTime: wt, dt: 0.05,
+                    minDist: rD - 120.0, maxDist: rD + 680.0, density: 1.0, into: &stagInsts
+                )
+                for inst in stagInsts {
+                    let cd = inst.motionParams.w, sc = inst.positionAndScale.w
+                    for tree in forestTrees where abs(tree.courseDistance - cd) <= 72.0 {
+                        let minClear = WildlifeSpecies.stag.treeClearanceRadius(for: tree, scale: sc)
+                        let dist = hypot(inst.positionAndScale.x - tree.x, inst.positionAndScale.z - tree.z)
+                        XCTAssertGreaterThanOrEqual(dist, minClear - 0.02, "ForestValley stag at d=\(cd) riderD=\(rD) clipped conifer/tree: dist=\(dist) < \(minClear)")
+                    }
+                }
+                rD += 10.5 * 0.05
+                wt += 0.05
+            }
+        }
+
+        // Offline snapshot regressions:
+        //   1. Forest Valley Triceratops fleeing snapshot (riderD = 8373.389 m, worldTime = 796.1 s, 10.5 m/s)
+        //   2. River Valley Triceratops corridor midpoint frill clearance (riderD = 7897.777 m, worldTime = 778.7 s & 530.25 s)
+        //   3. Alpine High Triceratops fleeing snapshot tail bend (riderD = 594.0 m, worldTime = 162.95 s, 8.0 m/s)
+        let offlineTricSnapshots: [(String, WildlifeCourseData, WildlifeTerrainQuery, Float, Double, Float, Bool)] = [
+            ("ForestValley_flee", forestData.wildlife, forestQuery, 8373.389, 796.1, 10.5, true),
+            ("RiverValley_frill_778", valleyData.wildlife, valleyQuery, 7897.777, 778.7, 8.0, false),
+            ("RiverValley_frill_530", valleyData.wildlife, valleyQuery, 7897.777, 530.25, 8.0, false),
+            ("AlpineHigh_flee_tail", alpineData.wildlife, alpineQuery, 594.0, 162.95, 8.0, true)
+        ]
+        for (snapLabel, snapData, snapQuery, snapD, snapWT, snapSpeed, expectFleeNearTree) in offlineTricSnapshots {
+            let tricPlans = snapData.walkerPlans[.triceratops] ?? []
+            var snapInsts: [WildlifeInstance] = []
+            var snapBones: [simd_float4x4] = []
+            let snapRS = course.sample(atDistance: Double(snapD))
+            WildlifeGroundAnimalSimulator.evaluateSnapshotWithRig(
+                species: .triceratops,
+                plans: tricPlans,
+                course: course,
+                terrainQuery: snapQuery,
+                riderPos: snapRS.position,
+                riderSpeed: snapSpeed,
+                worldTime: snapWT,
+                minDist: snapD - 120.0,
+                maxDist: snapD + 680.0,
+                density: 1.0,
+                into: &snapInsts,
+                outRigBones: &snapBones,
+                emitRigBones: true
+            )
+            XCTAssertFalse(snapInsts.isEmpty, "Expected Triceratops instances in offline \(snapLabel) snapshot")
+            var sawFleeNearTree = false
+            for (instIdx, inst) in snapInsts.enumerated() {
+                let cd = inst.motionParams.w, sc = inst.positionAndScale.w, yaw = inst.motionParams.x
+                let cosY = cos(yaw), sinY = sin(yaw)
+                let baseBoneIdx = instIdx * LandAnimalRigSolver.boneCount
+                let isFleeing = inst.poseParams.z > 0.5 && inst.behaviorParams.w >= 0.99
+                for tree in snapQuery.treeFootprints where abs(tree.courseDistance - cd) <= 72.0 {
+                    let dist = hypot(inst.positionAndScale.x - tree.x, inst.positionAndScale.z - tree.z)
+                    if dist < 18.0 && baseBoneIdx + LandAnimalRigSolver.boneCount <= snapBones.count {
+                        if isFleeing { sawFleeNearTree = true }
+                        let isConifer = tree.groundRadius > tree.trunkRadius + 0.5
+                        for check in tricRigChecks {
+                            let lp = snapBones[baseBoneIdx + check.bone.rawValue] * check.bind
+                            let wx = inst.positionAndScale.x + (lp.x * cosY - lp.z * sinY) * sc
+                            let wz = inst.positionAndScale.z + (lp.x * sinY + lp.z * cosY) * sc
+                            let bDist = hypot(wx - tree.x, wz - tree.z)
+                            XCTAssertGreaterThanOrEqual(
+                                bDist,
+                                tree.trunkRadius + check.pad * sc - 0.05,
+                                "Offline \(snapLabel) Triceratops \(check.label) at d=\(cd) clipped trunk: dist=\(bDist) < \(tree.trunkRadius + check.pad * sc)"
+                            )
+                            if isConifer && (check.label == "frillTipL" || check.label == "frillTipR" || check.label == "snout" || check.label == "tailMid" || check.label == "tailTip") {
+                                XCTAssertGreaterThanOrEqual(
+                                    bDist,
+                                    tree.groundRadius - 0.15,
+                                    "Offline \(snapLabel) Triceratops \(check.label) at d=\(cd) clipped conifer branches: dist=\(bDist) < \(tree.groundRadius - 0.15)"
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if expectFleeNearTree {
+                XCTAssertTrue(sawFleeNearTree, "Offline \(snapLabel) regression must actually exercise a fleeing Triceratops near a tree")
+            }
+        }
+
+        // Offline Brachiosaurus snapshots:
+        //   - Forest Valley fleeing tail-bend snapshot (riderD = 2248 m, wt = 172.5 s, 8 m/s)
+        //   - Alpine High stationary tail-base/rear-torso conifer snapshot (riderD = 8440 m, wt = 1055 s, 8 m/s)
+        for (bLabel, bData, bQuery, snapD, snapWT, expectFlee) in [
+            ("ForestValley_flee_tail", forestData.wildlife, forestQuery, Float(2248.0), Double(172.5), true),
+            ("AlpineHigh_tailBase", alpineData.wildlife, alpineQuery, Float(8440.0), Double(1055.0), false)
+        ] {
+            let brachPlans = bData.walkerPlans[.brachiosaurus] ?? []
+            var snapInsts: [WildlifeInstance] = []
+            var snapBones: [simd_float4x4] = []
+            let snapRS = course.sample(atDistance: Double(snapD))
+            WildlifeGroundAnimalSimulator.evaluateSnapshotWithRig(
+                species: .brachiosaurus, plans: brachPlans, course: course, terrainQuery: bQuery,
+                riderPos: snapRS.position, riderSpeed: 8.0, worldTime: snapWT,
+                minDist: snapD - 120.0, maxDist: snapD + 680.0, density: 1.0,
+                into: &snapInsts, outRigBones: &snapBones, emitRigBones: true
+            )
+            XCTAssertFalse(snapInsts.isEmpty, "Expected Brachiosaurus instances in offline \(bLabel) snapshot")
+            var sawFleeNearTree = false
+            var sawNearConifer = false
+            for (instIdx, inst) in snapInsts.enumerated() {
+                let cd = inst.motionParams.w, sc = inst.positionAndScale.w, yaw = inst.motionParams.x
+                let cosY = cos(yaw), sinY = sin(yaw)
+                let baseBoneIdx = instIdx * LandAnimalRigSolver.boneCount
+                let isFleeing = inst.poseParams.z > 0.5 && inst.behaviorParams.w >= 0.99
+                for tree in bQuery.treeFootprints where abs(tree.courseDistance - cd) <= 72.0 {
+                    let dist = hypot(inst.positionAndScale.x - tree.x, inst.positionAndScale.z - tree.z)
+                    if dist < 25.0 && baseBoneIdx + LandAnimalRigSolver.boneCount <= snapBones.count {
+                        if isFleeing { sawFleeNearTree = true }
+                        let isConifer = tree.groundRadius > tree.trunkRadius + 0.5
+                        if isConifer { sawNearConifer = true }
+                        for check in brachRigChecks {
+                            let lp = snapBones[baseBoneIdx + check.bone.rawValue] * check.bind
+                            let wx = inst.positionAndScale.x + (lp.x * cosY - lp.z * sinY) * sc
+                            let wz = inst.positionAndScale.z + (lp.x * sinY + lp.z * cosY) * sc
+                            let bDist = hypot(wx - tree.x, wz - tree.z)
+                            XCTAssertGreaterThanOrEqual(
+                                bDist, tree.trunkRadius + check.pad * sc - 0.05,
+                                "Offline \(bLabel) Brachiosaurus \(check.label) at d=\(cd) clipped trunk: dist=\(bDist) < \(tree.trunkRadius + check.pad * sc)"
+                            )
+                            if isConifer && (check.label == "rearTorso" || check.label == "tailBase" || check.label == "tailMid" || check.label == "tail2L" || check.label == "tail2R" || check.label == "tailTip") {
+                                let branchPad: Float = (check.label == "rearTorso" || check.label == "tailBase") ? (check.pad * sc * 0.5) : 0.0
+                                XCTAssertGreaterThanOrEqual(
+                                    bDist, tree.groundRadius + branchPad - 0.15,
+                                    "Offline \(bLabel) Brachiosaurus \(check.label) at d=\(cd) clipped conifer branch: dist=\(bDist) < \(tree.groundRadius + branchPad - 0.15)"
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if expectFlee {
+                XCTAssertTrue(sawFleeNearTree, "Offline \(bLabel) regression must actually exercise a fleeing Brachiosaurus near a tree")
+            } else {
+                XCTAssertTrue(sawNearConifer, "Offline \(bLabel) regression must actually exercise a Brachiosaurus near a conifer")
+            }
+        }
+
+        // Offline fleeing Stag antler & conifer branch clearance snapshot (Forest Valley riderD = 4398 m, wt = 549.75 s, 8 m/s)
+        let stagAntlerChecks: [(bone: LandAnimalBone, bind: SIMD4<Float>, pad: Float, label: String)] = [
+            (.head, SIMD4<Float>(-0.43, 2.68, -0.78, 1.0), 0.02, "antlerBeamL"),
+            (.head, SIMD4<Float>( 0.43, 2.68, -0.78, 1.0), 0.02, "antlerBeamR"),
+            (.head, SIMD4<Float>(-0.50, 2.67, -0.96, 1.0), 0.02, "antlerTineL"),
+            (.head, SIMD4<Float>( 0.50, 2.67, -0.96, 1.0), 0.02, "antlerTineR"),
+            (.head, SIMD4<Float>( 0.00, 1.86, -1.34, 1.0), 0.04, "stagSnout")
+        ]
+        do {
+            let stagPlans = forestData.wildlife.walkerPlans[.stag] ?? []
+            var snapInsts: [WildlifeInstance] = []
+            var snapBones: [simd_float4x4] = []
+            let snapD: Float = 4398.0
+            let snapRS = course.sample(atDistance: Double(snapD))
+            WildlifeGroundAnimalSimulator.evaluateSnapshotWithRig(
+                species: .stag, plans: stagPlans, course: course, terrainQuery: forestQuery,
+                riderPos: snapRS.position, riderSpeed: 8.0, worldTime: 549.75,
+                minDist: snapD - 120.0, maxDist: snapD + 680.0, density: 1.0,
+                into: &snapInsts, outRigBones: &snapBones, emitRigBones: true
+            )
+            XCTAssertFalse(snapInsts.isEmpty, "Expected Stag instances in offline ForestValley antler snapshot")
+            var sawFleeingStagNearTree = false
+            for (instIdx, inst) in snapInsts.enumerated() {
+                let cd = inst.motionParams.w, sc = inst.positionAndScale.w, yaw = inst.motionParams.x
+                let cosY = cos(yaw), sinY = sin(yaw)
+                let baseBoneIdx = instIdx * LandAnimalRigSolver.boneCount
+                let isFleeing = inst.poseParams.z > 0.5 && inst.behaviorParams.w >= 0.99
+                for tree in forestTrees where abs(tree.courseDistance - cd) <= 72.0 {
+                    let dist = hypot(inst.positionAndScale.x - tree.x, inst.positionAndScale.z - tree.z)
+                    if dist < 12.0 && baseBoneIdx + LandAnimalRigSolver.boneCount <= snapBones.count {
+                        if isFleeing { sawFleeingStagNearTree = true }
+                        let isConifer = tree.groundRadius > tree.trunkRadius + 0.5
+                        for check in stagAntlerChecks {
+                            let lp = snapBones[baseBoneIdx + check.bone.rawValue] * check.bind
+                            let wx = inst.positionAndScale.x + (lp.x * cosY - lp.z * sinY) * sc
+                            let wz = inst.positionAndScale.z + (lp.x * sinY + lp.z * cosY) * sc
+                            let bDist = hypot(wx - tree.x, wz - tree.z)
+                            XCTAssertGreaterThanOrEqual(
+                                bDist, tree.trunkRadius + check.pad * sc,
+                                "Offline ForestValley fleeing Stag \(check.label) at d=\(cd) clipped trunk: dist=\(bDist) < \(tree.trunkRadius + check.pad * sc)"
+                            )
+                            if isConifer {
+                                XCTAssertGreaterThanOrEqual(
+                                    bDist, tree.groundRadius - 0.15,
+                                    "Offline ForestValley fleeing Stag \(check.label) at d=\(cd) clipped conifer branch: dist=\(bDist) < \(tree.groundRadius - 0.15)"
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            XCTAssertTrue(sawFleeingStagNearTree, "ForestValley stag antler regression must actually exercise a fleeing stag near a tree")
+        }
+
+        // Walking grouse low conifer woody-branch regression (Alpine High riderD = 8974 m, wt = 1121.75 s, 8 m/s)
+        do {
+            let birdPlans = alpineData.wildlife.walkerPlans[.walkingBird] ?? []
+            var snapInsts: [WildlifeInstance] = []
+            var birdBones: [simd_float4x4] = []
+            let snapD: Float = 8974.0
+            let snapRS = course.sample(atDistance: Double(snapD))
+            WildlifeGroundAnimalSimulator.evaluateSnapshotWithRig(
+                species: .walkingBird, plans: birdPlans, course: course, terrainQuery: alpineQuery,
+                riderPos: snapRS.position, riderSpeed: 8.0, worldTime: 1121.75,
+                minDist: snapD - 120.0, maxDist: snapD + 680.0, density: 1.0,
+                into: &snapInsts, outRigBones: &birdBones, emitRigBones: false
+            )
+            XCTAssertFalse(snapInsts.isEmpty, "Expected walkingBird instances in AlpineHigh conifer snapshot")
+            var sawBirdNearTree = false
+            for inst in snapInsts {
+                let cd = inst.motionParams.w, sc = inst.positionAndScale.w
+                for tree in alpineQuery.treeFootprints where abs(tree.courseDistance - cd) <= 72.0 {
+                    let minClear = WildlifeSpecies.walkingBird.treeClearanceRadius(for: tree, scale: sc)
+                    let dist = hypot(inst.positionAndScale.x - tree.x, inst.positionAndScale.z - tree.z)
+                    if dist < 16.0 { sawBirdNearTree = true }
+                    XCTAssertGreaterThanOrEqual(dist, minClear - 0.02, "AlpineHigh walkingBird at d=\(cd) clipped conifer/tree: dist=\(dist) < \(minClear)")
+                }
+            }
+            XCTAssertTrue(sawBirdNearTree, "AlpineHigh walkingBird regression must actually exercise a grouse near a tree")
+        }
+
+        // Second-workout regressions (Sweet Spot Climb on Alpine High & Forest Valley):
+        //   1. Alpine High Brachiosaurus corridor walking legs (including curved tails on winding stretches)
+        //   2. Forest Valley stationary Brachiosaurus rear-torso conifer clearance (riderD = 6350 m, wt = 793.75 s, 8 m/s)
+        //   3. Forest Valley live fleeing Brachiosaurus curved-tail capsule birch clearance (startD = 29000 m, startWT = 3625 s, 8 m/s, 20 fps)
+        do {
+            let sweetSpotCourse = CourseGenerator.generate(from: .sweetSpotClimb)
+            let sweetSpotAlpine = AlpineHighMeshBuilder.buildCourseData(course: sweetSpotCourse)
+            let ssQuery = try XCTUnwrap(sweetSpotAlpine.wildlife.terrainQuery)
+            let ssTrees = ssQuery.treeFootprints
+            let ssBrachPlans = (sweetSpotAlpine.wildlife.walkerPlans[.brachiosaurus] ?? []).filter { $0.isWalking && !$0.isClosedLoop }
+            XCTAssertFalse(ssBrachPlans.isEmpty, "Sweet Spot Climb Alpine High should have walking Brachiosaurus corridors")
+            var ssInsts: [WildlifeInstance] = []
+            var ssBones: [simd_float4x4] = []
+            let ssFarRider = SIMD3<Float>(1e6, 0.0, 1e6)
+            for stepIdx in 0...400 {
+                let wt = Double(stepIdx) * 1.5
+                WildlifeGroundAnimalSimulator.evaluateSnapshotWithRig(
+                    species: .brachiosaurus, plans: ssBrachPlans, course: sweetSpotCourse, terrainQuery: ssQuery,
+                    riderPos: ssFarRider, riderSpeed: 0.0, worldTime: wt,
+                    minDist: -100.0, maxDist: Float(sweetSpotCourse.totalDistance) + 100.0, density: 1.0,
+                    into: &ssInsts, outRigBones: &ssBones, emitRigBones: true
+                )
+                for (instIdx, inst) in ssInsts.enumerated() {
+                    let cd = inst.motionParams.w, sc = inst.positionAndScale.w, yaw = inst.motionParams.x
+                    let cosY = cos(yaw), sinY = sin(yaw)
+                    let baseBoneIdx = instIdx * LandAnimalRigSolver.boneCount
+                    guard baseBoneIdx + LandAnimalRigSolver.boneCount <= ssBones.count else { continue }
+                    let loD = cd - 72.0, hiD = cd + 72.0
+                    var lo = 0, hi = ssTrees.count
+                    while lo < hi {
+                        let mid = (lo + hi) >> 1
+                        if ssTrees[mid].courseDistance < loD { lo = mid + 1 } else { hi = mid }
+                    }
+                    var tIdx = lo
+                    while tIdx < ssTrees.count && ssTrees[tIdx].courseDistance <= hiD {
+                        let tree = ssTrees[tIdx]
+                        if hypot(inst.positionAndScale.x - tree.x, inst.positionAndScale.z - tree.z) < 25.0 {
+                            let isConifer = tree.groundRadius > tree.trunkRadius + 0.5
+                            for check in brachRigChecks where check.label == "rearTorso" || check.label == "tailBase" || check.label == "tailMid" || check.label == "tail2L" || check.label == "tail2R" || check.label == "tailTip" {
+                                let lp = ssBones[baseBoneIdx + check.bone.rawValue] * check.bind
+                                let wx = inst.positionAndScale.x + (lp.x * cosY - lp.z * sinY) * sc
+                                let wz = inst.positionAndScale.z + (lp.x * sinY + lp.z * cosY) * sc
+                                let bDist = hypot(wx - tree.x, wz - tree.z)
+                                XCTAssertGreaterThanOrEqual(
+                                    bDist, tree.trunkRadius + check.pad * sc - 0.05,
+                                    "SweetSpot Alpine Brachiosaurus \(check.label) at d=\(cd) wt=\(wt) clipped trunk: dist=\(bDist) < \(tree.trunkRadius + check.pad * sc)"
+                                )
+                                if isConifer {
+                                    XCTAssertGreaterThanOrEqual(
+                                        bDist, tree.groundRadius - 0.15,
+                                        "SweetSpot Alpine Brachiosaurus \(check.label) at d=\(cd) wt=\(wt) clipped conifer branch: dist=\(bDist) < \(tree.groundRadius - 0.15)"
+                                    )
+                                }
+                            }
+                        }
+                        tIdx += 1
+                    }
+                }
+            }
+
+            let sweetSpotForest = NatureMeshBuilder.buildCourseData(course: sweetSpotCourse)
+            let ssForestQuery = try XCTUnwrap(sweetSpotForest.wildlife.terrainQuery)
+            let ssForestTrees = ssForestQuery.treeFootprints
+            let ssForestBrachPlans = sweetSpotForest.wildlife.walkerPlans[.brachiosaurus] ?? []
+            // Forest Valley Sweet Spot stationary rear torso check (riderD = 6350 m, wt = 793.75 s)
+            do {
+                let s6350 = sweetSpotCourse.sample(atDistance: 6350.0)
+                WildlifeGroundAnimalSimulator.evaluateSnapshotWithRig(
+                    species: .brachiosaurus, plans: ssForestBrachPlans, course: sweetSpotCourse, terrainQuery: ssForestQuery,
+                    riderPos: s6350.position, riderSpeed: 8.0, worldTime: 793.75,
+                    minDist: 6230.0, maxDist: 7030.0, density: 1.0,
+                    into: &ssInsts, outRigBones: &ssBones, emitRigBones: true
+                )
+                var sawNearConifer = false
+                for (instIdx, inst) in ssInsts.enumerated() {
+                    let cd = inst.motionParams.w, sc = inst.positionAndScale.w, yaw = inst.motionParams.x
+                    let cosY = cos(yaw), sinY = sin(yaw)
+                    let baseBoneIdx = instIdx * LandAnimalRigSolver.boneCount
+                    guard baseBoneIdx + LandAnimalRigSolver.boneCount <= ssBones.count else { continue }
+                    for tree in ssForestTrees where abs(tree.courseDistance - cd) <= 72.0 {
+                        if hypot(inst.positionAndScale.x - tree.x, inst.positionAndScale.z - tree.z) < 25.0 {
+                            let isConifer = tree.groundRadius > tree.trunkRadius + 0.5
+                            if isConifer { sawNearConifer = true }
+                            for check in brachRigChecks where check.label == "rearTorso" || check.label == "tailBase" {
+                                let lp = ssBones[baseBoneIdx + check.bone.rawValue] * check.bind
+                                let wx = inst.positionAndScale.x + (lp.x * cosY - lp.z * sinY) * sc
+                                let wz = inst.positionAndScale.z + (lp.x * sinY + lp.z * cosY) * sc
+                                let bDist = hypot(wx - tree.x, wz - tree.z)
+                                if isConifer {
+                                    XCTAssertGreaterThanOrEqual(
+                                        bDist, tree.groundRadius + check.pad * sc * 0.5 - 0.15,
+                                        "SweetSpot ForestValley Brachiosaurus \(check.label) at d=\(cd) clipped conifer branch: dist=\(bDist) < \(tree.groundRadius + check.pad * sc * 0.5 - 0.15)"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                XCTAssertTrue(sawNearConifer, "SweetSpot ForestValley rear-torso regression must exercise a Brachiosaurus near a conifer")
+            }
+            // Forest Valley fleeing hind-leg blended-limb regressions:
+            //   - Sweet Spot Brachiosaurus: riderD = 22921.918 m, wt = 65.5 s, 8 m/s (L 19/20, R 23/24, blend 0.648)
+            //   - Sweet Spot Triceratops:   riderD =  8276.575 m, wt = 113.5 s, 8 m/s (L 18/19, R 22/23, blend 0.500)
+            //   - Arcade Showcase Stag:     riderD =  8325.593 m, wt = 603.88 s, 8 m/s (L 18/19, R 22/23, blend 0.500)
+            //   - Sweet Spot Stag:          riderD = 11480.436 m, wt = 467.52 s, 8 m/s (L 19/20, R 23/24, blend 0.648)
+            do {
+                let ssForestTricPlans = sweetSpotForest.wildlife.walkerPlans[.triceratops] ?? []
+                let ssForestStagPlans = sweetSpotForest.wildlife.walkerPlans[.stag] ?? []
+                let showcaseStagPlans = forestData.wildlife.walkerPlans[.stag] ?? []
+                let hindLegCases: [(String, WildlifeSpecies, [GroundWalkPlan], Course, WildlifeTerrainQuery, Float, Double, [(b0: Int, b1: Int, w: Float, bind: SIMD4<Float>, label: String)])] = [
+                    ("SweetSpot_FV_brach_hindLeg", .brachiosaurus, ssForestBrachPlans, sweetSpotCourse, ssForestQuery, 22921.918, 65.5, [
+                        (19, 20, 0.648, SIMD4<Float>(-1.4731176, 0.34668973, 1.9731028, 1.0), "leftHindLeg"),
+                        (23, 24, 0.648, SIMD4<Float>( 1.4731176, 0.34668973, 1.9731028, 1.0), "rightHindLeg")
+                    ]),
+                    ("SweetSpot_FV_tric_hindLeg", .triceratops, ssForestTricPlans, sweetSpotCourse, ssForestQuery, 8276.575, 113.5, [
+                        (18, 19, 0.500, SIMD4<Float>(-0.99025637, 0.61704034, 1.5314926, 1.0), "leftHindLeg"),
+                        (22, 23, 0.500, SIMD4<Float>( 0.99025637, 0.61704034, 1.5314926, 1.0), "rightHindLeg")
+                    ]),
+                    ("Showcase_FV_stag_hindLeg", .stag, showcaseStagPlans, course, forestQuery, 8325.593, 603.88, [
+                        (18, 19, 0.500, SIMD4<Float>(-0.16168702, 0.4960305, 0.6777943, 1.0), "leftHindLeg"),
+                        (22, 23, 0.500, SIMD4<Float>( 0.16168702, 0.4960305, 0.6777943, 1.0), "rightHindLeg")
+                    ]),
+                    ("SweetSpot_FV_stag_hindLeg", .stag, ssForestStagPlans, sweetSpotCourse, ssForestQuery, 11480.436, 467.52, [
+                        (19, 20, 0.648, SIMD4<Float>(-0.16121952, 0.12975934, 0.5765738, 1.0), "leftHindLeg"),
+                        (23, 24, 0.648, SIMD4<Float>( 0.16121952, 0.12975934, 0.5765738, 1.0), "rightHindLeg")
+                    ])
+                ]
+                for (hLabel, hSp, hPlans, hCourse, hQuery, snapD, snapWT, limbChecks) in hindLegCases {
+                    let rS = hCourse.sample(atDistance: Double(snapD))
+                    WildlifeGroundAnimalSimulator.evaluateSnapshotWithRig(
+                        species: hSp, plans: hPlans, course: hCourse, terrainQuery: hQuery,
+                        riderPos: rS.position, riderSpeed: 8.0, worldTime: snapWT,
+                        minDist: snapD - 120.0, maxDist: snapD + 680.0, density: 1.0,
+                        into: &ssInsts, outRigBones: &ssBones, emitRigBones: true
+                    )
+                    var sawFleeNearTree = false
+                    for (instIdx, inst) in ssInsts.enumerated() {
+                        let cd = inst.motionParams.w, sc = inst.positionAndScale.w, yaw = inst.motionParams.x
+                        let cosY = cos(yaw), sinY = sin(yaw)
+                        let baseBoneIdx = instIdx * LandAnimalRigSolver.boneCount
+                        guard baseBoneIdx + LandAnimalRigSolver.boneCount <= ssBones.count else { continue }
+                        let isFleeing = inst.poseParams.z > 0.5 && inst.behaviorParams.w >= 0.99
+                        for tree in hQuery.treeFootprints where abs(tree.courseDistance - cd) <= 72.0 {
+                            if hypot(inst.positionAndScale.x - tree.x, inst.positionAndScale.z - tree.z) < 25.0 {
+                                if isFleeing { sawFleeNearTree = true }
+                                for lc in limbChecks {
+                                    let p0 = ssBones[baseBoneIdx + lc.b0] * lc.bind
+                                    let p1 = ssBones[baseBoneIdx + lc.b1] * lc.bind
+                                    let lp = p0 * (1.0 - lc.w) + p1 * lc.w
+                                    let wx = inst.positionAndScale.x + (lp.x * cosY - lp.z * sinY) * sc
+                                    let wz = inst.positionAndScale.z + (lp.x * sinY + lp.z * cosY) * sc
+                                    let bDist = hypot(wx - tree.x, wz - tree.z)
+                                    XCTAssertGreaterThanOrEqual(
+                                        bDist, tree.trunkRadius,
+                                        "\(hLabel) \(lc.label) at d=\(cd) penetrated trunk: dist=\(bDist) < \(tree.trunkRadius)"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    XCTAssertTrue(sawFleeNearTree, "\(hLabel) regression must actually exercise a fleeing \(hSp) near a tree")
+                }
+
+                // Brachiosaurus shoulder / foreleg / rear-flank actual mesh vertex regressions:
+                //   - Arcade Showcase Forest Valley twin-birch shoulder (riderD = 4637.2837 m, wt = 756.16 s, 8 m/s)
+                //   - Sweet Spot Climb Alpine High conifer foreleg (riderD = 2872.2573 m, wt = 88.96 s, 8 m/s)
+                //   - Sweet Spot Climb Forest Valley conifer rear flank (riderD = 6359.337 m, wt = 0 s, 8 m/s)
+                let showcaseBrachPlans = forestData.wildlife.walkerPlans[.brachiosaurus] ?? []
+                let ssAlpineBrachPlans = sweetSpotAlpine.wildlife.walkerPlans[.brachiosaurus] ?? []
+                let brachFlankCases: [(String, [GroundWalkPlan], Course, WildlifeTerrainQuery, Float, Double, Bool, Bool, [(b0: Int, b1: Int, w: Float, bind: SIMD4<Float>, label: String)])] = [
+                    ("Showcase_FV_brach_shoulder", showcaseBrachPlans, course, forestQuery, 4637.2837, 756.16, true, false, [
+                        (2, 2, 0.0, SIMD4<Float>(-1.4303709, 4.606793, -2.3087676, 1.0), "leftShoulder"),
+                        (2, 2, 0.0, SIMD4<Float>( 1.4303709, 4.606793, -2.3087676, 1.0), "rightShoulder")
+                    ]),
+                    ("SweetSpot_AH_brach_foreleg", ssAlpineBrachPlans, sweetSpotCourse, ssQuery, 2872.2573, 88.96, true, true, [
+                        (2, 2, 0.0, SIMD4<Float>(-1.6327025, 4.6738186, -1.9520284, 1.0), "leftForeleg"),
+                        (2, 2, 0.0, SIMD4<Float>( 1.6327025, 4.6738186, -1.9520284, 1.0), "rightForeleg")
+                    ]),
+                    ("SweetSpot_FV_brach_rearFlank", ssForestBrachPlans, sweetSpotCourse, ssForestQuery, 6359.337, 0.0, false, true, [
+                        (0, 1, 0.04296875, SIMD4<Float>(-1.44, 4.18, 1.95, 1.0), "leftRearFlank"),
+                        (0, 1, 0.04296875, SIMD4<Float>( 1.44, 4.18, 1.95, 1.0), "rightRearFlank")
+                    ])
+                ]
+                for (fLabel, fPlans, fCourse, fQuery, snapD, snapWT, expectFlee, checkConiferBranch, pts) in brachFlankCases {
+                    var sawFleeNearTree = false
+                    var sawNearConifer = false
+                    var snapProbes: [(d: Float, wt: Double)] = [(snapD, snapWT)]
+                    if fLabel == "Showcase_FV_brach_shoulder" {
+                        for plan in fPlans {
+                            snapProbes.append((plan.courseDistance, snapWT))
+                            snapProbes.append((plan.courseDistance, 0.0))
+                        }
+                    }
+                    for probe in snapProbes {
+                        let rS = fCourse.sample(atDistance: Double(probe.d))
+                        WildlifeGroundAnimalSimulator.evaluateSnapshotWithRig(
+                            species: .brachiosaurus, plans: fPlans, course: fCourse, terrainQuery: fQuery,
+                            riderPos: rS.position, riderSpeed: 8.0, worldTime: probe.wt,
+                            minDist: probe.d - 120.0, maxDist: probe.d + 680.0, density: 1.0,
+                            into: &ssInsts, outRigBones: &ssBones, emitRigBones: true
+                        )
+                        for (instIdx, inst) in ssInsts.enumerated() {
+                            let cd = inst.motionParams.w, sc = inst.positionAndScale.w, yaw = inst.motionParams.x
+                            let cosY = cos(yaw), sinY = sin(yaw)
+                            let baseBoneIdx = instIdx * LandAnimalRigSolver.boneCount
+                            guard baseBoneIdx + LandAnimalRigSolver.boneCount <= ssBones.count else { continue }
+                            let isFleeing = inst.poseParams.z > 0.5 && inst.behaviorParams.w >= 0.99
+                            for tree in fQuery.treeFootprints where abs(tree.courseDistance - cd) <= 72.0 {
+                                if hypot(inst.positionAndScale.x - tree.x, inst.positionAndScale.z - tree.z) < 25.0 {
+                                    let isConifer = tree.groundRadius > tree.trunkRadius + 0.5
+                                    if isFleeing { sawFleeNearTree = true }
+                                    if isConifer { sawNearConifer = true }
+                                    for pt in pts {
+                                        let p0 = ssBones[baseBoneIdx + pt.b0] * pt.bind
+                                        let p1 = ssBones[baseBoneIdx + pt.b1] * pt.bind
+                                        let lp = p0 * (1.0 - pt.w) + p1 * pt.w
+                                        let wx = inst.positionAndScale.x + (lp.x * cosY - lp.z * sinY) * sc
+                                        let wz = inst.positionAndScale.z + (lp.x * sinY + lp.z * cosY) * sc
+                                        let bDist = hypot(wx - tree.x, wz - tree.z)
+                                        XCTAssertGreaterThanOrEqual(
+                                            bDist, tree.trunkRadius,
+                                            "\(fLabel) \(pt.label) at d=\(cd) wt=\(probe.wt) penetrated trunk: dist=\(bDist) < \(tree.trunkRadius)"
+                                        )
+                                        if checkConiferBranch && isConifer {
+                                            XCTAssertGreaterThanOrEqual(
+                                                bDist, tree.groundRadius,
+                                                "\(fLabel) \(pt.label) at d=\(cd) wt=\(probe.wt) penetrated conifer branch: dist=\(bDist) < \(tree.groundRadius)"
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if expectFlee {
+                        XCTAssertTrue(sawFleeNearTree, "\(fLabel) regression must actually exercise a fleeing Brachiosaurus near a tree")
+                    }
+                    if checkConiferBranch {
+                        XCTAssertTrue(sawNearConifer, "\(fLabel) regression must actually exercise a Brachiosaurus near a conifer")
+                    }
+                }
+            }
+            // Forest Valley Sweet Spot live curious Bear twin-birch muzzle regression (startD = 29700 m, startWT = 3712.5 s, 8 m/s, 20 fps)
+            do {
+                let ssForestBearPlans = sweetSpotForest.wildlife.walkerPlans[.bear] ?? []
+                let bearSim = WildlifeGroundAnimalSimulator()
+                var rD: Float = 29700.0
+                var wt: Double = 3712.5
+                var sawCuriousBearNearTree = false
+                let bearMuzzlePts: [(SIMD4<Float>, String)] = [
+                    (SIMD4<Float>(-0.07750001, 1.2609761, -1.4088295, 1.0), "muzzleL"),
+                    (SIMD4<Float>( 0.07750001, 1.2609761, -1.4088295, 1.0), "muzzleR"),
+                    (SIMD4<Float>( 0.00000000, 1.1100000, -1.7080000, 1.0), "noseTip")
+                ]
+                for _ in 0..<260 {
+                    let rS = sweetSpotCourse.sample(atDistance: Double(rD))
+                    bearSim.stepWithRig(
+                        species: .bear, plans: ssForestBearPlans, course: sweetSpotCourse, terrainQuery: ssForestQuery,
+                        riderPos: rS.position, riderDist: rD, riderSpeed: 8.0, worldTime: wt, dt: 0.05,
+                        minDist: rD - 120.0, maxDist: rD + 680.0, density: 1.0,
+                        into: &ssInsts, outRigBones: &ssBones, emitRigBones: true
+                    )
+                    for (instIdx, inst) in ssInsts.enumerated() {
+                        let cd = inst.motionParams.w, sc = inst.positionAndScale.w, yaw = inst.motionParams.x
+                        let cosY = cos(yaw), sinY = sin(yaw)
+                        let baseBoneIdx = instIdx * LandAnimalRigSolver.boneCount
+                        guard baseBoneIdx + LandAnimalRigSolver.boneCount <= ssBones.count else { continue }
+                        let isCurious = inst.poseParams.y > 0.1 && inst.poseParams.z < 0.5
+                        let loD = cd - 72.0, hiD = cd + 72.0
+                        var lo = 0, hi = ssForestTrees.count
+                        while lo < hi {
+                            let mid = (lo + hi) >> 1
+                            if ssForestTrees[mid].courseDistance < loD { lo = mid + 1 } else { hi = mid }
+                        }
+                        var tIdx = lo
+                        while tIdx < ssForestTrees.count && ssForestTrees[tIdx].courseDistance <= hiD {
+                            let tree = ssForestTrees[tIdx]
+                            if hypot(inst.positionAndScale.x - tree.x, inst.positionAndScale.z - tree.z) < 12.0 {
+                                if isCurious { sawCuriousBearNearTree = true }
+                                for (bindPt, label) in bearMuzzlePts {
+                                    let lp = ssBones[baseBoneIdx + LandAnimalBone.head.rawValue] * bindPt
+                                    let wx = inst.positionAndScale.x + (lp.x * cosY - lp.z * sinY) * sc
+                                    let wz = inst.positionAndScale.z + (lp.x * sinY + lp.z * cosY) * sc
+                                    let bDist = hypot(wx - tree.x, wz - tree.z)
+                                    XCTAssertGreaterThanOrEqual(
+                                        bDist, tree.trunkRadius,
+                                        "SweetSpot ForestValley curious Bear \(label) at d=\(cd) riderD=\(rD) wt=\(wt) penetrated trunk: dist=\(bDist) < \(tree.trunkRadius)"
+                                    )
+                                }
+                            }
+                            tIdx += 1
+                        }
+                    }
+                    rD += 8.0 * 0.05
+                    wt += 0.05
+                }
+                XCTAssertTrue(sawCuriousBearNearTree, "SweetSpot ForestValley curious-bear regression must exercise a curious bear near a tree")
+            }
+            // Forest Valley Sweet Spot live fleeing Brachiosaurus curved-tail birch capsule check (29000..29310 m)
+            do {
+                let ssSim = WildlifeGroundAnimalSimulator()
+                var rD: Float = 29000.0
+                var wt: Double = 3625.0
+                var sawFleeNearTree = false
+                while rD < 29310.0 {
+                    let rS = sweetSpotCourse.sample(atDistance: Double(rD))
+                    ssSim.stepWithRig(
+                        species: .brachiosaurus, plans: ssForestBrachPlans, course: sweetSpotCourse, terrainQuery: ssForestQuery,
+                        riderPos: rS.position, riderDist: rD, riderSpeed: 8.0, worldTime: wt, dt: 0.05,
+                        minDist: rD - 120.0, maxDist: rD + 680.0, density: 1.0,
+                        into: &ssInsts, outRigBones: &ssBones, emitRigBones: true
+                    )
+                    for (instIdx, inst) in ssInsts.enumerated() {
+                        let cd = inst.motionParams.w, sc = inst.positionAndScale.w, yaw = inst.motionParams.x
+                        let cosY = cos(yaw), sinY = sin(yaw)
+                        let baseBoneIdx = instIdx * LandAnimalRigSolver.boneCount
+                        guard baseBoneIdx + LandAnimalRigSolver.boneCount <= ssBones.count else { continue }
+                        let isFleeing = inst.poseParams.z > 0.5
+                        let loD = cd - 72.0, hiD = cd + 72.0
+                        var lo = 0, hi = ssForestTrees.count
+                        while lo < hi {
+                            let mid = (lo + hi) >> 1
+                            if ssForestTrees[mid].courseDistance < loD { lo = mid + 1 } else { hi = mid }
+                        }
+                        var tIdx = lo
+                        while tIdx < ssForestTrees.count && ssForestTrees[tIdx].courseDistance <= hiD {
+                            let tree = ssForestTrees[tIdx]
+                            if hypot(inst.positionAndScale.x - tree.x, inst.positionAndScale.z - tree.z) < 25.0 {
+                                if isFleeing { sawFleeNearTree = true }
+                                for check in brachRigChecks where check.label == "tailMid" || check.label == "tail2L" || check.label == "tail2R" || check.label == "tailTip" {
+                                    let lp = ssBones[baseBoneIdx + check.bone.rawValue] * check.bind
+                                    let wx = inst.positionAndScale.x + (lp.x * cosY - lp.z * sinY) * sc
+                                    let wz = inst.positionAndScale.z + (lp.x * sinY + lp.z * cosY) * sc
+                                    let bDist = hypot(wx - tree.x, wz - tree.z)
+                                    XCTAssertGreaterThanOrEqual(
+                                        bDist, tree.trunkRadius + check.pad * sc - 0.05,
+                                        "SweetSpot ForestValley fleeing Brachiosaurus \(check.label) at d=\(cd) riderD=\(rD) wt=\(wt) clipped trunk: dist=\(bDist) < \(tree.trunkRadius + check.pad * sc)"
+                                    )
+                                }
+                            }
+                            tIdx += 1
+                        }
+                    }
+                    rD += 8.0 * 0.05
+                    wt += 0.05
+                }
+                XCTAssertTrue(sawFleeNearTree, "SweetSpot ForestValley curved-tail birch regression must actually exercise a fleeing Brachiosaurus near a tree")
+            }
+        }
+
+        // 3-world roaming-only snapshot sweep:
+        // verifies all Brachiosaurus/Triceratops corridor turnarounds & edge midpoints (tails, frill tips, snouts, brow horns)
+        // plus Bear/Stag/Ibex heads, antlers, and rumps against trunks and conifer woody branches.
+        let bearRigChecks: [(bone: LandAnimalBone, bind: SIMD4<Float>, pad: Float, label: String)] = [
+            (.head,   SIMD4<Float>( 0.00, 1.10, -1.64, 1.0), 0.04, "bearSnout"),
+            (.pelvis, SIMD4<Float>( 0.00, 0.90,  0.96, 1.0), 0.20, "bearRump"),
+            (.pelvis, SIMD4<Float>(-0.42, 1.03,  0.72, 1.0), 0.05, "bearHaunchL"),
+            (.pelvis, SIMD4<Float>( 0.42, 1.03,  0.72, 1.0), 0.05, "bearHaunchR"),
+            (.tail2,  SIMD4<Float>( 0.00, 0.90,  1.04, 1.0), 0.04, "bearStubTail")
+        ]
+        let ibexRigChecks: [(bone: LandAnimalBone, bind: SIMD4<Float>, pad: Float, label: String)] = [
+            (.head,   SIMD4<Float>( 0.00, 1.17, -0.92, 1.0), 0.04, "ibexSnout")
+        ]
+        let farRiderPos = SIMD3<Float>(1e6, 0.0, 1e6)
+        for (worldName, worldData) in worlds {
+            let wQuery = try XCTUnwrap(worldData.wildlife.terrainQuery)
+            let trees = wQuery.treeFootprints
+            // Mammal head, antler, and rump clearance against trunks & conifer branches across all generated plans
+            for (mSp, mChecks) in [
+                (WildlifeSpecies.bear, bearRigChecks),
+                (.stag, stagAntlerChecks),
+                (.ibex, ibexRigChecks)
+            ] {
+                let mPlans = worldData.wildlife.walkerPlans[mSp] ?? []
+                var mInsts: [WildlifeInstance] = []
+                var mBones: [simd_float4x4] = []
+                for wtStep in stride(from: 0.0, through: 120.0, by: 4.0) {
+                    WildlifeGroundAnimalSimulator.evaluateSnapshotWithRig(
+                        species: mSp, plans: mPlans, course: course, terrainQuery: wQuery,
+                        riderPos: farRiderPos, riderSpeed: 0.0, worldTime: wtStep,
+                        minDist: -100.0, maxDist: Float(course.totalDistance) + 100.0, density: 1.0,
+                        into: &mInsts, outRigBones: &mBones, emitRigBones: true
+                    )
+                    for (instIdx, inst) in mInsts.enumerated() {
+                        let cd = inst.motionParams.w, sc = inst.positionAndScale.w, yaw = inst.motionParams.x
+                        let cosY = cos(yaw), sinY = sin(yaw)
+                        let baseBoneIdx = instIdx * LandAnimalRigSolver.boneCount
+                        guard baseBoneIdx + LandAnimalRigSolver.boneCount <= mBones.count else { continue }
+                        let loD = cd - 72.0, hiD = cd + 72.0
+                        var lo = 0, hi = trees.count
+                        while lo < hi {
+                            let mid = (lo + hi) >> 1
+                            if trees[mid].courseDistance < loD { lo = mid + 1 } else { hi = mid }
+                        }
+                        var tIdx = lo
+                        while tIdx < trees.count && trees[tIdx].courseDistance <= hiD {
+                            let tree = trees[tIdx]
+                            if hypot(inst.positionAndScale.x - tree.x, inst.positionAndScale.z - tree.z) < 14.0 {
+                                let isConifer = tree.groundRadius > tree.trunkRadius + 0.5
+                                for check in mChecks {
+                                    let lp = mBones[baseBoneIdx + check.bone.rawValue] * check.bind
+                                    let wx = inst.positionAndScale.x + (lp.x * cosY - lp.z * sinY) * sc
+                                    let wz = inst.positionAndScale.z + (lp.x * sinY + lp.z * cosY) * sc
+                                    let bDist = hypot(wx - tree.x, wz - tree.z)
+                                    XCTAssertGreaterThanOrEqual(
+                                        bDist,
+                                        tree.trunkRadius + check.pad * sc - 0.05,
+                                        "\(worldName) \(mSp) \(check.label) at d=\(cd) wt=\(wtStep) penetrated trunk: dist=\(bDist) < \(tree.trunkRadius + check.pad * sc)"
+                                    )
+                                    if isConifer {
+                                        XCTAssertGreaterThanOrEqual(
+                                            bDist,
+                                            tree.groundRadius - 0.15,
+                                            "\(worldName) \(mSp) \(check.label) at d=\(cd) wt=\(wtStep) clipped conifer branch: dist=\(bDist) < \(tree.groundRadius - 0.15)"
+                                        )
+                                    }
+                                }
+                            }
+                            tIdx += 1
+                        }
+                    }
+                }
+            }
+            // Roaming dinosaur sweep (0..600 s @ 0.5 s) across every Brachiosaurus & Triceratops plan
+            for (sp, checks) in [(WildlifeSpecies.brachiosaurus, brachRigChecks), (.triceratops, tricRigChecks)] {
+                let plans = worldData.wildlife.walkerPlans[sp] ?? []
+                var snapInsts: [WildlifeInstance] = []
+                var snapBones: [simd_float4x4] = []
+                for stepIdx in 0...1200 {
+                    let wt = Double(stepIdx) * 0.5
+                    WildlifeGroundAnimalSimulator.evaluateSnapshotWithRig(
+                        species: sp, plans: plans, course: course, terrainQuery: wQuery,
+                        riderPos: farRiderPos, riderSpeed: 0.0, worldTime: wt,
+                        minDist: -100.0, maxDist: Float(course.totalDistance) + 100.0, density: 1.0,
+                        into: &snapInsts, outRigBones: &snapBones, emitRigBones: true
+                    )
+                    for (instIdx, inst) in snapInsts.enumerated() {
+                        let cd = inst.motionParams.w, sc = inst.positionAndScale.w, yaw = inst.motionParams.x
+                        let cosY = cos(yaw), sinY = sin(yaw)
+                        let baseBoneIdx = instIdx * LandAnimalRigSolver.boneCount
+                        guard baseBoneIdx + LandAnimalRigSolver.boneCount <= snapBones.count else { continue }
+                        let loD = cd - 72.0, hiD = cd + 72.0
+                        var lo = 0, hi = trees.count
+                        while lo < hi {
+                            let mid = (lo + hi) >> 1
+                            if trees[mid].courseDistance < loD { lo = mid + 1 } else { hi = mid }
+                        }
+                        var tIdx = lo
+                        while tIdx < trees.count && trees[tIdx].courseDistance <= hiD {
+                            let tree = trees[tIdx]
+                            if hypot(inst.positionAndScale.x - tree.x, inst.positionAndScale.z - tree.z) < 25.0 {
+                                let isConifer = tree.groundRadius > tree.trunkRadius + 0.5
+                                for check in checks {
+                                    let lp = snapBones[baseBoneIdx + check.bone.rawValue] * check.bind
+                                    let wx = inst.positionAndScale.x + (lp.x * cosY - lp.z * sinY) * sc
+                                    let wz = inst.positionAndScale.z + (lp.x * sinY + lp.z * cosY) * sc
+                                    let bDist = hypot(wx - tree.x, wz - tree.z)
+                                    XCTAssertGreaterThanOrEqual(
+                                        bDist,
+                                        tree.trunkRadius + check.pad * sc - 0.05,
+                                        "\(worldName) roaming \(sp) \(check.label) at d=\(cd) wt=\(wt) clipped trunk: dist=\(bDist) < \(tree.trunkRadius + check.pad * sc)"
+                                    )
+                                    let checkBranch: Bool = (sp == .brachiosaurus)
+                                        ? (check.label == "tailMid" || check.label == "tailTip")
+                                        : (check.label == "tailMid" || check.label == "tailTip" || check.label == "frillTipL" || check.label == "frillTipR" || check.label == "snout" || check.label == "browHornL" || check.label == "browHornR")
+                                    if isConifer && checkBranch {
+                                        XCTAssertGreaterThanOrEqual(
+                                            bDist,
+                                            tree.groundRadius - 0.15,
+                                            "\(worldName) roaming \(sp) \(check.label) at d=\(cd) wt=\(wt) clipped conifer branch: dist=\(bDist) < \(tree.groundRadius - 0.15)"
+                                        )
+                                    }
+                                }
+                            }
+                            tIdx += 1
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify flee -> return -> roaming transition produces no post-return pivot dance (> 0.35 rad yaw excursion)
+        let flatOpenQuery = WildlifeTerrainQuery(
+            evaluate: { sample, side, lat in
+                let p = sample.position + sample.right * (side * lat)
+                return (p, 0.0, false, 0.0, 0.0)
+            },
+            bridgeCrossings: [],
+            tarns: [],
+            hasRoadsidePosts: false,
+            treeFootprints: []
+        )
+        let stagSpec = try XCTUnwrap(WildlifeSpecies.stag.groundWalkSpec)
+        var flatWps: [GroundWalkWaypoint] = []
+        let flatWalkStartD: Float = 220.0
+        var flatCumArc: Float = 0.0
+        var flatPrevPos: SIMD3<Float>? = nil
+        for k in 0..<16 {
+            let d = flatWalkStartD + Float(k) * 3.0
+            let s = flatCourse.sample(atDistance: Double(d))
+            let p = s.position + s.right * 16.0
+            if let prev = flatPrevPos { flatCumArc += hypot(p.x - prev.x, p.z - prev.z) }
+            flatPrevPos = p
+            flatWps.append(GroundWalkWaypoint(
+                position: p,
+                yaw: atan2(s.tangent.x, -s.tangent.z),
+                pitch: 0, crossSlope: 0, curvature: 0,
+                arcLength: flatCumArc, courseDistance: d
+            ))
+        }
+        let flatWalkPlan = GroundWalkPlan(
+            species: .stag,
+            waypoints: flatWps,
+            isClosedLoop: false,
+            totalLength: flatCumArc,
+            courseDistance: flatWalkStartD + 24.0,
+            minCourseDistance: flatWalkStartD,
+            maxCourseDistance: flatWalkStartD + 45.0,
+            scale: 1.0,
+            cruiseSpeed: stagSpec.cruiseSpeed,
+            swingAmp: stagSpec.swingAmp,
+            duty: stagSpec.duty,
+            turnRefRadius: stagSpec.turnRefRadius,
+            turnFootRadius: hypot(stagSpec.halfStanceX, stagSpec.wheelbase * 0.5),
+            maxTurnYawRate: 0.45,
+            startArcOffset: 6.0,
+            timeOffset: 0.0,
+            boutWalkDuration: 24.0,
+            boutPauseDuration: 4.0,
+            rampDuration: 1.8,
+            densityThreshold: 0.05,
+            hueShift: 0.0,
+            phaseSeed: 0.0
+        )
+        let returnSim = WildlifeGroundAnimalSimulator()
+        var retOut: [WildlifeInstance] = []
+        let sStart = WildlifeGroundWalkerEvaluator.evaluatePlan(flatWalkPlan, at: 0.0)
+        var retTime: Double = 0.0
+        var prevPhase: WildlifeGroundAnimalSimulator.BehaviorPhase = .roaming
+        var enteredRoamingAfterReturn = false
+        var lastPostReturnYaw: Float = 0.0
+        var maxPostReturnFrameYaw: Float = 0.0
+        var totalPostReturnYawDisp: Float = 0.0
+        var postReturnFrames = 0
+        for step in 0..<800 {
+            let rD: Float = (step < 40) ? sStart.motionParams.w : (sStart.motionParams.w + 180.0)
+            let rS = flatCourse.sample(atDistance: Double(min(Float(flatCourse.totalDistance - 10.0), rD)))
+            let rPos = (step < 40) ? SIMD3<Float>(sStart.positionAndScale.x + 2.0, sStart.positionAndScale.y, sStart.positionAndScale.z + 2.0) : rS.position
+            returnSim.step(
+                species: .stag,
+                plans: [flatWalkPlan],
+                course: flatCourse,
+                terrainQuery: flatOpenQuery,
+                riderPos: rPos,
+                riderDist: rD,
+                riderSpeed: 8.0,
+                worldTime: retTime,
+                dt: 0.05,
+                minDist: sStart.motionParams.w - 250,
+                maxDist: sStart.motionParams.w + 250,
+                density: 1.0,
+                into: &retOut
+            )
+            let phase = returnSim.phases(for: .stag).first ?? .roaming
+            if let inst = retOut.first {
+                if prevPhase == .returning && phase == .roaming {
+                    enteredRoamingAfterReturn = true
+                    lastPostReturnYaw = inst.motionParams.x
+                    postReturnFrames = 0
+                } else if enteredRoamingAfterReturn && postReturnFrames < 25 {
+                    let curYaw = inst.motionParams.x
+                    let dy = abs(atan2(sin(curYaw - lastPostReturnYaw), cos(curYaw - lastPostReturnYaw)))
+                    maxPostReturnFrameYaw = max(maxPostReturnFrameYaw, dy)
+                    totalPostReturnYawDisp += dy
+                    lastPostReturnYaw = curYaw
+                    postReturnFrames += 1
+                }
+            }
+            prevPhase = phase
+            retTime += 0.05
+        }
+        XCTAssertTrue(enteredRoamingAfterReturn, "Walking animal should complete flee -> return -> roaming cycle")
+        XCTAssertLessThan(maxPostReturnFrameYaw, 0.08, "Animal must not jump yaw on re-entering roaming (maxFrameYaw=\(maxPostReturnFrameYaw) rad)")
+        XCTAssertLessThan(totalPostReturnYawDisp, 0.35, "Animal must not perform a post-return pivot dance on re-entering roaming (totalYawDisp=\(totalPostReturnYawDisp) rad)")
+
+        // Return-alignment trunk safety: fleeing Brachiosaurus returning inside a ±0.85 rad wedge must never rotate head through a trunk!
+        let brachSpec = try XCTUnwrap(WildlifeSpecies.brachiosaurus.groundWalkSpec)
+        let brachStartPos = s0.position + s0.right * 20.0
+        let cRet = cos(Float(0.85)), sRet = sin(Float(0.85))
+        let retTreeL = SIMD2<Float>(brachStartPos.x, brachStartPos.z) + (right2 * cRet + tangent2 * sRet) * 8.0225
+        let retTreeR = SIMD2<Float>(brachStartPos.x, brachStartPos.z) + (right2 * cRet - tangent2 * sRet) * 8.0225
+        let retWedgeTrees = [
+            WildlifeTreeFootprint(x: retTreeL.x, z: retTreeL.y, trunkRadius: 0.48, groundRadius: 1.95, canopyRadius: 2.65, courseDistance: anchorD - 2.0),
+            WildlifeTreeFootprint(x: retTreeR.x, z: retTreeR.y, trunkRadius: 0.48, groundRadius: 1.95, canopyRadius: 2.65, courseDistance: anchorD + 2.0)
+        ]
+        let retWedgeQuery = WildlifeTerrainQuery(
+            evaluate: { sample, side, lat in
+                let p = sample.position + sample.right * (side * lat)
+                return (p, 0.0, false, 0.0, 0.0)
+            },
+            bridgeCrossings: [], tarns: [], hasRoadsidePosts: false, treeFootprints: retWedgeTrees
+        )
+        let retBrachPlan = GroundWalkPlan(
+            species: .brachiosaurus,
+            waypoints: [GroundWalkWaypoint(position: brachStartPos, yaw: atan2(right2.x, -right2.y), pitch: 0, crossSlope: 0, curvature: 0, arcLength: 0, courseDistance: anchorD)],
+            isClosedLoop: false, totalLength: 0, courseDistance: anchorD, minCourseDistance: anchorD, maxCourseDistance: anchorD,
+            scale: 1.15, cruiseSpeed: brachSpec.cruiseSpeed, swingAmp: brachSpec.swingAmp, duty: brachSpec.duty,
+            turnRefRadius: brachSpec.turnRefRadius, turnFootRadius: hypot(brachSpec.halfStanceX, brachSpec.wheelbase * 0.5) * 1.15,
+            maxTurnYawRate: 0.3, startArcOffset: 0, timeOffset: 0, boutWalkDuration: 0, boutPauseDuration: 10, rampDuration: 1,
+            densityThreshold: 0.05, hueShift: 0, phaseSeed: 0
+        )
+        let retWedgeSim = WildlifeGroundAnimalSimulator()
+        var retWedgeOut: [WildlifeInstance] = []
+        var retWedgeBones: [simd_float4x4] = []
+        var minRetHeadTrunkDist: Float = .greatestFiniteMagnitude
+        for frame in 0..<800 {
+            let wt = Double(frame) * 0.05
+            let rD: Float = (frame < 150) ? (anchorD - 16.0 + Float(frame) * 0.05 * 2.5) : (anchorD + 160.0)
+            let rS = flatCourse.sample(atDistance: Double(max(5.0, min(Float(flatCourse.totalDistance - 5.0), rD))))
+            retWedgeSim.stepWithRig(
+                species: .brachiosaurus, plans: [retBrachPlan], course: flatCourse, terrainQuery: retWedgeQuery,
+                riderPos: rS.position, riderDist: rD, riderSpeed: 10.0, worldTime: wt, dt: 0.05,
+                minDist: anchorD - 250, maxDist: anchorD + 250, density: 1.0,
+                into: &retWedgeOut, outRigBones: &retWedgeBones, emitRigBones: true
+            )
+            if let inst = retWedgeOut.first, retWedgeBones.count >= LandAnimalRigSolver.boneCount {
+                let yaw = inst.motionParams.x, cosY = cos(yaw), sinY = sin(yaw), sc = inst.positionAndScale.w
+                for check in brachRigChecks {
+                    let lp = retWedgeBones[check.bone.rawValue] * check.bind
+                    let wx = inst.positionAndScale.x + (lp.x * cosY - lp.z * sinY) * sc
+                    let wz = inst.positionAndScale.z + (lp.x * sinY + lp.z * cosY) * sc
+                    for tree in retWedgeTrees {
+                        minRetHeadTrunkDist = min(minRetHeadTrunkDist, hypot(wx - tree.x, wz - tree.z))
+                    }
+                }
+            }
+        }
+        XCTAssertGreaterThanOrEqual(minRetHeadTrunkDist, 0.48 - 0.02, "Returning Brachiosaurus must never rotate head/tail through blocked wedge trunks (minDist=\(minRetHeadTrunkDist)m)")
+
+        // Blocked-return non-freeze: place two trees on the roadward left side of a walking Brachiosaurus's home spot
+        // so it flees freely outward (+right2), returns straight back to home (~pi/2 off path yaw), and has BOTH
+        // alignment pivot arcs blocked while in view (>6s). Must stay in `.returning` (never freezing in `.roaming`)
+        // and resume walking cleanly once the rider rides out of view.
+        let freezeHomePos = s0.position + s0.right * 24.0
+        let freezeHomeXZ = SIMD2<Float>(freezeHomePos.x, freezeHomePos.z)
+        let freezeBlockTreeFwd = freezeHomeXZ + (tangent2 * 0.55 - right2 * 0.83) * 8.0
+        let freezeBlockTreeAft = freezeHomeXZ + (-tangent2 * 0.55 - right2 * 0.83) * 8.0
+        let freezeBlockTrees = [
+            WildlifeTreeFootprint(x: freezeBlockTreeAft.x, z: freezeBlockTreeAft.y, trunkRadius: 0.55, groundRadius: 0.65, canopyRadius: 2.20, courseDistance: anchorD - 4.4),
+            WildlifeTreeFootprint(x: freezeBlockTreeFwd.x, z: freezeBlockTreeFwd.y, trunkRadius: 0.55, groundRadius: 0.65, canopyRadius: 2.20, courseDistance: anchorD + 4.4)
+        ]
+        let freezeBlockQuery = WildlifeTerrainQuery(
+            evaluate: { sample, side, lat in
+                let p = sample.position + sample.right * (side * lat)
+                return (p, 0.0, false, 0.0, 0.0)
+            },
+            bridgeCrossings: [], tarns: [], hasRoadsidePosts: false, treeFootprints: freezeBlockTrees
+        )
+        var walkBrachWps: [GroundWalkWaypoint] = []
+        var walkBrachArc: Float = 0.0
+        var prevBrachWP: SIMD3<Float>? = nil
+        for k in 0..<36 {
+            let d = anchorD + Float(k) * 3.5
+            let s = flatCourse.sample(atDistance: Double(d))
+            let p = s.position + s.right * 24.0
+            if let prev = prevBrachWP { walkBrachArc += hypot(p.x - prev.x, p.z - prev.z) }
+            prevBrachWP = p
+            walkBrachWps.append(GroundWalkWaypoint(
+                position: p, yaw: atan2(s.tangent.x, -s.tangent.z),
+                pitch: 0, crossSlope: 0, curvature: 0, arcLength: walkBrachArc, courseDistance: d
+            ))
+        }
+        let walkBrachPlan = GroundWalkPlan(
+            species: .brachiosaurus, waypoints: walkBrachWps, isClosedLoop: false, totalLength: walkBrachArc,
+            courseDistance: anchorD + 60.0, minCourseDistance: anchorD, maxCourseDistance: anchorD + 122.5,
+            scale: 1.15, cruiseSpeed: brachSpec.cruiseSpeed, swingAmp: brachSpec.swingAmp, duty: brachSpec.duty,
+            turnRefRadius: brachSpec.turnRefRadius, turnFootRadius: hypot(brachSpec.halfStanceX, brachSpec.wheelbase * 0.5) * 1.15,
+            maxTurnYawRate: 0.3, startArcOffset: 0.0, timeOffset: 0.0, boutWalkDuration: 120.0, boutPauseDuration: 2.0,
+            rampDuration: 1.0, densityThreshold: 0.05, hueShift: 0.0, phaseSeed: 0.0
+        )
+        let freezeSim = WildlifeGroundAnimalSimulator()
+        var freezeOut: [WildlifeInstance] = []
+        var freezeWT: Double = 0.0
+        // 1. Scare Brachiosaurus into fleeing outward, then ride to anchorD + 115 (in view: minDist = anchorD - 25)
+        //    and hold long enough (>25s) for it to walk back home and sit blocked on both pivot arcs past blockedTimer >= 6.0.
+        var freezeRD = anchorD - 2.0
+        for frame in 0..<900 {
+            if frame < 234 {
+                freezeRD = min(anchorD + 115.0, freezeRD + 10.0 * 0.05)
+            }
+            let rS = flatCourse.sample(atDistance: Double(min(Float(flatCourse.totalDistance - 5.0), freezeRD)))
+            freezeSim.step(
+                species: .brachiosaurus, plans: [walkBrachPlan], course: flatCourse, terrainQuery: freezeBlockQuery,
+                riderPos: rS.position, riderDist: freezeRD, riderSpeed: frame < 234 ? 10.0 : 0.0, worldTime: freezeWT, dt: 0.05,
+                minDist: freezeRD - 140, maxDist: freezeRD + 220, density: 1.0, into: &freezeOut
+            )
+            freezeWT += 0.05
+        }
+        // Assert it actually arrived near home, is still misaligned (>0.28 rad) because both pivot arcs are blocked,
+        // and remained in `.returning` past the 6s blocked timer (fails immediately if `homeYawErr < 0.28` guard is removed).
+        let blockedInst = try XCTUnwrap(freezeOut.first)
+        let blockedDistHome = hypot(blockedInst.positionAndScale.x - freezeHomePos.x, blockedInst.positionAndScale.z - freezeHomePos.z)
+        let homePathYaw = atan2(tangent2.x, -tangent2.y)
+        let blockedYawErr = abs(atan2(sin(homePathYaw - blockedInst.motionParams.x), cos(homePathYaw - blockedInst.motionParams.x)))
+        XCTAssertLessThan(blockedDistHome, 2.2, "Returning Brachiosaurus should have arrived near home before alignment block (dist=\(blockedDistHome)m)")
+        XCTAssertGreaterThan(blockedYawErr, 0.28, "Returning Brachiosaurus should remain misaligned while both pivot arcs are trunk-blocked (yawErr=\(blockedYawErr)rad)")
+        XCTAssertEqual(freezeSim.phases(for: .brachiosaurus).first, .returning, "Blocked misaligned returning Brachiosaurus must stay in .returning past 6s instead of freezing permanently in .roaming")
+        // 2. Continue riding smoothly forward (no scrub!) until the Brachiosaurus passes behind minDist so the
+        //    out-of-view reset runs while the plan is still inside scanMin..scanMax.
+        while freezeRD < anchorD + 280.0 {
+            freezeRD += 10.0 * 0.05
+            let rS = flatCourse.sample(atDistance: Double(min(Float(flatCourse.totalDistance - 5.0), freezeRD)))
+            freezeSim.step(
+                species: .brachiosaurus, plans: [walkBrachPlan], course: flatCourse, terrainQuery: freezeBlockQuery,
+                riderPos: rS.position, riderDist: freezeRD, riderSpeed: 10.0, worldTime: freezeWT, dt: 0.05,
+                minDist: freezeRD - 140, maxDist: freezeRD + 220, density: 1.0, into: &freezeOut
+            )
+            freezeWT += 0.05
+        }
+        XCTAssertEqual(freezeSim.phases(for: .brachiosaurus).first, .roaming, "Blocked returning walking Brachiosaurus must reset back to .roaming once behind the render window")
+        // 3. Observe the Brachiosaurus walking cleanly along its corridor (rider stays at anchorD + 280, >135m curiosity range, zero scrub).
+        let farRS = flatCourse.sample(atDistance: Double(min(Float(flatCourse.totalDistance - 5.0), freezeRD)))
+        var obsPos0: SIMD2<Float>? = nil
+        var obsPos1: SIMD2<Float>? = nil
+        for k in 0..<80 {
+            freezeSim.step(
+                species: .brachiosaurus, plans: [walkBrachPlan], course: flatCourse, terrainQuery: freezeBlockQuery,
+                riderPos: farRS.position, riderDist: freezeRD, riderSpeed: 0.0, worldTime: freezeWT, dt: 0.05,
+                minDist: anchorD - 20, maxDist: anchorD + 300, density: 1.0, into: &freezeOut
+            )
+            if let inst = freezeOut.first {
+                let p = SIMD2<Float>(inst.positionAndScale.x, inst.positionAndScale.z)
+                if k == 0 { obsPos0 = p }
+                obsPos1 = p
+            }
+            freezeWT += 0.05
+        }
+        let resumedDist = (obsPos0 != nil && obsPos1 != nil) ? simd_distance(obsPos0!, obsPos1!) : 0.0
+        XCTAssertGreaterThan(resumedDist, 2.0, "Blocked returning walking Brachiosaurus must resume walking after leaving render window instead of freezing permanently (moved=\(resumedDist)m)")
+
+        // Returning mammal pivot-alignment trunk safety (Flat Meadow bear at 260 m, lat 11 m, heading tangent + 0.6 rad,
+        // birch 1.55 m away at tangent + 2.3 rad with trunkRadius = 0.42 m): returning bear must choose trunk-clear pivot arc.
+        do {
+            let bearSpec = try XCTUnwrap(WildlifeSpecies.bear.groundWalkSpec)
+            let s260 = flatCourse.sample(atDistance: 260.0)
+            let t260 = simd_normalize(SIMD2<Float>(s260.tangent.x, s260.tangent.z))
+            let bearHomePos = s260.position + s260.right * 11.0
+            let bearHomeXZ = SIMD2<Float>(bearHomePos.x, bearHomePos.z)
+            let tangYaw = atan2(t260.x, -t260.y)
+            let bearHomeYaw = tangYaw + 0.6
+            let birchYaw = tangYaw + 2.3
+            let birchDir = SIMD2<Float>(sin(birchYaw), -cos(birchYaw))
+            let birchPos = bearHomeXZ + birchDir * 1.55
+            let birchTree = WildlifeTreeFootprint(x: birchPos.x, z: birchPos.y, trunkRadius: 0.42, groundRadius: 0.56, canopyRadius: 1.50, courseDistance: 260.0)
+            let bearRetQuery = WildlifeTerrainQuery(
+                evaluate: { sample, side, lat in
+                    let p = sample.position + sample.right * (side * lat)
+                    return (p, 0.0, false, 0.0, 0.0)
+                },
+                bridgeCrossings: [], tarns: [], hasRoadsidePosts: false, treeFootprints: [birchTree]
+            )
+            let bearRetPlan = GroundWalkPlan(
+                species: .bear,
+                waypoints: [GroundWalkWaypoint(position: bearHomePos, yaw: bearHomeYaw, pitch: 0, crossSlope: 0, curvature: 0, arcLength: 0, courseDistance: 260.0)],
+                isClosedLoop: false, totalLength: 0, courseDistance: 260.0, minCourseDistance: 260.0, maxCourseDistance: 260.0,
+                scale: 1.0, cruiseSpeed: bearSpec.cruiseSpeed, swingAmp: bearSpec.swingAmp, duty: bearSpec.duty,
+                turnRefRadius: bearSpec.turnRefRadius, turnFootRadius: hypot(bearSpec.halfStanceX, bearSpec.wheelbase * 0.5),
+                maxTurnYawRate: 0.9, startArcOffset: 0, timeOffset: 0, boutWalkDuration: 0, boutPauseDuration: 10, rampDuration: 1,
+                densityThreshold: 0.05, hueShift: 0, phaseSeed: 0
+            )
+            let bearRetSim = WildlifeGroundAnimalSimulator()
+            var bearRetOut: [WildlifeInstance] = []
+            var bearRetBones: [simd_float4x4] = []
+            var sawBearReturn = false
+            var minBearMuzzleDist: Float = .greatestFiniteMagnitude
+            for frame in 0..<450 {
+                let wt = Double(frame) * 0.05
+                let rD = min(Float(375.0), 260.0 + Float(frame) * 0.5)
+                let rS = flatCourse.sample(atDistance: Double(rD))
+                bearRetSim.stepWithRig(
+                    species: .bear, plans: [bearRetPlan], course: flatCourse, terrainQuery: bearRetQuery,
+                    riderPos: rS.position, riderDist: rD, riderSpeed: 10.0, worldTime: wt, dt: 0.05,
+                    minDist: 100.0, maxDist: 500.0, density: 1.0,
+                    into: &bearRetOut, outRigBones: &bearRetBones, emitRigBones: true
+                )
+                if bearRetSim.phases(for: .bear).first == .returning { sawBearReturn = true }
+                if let inst = bearRetOut.first, bearRetBones.count >= LandAnimalRigSolver.boneCount {
+                    let yaw = inst.motionParams.x, cosY = cos(yaw), sinY = sin(yaw), sc = inst.positionAndScale.w
+                    for bindPt in [
+                        SIMD4<Float>(-0.07750001, 1.2609761, -1.4088295, 1.0),
+                        SIMD4<Float>( 0.07750001, 1.2609761, -1.4088295, 1.0),
+                        SIMD4<Float>( 0.00000000, 1.1100000, -1.7080000, 1.0)
+                    ] {
+                        let lp = bearRetBones[LandAnimalBone.head.rawValue] * bindPt
+                        let wx = inst.positionAndScale.x + (lp.x * cosY - lp.z * sinY) * sc
+                        let wz = inst.positionAndScale.z + (lp.x * sinY + lp.z * cosY) * sc
+                        minBearMuzzleDist = min(minBearMuzzleDist, hypot(wx - birchTree.x, wz - birchTree.z))
+                    }
+                }
+            }
+            XCTAssertTrue(sawBearReturn, "Returning bear pivot regression must exercise the .returning phase")
+            XCTAssertGreaterThanOrEqual(minBearMuzzleDist, birchTree.trunkRadius, "Returning bear must never pivot its muzzle through an adjacent birch trunk (minDist=\(minBearMuzzleDist)m < \(birchTree.trunkRadius)m)")
+        }
+
+        // Walking grouse full beak-to-tail clearance: scale-1.29 grouse must reject a scale-0.82 twin-birch at (0.24, 0.685)
+        // whose trunk would otherwise overlap the solved tail vertex (0.175, 0.66, 0.52).
+        do {
+            let grouseBirch = WildlifeTreeFootprint(x: 0.24, z: 0.685, trunkRadius: 0.5084, groundRadius: 0.5576, canopyRadius: 1.50, courseDistance: 100.0)
+            let grouseClear = WildlifeSpecies.walkingBird.treeClearanceRadius(for: grouseBirch, scale: 1.29)
+            let centerDist = hypot(grouseBirch.x, grouseBirch.z)
+            XCTAssertGreaterThan(grouseClear, centerDist, "Walking grouse clearance (\(grouseClear)m) must reject a birch at \(centerDist)m that intersects its tail")
+            // Any placement accepted at distance == grouseClear keeps the tail vertex (0.175, 0.52) outside trunkRadius for every yaw
+            let maxTailReach = hypot(Float(0.175), Float(0.52)) * 1.29
+            XCTAssertGreaterThan(grouseClear - maxTailReach, grouseBirch.trunkRadius, "Accepted walking grouse clearance must keep tail tip clear of trunkRadius in all headings")
+        }
+
+        // Returning Brachiosaurus pivot-retry & blocked-flee tail capsule safety (Flat Meadow: scale 1, lat 20 m, heading tangent + 4.4 rad):
+        //   - Birch at 8.3 m, bearing tangent + 1.6 rad: tail2R must never clip trunk during return pivot retry
+        //   - Birch at 9.92 m, bearing tangent + 1.03 rad: blocked fleeing Brachiosaurus must never ramp gait and swing tailTip into trunk
+        for (bLabel, birchBearOff, birchDist, expectReturn) in [
+            ("pivot_retry_8.3m", Float(1.6), Float(8.3), true),
+            ("blocked_flee_9.92m", Float(1.03), Float(9.92), false)
+        ] {
+            let s260 = flatCourse.sample(atDistance: 260.0)
+            let t260 = simd_normalize(SIMD2<Float>(s260.tangent.x, s260.tangent.z))
+            let brachHomePos = s260.position + s260.right * 20.0
+            let brachHomeXZ = SIMD2<Float>(brachHomePos.x, brachHomePos.z)
+            let tangYaw = atan2(t260.x, -t260.y)
+            let brachHomeYaw = tangYaw + 4.4
+            let birchYaw = tangYaw + birchBearOff
+            let birchPos = brachHomeXZ + SIMD2<Float>(sin(birchYaw), -cos(birchYaw)) * birchDist
+            let birchTree = WildlifeTreeFootprint(x: birchPos.x, z: birchPos.y, trunkRadius: 0.42, groundRadius: 0.52, canopyRadius: 2.05, courseDistance: 260.0)
+            let brachRetQuery = WildlifeTerrainQuery(
+                evaluate: { sample, side, lat in
+                    let p = sample.position + sample.right * (side * lat)
+                    return (p, 0.0, false, 0.0, 0.0)
+                },
+                bridgeCrossings: [], tarns: [], hasRoadsidePosts: false, treeFootprints: [birchTree]
+            )
+            let brachRetPlan = GroundWalkPlan(
+                species: .brachiosaurus,
+                waypoints: [GroundWalkWaypoint(position: brachHomePos, yaw: brachHomeYaw, pitch: 0, crossSlope: 0, curvature: 0, arcLength: 0, courseDistance: 260.0)],
+                isClosedLoop: false, totalLength: 0, courseDistance: 260.0, minCourseDistance: 260.0, maxCourseDistance: 260.0,
+                scale: 1.0, cruiseSpeed: brachSpec.cruiseSpeed, swingAmp: brachSpec.swingAmp, duty: brachSpec.duty,
+                turnRefRadius: brachSpec.turnRefRadius, turnFootRadius: hypot(brachSpec.halfStanceX, brachSpec.wheelbase * 0.5),
+                maxTurnYawRate: 0.3, startArcOffset: 0, timeOffset: 0, boutWalkDuration: 0, boutPauseDuration: 10, rampDuration: 1,
+                densityThreshold: 0.05, hueShift: 0, phaseSeed: 0
+            )
+            let brachRetSim = WildlifeGroundAnimalSimulator()
+            var brachRetOut: [WildlifeInstance] = []
+            var brachRetBones: [simd_float4x4] = []
+            var sawBrachReturn = false
+            var sawBrachFlee = false
+            var minBrachTailDist: Float = .greatestFiniteMagnitude
+            for frame in 0..<520 {
+                let wt = Double(frame) * 0.05
+                let rD = min(Float(375.0), 260.0 + Float(frame) * 0.5)
+                let rS = flatCourse.sample(atDistance: Double(rD))
+                brachRetSim.stepWithRig(
+                    species: .brachiosaurus, plans: [brachRetPlan], course: flatCourse, terrainQuery: brachRetQuery,
+                    riderPos: rS.position, riderDist: rD, riderSpeed: 10.0, worldTime: wt, dt: 0.05,
+                    minDist: 100.0, maxDist: 500.0, density: 1.0,
+                    into: &brachRetOut, outRigBones: &brachRetBones, emitRigBones: true
+                )
+                let curPhase = brachRetSim.phases(for: .brachiosaurus).first
+                if curPhase == .returning { sawBrachReturn = true }
+                if curPhase == .fleeing { sawBrachFlee = true }
+                if let inst = brachRetOut.first, brachRetBones.count >= LandAnimalRigSolver.boneCount {
+                    let yaw = inst.motionParams.x, cosY = cos(yaw), sinY = sin(yaw), sc = inst.positionAndScale.w
+                    for check in brachRigChecks where check.label == "tailMid" || check.label == "tail2L" || check.label == "tail2R" || check.label == "tailTip" {
+                        let lp = brachRetBones[check.bone.rawValue] * check.bind
+                        let wx = inst.positionAndScale.x + (lp.x * cosY - lp.z * sinY) * sc
+                        let wz = inst.positionAndScale.z + (lp.x * sinY + lp.z * cosY) * sc
+                        minBrachTailDist = min(minBrachTailDist, hypot(wx - birchTree.x, wz - birchTree.z))
+                    }
+                }
+            }
+            if expectReturn {
+                XCTAssertTrue(sawBrachReturn, "Returning Brachiosaurus \(bLabel) regression must exercise .returning")
+            } else {
+                XCTAssertTrue(sawBrachFlee, "Blocked fleeing Brachiosaurus \(bLabel) regression must exercise .fleeing")
+            }
+            XCTAssertGreaterThanOrEqual(minBrachTailDist, birchTree.trunkRadius, "Brachiosaurus \(bLabel) must never sweep tail through adjacent birch trunk (minDist=\(minBrachTailDist)m < \(birchTree.trunkRadius)m)")
+        }
+
+        // Forest Valley Arcade Showcase returning Brachiosaurus relaxed-tail & emergency-shoulder conifer clearance
+        //   - startD = 6300 m, startWT = 1050 s, 6 m/s, 20 fps (conifer at d = 6504 m)
+        //   - startD = 6250.167 m, startWT = 1041.85 s, 6 m/s, 20 fps (emergency shoulder vs conifer at d = 6489.5 m)
+        for (fvLabel, fvStartD, fvStartWT, fvEndD, targetTreeD) in [
+            ("returning_tail_6300", Float(6300.0), Double(1050.0), Float(6560.0), Float(6504.0)),
+            ("returning_shoulder_6250", Float(6250.167), Double(1041.85), Float(6525.0), Float(6489.5))
+        ] {
+            let fvBrachPlans = forestData.wildlife.walkerPlans[.brachiosaurus] ?? []
+            let fvSim = WildlifeGroundAnimalSimulator()
+            var fvOut: [WildlifeInstance] = []
+            var fvBones: [simd_float4x4] = []
+            var rD = fvStartD
+            var wt = fvStartWT
+            var sawReturningNearConifer = false
+            while rD < fvEndD {
+                let rS = course.sample(atDistance: Double(rD))
+                fvSim.stepWithRig(
+                    species: .brachiosaurus, plans: fvBrachPlans, course: course, terrainQuery: forestQuery,
+                    riderPos: rS.position, riderDist: rD, riderSpeed: 6.0, worldTime: wt, dt: 0.05,
+                    minDist: rD - 120.0, maxDist: rD + 680.0, density: 1.0,
+                    into: &fvOut, outRigBones: &fvBones, emitRigBones: true
+                )
+                let phases = fvSim.phases(for: .brachiosaurus)
+                let anyReturning = phases.contains(.returning)
+                for (instIdx, inst) in fvOut.enumerated() {
+                    let cd = inst.motionParams.w, sc = inst.positionAndScale.w, yaw = inst.motionParams.x
+                    let cosY = cos(yaw), sinY = sin(yaw)
+                    let baseBoneIdx = instIdx * LandAnimalRigSolver.boneCount
+                    guard baseBoneIdx + LandAnimalRigSolver.boneCount <= fvBones.count else { continue }
+                    for tree in forestTrees where abs(tree.courseDistance - cd) <= 72.0 {
+                        if hypot(inst.positionAndScale.x - tree.x, inst.positionAndScale.z - tree.z) < 25.0 {
+                            let isConifer = tree.groundRadius > tree.trunkRadius + 0.5
+                            if isConifer && anyReturning && abs(tree.courseDistance - targetTreeD) < 15.0 {
+                                sawReturningNearConifer = true
+                            }
+                            if isConifer {
+                                for check in brachRigChecks where check.label == "shoulder" || check.label == "tailMid" || check.label == "tail2L" || check.label == "tail2R" || check.label == "tailTip" {
+                                    let lp = fvBones[baseBoneIdx + check.bone.rawValue] * check.bind
+                                    let wx = inst.positionAndScale.x + (lp.x * cosY - lp.z * sinY) * sc
+                                    let wz = inst.positionAndScale.z + (lp.x * sinY + lp.z * cosY) * sc
+                                    let bDist = hypot(wx - tree.x, wz - tree.z)
+                                    XCTAssertGreaterThanOrEqual(
+                                        bDist, tree.groundRadius - 0.15,
+                                        "ForestValley \(fvLabel) Brachiosaurus \(check.label) at d=\(cd) riderD=\(rD) wt=\(wt) entered conifer branch: dist=\(bDist) < \(tree.groundRadius - 0.15)"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                rD += 6.0 * 0.05
+                wt += 0.05
+            }
+            XCTAssertTrue(sawReturningNearConifer, "ForestValley \(fvLabel) regression must exercise returning near conifer d=\(targetTreeD) m")
+        }
+
+        // Forest Valley Arcade Showcase returning Triceratops curved-head brow-horn trunk clearance
+        // (startD = 1260.009 m, startWT = 210 s, 6 m/s, 20 fps, checking trunk at d = 1458 m)
+        do {
+            let fvTricPlans = forestData.wildlife.walkerPlans[.triceratops] ?? []
+            let tricSim = WildlifeGroundAnimalSimulator()
+            var tOut: [WildlifeInstance] = []
+            var tBones: [simd_float4x4] = []
+            var rD: Float = 1260.009
+            var wt: Double = 210.0
+            var sawReturningNearTarget = false
+            while rD < 1545.0 {
+                let rS = course.sample(atDistance: Double(rD))
+                tricSim.stepWithRig(
+                    species: .triceratops, plans: fvTricPlans, course: course, terrainQuery: forestQuery,
+                    riderPos: rS.position, riderDist: rD, riderSpeed: 6.0, worldTime: wt, dt: 0.05,
+                    minDist: rD - 120.0, maxDist: rD + 680.0, density: 1.0,
+                    into: &tOut, outRigBones: &tBones, emitRigBones: true
+                )
+                let anyReturning = tricSim.phases(for: .triceratops).contains(.returning)
+                for (instIdx, inst) in tOut.enumerated() {
+                    let cd = inst.motionParams.w, sc = inst.positionAndScale.w, yaw = inst.motionParams.x
+                    let cosY = cos(yaw), sinY = sin(yaw)
+                    let baseBoneIdx = instIdx * LandAnimalRigSolver.boneCount
+                    guard baseBoneIdx + LandAnimalRigSolver.boneCount <= tBones.count else { continue }
+                    for tree in forestTrees where abs(tree.courseDistance - cd) <= 72.0 {
+                        if hypot(inst.positionAndScale.x - tree.x, inst.positionAndScale.z - tree.z) < 18.0 {
+                            if anyReturning && abs(tree.courseDistance - 1458.0) < 15.0 {
+                                sawReturningNearTarget = true
+                            }
+                            for check in tricRigChecks where check.label == "browHornL" || check.label == "browHornR" || check.label == "snout" {
+                                let lp = tBones[baseBoneIdx + check.bone.rawValue] * check.bind
+                                let wx = inst.positionAndScale.x + (lp.x * cosY - lp.z * sinY) * sc
+                                let wz = inst.positionAndScale.z + (lp.x * sinY + lp.z * cosY) * sc
+                                let bDist = hypot(wx - tree.x, wz - tree.z)
+                                XCTAssertGreaterThanOrEqual(
+                                    bDist, tree.trunkRadius,
+                                    "ForestValley returning Triceratops \(check.label) at d=\(cd) riderD=\(rD) wt=\(wt) penetrated trunk: dist=\(bDist) < \(tree.trunkRadius)"
+                                )
+                            }
+                        }
+                    }
+                }
+                rD += 6.0 * 0.05
+                wt += 0.05
+            }
+            XCTAssertTrue(sawReturningNearTarget, "ForestValley returning Triceratops brow-horn regression must exercise returning near d=1458 m trunk")
+        }
+
+        // Alpine High Arcade Showcase fleeing Brachiosaurus curved-head running-extension trunk clearance
+        // (startD = 2940 m, startWT = 0 s, 7 m/s, 20 fps, checking trunk at d = 3112 m)
+        do {
+            let ahBrachPlans = alpineData.wildlife.walkerPlans[.brachiosaurus] ?? []
+            let ahTrees = alpineQuery.treeFootprints
+            let ahSim = WildlifeGroundAnimalSimulator()
+            var ahOut: [WildlifeInstance] = []
+            var ahBones: [simd_float4x4] = []
+            var rD: Float = 2940.0
+            var wt: Double = 0.0
+            var sawFleeNear3112 = false
+            while rD < 3145.0 {
+                let rS = course.sample(atDistance: Double(rD))
+                ahSim.stepWithRig(
+                    species: .brachiosaurus, plans: ahBrachPlans, course: course, terrainQuery: alpineQuery,
+                    riderPos: rS.position, riderDist: rD, riderSpeed: 7.0, worldTime: wt, dt: 0.05,
+                    minDist: rD - 120.0, maxDist: rD + 680.0, density: 1.0,
+                    into: &ahOut, outRigBones: &ahBones, emitRigBones: true
+                )
+                let anyFlee = ahSim.phases(for: .brachiosaurus).contains(.fleeing)
+                for (instIdx, inst) in ahOut.enumerated() {
+                    let cd = inst.motionParams.w, sc = inst.positionAndScale.w, yaw = inst.motionParams.x
+                    let cosY = cos(yaw), sinY = sin(yaw)
+                    let baseBoneIdx = instIdx * LandAnimalRigSolver.boneCount
+                    guard baseBoneIdx + LandAnimalRigSolver.boneCount <= ahBones.count else { continue }
+                    for tree in ahTrees where abs(tree.courseDistance - cd) <= 72.0 {
+                        if hypot(inst.positionAndScale.x - tree.x, inst.positionAndScale.z - tree.z) < 25.0 {
+                            if anyFlee && abs(tree.courseDistance - 3112.0) < 15.0 {
+                                sawFleeNear3112 = true
+                            }
+                            for check in brachRigChecks where check.label == "head" || check.label == "neck" {
+                                let lp = ahBones[baseBoneIdx + check.bone.rawValue] * check.bind
+                                let wx = inst.positionAndScale.x + (lp.x * cosY - lp.z * sinY) * sc
+                                let wz = inst.positionAndScale.z + (lp.x * sinY + lp.z * cosY) * sc
+                                let bDist = hypot(wx - tree.x, wz - tree.z)
+                                XCTAssertGreaterThanOrEqual(
+                                    bDist, tree.trunkRadius,
+                                    "AlpineHigh fleeing Brachiosaurus \(check.label) at d=\(cd) riderD=\(rD) wt=\(wt) entered trunk: dist=\(bDist) < \(tree.trunkRadius)"
+                                )
+                            }
+                        }
+                    }
+                }
+                rD += 7.0 * 0.05
+                wt += 0.05
+            }
+            XCTAssertTrue(sawFleeNear3112, "AlpineHigh fleeing Brachiosaurus curved-head regression must exercise fleeing near d=3112 m tree")
+        }
+
+        // Forest Valley Arcade Showcase returning Triceratops conifer tail coverage (8 m/s wt=12 s & 7 m/s wt=0 s,
+        // checking conifer at d = 167.5 m for both return-pause gait and stationary idle tail sway).
+        for (tLabel, tSpeed, tStartWT) in [("8ms_wt12", Float(8.0), Double(12.0)), ("7ms_wt0", Float(7.0), Double(0.0))] {
+            let fvTricPlans = forestData.wildlife.walkerPlans[.triceratops] ?? []
+            let tSim = WildlifeGroundAnimalSimulator()
+            var tOut: [WildlifeInstance] = []
+            var tBones: [simd_float4x4] = []
+            var rD: Float = 15.0
+            var wt = tStartWT
+            var sawReturningNear167 = false
+            while rD < 245.0 {
+                let rS = course.sample(atDistance: Double(rD))
+                tSim.stepWithRig(
+                    species: .triceratops, plans: fvTricPlans, course: course, terrainQuery: forestQuery,
+                    riderPos: rS.position, riderDist: rD, riderSpeed: tSpeed, worldTime: wt, dt: 0.05,
+                    minDist: rD - 120.0, maxDist: rD + 680.0, density: 1.0,
+                    into: &tOut, outRigBones: &tBones, emitRigBones: true
+                )
+                let anyReturning = tSim.phases(for: .triceratops).contains(.returning)
+                for (instIdx, inst) in tOut.enumerated() {
+                    let cd = inst.motionParams.w, sc = inst.positionAndScale.w, yaw = inst.motionParams.x
+                    let cosY = cos(yaw), sinY = sin(yaw)
+                    let baseBoneIdx = instIdx * LandAnimalRigSolver.boneCount
+                    guard baseBoneIdx + LandAnimalRigSolver.boneCount <= tBones.count else { continue }
+                    for tree in forestTrees where abs(tree.courseDistance - cd) <= 72.0 {
+                        if hypot(inst.positionAndScale.x - tree.x, inst.positionAndScale.z - tree.z) < 25.0 {
+                            let isConifer = tree.groundRadius > tree.trunkRadius + 0.5
+                            if isConifer && anyReturning && abs(tree.courseDistance - 167.5) < 15.0 {
+                                sawReturningNear167 = true
+                            }
+                            if isConifer {
+                                for check in tricRigChecks where check.label == "tailMid" || check.label == "tailTip" {
+                                    let lp = tBones[baseBoneIdx + check.bone.rawValue] * check.bind
+                                    let wx = inst.positionAndScale.x + (lp.x * cosY - lp.z * sinY) * sc
+                                    let wz = inst.positionAndScale.z + (lp.x * sinY + lp.z * cosY) * sc
+                                    let bDist = hypot(wx - tree.x, wz - tree.z)
+                                    XCTAssertGreaterThanOrEqual(
+                                        bDist, tree.groundRadius - 0.15,
+                                        "ForestValley \(tLabel) Triceratops \(check.label) at d=\(cd) riderD=\(rD) wt=\(wt) entered conifer branch: dist=\(bDist) < \(tree.groundRadius - 0.15)"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                rD += tSpeed * 0.05
+                wt += 0.05
+            }
+            XCTAssertTrue(sawReturningNear167, "ForestValley \(tLabel) Triceratops coverage must exercise returning near d=167.5 m conifer")
+        }
+
+        // Flat Meadow fleeing Triceratops curved-head brow-horn conifer clearance:
+        // stationary scale-1 Triceratops at 260 m, lat 18 m, heading tangent + 5.2 rad; variant-2 conifer 6 m away at
+        // tangent + 0.1 rad (groundRadius = 2.30 m). Turning to flee must keep brow horns outside the woody envelope.
+        do {
+            let tricSpec = try XCTUnwrap(WildlifeSpecies.triceratops.groundWalkSpec)
+            let s260 = flatCourse.sample(atDistance: 260.0)
+            let t260 = simd_normalize(SIMD2<Float>(s260.tangent.x, s260.tangent.z))
+            let tricPos = s260.position + s260.right * 18.0
+            let tricXZ = SIMD2<Float>(tricPos.x, tricPos.z)
+            let tangYaw = atan2(t260.x, -t260.y)
+            let tricYaw = tangYaw + 5.2
+            let conifYaw = tangYaw + 0.1
+            let conifPos = tricXZ + SIMD2<Float>(sin(conifYaw), -cos(conifYaw)) * 6.0
+            for conifScale in [Float(0.75737476), Float(0.7606677)] {
+                let conifR = NatureMeshBuilder.coniferWoodyBarkRadii[2] * conifScale
+                let conifTree = WildlifeTreeFootprint(x: conifPos.x, z: conifPos.y, trunkRadius: 0.34, groundRadius: conifR, canopyRadius: conifR, courseDistance: 260.0)
+                let tricConifQuery = WildlifeTerrainQuery(
+                    evaluate: { sample, side, lat in
+                        let p = sample.position + sample.right * (side * lat)
+                        return (p, 0.0, false, 0.0, 0.0)
+                    },
+                    bridgeCrossings: [], tarns: [], hasRoadsidePosts: false, treeFootprints: [conifTree]
+                )
+                let tricConifPlan = GroundWalkPlan(
+                    species: .triceratops,
+                    waypoints: [GroundWalkWaypoint(position: tricPos, yaw: tricYaw, pitch: 0, crossSlope: 0, curvature: 0, arcLength: 0, courseDistance: 260.0)],
+                    isClosedLoop: false, totalLength: 0, courseDistance: 260.0, minCourseDistance: 260.0, maxCourseDistance: 260.0,
+                    scale: 1.0, cruiseSpeed: tricSpec.cruiseSpeed, swingAmp: tricSpec.swingAmp, duty: tricSpec.duty,
+                    turnRefRadius: tricSpec.turnRefRadius, turnFootRadius: hypot(tricSpec.halfStanceX, tricSpec.wheelbase * 0.5),
+                    maxTurnYawRate: 0.45, startArcOffset: 0, timeOffset: 0, boutWalkDuration: 0, boutPauseDuration: 10, rampDuration: 1,
+                    densityThreshold: 0.05, hueShift: 0, phaseSeed: 0
+                )
+                let tcSim = WildlifeGroundAnimalSimulator()
+                var tcOut: [WildlifeInstance] = []
+                var tcBones: [simd_float4x4] = []
+                var sawTricFlee = false
+                var sawTricReturn = false
+                var minHornDist: Float = .greatestFiniteMagnitude
+                for frame in 0..<200 {
+                    let wt = Double(frame) * 0.05
+                    let rD = 260.0 + Float(frame) * 0.5
+                    let rS = flatCourse.sample(atDistance: Double(rD))
+                    tcSim.stepWithRig(
+                        species: .triceratops, plans: [tricConifPlan], course: flatCourse, terrainQuery: tricConifQuery,
+                        riderPos: rS.position, riderDist: rD, riderSpeed: 10.0, worldTime: wt, dt: 0.05,
+                        minDist: 100.0, maxDist: 500.0, density: 1.0,
+                        into: &tcOut, outRigBones: &tcBones, emitRigBones: true
+                    )
+                    let ph = tcSim.phases(for: .triceratops).first
+                    if ph == .fleeing { sawTricFlee = true }
+                    if ph == .returning { sawTricReturn = true }
+                    if let inst = tcOut.first, tcBones.count >= LandAnimalRigSolver.boneCount {
+                        let yaw = inst.motionParams.x, cosY = cos(yaw), sinY = sin(yaw), sc = inst.positionAndScale.w
+                        for check in tricRigChecks where check.label == "browHornL" || check.label == "browHornR" {
+                            let lp = tcBones[check.bone.rawValue] * check.bind
+                            let wx = inst.positionAndScale.x + (lp.x * cosY - lp.z * sinY) * sc
+                            let wz = inst.positionAndScale.z + (lp.x * sinY + lp.z * cosY) * sc
+                            minHornDist = min(minHornDist, hypot(wx - conifTree.x, wz - conifTree.z))
+                        }
+                    }
+                }
+                XCTAssertTrue(sawTricFlee, "Flat Meadow Triceratops brow-horn conifer regression (scale=\(conifScale)) must exercise .fleeing")
+                XCTAssertTrue(sawTricReturn, "Flat Meadow Triceratops brow-horn conifer regression (scale=\(conifScale)) must exercise .returning grazing decay")
+                XCTAssertGreaterThanOrEqual(minHornDist, conifTree.groundRadius, "Fleeing/returning Triceratops brow horn must never enter conifer woody radius (scale=\(conifScale), minDist=\(minHornDist)m < \(conifTree.groundRadius)m)")
+            }
+
+            // Flat Meadow fleeing Brachiosaurus tail-wave conifer regression:
+            // 1. Placement (`isPoseClearOfTrees`) must reject the inter-station gap at 9.04 m / tangYaw + 4.486.
+            // 2. Even if forced into that gap, runtime fleeing must not whip the tail tip into the woody radius.
+            // 3. At the tightest legal placement just outside `isPoseClearOfTrees`, ALL tail checkpoints must stay
+            //    strictly outside the conifer woody radius across 200 frames of fleeing & returning.
+            let brachSpec = try XCTUnwrap(WildlifeSpecies.brachiosaurus.groundWalkSpec)
+            let brachPos = s260.position + s260.right * 18.0
+            let brachXZ = SIMD2<Float>(brachPos.x, brachPos.z)
+            let brachYaw = tangYaw + 1.0
+            let bConifR = NatureMeshBuilder.coniferWoodyBarkRadii[2] * 0.83
+            // Binary-search the tightest legal angle offset at 9.55 m where `isPoseClearOfTrees` accepts the pose
+            var loAng: Float = 4.486, hiAng: Float = 5.20
+            for _ in 0..<24 {
+                let mid = 0.5 * (loAng + hiAng)
+                let a = tangYaw + mid
+                let p = brachXZ + SIMD2<Float>(sin(a), -cos(a)) * 9.55
+                let tr = WildlifeTreeFootprint(x: p.x, z: p.y, trunkRadius: 0.34, groundRadius: bConifR, canopyRadius: bConifR, courseDistance: 260.0)
+                if WildlifeSystem.isPoseClearOfTrees(brachXZ, yaw: brachYaw, species: .brachiosaurus, scale: 1.0, courseD: 260.0, treeFootprints: [tr]) {
+                    hiAng = mid
+                } else {
+                    loAng = mid
+                }
+            }
+            let brachTailCases: [(label: String, dist: Float, angleOff: Float, expectPlaced: Bool, checkAllTailPts: Bool)] = [
+                ("inter_station_gap", 9.04, 4.486, false, false),
+                ("tight_legal_placement", 9.55, hiAng + 0.002, true, true)
+            ]
+            for bCase in brachTailCases {
+                let bConifAngle = tangYaw + bCase.angleOff
+                let bConifPos = brachXZ + SIMD2<Float>(sin(bConifAngle), -cos(bConifAngle)) * bCase.dist
+                let bConifTree = WildlifeTreeFootprint(x: bConifPos.x, z: bConifPos.y, trunkRadius: 0.34, groundRadius: bConifR, canopyRadius: bConifR, courseDistance: 260.0)
+                let poseClear = WildlifeSystem.isPoseClearOfTrees(
+                    brachXZ, yaw: brachYaw, species: .brachiosaurus, scale: 1.0, courseD: 260.0,
+                    treeFootprints: [bConifTree]
+                )
+                XCTAssertEqual(poseClear, bCase.expectPlaced, "Brachiosaurus placement check (\(bCase.label)) expected \(bCase.expectPlaced)")
+                let brachConifQuery = WildlifeTerrainQuery(
+                    evaluate: { sample, side, lat in
+                        let p = sample.position + sample.right * (side * lat)
+                        return (p, 0.0, false, 0.0, 0.0)
+                    },
+                    bridgeCrossings: [], tarns: [], hasRoadsidePosts: false, treeFootprints: [bConifTree]
+                )
+                let brachConifPlan = GroundWalkPlan(
+                    species: .brachiosaurus,
+                    waypoints: [GroundWalkWaypoint(position: brachPos, yaw: brachYaw, pitch: 0, crossSlope: 0, curvature: 0, arcLength: 0, courseDistance: 260.0)],
+                    isClosedLoop: false, totalLength: 0, courseDistance: 260.0, minCourseDistance: 260.0, maxCourseDistance: 260.0,
+                    scale: 1.0, cruiseSpeed: brachSpec.cruiseSpeed, swingAmp: brachSpec.swingAmp, duty: brachSpec.duty,
+                    turnRefRadius: brachSpec.turnRefRadius, turnFootRadius: hypot(brachSpec.halfStanceX, brachSpec.wheelbase * 0.5),
+                    maxTurnYawRate: 0.30, startArcOffset: 0, timeOffset: 0, boutWalkDuration: 0, boutPauseDuration: 10, rampDuration: 1,
+                    densityThreshold: 0.05, hueShift: 0, phaseSeed: 0
+                )
+                let bcSim = WildlifeGroundAnimalSimulator()
+                var bcOut: [WildlifeInstance] = []
+                var bcBones: [simd_float4x4] = []
+                var sawBrachFlee = false
+                var minBrachTailDist: Float = .greatestFiniteMagnitude
+                var minBrachTailInfo = ""
+                for frame in 0..<200 {
+                    let wt = Double(frame) * 0.05
+                    let rD = 260.0 + Float(frame) * 0.5
+                    let rS = flatCourse.sample(atDistance: Double(rD))
+                    bcSim.stepWithRig(
+                        species: .brachiosaurus, plans: [brachConifPlan], course: flatCourse, terrainQuery: brachConifQuery,
+                        riderPos: rS.position, riderDist: rD, riderSpeed: 10.0, worldTime: wt, dt: 0.05,
+                        minDist: 100.0, maxDist: 500.0, density: 1.0,
+                        into: &bcOut, outRigBones: &bcBones, emitRigBones: true
+                    )
+                    if bcSim.phases(for: .brachiosaurus).first == .fleeing { sawBrachFlee = true }
+                    if let inst = bcOut.first, bcBones.count >= LandAnimalRigSolver.boneCount {
+                        let yaw = inst.motionParams.x, cosY = cos(yaw), sinY = sin(yaw), sc = inst.positionAndScale.w
+                        for check in brachRigChecks where (bCase.checkAllTailPts
+                            ? (check.label == "tailBase" || check.label == "tailMid" || check.label == "tail2L" || check.label == "tail2R" || check.label == "tailTip")
+                            : (check.label == "tailTip")) {
+                            let lp = bcBones[check.bone.rawValue] * check.bind
+                            let wx = inst.positionAndScale.x + (lp.x * cosY - lp.z * sinY) * sc
+                            let wz = inst.positionAndScale.z + (lp.x * sinY + lp.z * cosY) * sc
+                            let d = hypot(wx - bConifTree.x, wz - bConifTree.z)
+                            if d < minBrachTailDist {
+                                minBrachTailDist = d
+                                minBrachTailInfo = "frame=\(frame) label=\(check.label) gait=\(inst.behaviorParams.w)"
+                            }
+                        }
+                    }
+                }
+                XCTAssertTrue(sawBrachFlee, "Flat Meadow Brachiosaurus tail-wave conifer regression (\(bCase.label)) must exercise .fleeing")
+                XCTAssertGreaterThanOrEqual(minBrachTailDist, bConifTree.groundRadius, "Fleeing Brachiosaurus waving tail (\(bCase.label)) must never enter conifer woody radius (minDist=\(minBrachTailDist)m < \(bConifTree.groundRadius)m, \(minBrachTailInfo))")
+            }
+
+            // Flat Meadow offline fleeing snapshot tail-capsule & tail-wave regressions:
+            // Both initial poses pass `isPoseClearOfTrees`, but rotating to the escape heading + full gait must not
+            // sweep `tail2R` or `tailTip` into the variant-2 conifer woody radius.
+            let r260 = simd_normalize(SIMD2<Float>(s260.right.x, s260.right.z))
+            let snapCases: [(label: String, rOff: Float, tOff: Float)] = [
+                ("snapshot_escape_tail2R", -8.15, -3.04),
+                ("snapshot_escape_tailTip", -10.28, -3.54)
+            ]
+            for sCase in snapCases {
+                let treePos = brachXZ + r260 * sCase.rOff + t260 * sCase.tOff
+                let snapTree = WildlifeTreeFootprint(x: treePos.x, z: treePos.y, trunkRadius: 0.34, groundRadius: bConifR, canopyRadius: bConifR, courseDistance: 260.0)
+                XCTAssertTrue(
+                    WildlifeSystem.isPoseClearOfTrees(brachXZ, yaw: tangYaw, species: .brachiosaurus, scale: 1.0, courseD: 260.0, treeFootprints: [snapTree]),
+                    "Offline fleeing snapshot fixture (\(sCase.label)) initial pose must pass placement clearance"
+                )
+                let snapQuery = WildlifeTerrainQuery(
+                    evaluate: { sample, side, lat in
+                        let p = sample.position + sample.right * (side * lat)
+                        return (p, 0.0, false, 0.0, 0.0)
+                    },
+                    bridgeCrossings: [], tarns: [], hasRoadsidePosts: false, treeFootprints: [snapTree]
+                )
+                let snapPlan = GroundWalkPlan(
+                    species: .brachiosaurus,
+                    waypoints: [GroundWalkWaypoint(position: brachPos, yaw: tangYaw, pitch: 0, crossSlope: 0, curvature: 0, arcLength: 0, courseDistance: 260.0)],
+                    isClosedLoop: false, totalLength: 0, courseDistance: 260.0, minCourseDistance: 260.0, maxCourseDistance: 260.0,
+                    scale: 1.0, cruiseSpeed: brachSpec.cruiseSpeed, swingAmp: brachSpec.swingAmp, duty: brachSpec.duty,
+                    turnRefRadius: brachSpec.turnRefRadius, turnFootRadius: hypot(brachSpec.halfStanceX, brachSpec.wheelbase * 0.5),
+                    maxTurnYawRate: 0.30, startArcOffset: 0, timeOffset: 0, boutWalkDuration: 0, boutPauseDuration: 10, rampDuration: 1,
+                    densityThreshold: 0.05, hueShift: 0, phaseSeed: 0
+                )
+                var snapOut: [WildlifeInstance] = []
+                var snapBones: [simd_float4x4] = []
+                WildlifeGroundAnimalSimulator.evaluateSnapshotWithRig(
+                    species: .brachiosaurus, plans: [snapPlan], course: flatCourse, terrainQuery: snapQuery,
+                    riderPos: s260.position, riderSpeed: 10.0, worldTime: 0.0,
+                    minDist: 100.0, maxDist: 500.0, density: 1.0,
+                    into: &snapOut, outRigBones: &snapBones, emitRigBones: true
+                )
+                let inst = try XCTUnwrap(snapOut.first, "Offline fleeing snapshot (\(sCase.label)) must emit Brachiosaurus instance")
+                XCTAssertGreaterThanOrEqual(snapBones.count, LandAnimalRigSolver.boneCount)
+                let yaw = inst.motionParams.x, cosY = cos(yaw), sinY = sin(yaw), sc = inst.positionAndScale.w
+                for check in brachRigChecks where check.label == "tailBase" || check.label == "tailMid" || check.label == "tail2L" || check.label == "tail2R" || check.label == "tailTip" {
+                    let lp = snapBones[check.bone.rawValue] * check.bind
+                    let wx = inst.positionAndScale.x + (lp.x * cosY - lp.z * sinY) * sc
+                    let wz = inst.positionAndScale.z + (lp.x * sinY + lp.z * cosY) * sc
+                    let d = hypot(wx - snapTree.x, wz - snapTree.z)
+                    XCTAssertGreaterThanOrEqual(
+                        d, snapTree.groundRadius,
+                        "Offline fleeing snapshot (\(sCase.label)) \(check.label) penetrated conifer branch: dist=\(d)m < \(snapTree.groundRadius)m"
+                    )
+                }
+            }
+
+            // Roaming full-gait tail-sway placement boundary regression:
+            // Any Brachiosaurus or Triceratops pose accepted by `WildlifeSystem.isPoseClearOfTrees` must keep its
+            // solved `tailTip` outside the conifer woody radius at full gait = 1.0 across all stride phases and
+            // gentle turn bends (`turnBias ∈ {0, ±0.15}`).
+            let roamConifR = NatureMeshBuilder.coniferWoodyBarkRadii[0] * 0.8
+            let roamTailTests: [(species: WildlifeSpecies, tailZ: Float, tipBind: SIMD4<Float>, spec: WildlifeGroundWalkSpec)] = [
+                (.brachiosaurus, 10.3, SIMD4<Float>(0.0, 2.15, 10.45, 1), brachSpec),
+                (.brachiosaurus,  9.4, SIMD4<Float>(0.0, 2.15, 10.45, 1), brachSpec),
+                (.triceratops,    5.0, SIMD4<Float>(0.0, 0.96,  5.18, 1), tricSpec)
+            ]
+            var rigBuf: [simd_float4x4] = []
+            for rTest in roamTailTests {
+                for tb in [Float(0.0), Float(0.15), Float(-0.15)] {
+                    var loX: Float = roamConifR, hiX: Float = roamConifR + 6.0
+                    for _ in 0..<24 {
+                        let mid = 0.5 * (loX + hiX)
+                        let tr = WildlifeTreeFootprint(x: mid, z: rTest.tailZ, trunkRadius: 0.38, groundRadius: roamConifR, canopyRadius: roamConifR, courseDistance: 0.0)
+                        if WildlifeSystem.isPoseClearOfTrees(.zero, yaw: 0.0, species: rTest.species, scale: 1.0, courseD: 0.0, treeFootprints: [tr], turnBend: tb) {
+                            hiX = mid
+                        } else {
+                            loX = mid
+                        }
+                    }
+                    let treeX = hiX + 0.005
+                    let tr = WildlifeTreeFootprint(x: treeX, z: rTest.tailZ, trunkRadius: 0.38, groundRadius: roamConifR, canopyRadius: roamConifR, courseDistance: 0.0)
+                    XCTAssertTrue(
+                        WildlifeSystem.isPoseClearOfTrees(.zero, yaw: 0.0, species: rTest.species, scale: 1.0, courseD: 0.0, treeFootprints: [tr], turnBend: tb),
+                        "Boundary placement for \(rTest.species) z=\(rTest.tailZ) tb=\(tb) should pass isPoseClearOfTrees"
+                    )
+                    var minTipDist: Float = .greatestFiniteMagnitude
+                    for pIdx in 0..<72 {
+                        let phase = Float(pIdx) * (Float.pi * 2.0 / 72.0)
+                        let poseIn = LandAnimalPoseInput(
+                            worldTime: Double(pIdx) * 0.25, animSeed: 0.0, stridePhase: phase,
+                            gaitBlend: 1.0, runBlend: 0.0, turnBias: tb,
+                            terrainPitch: 0.0, terrainCrossSlope: 0.0,
+                            lookYaw: 0.0, alertLevel: 0.0, headPitch: 0.0,
+                            walkDuty: rTest.spec.duty, runDuty: rTest.spec.runDuty,
+                            swingAmp: rTest.spec.swingAmp, runStrideBoost: rTest.spec.runStrideBoost
+                        )
+                        LandAnimalRigSolver.solveRig(species: rTest.species, input: poseIn, into: &rigBuf)
+                        let lp = rigBuf[LandAnimalBone.tail2.rawValue] * rTest.tipBind
+                        minTipDist = min(minTipDist, hypot(lp.x - treeX, lp.z - rTest.tailZ))
+                    }
+                    XCTAssertGreaterThanOrEqual(
+                        minTipDist, roamConifR,
+                        "Roaming \(rTest.species) (z=\(rTest.tailZ), turnBias=\(tb)) accepted by isPoseClearOfTrees clipped conifer with tailTip: dist=\(minTipDist)m < \(roamConifR)m"
+                    )
+                }
+            }
+
+            // Strong-turn swept-tail wedge & distal tip-arc regressions (covering Astra & Opus R22 findings):
+            // 1. Direct rejections of trees inside the turning wedge and beyond the straight tail tip.
+            let wedgeBirch = WildlifeTreeFootprint(x: 1.62, z: 8.15, trunkRadius: 0.42, groundRadius: 0.42, canopyRadius: 0.42, courseDistance: 0.0)
+            XCTAssertFalse(
+                WildlifeSystem.isPoseClearOfTrees(.zero, yaw: 0.0, species: .brachiosaurus, scale: 1.0, courseD: 0.0, treeFootprints: [wedgeBirch], turnBend: 0.6),
+                "Brachiosaurus strong-turn birch at (1.62, 8.15) with bend=0.6 must be rejected by swept tail sector"
+            )
+            let distalConif = WildlifeTreeFootprint(x: 4.0, z: 11.0, trunkRadius: 0.34, groundRadius: bConifR, canopyRadius: bConifR, courseDistance: 0.0)
+            XCTAssertFalse(
+                WildlifeSystem.isPoseClearOfTrees(.zero, yaw: 0.0, species: .brachiosaurus, scale: 1.0, courseD: 0.0, treeFootprints: [distalConif], turnBend: 1.0),
+                "Brachiosaurus distal conifer at (4.0, 11.0) with bend=1.0 must be rejected by swept tail sector"
+            )
+            let wedgeBroadleaf = WildlifeTreeFootprint(x: 2.5, z: 8.0, trunkRadius: 0.55, groundRadius: 0.69, canopyRadius: 0.69, courseDistance: 0.0)
+            XCTAssertFalse(
+                WildlifeSystem.isPoseClearOfTrees(.zero, yaw: 0.0, species: .brachiosaurus, scale: 1.0, courseD: 0.0, treeFootprints: [wedgeBroadleaf], turnBend: 1.0),
+                "Brachiosaurus strong-turn broadleaf at (2.5, 8.0) with bend=1.0 must be rejected by swept tail sector"
+            )
+            // Turning Triceratops curved-head birch rejection (`(-1.60, -3.40)`, bend = -1)
+            let tricTurnBirch = WildlifeTreeFootprint(x: -1.60, z: -3.40, trunkRadius: 0.42, groundRadius: 0.42, canopyRadius: 0.42, courseDistance: 0.0)
+            XCTAssertFalse(
+                WildlifeSystem.isPoseClearOfTrees(.zero, yaw: 0.0, species: .triceratops, scale: 1.0, courseD: 0.0, treeFootprints: [tricTurnBirch], turnBend: -1.0),
+                "Turning Triceratops curved head must reject birch at (-1.60, -3.40) with bend=-1.0"
+            )
+            // Downhill / cross-slope Brachiosaurus distal tail reach rejection (`(4.15, 12.41)`, conifer v2 scale 0.82, bend = 1)
+            let slopeConifR = NatureMeshBuilder.coniferWoodyBarkRadii[2] * 0.82
+            let slopeConif = WildlifeTreeFootprint(x: 4.15, z: 12.41, trunkRadius: 0.34, groundRadius: slopeConifR, canopyRadius: slopeConifR, courseDistance: 0.0)
+            XCTAssertFalse(
+                WildlifeSystem.isPoseClearOfTrees(.zero, yaw: 0.0, species: .brachiosaurus, scale: 1.0, courseD: 0.0, treeFootprints: [slopeConif], turnBend: 1.0),
+                "Downhill/cross-slope Brachiosaurus swept tail sector must reject conifer at (4.15, 12.41) with bend=1.0"
+            )
+            // 2. Full 2D grid scan across strong turns (`tb ∈ {0.5, 0.6, 0.8, 1.0, -0.6, -1.0}`) and representative
+            //    flat + downhill/cross-slope terrain poses for both conifers and birches/broadleaves, verifying EVERY
+            //    accepted pose keeps all solved tail checkpoints clear.
+            let gridSpeciesConfigs: [(
+                species: WildlifeSpecies,
+                spec: WildlifeGroundWalkSpec,
+                checks: [(bone: LandAnimalBone, bind: SIMD4<Float>, pad: Float, label: String)],
+                xRange: ClosedRange<Int>,
+                zRange: ClosedRange<Int>
+            )] = [
+                (.brachiosaurus, brachSpec, brachRigChecks.filter { ["tailMid", "tail2L", "tail2R", "tailTip"].contains($0.label) }, -20...20, 6...28),
+                (.triceratops, tricSpec, tricRigChecks.filter { ["tailMid", "tailTip"].contains($0.label) }, -12...12, 4...16)
+            ]
+            let gridTrees: [(label: String, trunkR: Float, groundR: Float)] = [
+                ("conifer_v2", 0.34, bConifR),
+                ("broadleaf",  0.55, 0.69),
+                ("birch",      0.42, 0.42)
+            ]
+            let gridSlopes: [(label: String, pitch: Float, crossSlope: Float)] = [
+                ("flat", 0.0, 0.0),
+                ("downhill_right", -0.22, 0.26),
+                ("downhill_left",  -0.22, -0.26)
+            ]
+            for cfg in gridSpeciesConfigs {
+                for tb in [Float(0.5), Float(0.6), Float(0.8), Float(1.0), Float(-0.6), Float(-1.0)] {
+                    // Pre-solve 36 stride phases × representative slopes once per (species, tb) so the grid scan is instant
+                    var solvedTailPts: [(SIMD2<Float>, String)] = []
+                    solvedTailPts.reserveCapacity(36 * gridSlopes.count * cfg.checks.count)
+                    for sl in gridSlopes {
+                        for pIdx in 0..<36 {
+                            let phase = Float(pIdx) * (Float.pi * 2.0 / 36.0)
+                            let poseIn = LandAnimalPoseInput(
+                                worldTime: Double(pIdx) * 0.25, animSeed: 0.0, stridePhase: phase,
+                                gaitBlend: 1.0, runBlend: 0.0, turnBias: tb,
+                                terrainPitch: sl.pitch, terrainCrossSlope: sl.crossSlope,
+                                lookYaw: 0.0, alertLevel: 0.0, headPitch: 0.0,
+                                walkDuty: cfg.spec.duty, runDuty: cfg.spec.runDuty,
+                                swingAmp: cfg.spec.swingAmp, runStrideBoost: cfg.spec.runStrideBoost
+                            )
+                            LandAnimalRigSolver.solveRig(species: cfg.species, input: poseIn, into: &rigBuf)
+                            for ch in cfg.checks {
+                                let lp = rigBuf[ch.bone.rawValue] * ch.bind
+                                solvedTailPts.append((SIMD2<Float>(lp.x, lp.z), "\(sl.label):\(ch.label)"))
+                            }
+                        }
+                    }
+                    for gTree in gridTrees {
+                        for xi in cfg.xRange {
+                            let tx = Float(xi) * 0.5
+                            for zi in cfg.zRange {
+                                let tz = Float(zi) * 0.5
+                                let tr = WildlifeTreeFootprint(x: tx, z: tz, trunkRadius: gTree.trunkR, groundRadius: gTree.groundR, canopyRadius: gTree.groundR, courseDistance: 0.0)
+                                guard WildlifeSystem.isPoseClearOfTrees(.zero, yaw: 0.0, species: cfg.species, scale: 1.0, courseD: 0.0, treeFootprints: [tr], turnBend: tb) else {
+                                    continue
+                                }
+                                for (pt, lbl) in solvedTailPts {
+                                    let d = hypot(pt.x - tx, pt.y - tz)
+                                    XCTAssertGreaterThanOrEqual(
+                                        d, gTree.groundR,
+                                        "2D tail-sector grid scan: \(cfg.species) \(gTree.label) at (\(tx),\(tz)) tb=\(tb) accepted by isPoseClearOfTrees clipped \(lbl): dist=\(d)m < \(gTree.groundR)m"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Downhill fleeing Brachiosaurus head/muzzle conifer trunk regression (Astra R24):
+            // Flat Meadow at 260 m, lat 24 m, facing outward, pitch -0.22, crossSlope 0.26; conifer v2 (scale 1.02)
+            // at animal-local (-0.29577, -8.71814). Both placement and offline snapshot must keep the solved skull
+            // vertex `(0, 12.138504, -7.215827)` clear of the trunk.
+            let dhBrachPos = s260.position + s260.right * 24.0
+            let dhBrachXZ = SIMD2<Float>(dhBrachPos.x, dhBrachPos.z)
+            let dhYaw = atan2(r260.x, -r260.y)
+            let dhFwd = SIMD2<Float>(sin(dhYaw), -cos(dhYaw))
+            let dhRight = SIMD2<Float>(cos(dhYaw), sin(dhYaw))
+            let dhTreeXZ = dhBrachXZ + dhRight * (-0.29577) + dhFwd * 8.71814
+            let dhConifR = NatureMeshBuilder.coniferWoodyBarkRadii[2] * 1.02
+            let dhTree = WildlifeTreeFootprint(x: dhTreeXZ.x, z: dhTreeXZ.y, trunkRadius: 0.34 * 1.02, groundRadius: dhConifR, canopyRadius: dhConifR, courseDistance: 260.0)
+            XCTAssertFalse(
+                WildlifeSystem.isPoseClearOfTrees(dhBrachXZ, yaw: dhYaw, species: .brachiosaurus, scale: 1.0, courseD: 260.0, treeFootprints: [dhTree]),
+                "Downhill Brachiosaurus placement must reject conifer trunk at animal-local (-0.296, -8.718)"
+            )
+            let dhQuery = WildlifeTerrainQuery(
+                evaluate: { sample, side, lat in
+                    let p = sample.position + sample.right * (side * lat)
+                    return (p, 0.0, false, 0.0, 0.0)
+                },
+                bridgeCrossings: [], tarns: [], hasRoadsidePosts: false, treeFootprints: [dhTree]
+            )
+            let dhPlan = GroundWalkPlan(
+                species: .brachiosaurus,
+                waypoints: [GroundWalkWaypoint(position: dhBrachPos, yaw: dhYaw, pitch: -0.22, crossSlope: 0.26, curvature: 0, arcLength: 0, courseDistance: 260.0)],
+                isClosedLoop: false, totalLength: 0, courseDistance: 260.0, minCourseDistance: 260.0, maxCourseDistance: 260.0,
+                scale: 1.0, cruiseSpeed: brachSpec.cruiseSpeed, swingAmp: brachSpec.swingAmp, duty: brachSpec.duty,
+                turnRefRadius: brachSpec.turnRefRadius, turnFootRadius: hypot(brachSpec.halfStanceX, brachSpec.wheelbase * 0.5),
+                maxTurnYawRate: 0.30, startArcOffset: 0, timeOffset: 0, boutWalkDuration: 0, boutPauseDuration: 10, rampDuration: 1,
+                densityThreshold: 0.05, hueShift: -0.09140875, phaseSeed: 5.846853
+            )
+            var dhOut: [WildlifeInstance] = []
+            var dhBones: [simd_float4x4] = []
+            WildlifeGroundAnimalSimulator.evaluateSnapshotWithRig(
+                species: .brachiosaurus, plans: [dhPlan], course: flatCourse, terrainQuery: dhQuery,
+                riderPos: s260.position, riderSpeed: 8.0, worldTime: 16.75,
+                minDist: 100.0, maxDist: 500.0, density: 1.0,
+                into: &dhOut, outRigBones: &dhBones, emitRigBones: true
+            )
+            let dhInst = try XCTUnwrap(dhOut.first)
+            XCTAssertLessThan(dhInst.behaviorParams.w, 0.5, "Downhill Brachiosaurus snapshot must not force full fleeing gait into forward conifer trunk")
+            let dhCosY = cos(dhInst.motionParams.x), dhSinY = sin(dhInst.motionParams.x), dhSc = dhInst.positionAndScale.w
+            let dhSkullLP = dhBones[LandAnimalBone.head.rawValue] * SIMD4<Float>(0.0, 12.138504, -7.215827, 1.0)
+            let dhSkullWX = dhInst.positionAndScale.x + (dhSkullLP.x * dhCosY - dhSkullLP.z * dhSinY) * dhSc
+            let dhSkullWZ = dhInst.positionAndScale.z + (dhSkullLP.x * dhSinY + dhSkullLP.z * dhCosY) * dhSc
+            let dhSkullDist = hypot(dhSkullWX - dhTree.x, dhSkullWZ - dhTree.z)
+            XCTAssertGreaterThanOrEqual(
+                dhSkullDist, dhTree.trunkRadius + 0.5,
+                "Downhill Brachiosaurus snapshot skull vertex must stay well clear of conifer trunk centerline (dist=\(dhSkullDist)m)"
+            )
+
+            // Downhill + cross-slope browsing Brachiosaurus lateral scan conifer trunk regression (Astra R25):
+            // Flat Meadow at 260 m, lat 28 m, facing outward, pitch -0.22, crossSlope -0.26; conifer v2 (scale 0.965)
+            // at animal-local (1.73, -7.99). Placement must reject the tree so scanning muzzle `(0.23, 12.22, -7.08)`
+            // never enters the trunk radius.
+            let brBrachPos = s260.position + s260.right * 28.0
+            let brBrachXZ = SIMD2<Float>(brBrachPos.x, brBrachPos.z)
+            let brTreeXZ = brBrachXZ + dhRight * 1.73 + dhFwd * 7.99
+            let brConifR = NatureMeshBuilder.coniferWoodyBarkRadii[2] * 0.965
+            let brTree = WildlifeTreeFootprint(x: brTreeXZ.x, z: brTreeXZ.y, trunkRadius: 0.3486, groundRadius: brConifR, canopyRadius: brConifR, courseDistance: 260.0)
+            XCTAssertFalse(
+                WildlifeSystem.isPoseClearOfTrees(brBrachXZ, yaw: dhYaw, species: .brachiosaurus, scale: 1.0, courseD: 260.0, treeFootprints: [brTree]),
+                "Browsing Brachiosaurus placement must reject conifer trunk at animal-local (1.73, -7.99) within scanning/cross-slope reach"
+            )
+
+            // Curved-head & antler 2D sweep regression for Triceratops and Stag across strong turns & slopes (Opus R24):
+            let stagSpec = try XCTUnwrap(WildlifeSpecies.stag.groundWalkSpec)
+            let headSweepConfigs: [(
+                species: WildlifeSpecies,
+                spec: WildlifeGroundWalkSpec,
+                checks: [(bone: LandAnimalBone, bind: SIMD4<Float>, pad: Float, label: String)],
+                xRange: ClosedRange<Int>,
+                zRange: ClosedRange<Int>
+            )] = [
+                (.triceratops, tricSpec, tricRigChecks.filter { ["snout", "browHornL", "browHornR", "frill", "frillTipL", "frillTipR"].contains($0.label) }, -12...12, -12...(-2)),
+                (.stag, stagSpec, stagAntlerChecks, -8...8, -8...0)
+            ]
+            for hCfg in headSweepConfigs {
+                for tb in [Float(-1.0), Float(-0.6), Float(0.6), Float(1.0)] {
+                    var solvedHeadPts: [(SIMD2<Float>, String)] = []
+                    for sl in gridSlopes {
+                        for pIdx in 0..<18 {
+                            let phase = Float(pIdx) * (Float.pi * 2.0 / 18.0)
+                            let poseIn = LandAnimalPoseInput(
+                                worldTime: Double(pIdx) * 0.25, animSeed: 0.0, stridePhase: phase,
+                                gaitBlend: 1.0, runBlend: 0.0, turnBias: tb,
+                                terrainPitch: sl.pitch, terrainCrossSlope: sl.crossSlope,
+                                lookYaw: 0.0, alertLevel: 0.0, headPitch: 0.0,
+                                walkDuty: hCfg.spec.duty, runDuty: hCfg.spec.runDuty,
+                                swingAmp: hCfg.spec.swingAmp, runStrideBoost: hCfg.spec.runStrideBoost
+                            )
+                            LandAnimalRigSolver.solveRig(species: hCfg.species, input: poseIn, into: &rigBuf)
+                            for ch in hCfg.checks {
+                                let lp = rigBuf[ch.bone.rawValue] * ch.bind
+                                solvedHeadPts.append((SIMD2<Float>(lp.x, lp.z), "\(sl.label):\(ch.label)"))
+                            }
+                        }
+                    }
+                    for gTree in gridTrees {
+                        for xi in hCfg.xRange {
+                            let tx = Float(xi) * 0.5
+                            for zi in hCfg.zRange {
+                                let tz = Float(zi) * 0.5
+                                let tr = WildlifeTreeFootprint(x: tx, z: tz, trunkRadius: gTree.trunkR, groundRadius: gTree.groundR, canopyRadius: gTree.groundR, courseDistance: 0.0)
+                                guard WildlifeSystem.isPoseClearOfTrees(.zero, yaw: 0.0, species: hCfg.species, scale: 1.0, courseD: 0.0, treeFootprints: [tr], turnBend: tb) else {
+                                    continue
+                                }
+                                for (pt, lbl) in solvedHeadPts {
+                                    let d = hypot(pt.x - tx, pt.y - tz)
+                                    XCTAssertGreaterThanOrEqual(
+                                        d, gTree.groundR,
+                                        "2D head/antler sweep: \(hCfg.species) \(gTree.label) at (\(tx),\(tz)) tb=\(tb) accepted by isPoseClearOfTrees clipped \(lbl): dist=\(d)m < \(gTree.groundR)m"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Forest Valley Arcade Showcase returning Stag idle grazing/antler conifer clearance
+        // (7 m/s, 20 fps around d = 4474 m conifer)
+        do {
+            let fvStagPlans = forestData.wildlife.walkerPlans[.stag] ?? []
+            let sSim = WildlifeGroundAnimalSimulator()
+            var sOut: [WildlifeInstance] = []
+            var sBones: [simd_float4x4] = []
+            var rD: Float = 4350.0
+            var wt: Double = Double((4350.0 - 15.0) / 7.0)
+            var sawStagReturningNear4474 = false
+            while rD < 4630.0 {
+                let rS = course.sample(atDistance: Double(rD))
+                sSim.stepWithRig(
+                    species: .stag, plans: fvStagPlans, course: course, terrainQuery: forestQuery,
+                    riderPos: rS.position, riderDist: rD, riderSpeed: 7.0, worldTime: wt, dt: 0.05,
+                    minDist: rD - 120.0, maxDist: rD + 680.0, density: 1.0,
+                    into: &sOut, outRigBones: &sBones, emitRigBones: true
+                )
+                let anyReturning = sSim.phases(for: .stag).contains(.returning)
+                for (instIdx, inst) in sOut.enumerated() {
+                    let cd = inst.motionParams.w, sc = inst.positionAndScale.w, yaw = inst.motionParams.x
+                    let cosY = cos(yaw), sinY = sin(yaw)
+                    let baseBoneIdx = instIdx * LandAnimalRigSolver.boneCount
+                    guard baseBoneIdx + LandAnimalRigSolver.boneCount <= sBones.count else { continue }
+                    for tree in forestTrees where abs(tree.courseDistance - cd) <= 72.0 {
+                        if hypot(inst.positionAndScale.x - tree.x, inst.positionAndScale.z - tree.z) < 16.0 {
+                            let isConifer = tree.groundRadius > tree.trunkRadius + 0.5
+                            if isConifer && anyReturning && abs(tree.courseDistance - 4474.0) < 15.0 {
+                                sawStagReturningNear4474 = true
+                            }
+                            if isConifer {
+                                for check in stagAntlerChecks {
+                                    let lp = sBones[baseBoneIdx + check.bone.rawValue] * check.bind
+                                    let wx = inst.positionAndScale.x + (lp.x * cosY - lp.z * sinY) * sc
+                                    let wz = inst.positionAndScale.z + (lp.x * sinY + lp.z * cosY) * sc
+                                    let bDist = hypot(wx - tree.x, wz - tree.z)
+                                    XCTAssertGreaterThanOrEqual(
+                                        bDist, tree.groundRadius - 0.15,
+                                        "ForestValley returning Stag \(check.label) at d=\(cd) riderD=\(rD) wt=\(wt) entered conifer branch: dist=\(bDist) < \(tree.groundRadius - 0.15)"
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                rD += 7.0 * 0.05
+                wt += 0.05
+            }
+            XCTAssertTrue(sawStagReturningNear4474, "ForestValley returning Stag antler regression must exercise returning near d=4474 m conifer")
+        }
     }
 }

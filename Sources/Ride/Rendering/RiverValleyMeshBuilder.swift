@@ -80,6 +80,11 @@ public enum RiverValleyMeshBuilder {
             shrubs: shrubs
         )
         let obstacleFootprints = WildlifeSystem.extractObstacleFootprints(boulders: boulders)
+        let treeFootprints = WildlifeSystem.extractTreeFootprints(
+            conifers: conifers,
+            broadleaves: broadleaves,
+            birches: birches
+        )
         let wildlifeQuery = WildlifeTerrainQuery(
             evaluate: { s, side, lat in
                 let dir = RiverValleyTerrain.terrainLateralDir(sampleRight: s.right, lat: lat)
@@ -103,7 +108,8 @@ public enum RiverValleyMeshBuilder {
             hasRoadsidePosts: true,
             perchSites: perchSites,
             waterChannels: terrain.extractWildlifeWaterChannels(),
-            obstacleFootprints: obstacleFootprints
+            obstacleFootprints: obstacleFootprints,
+            treeFootprints: treeFootprints
         )
         let wildlife = WildlifeSystem.populate(course: course, query: wildlifeQuery, terrainMesh: terrainMesh)
 

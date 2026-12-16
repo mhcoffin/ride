@@ -1374,6 +1374,11 @@ public enum AlpineHighMeshBuilder {
             shrubs: shrubs
         )
         let obstacleFootprints = WildlifeSystem.extractObstacleFootprints(boulders: boulders)
+        let treeFootprints = WildlifeSystem.extractTreeFootprints(
+            conifers: conifers,
+            broadleaves: broadleaves,
+            birches: birches
+        )
         let wildlifeQuery = WildlifeTerrainQuery(
             evaluate: { s, side, lat in
                 let dir = alpineTerrainLateralDir(sampleRight: s.right, lat: lat)
@@ -1402,7 +1407,8 @@ public enum AlpineHighMeshBuilder {
             hasRoadsidePosts: false,
             perchSites: perchSites,
             waterChannels: terrain.extractWildlifeWaterChannels(course: course),
-            obstacleFootprints: obstacleFootprints
+            obstacleFootprints: obstacleFootprints,
+            treeFootprints: treeFootprints
         )
         let wildlife = WildlifeSystem.populate(course: course, query: wildlifeQuery, terrainMesh: terrainMesh)
 
