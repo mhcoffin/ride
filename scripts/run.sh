@@ -42,6 +42,35 @@ if ! [[ "$RIDE_GIT_COMMIT" =~ ^[A-Za-z0-9._-]+$ ]]; then
     exit 1
 fi
 
+# Optional 1-click Strava OAuth broker configuration (public Client ID + Worker base URL).
+# Set defaults below after deploying workers/strava-auth, or override via environment variables.
+DEFAULT_STRAVA_CLIENT_ID=""
+DEFAULT_STRAVA_BROKER_URL=""
+RIDE_STRAVA_CLIENT_ID="${RIDE_STRAVA_CLIENT_ID:-$DEFAULT_STRAVA_CLIENT_ID}"
+RIDE_STRAVA_BROKER_URL="${RIDE_STRAVA_BROKER_URL:-$DEFAULT_STRAVA_BROKER_URL}"
+
+STRAVA_PLIST_ENTRIES=""
+if [[ -n "$RIDE_STRAVA_CLIENT_ID" || -n "$RIDE_STRAVA_BROKER_URL" ]]; then
+    if [[ -z "$RIDE_STRAVA_CLIENT_ID" || -z "$RIDE_STRAVA_BROKER_URL" ]]; then
+        echo "Error: RIDE_STRAVA_CLIENT_ID and RIDE_STRAVA_BROKER_URL must both be set together." >&2
+        exit 1
+    fi
+    STRAVA_CLIENT_ID_REGEX='^[A-Za-z0-9._-]+$'
+    if ! [[ "$RIDE_STRAVA_CLIENT_ID" =~ $STRAVA_CLIENT_ID_REGEX ]]; then
+        echo "Error: Invalid RIDE_STRAVA_CLIENT_ID '$RIDE_STRAVA_CLIENT_ID'." >&2
+        exit 1
+    fi
+    STRAVA_BROKER_URL_REGEX='^(https://[A-Za-z0-9.-]+(:[0-9]+)?(/[^[:space:][:cntrl:]<>&"'"'"'?#@]*)?|http://(localhost|127\.0\.0\.1)(:[0-9]+)?(/[^[:space:][:cntrl:]<>&"'"'"'?#@]*)?)$'
+    if ! [[ "$RIDE_STRAVA_BROKER_URL" =~ $STRAVA_BROKER_URL_REGEX ]]; then
+        echo "Error: Invalid RIDE_STRAVA_BROKER_URL '$RIDE_STRAVA_BROKER_URL' (expected https://... or http://localhost...)." >&2
+        exit 1
+    fi
+    while [[ "$RIDE_STRAVA_BROKER_URL" == */ ]]; do
+        RIDE_STRAVA_BROKER_URL="${RIDE_STRAVA_BROKER_URL%/}"
+    done
+    STRAVA_PLIST_ENTRIES=$'    <key>RideStravaClientID</key>\n    <string>'"${RIDE_STRAVA_CLIENT_ID}"$'</string>\n    <key>RideStravaBrokerURL</key>\n    <string>'"${RIDE_STRAVA_BROKER_URL}"$'</string>'
+fi
+
 SWIFT_ARCH_ARGS=()
 if [[ -n "${RIDE_ARCH:-}" ]]; then
     if [[ "$RIDE_ARCH" != "arm64" && "$RIDE_ARCH" != "x86_64" ]]; then
@@ -99,6 +128,7 @@ ${ICON_PLIST_ENTRY}
     <string>${RIDE_BUILD_NUMBER}</string>
     <key>RideGitCommit</key>
     <string>${RIDE_GIT_COMMIT}</string>
+${STRAVA_PLIST_ENTRIES}
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>

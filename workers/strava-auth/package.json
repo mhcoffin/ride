@@ -1,0 +1,12 @@
+{
+  "name": "ride-strava-auth",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Stateless Cloudflare Worker OAuth token broker for Ride Strava sign-in",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "dev": "npx wrangler dev",
+    "deploy": "npx wrangler deploy"
+  }
+}

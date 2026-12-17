@@ -1,11 +1,98 @@
 import AppKit
+import AuthenticationServices
 import Darwin
 import Foundation
 import Network
 
 // MARK: - Strava Models & Errors
 
+public enum StravaAuthMode: String, Codable, Equatable, Sendable {
+    case broker
+    case personalApp
+}
+
+public struct StravaBrokerConfiguration: Equatable, Sendable {
+    public static let infoPlistClientIDKey = "RideStravaClientID"
+    public static let infoPlistBrokerURLKey = "RideStravaBrokerURL"
+    public static let envClientIDKey = "RIDE_STRAVA_CLIENT_ID"
+    public static let envBrokerURLKey = "RIDE_STRAVA_BROKER_URL"
+
+    public let clientID: String
+    public let baseURL: URL
+
+    public init?(clientID: String, baseURLString: String) {
+        let trimmedID = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty,
+              trimmedID.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              !trimmedID.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            return nil
+        }
+
+        let trimmedURL = baseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURL.isEmpty,
+              var comps = URLComponents(string: trimmedURL),
+              let scheme = comps.scheme?.lowercased(),
+              let host = comps.host?.lowercased(),
+              !host.isEmpty,
+              comps.user == nil,
+              comps.password == nil,
+              comps.query == nil,
+              comps.fragment == nil else {
+            return nil
+        }
+
+        let isAllowedScheme = (scheme == "https") || (scheme == "http" && (host == "localhost" || host == "127.0.0.1"))
+        guard isAllowedScheme else { return nil }
+
+        var normalizedPath = comps.path
+        while normalizedPath.hasSuffix("/") {
+            normalizedPath.removeLast()
+        }
+        comps.path = normalizedPath
+
+        guard let normalizedURL = comps.url else { return nil }
+        self.clientID = trimmedID
+        self.baseURL = normalizedURL
+    }
+
+    public var callbackURL: URL {
+        endpointURL(suffix: "/strava/callback")
+    }
+
+    public var exchangeURL: URL {
+        endpointURL(suffix: "/strava/exchange")
+    }
+
+    public var refreshURL: URL {
+        endpointURL(suffix: "/strava/refresh")
+    }
+
+    private func endpointURL(suffix: String) -> URL {
+        var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)!
+        comps.path = comps.path + suffix
+        return comps.url!
+    }
+
+    public static func loadDefault(
+        bundle: Bundle = .main,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> StravaBrokerConfiguration? {
+        let envID = environment[envClientIDKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let envURL = environment[envBrokerURLKey]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let plistID = (bundle.object(forInfoDictionaryKey: infoPlistClientIDKey) as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let plistURL = (bundle.object(forInfoDictionaryKey: infoPlistBrokerURLKey) as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let resolvedID = (envID?.isEmpty == false ? envID : plistID) ?? ""
+        let resolvedURL = (envURL?.isEmpty == false ? envURL : plistURL) ?? ""
+        return StravaBrokerConfiguration(clientID: resolvedID, baseURLString: resolvedURL)
+    }
+}
+
 public struct StravaCredentials: Codable, Equatable, Sendable {
+    public var authMode: StravaAuthMode
+    public var brokerBaseURL: String?
     public var clientID: String
     public var clientSecret: String
     public var accessToken: String?
@@ -15,6 +102,8 @@ public struct StravaCredentials: Codable, Equatable, Sendable {
     public var athleteID: Int64?
 
     public init(
+        authMode: StravaAuthMode = .personalApp,
+        brokerBaseURL: String? = nil,
         clientID: String = "",
         clientSecret: String = "",
         accessToken: String? = nil,
@@ -23,6 +112,8 @@ public struct StravaCredentials: Codable, Equatable, Sendable {
         athleteName: String? = nil,
         athleteID: Int64? = nil
     ) {
+        self.authMode = authMode
+        self.brokerBaseURL = brokerBaseURL
         self.clientID = clientID
         self.clientSecret = clientSecret
         self.accessToken = accessToken
@@ -32,15 +123,53 @@ public struct StravaCredentials: Codable, Equatable, Sendable {
         self.athleteID = athleteID
     }
 
-    public var hasAppConfig: Bool {
+    private enum CodingKeys: String, CodingKey {
+        case authMode
+        case brokerBaseURL
+        case clientID
+        case clientSecret
+        case accessToken
+        case refreshToken
+        case expiresAt
+        case athleteName
+        case athleteID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.authMode = try container.decodeIfPresent(StravaAuthMode.self, forKey: .authMode) ?? .personalApp
+        self.brokerBaseURL = try container.decodeIfPresent(String.self, forKey: .brokerBaseURL)
+        self.clientID = try container.decodeIfPresent(String.self, forKey: .clientID) ?? ""
+        self.clientSecret = try container.decodeIfPresent(String.self, forKey: .clientSecret) ?? ""
+        self.accessToken = try container.decodeIfPresent(String.self, forKey: .accessToken)
+        self.refreshToken = try container.decodeIfPresent(String.self, forKey: .refreshToken)
+        self.expiresAt = try container.decodeIfPresent(TimeInterval.self, forKey: .expiresAt)
+        self.athleteName = try container.decodeIfPresent(String.self, forKey: .athleteName)
+        self.athleteID = try container.decodeIfPresent(Int64.self, forKey: .athleteID)
+    }
+
+    public var hasPersonalAppConfig: Bool {
         !clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         !clientSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    public var hasAppConfig: Bool {
+        switch authMode {
+        case .broker:
+            return !clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .personalApp:
+            return hasPersonalAppConfig
+        }
+    }
+
     public var isAuthorized: Bool {
-        hasAppConfig &&
-        (refreshToken?.isEmpty == false) &&
-        (accessToken?.isEmpty == false)
+        let hasTokens = (refreshToken?.isEmpty == false) && (accessToken?.isEmpty == false)
+        switch authMode {
+        case .broker:
+            return hasTokens
+        case .personalApp:
+            return hasPersonalAppConfig && hasTokens
+        }
     }
 
     public func needsTokenRefresh(now: Date = Date(), leewaySeconds: TimeInterval = 300) -> Bool {
@@ -51,9 +180,11 @@ public struct StravaCredentials: Codable, Equatable, Sendable {
 
 public enum StravaError: LocalizedError, Equatable, Sendable {
     case missingAppCredentials
+    case brokerNotConfigured
     case notConnected
     case uploadAlreadyInProgress
     case oauthListenerFailed(reason: String)
+    case oauthSessionFailed(reason: String)
     case oauthDenied(reason: String)
     case oauthStateMismatch
     case oauthTimedOut
@@ -67,12 +198,16 @@ public enum StravaError: LocalizedError, Equatable, Sendable {
         switch self {
         case .missingAppCredentials:
             return "Enter your Strava API Client ID and Client Secret first (from strava.com/settings/api)."
+        case .brokerNotConfigured:
+            return "1-click Strava sign-in is not configured in this build yet. Configure RIDE_STRAVA_CLIENT_ID and RIDE_STRAVA_BROKER_URL, or use Advanced: personal Strava API app."
         case .notConnected:
             return "Strava is not connected yet. Connect your Strava account in Setup → Strava & Rides."
         case .uploadAlreadyInProgress:
             return "An upload is already in progress."
         case .oauthListenerFailed(let reason):
             return "Could not start local OAuth callback listener: \(reason)"
+        case .oauthSessionFailed(let reason):
+            return "Strava sign-in could not start: \(reason)"
         case .oauthDenied(let reason):
             return "Strava authorization was not granted: \(reason)"
         case .oauthStateMismatch:
@@ -224,15 +359,152 @@ public enum StravaMultipartBuilder {
         return nil
     }
 
-    /// Checks whether Strava's granted `scope` query parameter includes `activity:write`.
+    /// Checks whether Strava's granted `scope` query parameter explicitly includes `activity:write`.
     public static func hasActivityWriteScope(_ scopeParam: String?) -> Bool {
-        guard let scopeParam, !scopeParam.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return true
-        }
-        let scopes = scopeParam
+        guard let scopeParam else { return false }
+        let trimmed = scopeParam.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let scopes = trimmed
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         return scopes.contains("activity:write")
+    }
+
+    /// Parses a custom-scheme callback URL such as `ride://strava-callback?code=...&state=...&scope=...`.
+    public static func parseCallbackURL(
+        _ url: URL,
+        expectedScheme: String = "ride",
+        expectedHost: String = "strava-callback"
+    ) -> [String: String]? {
+        guard url.scheme?.lowercased() == expectedScheme.lowercased(),
+              url.host?.lowercased() == expectedHost.lowercased(),
+              url.path.isEmpty || url.path == "/",
+              let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        var dict: [String: String] = [:]
+        for item in comps.queryItems ?? [] {
+            dict[item.name] = item.value ?? ""
+        }
+        return dict
+    }
+
+    /// Validates OAuth callback query parameters (denial, CSRF state nonce, `activity:write` scope, and code).
+    public static func validateCallbackQuery(_ query: [String: String], expectedState: String) throws -> String {
+        if let err = query["error"], !err.isEmpty {
+            throw StravaError.oauthDenied(reason: err)
+        }
+        guard query["state"] == expectedState else {
+            throw StravaError.oauthStateMismatch
+        }
+        guard hasActivityWriteScope(query["scope"]) else {
+            throw StravaError.oauthDenied(
+                reason: "Please enable the 'Upload your activities' permission on Strava and reconnect."
+            )
+        }
+        guard let code = query["code"], !code.isEmpty else {
+            throw StravaError.invalidResponse(reason: "Missing authorization code from Strava.")
+        }
+        return code
+    }
+
+    /// Builds the Strava OAuth authorize URL for either the brokered or personal-app flow.
+    public static func buildAuthorizeURL(clientID: String, redirectURI: String, state: String) -> URL? {
+        var comps = URLComponents(string: "https://www.strava.com/oauth/authorize")!
+        comps.queryItems = [
+            URLQueryItem(name: "client_id", value: clientID),
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "redirect_uri", value: redirectURI),
+            URLQueryItem(name: "approval_prompt", value: "auto"),
+            URLQueryItem(name: "scope", value: "activity:write,read"),
+            URLQueryItem(name: "state", value: state)
+        ]
+        return comps.url
+    }
+}
+
+// MARK: - macOS ASWebAuthenticationSession Wrapper
+
+@MainActor
+public protocol StravaWebAuthSessionControlling: AnyObject {
+    func start(
+        authURL: URL,
+        callbackURLScheme: String,
+        completion: @escaping @MainActor (Result<URL, Error>) -> Void
+    ) -> Bool
+    func cancel()
+}
+
+@MainActor
+private final class SystemStravaWebAuthSessionController: NSObject, StravaWebAuthSessionControlling, ASWebAuthenticationPresentationContextProviding {
+    private var session: ASWebAuthenticationSession?
+
+    func start(
+        authURL: URL,
+        callbackURLScheme: String,
+        completion: @escaping @MainActor (Result<URL, Error>) -> Void
+    ) -> Bool {
+        let authSession = ASWebAuthenticationSession(
+            url: authURL,
+            callbackURLScheme: callbackURLScheme
+        ) { [weak self] callbackURL, error in
+            Task { @MainActor in
+                self?.session = nil
+                if let error {
+                    completion(.failure(error))
+                } else if let callbackURL {
+                    completion(.success(callbackURL))
+                } else {
+                    completion(.failure(StravaError.invalidResponse(reason: "Missing OAuth callback URL from Strava.")))
+                }
+            }
+        }
+        authSession.presentationContextProvider = self
+        authSession.prefersEphemeralWebBrowserSession = false
+        self.session = authSession
+        guard authSession.start() else {
+            self.session = nil
+            return false
+        }
+        return true
+    }
+
+    func cancel() {
+        session?.cancel()
+        session = nil
+    }
+
+    nonisolated func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        MainActor.assumeIsolated {
+            if let key = NSApp?.keyWindow { return key }
+            if let main = NSApp?.mainWindow { return main }
+            if let visible = NSApp?.windows.first(where: { $0.isVisible }) { return visible }
+            if let any = NSApp?.windows.first { return any }
+            return NSWindow()
+        }
+    }
+}
+
+@MainActor
+private final class WebAuthContinuationBox {
+    private var continuation: CheckedContinuation<URL, Error>?
+    private var isFinished = false
+
+    func attach(_ cont: CheckedContinuation<URL, Error>) -> Bool {
+        if isFinished {
+            cont.resume(throwing: CancellationError())
+            return false
+        }
+        continuation = cont
+        return true
+    }
+
+    func finish(with result: Result<URL, Error>) {
+        guard !isFinished else { return }
+        isFinished = true
+        let cont = continuation
+        continuation = nil
+        cont?.resume(with: result)
     }
 }
 
@@ -429,28 +701,40 @@ public final class StravaUploader: ObservableObject {
         }
     }
 
+    public let brokerConfiguration: StravaBrokerConfiguration?
+
     private var credentials: StravaCredentials
     private let credentialsURL: URL
     private let urlSession: URLSession
     private let userDefaults: UserDefaults
+    private let webAuthSessionFactory: @MainActor () -> any StravaWebAuthSessionControlling
     private var authTask: Task<Void, Never>?
     private var activeAuthID: UUID?
+    private var activeUploadID: UUID?
+    private var accountGeneration: UInt64 = 0
     private var activeLoopbackServer: StravaOAuthLoopbackServer?
+    private var activeWebAuthSession: (any StravaWebAuthSessionControlling)?
 
     public init(
         credentialsURL: URL? = nil,
         urlSession: URLSession = .shared,
-        userDefaults: UserDefaults = .standard
+        userDefaults: UserDefaults = .standard,
+        brokerConfiguration: StravaBrokerConfiguration? = StravaBrokerConfiguration.loadDefault(),
+        webAuthSessionFactory: (@MainActor () -> any StravaWebAuthSessionControlling)? = nil
     ) {
         self.credentialsURL = credentialsURL ?? Self.defaultCredentialsURL()
         self.urlSession = urlSession
         self.userDefaults = userDefaults
+        self.brokerConfiguration = brokerConfiguration
+        self.webAuthSessionFactory = webAuthSessionFactory ?? { SystemStravaWebAuthSessionController() }
         self.autoUploadOnFinish = userDefaults.bool(forKey: Self.autoUploadDefaultsKey)
 
         let loaded = Self.loadCredentials(from: self.credentialsURL) ?? StravaCredentials()
         self.credentials = loaded
-        self.clientID = loaded.clientID
-        self.clientSecret = loaded.clientSecret
+        if loaded.authMode == .personalApp {
+            self.clientID = loaded.clientID
+            self.clientSecret = loaded.clientSecret
+        }
         self.authState = loaded.isAuthorized ? .connected(athleteName: loaded.athleteName) : .disconnected
     }
 
@@ -462,8 +746,16 @@ public final class StravaUploader: ObservableObject {
             .appendingPathComponent("strava_credentials.json", isDirectory: false)
     }
 
+    public var isBrokerConfigured: Bool {
+        brokerConfiguration != nil
+    }
+
     public var isConnected: Bool {
         credentials.isAuthorized
+    }
+
+    public var connectedAuthMode: StravaAuthMode? {
+        credentials.isAuthorized ? credentials.authMode : nil
     }
 
     public var connectedAthleteName: String? {
@@ -471,6 +763,9 @@ public final class StravaUploader: ObservableObject {
     }
 
     public func saveAppCredentials() {
+        guard !credentials.isAuthorized || credentials.authMode == .personalApp else { return }
+        credentials.authMode = .personalApp
+        credentials.brokerBaseURL = nil
         credentials.clientID = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
         credentials.clientSecret = clientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         persistCredentials()
@@ -478,11 +773,18 @@ public final class StravaUploader: ObservableObject {
 
     public func disconnect() {
         cancelAuthorization()
+        accountGeneration &+= 1
+        activeUploadID = nil
         credentials.accessToken = nil
         credentials.refreshToken = nil
         credentials.expiresAt = nil
         credentials.athleteName = nil
         credentials.athleteID = nil
+        if credentials.authMode == .broker {
+            credentials.brokerBaseURL = nil
+            credentials.clientID = ""
+            credentials.clientSecret = ""
+        }
         persistCredentials()
         authState = .disconnected
         uploadState = .idle
@@ -490,6 +792,8 @@ public final class StravaUploader: ObservableObject {
 
     public func cancelAuthorization() {
         activeAuthID = nil
+        activeWebAuthSession?.cancel()
+        activeWebAuthSession = nil
         activeLoopbackServer?.stop()
         activeLoopbackServer = nil
         authTask?.cancel()
@@ -506,17 +810,112 @@ public final class StravaUploader: ObservableObject {
         uploadState = .idle
     }
 
-    /// Launches browser OAuth2 authorization with a temporary localhost callback server.
-    public func startAuthorization() {
-        saveAppCredentials()
-        guard credentials.hasAppConfig else {
-            authState = .failed(message: StravaError.missingAppCredentials.localizedDescription)
+    internal var activeAuthTaskForTesting: Task<Void, Never>? {
+        authTask
+    }
+
+    internal func waitForActiveAuthorizationForTesting() async {
+        await authTask?.value
+    }
+
+    /// Launches 1-click Strava OAuth via macOS `ASWebAuthenticationSession` and the configured stateless token broker.
+    public func startBrokerAuthorization() {
+        guard let config = brokerConfiguration else {
+            authState = .failed(message: StravaError.brokerNotConfigured.localizedDescription)
             return
         }
 
         cancelAuthorization()
-        let cid = credentials.clientID
-        let secret = credentials.clientSecret
+        let stateNonce = UUID().uuidString
+        let authID = UUID()
+        activeAuthID = authID
+
+        guard let authURL = StravaMultipartBuilder.buildAuthorizeURL(
+            clientID: config.clientID,
+            redirectURI: config.callbackURL.absoluteString,
+            state: stateNonce
+        ) else {
+            activeAuthID = nil
+            authState = .failed(message: StravaError.invalidResponse(reason: "Could not build Strava authorize URL.").localizedDescription)
+            return
+        }
+
+        authState = .waitingForBrowser
+        authTask = Task { [weak self] in
+            guard let self else { return }
+            let sessionController = self.webAuthSessionFactory()
+            self.activeWebAuthSession = sessionController
+            defer {
+                sessionController.cancel()
+                if self.activeWebAuthSession === sessionController {
+                    self.activeWebAuthSession = nil
+                }
+            }
+
+            do {
+                let callbackURL = try await self.runWebAuthSession(
+                    controller: sessionController,
+                    authURL: authURL,
+                    callbackURLScheme: "ride"
+                )
+                try Task.checkCancellation()
+                guard self.activeAuthID == authID else { return }
+
+                guard let query = StravaMultipartBuilder.parseCallbackURL(callbackURL) else {
+                    throw StravaError.invalidResponse(reason: "Unexpected Strava callback URL.")
+                }
+                let code = try StravaMultipartBuilder.validateCallbackQuery(query, expectedState: stateNonce)
+
+                self.authState = .exchangingToken
+                let tokenResp = try await self.postTokenRequest(
+                    to: config.exchangeURL,
+                    parameters: ["code": code]
+                )
+                try Task.checkCancellation()
+                guard self.activeAuthID == authID else { return }
+
+                self.accountGeneration &+= 1
+                self.activeUploadID = nil
+                self.uploadState = .idle
+                self.credentials.authMode = .broker
+                self.credentials.brokerBaseURL = config.baseURL.absoluteString
+                self.credentials.clientID = config.clientID
+                self.credentials.clientSecret = ""
+                self.credentials.accessToken = tokenResp.access_token
+                self.credentials.refreshToken = tokenResp.refresh_token
+                self.credentials.expiresAt = tokenResp.expires_at
+                self.credentials.athleteName = tokenResp.athlete?.fullName
+                self.credentials.athleteID = tokenResp.athlete?.id
+                self.activeAuthID = nil
+                self.persistCredentials()
+                self.authState = .connected(athleteName: self.credentials.athleteName)
+            } catch {
+                guard self.activeAuthID == authID else { return }
+                self.activeAuthID = nil
+                if Self.isWebAuthCancellation(error) {
+                    self.authState = self.credentials.isAuthorized
+                        ? .connected(athleteName: self.credentials.athleteName)
+                        : .disconnected
+                } else {
+                    self.authState = .failed(message: error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    /// Launches browser OAuth2 authorization with a personal Strava API app and a temporary localhost callback server.
+    public func startPersonalAppAuthorization() {
+        let trimmedID = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSecret = clientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty, !trimmedSecret.isEmpty else {
+            authState = .failed(message: StravaError.missingAppCredentials.localizedDescription)
+            return
+        }
+        saveAppCredentials()
+
+        cancelAuthorization()
+        let cid = trimmedID
+        let secret = trimmedSecret
         let stateNonce = UUID().uuidString
         let authID = UUID()
         activeAuthID = authID
@@ -539,16 +938,11 @@ public final class StravaUploader: ObservableObject {
                 guard self.activeAuthID == authID else { return }
 
                 let redirectURI = "http://localhost:\(port)/callback"
-                var comps = URLComponents(string: "https://www.strava.com/oauth/authorize")!
-                comps.queryItems = [
-                    URLQueryItem(name: "client_id", value: cid),
-                    URLQueryItem(name: "response_type", value: "code"),
-                    URLQueryItem(name: "redirect_uri", value: redirectURI),
-                    URLQueryItem(name: "approval_prompt", value: "auto"),
-                    URLQueryItem(name: "scope", value: "activity:write,read"),
-                    URLQueryItem(name: "state", value: stateNonce)
-                ]
-                guard let authURL = comps.url else {
+                guard let authURL = StravaMultipartBuilder.buildAuthorizeURL(
+                    clientID: cid,
+                    redirectURI: redirectURI,
+                    state: stateNonce
+                ) else {
                     throw StravaError.invalidResponse(reason: "Could not build Strava authorize URL.")
                 }
 
@@ -558,33 +952,26 @@ public final class StravaUploader: ObservableObject {
                 try Task.checkCancellation()
                 guard self.activeAuthID == authID else { return }
 
-                if let err = query["error"], !err.isEmpty {
-                    throw StravaError.oauthDenied(reason: err)
-                }
-                guard query["state"] == stateNonce else {
-                    throw StravaError.oauthStateMismatch
-                }
-                guard StravaMultipartBuilder.hasActivityWriteScope(query["scope"]) else {
-                    throw StravaError.oauthDenied(
-                        reason: "Please enable the 'Upload your activities' permission on Strava and reconnect."
-                    )
-                }
-                guard let code = query["code"], !code.isEmpty else {
-                    throw StravaError.invalidResponse(reason: "Missing authorization code from Strava.")
-                }
+                let code = try StravaMultipartBuilder.validateCallbackQuery(query, expectedState: stateNonce)
 
                 self.authState = .exchangingToken
                 let tokenResp = try await self.exchangeAuthorizationCode(code: code, clientID: cid, clientSecret: secret)
                 try Task.checkCancellation()
                 guard self.activeAuthID == authID else { return }
 
+                self.accountGeneration &+= 1
+                self.activeUploadID = nil
+                self.uploadState = .idle
+                self.credentials.authMode = .personalApp
+                self.credentials.brokerBaseURL = nil
                 self.credentials.clientID = cid
                 self.credentials.clientSecret = secret
                 self.credentials.accessToken = tokenResp.access_token
                 self.credentials.refreshToken = tokenResp.refresh_token
                 self.credentials.expiresAt = tokenResp.expires_at
-                self.credentials.athleteName = tokenResp.athlete?.fullName ?? self.credentials.athleteName
-                self.credentials.athleteID = tokenResp.athlete?.id ?? self.credentials.athleteID
+                self.credentials.athleteName = tokenResp.athlete?.fullName
+                self.credentials.athleteID = tokenResp.athlete?.id
+                self.activeAuthID = nil
                 self.persistCredentials()
                 self.authState = .connected(athleteName: self.credentials.athleteName)
             } catch is CancellationError {
@@ -593,9 +980,61 @@ public final class StravaUploader: ObservableObject {
                 return
             } catch {
                 guard self.activeAuthID == authID else { return }
+                self.activeAuthID = nil
                 self.authState = .failed(message: error.localizedDescription)
             }
         }
+    }
+
+    /// Backwards-compatible alias for the personal Strava API app authorization flow.
+    public func startAuthorization() {
+        startPersonalAppAuthorization()
+    }
+
+    private func runWebAuthSession(
+        controller: any StravaWebAuthSessionControlling,
+        authURL: URL,
+        callbackURLScheme: String
+    ) async throws -> URL {
+        let box = WebAuthContinuationBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
+                guard !Task.isCancelled else {
+                    controller.cancel()
+                    box.finish(with: .failure(CancellationError()))
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                guard box.attach(cont) else {
+                    controller.cancel()
+                    return
+                }
+                let started = controller.start(
+                    authURL: authURL,
+                    callbackURLScheme: callbackURLScheme
+                ) { result in
+                    box.finish(with: result)
+                }
+                if !started {
+                    box.finish(with: .failure(StravaError.oauthSessionFailed(
+                        reason: "macOS could not start the Strava sign-in session."
+                    )))
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                controller.cancel()
+                box.finish(with: .failure(CancellationError()))
+            }
+        }
+    }
+
+    private static func isWebAuthCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlErr = error as? URLError, urlErr.code == .cancelled { return true }
+        let nsErr = error as NSError
+        return nsErr.domain == ASWebAuthenticationSessionErrorDomain &&
+            nsErr.code == ASWebAuthenticationSessionError.canceledLogin.rawValue
     }
 
     /// Uploads a `.fit` file on disk to Strava, refreshing the OAuth token automatically if needed,
@@ -651,9 +1090,27 @@ public final class StravaUploader: ObservableObject {
             throw err
         }
 
+        let generationAtStart = accountGeneration
+        let uploadToken = UUID()
+        activeUploadID = uploadToken
         uploadState = .uploading
+        defer {
+            if activeUploadID == uploadToken {
+                activeUploadID = nil
+            }
+        }
+
+        func verifyActiveAccount() throws {
+            guard accountGeneration == generationAtStart,
+                  activeUploadID == uploadToken,
+                  credentials.isAuthorized else {
+                throw StravaError.notConnected
+            }
+        }
+
         do {
-            var token = try await ensureValidAccessToken(forceRefresh: false)
+            var token = try await ensureValidAccessToken(forceRefresh: false, expectedGeneration: generationAtStart)
+            try verifyActiveAccount()
             let initialResponse: StravaUploadStatusResponse
             do {
                 initialResponse = try await postUpload(
@@ -666,7 +1123,9 @@ public final class StravaUploader: ObservableObject {
                     trainer: trainer
                 )
             } catch StravaError.httpError(let code, _) where code == 401 {
-                token = try await ensureValidAccessToken(forceRefresh: true)
+                try verifyActiveAccount()
+                token = try await ensureValidAccessToken(forceRefresh: true, expectedGeneration: generationAtStart)
+                try verifyActiveAccount()
                 initialResponse = try await postUpload(
                     accessToken: token,
                     fitData: fitData,
@@ -678,6 +1137,7 @@ public final class StravaUploader: ObservableObject {
                 )
             }
 
+            try verifyActiveAccount()
             if let resolvedID = try resolveUploadResponse(initialResponse) {
                 uploadState = .succeeded(activityID: resolvedID)
                 return resolvedID
@@ -688,7 +1148,9 @@ public final class StravaUploader: ObservableObject {
 
             for _ in 0..<max(1, maxPollAttempts) {
                 try await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+                try verifyActiveAccount()
                 let status = try await fetchUploadStatus(accessToken: token, uploadID: uploadID)
+                try verifyActiveAccount()
                 if let resolvedID = try resolveUploadResponse(status) {
                     uploadState = .succeeded(activityID: resolvedID)
                     return resolvedID
@@ -697,7 +1159,9 @@ public final class StravaUploader: ObservableObject {
 
             throw StravaError.uploadTimedOut(uploadID: uploadID)
         } catch {
-            uploadState = .failed(message: error.localizedDescription)
+            if activeUploadID == uploadToken && accountGeneration == generationAtStart {
+                uploadState = .failed(message: error.localizedDescription)
+            }
             throw error
         }
     }
@@ -717,7 +1181,25 @@ public final class StravaUploader: ObservableObject {
 
     // MARK: - HTTP Requests
 
-    private func ensureValidAccessToken(forceRefresh: Bool) async throws -> String {
+    private func effectiveBrokerRefreshURL() -> URL? {
+        if let config = brokerConfiguration,
+           credentials.clientID.isEmpty || credentials.clientID == config.clientID {
+            return config.refreshURL
+        }
+        if let savedBaseURL = credentials.brokerBaseURL,
+           let savedConfig = StravaBrokerConfiguration(
+               clientID: credentials.clientID.isEmpty ? "broker" : credentials.clientID,
+               baseURLString: savedBaseURL
+           ) {
+            return savedConfig.refreshURL
+        }
+        return brokerConfiguration?.refreshURL
+    }
+
+    private func ensureValidAccessToken(forceRefresh: Bool, expectedGeneration: UInt64) async throws -> String {
+        guard accountGeneration == expectedGeneration, credentials.isAuthorized else {
+            throw StravaError.notConnected
+        }
         if !forceRefresh,
            let token = credentials.accessToken,
            !token.isEmpty,
@@ -729,12 +1211,33 @@ public final class StravaUploader: ObservableObject {
             throw StravaError.notConnected
         }
 
+        let authModeAtStart = credentials.authMode
         do {
-            let refreshed = try await refreshAccessToken(
-                refreshToken: refreshToken,
-                clientID: credentials.clientID,
-                clientSecret: credentials.clientSecret
-            )
+            let refreshed: StravaTokenResponse
+            switch authModeAtStart {
+            case .broker:
+                guard let refreshURL = effectiveBrokerRefreshURL() else {
+                    throw StravaError.brokerNotConfigured
+                }
+                refreshed = try await postTokenRequest(
+                    to: refreshURL,
+                    parameters: ["refresh_token": refreshToken]
+                )
+            case .personalApp:
+                refreshed = try await refreshAccessToken(
+                    refreshToken: refreshToken,
+                    clientID: credentials.clientID,
+                    clientSecret: credentials.clientSecret
+                )
+            }
+
+            guard accountGeneration == expectedGeneration,
+                  credentials.isAuthorized,
+                  credentials.authMode == authModeAtStart,
+                  credentials.refreshToken == refreshToken else {
+                throw StravaError.notConnected
+            }
+
             credentials.accessToken = refreshed.access_token
             credentials.refreshToken = refreshed.refresh_token
             credentials.expiresAt = refreshed.expires_at
@@ -745,7 +1248,11 @@ public final class StravaUploader: ObservableObject {
             authState = .connected(athleteName: credentials.athleteName)
             return refreshed.access_token
         } catch {
-            if case StravaError.httpError(let code, _) = error, code == 400 || code == 401 {
+            if case StravaError.httpError(let code, _) = error,
+               code == 400 || code == 401,
+               accountGeneration == expectedGeneration,
+               credentials.isAuthorized,
+               credentials.refreshToken == refreshToken {
                 authState = .failed(message: "Strava session expired or revoked — please reconnect.")
             }
             throw error
@@ -757,12 +1264,15 @@ public final class StravaUploader: ObservableObject {
         clientID: String,
         clientSecret: String
     ) async throws -> StravaTokenResponse {
-        try await postTokenRequest(parameters: [
-            "client_id": clientID,
-            "client_secret": clientSecret,
-            "code": code,
-            "grant_type": "authorization_code"
-        ])
+        try await postTokenRequest(
+            to: URL(string: "https://www.strava.com/oauth/token")!,
+            parameters: [
+                "client_id": clientID,
+                "client_secret": clientSecret,
+                "code": code,
+                "grant_type": "authorization_code"
+            ]
+        )
     }
 
     private func refreshAccessToken(
@@ -770,18 +1280,22 @@ public final class StravaUploader: ObservableObject {
         clientID: String,
         clientSecret: String
     ) async throws -> StravaTokenResponse {
-        try await postTokenRequest(parameters: [
-            "client_id": clientID,
-            "client_secret": clientSecret,
-            "refresh_token": refreshToken,
-            "grant_type": "refresh_token"
-        ])
+        try await postTokenRequest(
+            to: URL(string: "https://www.strava.com/oauth/token")!,
+            parameters: [
+                "client_id": clientID,
+                "client_secret": clientSecret,
+                "refresh_token": refreshToken,
+                "grant_type": "refresh_token"
+            ]
+        )
     }
 
-    private func postTokenRequest(parameters: [String: String]) async throws -> StravaTokenResponse {
-        var req = URLRequest(url: URL(string: "https://www.strava.com/oauth/token")!)
+    private func postTokenRequest(to url: URL, parameters: [String: String]) async throws -> StravaTokenResponse {
+        var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.httpBody = try JSONSerialization.data(withJSONObject: parameters)
 
         let (data, response) = try await urlSession.data(for: req)

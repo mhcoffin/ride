@@ -1168,6 +1168,7 @@ public final class RideEngine: ObservableObject {
 
     public func handleIncomingURL(_ url: URL) {
         guard url.scheme?.lowercased() == "ride" else { return }
+        if url.host?.lowercased() == "strava-callback" { return }
         do {
             let result = try WorkoutShorthandParser.parseRideImportCapture(url)
             if let memberFTP = result.memberFTP {

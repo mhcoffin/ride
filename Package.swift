@@ -26,6 +26,7 @@ let package = Package(
                 .linkedFramework("ImageIO"),
                 .linkedFramework("CoreBluetooth"),
                 .linkedFramework("WebKit"),
+                .linkedFramework("AuthenticationServices"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI")
             ]

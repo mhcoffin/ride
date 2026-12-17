@@ -1,3 +1,4 @@
+import AuthenticationServices
 import XCTest
 import MetalKit
 import simd
@@ -18,6 +19,7 @@ final class ActivityAndStravaTests: XCTestCase {
             try? FileManager.default.removeItem(at: tempRoot)
         }
         MockStravaURLProtocol.handler = nil
+        MockStravaURLProtocol.asyncHandler = nil
         try super.tearDownWithError()
     }
 
@@ -644,6 +646,9 @@ final class ActivityAndStravaTests: XCTestCase {
 
         XCTAssertTrue(StravaMultipartBuilder.hasActivityWriteScope("read,activity:write"))
         XCTAssertFalse(StravaMultipartBuilder.hasActivityWriteScope("read"))
+        XCTAssertFalse(StravaMultipartBuilder.hasActivityWriteScope(nil))
+        XCTAssertFalse(StravaMultipartBuilder.hasActivityWriteScope(""))
+        XCTAssertFalse(StravaMultipartBuilder.hasActivityWriteScope("   "))
         XCTAssertEqual(
             StravaMultipartBuilder.extractDuplicateActivityID(from: "ride.fit duplicate of activity 987654321"),
             987654321
@@ -702,7 +707,12 @@ final class ActivityAndStravaTests: XCTestCase {
             return (404, Data())
         }
 
-        let uploader = StravaUploader(credentialsURL: credsURL, urlSession: mockSession, userDefaults: defaults)
+        let uploader = StravaUploader(
+            credentialsURL: credsURL,
+            urlSession: mockSession,
+            userDefaults: defaults,
+            brokerConfiguration: nil
+        )
         let activityID = try await uploader.uploadFITData(
             Data([0x0E, 0x20, 0x00, 0x00]),
             fileName: "test.fit",
@@ -816,6 +826,814 @@ final class ActivityAndStravaTests: XCTestCase {
         } catch is CancellationError {
             // expected
         }
+    }
+
+    func testStravaBrokerConfigurationValidationAndLoading() throws {
+        let valid = try XCTUnwrap(
+            StravaBrokerConfiguration(
+                clientID: " 12345 ",
+                baseURLString: "https://ride-strava-auth.example.workers.dev///"
+            )
+        )
+        XCTAssertEqual(valid.clientID, "12345")
+        XCTAssertEqual(valid.baseURL.absoluteString, "https://ride-strava-auth.example.workers.dev")
+        XCTAssertEqual(valid.callbackURL.absoluteString, "https://ride-strava-auth.example.workers.dev/strava/callback")
+        XCTAssertEqual(valid.exchangeURL.absoluteString, "https://ride-strava-auth.example.workers.dev/strava/exchange")
+        XCTAssertEqual(valid.refreshURL.absoluteString, "https://ride-strava-auth.example.workers.dev/strava/refresh")
+
+        let prefixed = try XCTUnwrap(
+            StravaBrokerConfiguration(clientID: "99", baseURLString: "https://auth.example.com/ride/")
+        )
+        XCTAssertEqual(prefixed.callbackURL.absoluteString, "https://auth.example.com/ride/strava/callback")
+
+        let localDev = try XCTUnwrap(
+            StravaBrokerConfiguration(clientID: "99", baseURLString: "http://localhost:8787/")
+        )
+        XCTAssertEqual(localDev.exchangeURL.absoluteString, "http://localhost:8787/strava/exchange")
+        XCTAssertNotNil(StravaBrokerConfiguration(clientID: "99", baseURLString: "http://127.0.0.1:8787"))
+
+        // Reject insecure remote HTTP, empty/malformed IDs, query/fragment/userinfo, or missing host
+        XCTAssertNil(StravaBrokerConfiguration(clientID: "99", baseURLString: "http://evil.example.com"))
+        XCTAssertNil(StravaBrokerConfiguration(clientID: "", baseURLString: "https://broker.example.workers.dev"))
+        XCTAssertNil(StravaBrokerConfiguration(clientID: "bad id", baseURLString: "https://broker.example.workers.dev"))
+        XCTAssertNil(StravaBrokerConfiguration(clientID: "99", baseURLString: "https://broker.example.workers.dev?foo=bar"))
+        XCTAssertNil(StravaBrokerConfiguration(clientID: "99", baseURLString: "https://broker.example.workers.dev#frag"))
+        XCTAssertNil(StravaBrokerConfiguration(clientID: "99", baseURLString: "https://user:pass@broker.example.workers.dev"))
+        XCTAssertNil(StravaBrokerConfiguration(clientID: "99", baseURLString: "https:///"))
+
+        // Environment loading
+        let fromEnv = StravaBrokerConfiguration.loadDefault(
+            bundle: Bundle(for: Self.self),
+            environment: [
+                StravaBrokerConfiguration.envClientIDKey: "54321",
+                StravaBrokerConfiguration.envBrokerURLKey: "https://env-broker.example.workers.dev/"
+            ]
+        )
+        XCTAssertEqual(fromEnv?.clientID, "54321")
+        XCTAssertEqual(fromEnv?.baseURL.absoluteString, "https://env-broker.example.workers.dev")
+
+        XCTAssertNil(
+            StravaBrokerConfiguration.loadDefault(
+                bundle: Bundle(for: Self.self),
+                environment: [StravaBrokerConfiguration.envClientIDKey: "54321"]
+            )
+        )
+    }
+
+    func testStravaCallbackURLParsingAndValidation() throws {
+        let validURL = URL(string: "ride://strava-callback?code=auth-42&state=nonce-9&scope=read,activity:write")!
+        let parsed = try XCTUnwrap(StravaMultipartBuilder.parseCallbackURL(validURL))
+        XCTAssertEqual(parsed["code"], "auth-42")
+        XCTAssertEqual(parsed["state"], "nonce-9")
+        XCTAssertEqual(parsed["scope"], "read,activity:write")
+
+        let code = try StravaMultipartBuilder.validateCallbackQuery(parsed, expectedState: "nonce-9")
+        XCTAssertEqual(code, "auth-42")
+
+        // Reject unexpected scheme, host, or extra path segments
+        XCTAssertNil(StravaMultipartBuilder.parseCallbackURL(URL(string: "https://strava-callback?code=a")!))
+        XCTAssertNil(StravaMultipartBuilder.parseCallbackURL(URL(string: "ride://import?code=a")!))
+        XCTAssertNil(StravaMultipartBuilder.parseCallbackURL(URL(string: "ride://strava-callback/unexpected?code=a")!))
+
+        // Error, state mismatch, missing scope, and missing code validation
+        XCTAssertThrowsError(
+            try StravaMultipartBuilder.validateCallbackQuery(["error": "access_denied", "state": "nonce-9"], expectedState: "nonce-9")
+        ) { error in
+            XCTAssertEqual(error as? StravaError, .oauthDenied(reason: "access_denied"))
+        }
+
+        XCTAssertThrowsError(
+            try StravaMultipartBuilder.validateCallbackQuery(["code": "c1", "state": "wrong", "scope": "activity:write"], expectedState: "nonce-9")
+        ) { error in
+            XCTAssertEqual(error as? StravaError, .oauthStateMismatch)
+        }
+
+        XCTAssertThrowsError(
+            try StravaMultipartBuilder.validateCallbackQuery(["code": "c1", "state": "nonce-9", "scope": "read"], expectedState: "nonce-9")
+        ) { error in
+            guard case .oauthDenied = error as? StravaError else {
+                return XCTFail("Expected oauthDenied for missing activity:write scope, got \(error)")
+            }
+        }
+
+        XCTAssertThrowsError(
+            try StravaMultipartBuilder.validateCallbackQuery(["state": "nonce-9", "scope": "read,activity:write"], expectedState: "nonce-9")
+        ) { error in
+            guard case .invalidResponse = error as? StravaError else {
+                return XCTFail("Expected invalidResponse for missing code, got \(error)")
+            }
+        }
+
+        let authURL = try XCTUnwrap(
+            StravaMultipartBuilder.buildAuthorizeURL(
+                clientID: "777",
+                redirectURI: "https://broker.example.workers.dev/strava/callback",
+                state: "st-1"
+            )
+        )
+        let authComps = try XCTUnwrap(URLComponents(url: authURL, resolvingAgainstBaseURL: false))
+        let authQuery = Dictionary(uniqueKeysWithValues: (authComps.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        XCTAssertEqual(authQuery["client_id"], "777")
+        XCTAssertEqual(authQuery["redirect_uri"], "https://broker.example.workers.dev/strava/callback")
+        XCTAssertEqual(authQuery["state"], "st-1")
+        XCTAssertEqual(authQuery["scope"], "activity:write,read")
+    }
+
+    @MainActor
+    func testStravaCredentialsModeHandlingAndLegacyBYOMigration() throws {
+        // Legacy BYO JSON without `authMode` or `brokerBaseURL` must decode cleanly as `.personalApp`
+        let legacyJSON = """
+        {
+          "clientID": "12345",
+          "clientSecret": "legacy-secret",
+          "accessToken": "at-legacy",
+          "refreshToken": "rt-legacy",
+          "expiresAt": 1800000000,
+          "athleteName": "Legacy Rider",
+          "athleteID": 7
+        }
+        """.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(StravaCredentials.self, from: legacyJSON)
+        XCTAssertEqual(decodedLegacy.authMode, .personalApp)
+        XCTAssertNil(decodedLegacy.brokerBaseURL)
+        XCTAssertTrue(decodedLegacy.hasPersonalAppConfig)
+        XCTAssertTrue(decodedLegacy.hasAppConfig)
+        XCTAssertTrue(decodedLegacy.isAuthorized)
+
+        let legacyURL = tempRoot.appendingPathComponent("legacy_strava.json")
+        try legacyJSON.write(to: legacyURL)
+        let legacyUploader = StravaUploader(
+            credentialsURL: legacyURL,
+            userDefaults: makeIsolatedDefaults(),
+            brokerConfiguration: nil
+        )
+        XCTAssertTrue(legacyUploader.isConnected)
+        XCTAssertEqual(legacyUploader.connectedAuthMode, .personalApp)
+        XCTAssertEqual(legacyUploader.clientID, "12345")
+        XCTAssertEqual(legacyUploader.clientSecret, "legacy-secret")
+
+        // Broker credentials do NOT require clientSecret and do NOT leak broker clientID into personal-app text fields
+        let brokerCreds = StravaCredentials(
+            authMode: .broker,
+            brokerBaseURL: "https://broker.example.workers.dev",
+            clientID: "99887",
+            clientSecret: "",
+            accessToken: "at-broker",
+            refreshToken: "rt-broker",
+            expiresAt: 1800000000,
+            athleteName: "Broker Rider",
+            athleteID: 99
+        )
+        XCTAssertFalse(brokerCreds.hasPersonalAppConfig)
+        XCTAssertTrue(brokerCreds.hasAppConfig)
+        XCTAssertTrue(brokerCreds.isAuthorized)
+
+        let brokerURL = tempRoot.appendingPathComponent("broker_strava.json")
+        try JSONEncoder().encode(brokerCreds).write(to: brokerURL)
+        let brokerUploader = StravaUploader(
+            credentialsURL: brokerURL,
+            userDefaults: makeIsolatedDefaults(),
+            brokerConfiguration: StravaBrokerConfiguration(
+                clientID: "99887",
+                baseURLString: "https://broker.example.workers.dev"
+            )
+        )
+        XCTAssertTrue(brokerUploader.isConnected)
+        XCTAssertEqual(brokerUploader.connectedAuthMode, .broker)
+        XCTAssertEqual(brokerUploader.connectedAthleteName, "Broker Rider")
+        XCTAssertEqual(brokerUploader.clientID, "", "Broker clientID must not populate personal API app field")
+        XCTAssertEqual(brokerUploader.clientSecret, "")
+
+        // Personal-app credentials missing clientSecret must NOT be authorized
+        let brokenPersonal = StravaCredentials(
+            authMode: .personalApp,
+            clientID: "12345",
+            clientSecret: "",
+            accessToken: "at",
+            refreshToken: "rt"
+        )
+        XCTAssertFalse(brokenPersonal.isAuthorized)
+
+        // RideEngine.handleIncomingURL must silently ignore `ride://strava-callback` without raising importError
+        let recorder = ActivityRecorder(
+            activitiesDirectory: tempRoot.appendingPathComponent("CallbackIgnore", isDirectory: true),
+            iCloudMirrorDirectory: nil
+        )
+        let engine = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            activityRecorder: recorder,
+            userDefaults: makeIsolatedDefaults(),
+            appSupportDirectory: tempRoot.appendingPathComponent("AppSupport", isDirectory: true)
+        )
+        engine.handleIncomingURL(URL(string: "ride://strava-callback?code=abc&state=123")!)
+        XCTAssertNil(engine.importError)
+    }
+
+    @MainActor
+    func testStravaBrokerOneClickAuthExchangeRefreshAndDirectUpload() async throws {
+        let credsURL = tempRoot.appendingPathComponent("broker_flow_creds.json")
+        let brokerConfig = try XCTUnwrap(
+            StravaBrokerConfiguration(
+                clientID: "99887",
+                baseURLString: "https://ride-strava.example.workers.dev"
+            )
+        )
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockStravaURLProtocol.self]
+        let mockSession = URLSession(configuration: config)
+
+        let mockAuthController = MockStravaWebAuthSessionController { authURL, callbackScheme, completion in
+            XCTAssertEqual(callbackScheme, "ride")
+            let comps = URLComponents(url: authURL, resolvingAgainstBaseURL: false)
+            let q = Dictionary(uniqueKeysWithValues: (comps?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+            XCTAssertEqual(q["client_id"], "99887")
+            XCTAssertEqual(q["redirect_uri"], "https://ride-strava.example.workers.dev/strava/callback")
+            XCTAssertEqual(q["scope"], "activity:write,read")
+            let state = q["state"] ?? ""
+            XCTAssertFalse(state.isEmpty)
+
+            let callback = URL(string: "ride://strava-callback?code=broker-auth-code&state=\(state)&scope=read,activity:write")!
+            completion(.success(callback))
+            return true
+        }
+
+        var exchangeBody: [String: String]?
+        var hitDirectStravaOAuth = false
+        MockStravaURLProtocol.handler = { request in
+            let urlStr = request.url?.absoluteString ?? ""
+            if urlStr == "https://www.strava.com/oauth/token" {
+                hitDirectStravaOAuth = true
+                return (500, Data())
+            }
+            if urlStr == "https://ride-strava.example.workers.dev/strava/exchange" {
+                exchangeBody = Self.decodeJSONStringMap(from: request)
+                let json = """
+                {
+                  "access_token": "broker-at-1",
+                  "refresh_token": "broker-rt-1",
+                  "expires_at": \(Int(Date().timeIntervalSince1970 - 60)),
+                  "athlete": {"id": 314, "firstname": "Grace", "lastname": "Hopper"}
+                }
+                """
+                return (200, Data(json.utf8))
+            }
+            return (404, Data())
+        }
+
+        let uploader = StravaUploader(
+            credentialsURL: credsURL,
+            urlSession: mockSession,
+            userDefaults: makeIsolatedDefaults(),
+            brokerConfiguration: brokerConfig,
+            webAuthSessionFactory: { mockAuthController }
+        )
+        XCTAssertTrue(uploader.isBrokerConfigured)
+        uploader.startBrokerAuthorization()
+        await uploader.waitForActiveAuthorizationForTesting()
+
+        XCTAssertFalse(hitDirectStravaOAuth)
+        XCTAssertEqual(exchangeBody, ["code": "broker-auth-code"])
+        XCTAssertTrue(uploader.isConnected)
+        XCTAssertEqual(uploader.connectedAuthMode, .broker)
+        XCTAssertEqual(uploader.connectedAthleteName, "Grace Hopper")
+        XCTAssertEqual(uploader.authState, .connected(athleteName: "Grace Hopper"))
+        XCTAssertEqual(uploader.clientID, "")
+        XCTAssertEqual(uploader.clientSecret, "")
+
+        // Verify persisted credentials use broker mode without clientSecret and 0o600 permissions
+        let persistedData = try Data(contentsOf: credsURL)
+        let persisted = try JSONDecoder().decode(StravaCredentials.self, from: persistedData)
+        XCTAssertEqual(persisted.authMode, .broker)
+        XCTAssertEqual(persisted.brokerBaseURL, "https://ride-strava.example.workers.dev")
+        XCTAssertEqual(persisted.clientID, "99887")
+        XCTAssertEqual(persisted.clientSecret, "")
+        let attrs = try FileManager.default.attributesOfItem(atPath: credsURL.path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+
+        // Expired token triggers POST /strava/refresh through the broker, while .fit upload & polling go directly to Strava
+        var refreshBody: [String: String]?
+        var uploadedAuthHeader: String?
+        var polledAuthHeader: String?
+        MockStravaURLProtocol.handler = { request in
+            let urlStr = request.url?.absoluteString ?? ""
+            if urlStr == "https://www.strava.com/oauth/token" {
+                hitDirectStravaOAuth = true
+                return (500, Data())
+            }
+            if urlStr == "https://ride-strava.example.workers.dev/strava/refresh" {
+                refreshBody = Self.decodeJSONStringMap(from: request)
+                let json = """
+                {
+                  "access_token": "broker-at-2",
+                  "refresh_token": "broker-rt-2",
+                  "expires_at": \(Int(Date().timeIntervalSince1970 + 21600))
+                }
+                """
+                return (200, Data(json.utf8))
+            }
+            if urlStr == "https://www.strava.com/api/v3/uploads" {
+                uploadedAuthHeader = request.value(forHTTPHeaderField: "Authorization")
+                return (201, Data(#"{"id":4040,"status":"processing","activity_id":null,"error":null}"#.utf8))
+            }
+            if urlStr == "https://www.strava.com/api/v3/uploads/4040" {
+                polledAuthHeader = request.value(forHTTPHeaderField: "Authorization")
+                return (200, Data(#"{"id":4040,"status":"ready","activity_id":246810,"error":null}"#.utf8))
+            }
+            return (404, Data())
+        }
+
+        let activityID = try await uploader.uploadFITData(
+            Data([0x0E, 0x20, 0x00, 0x00]),
+            fileName: "broker_ride.fit",
+            title: "Broker Ride",
+            description: "Direct upload test",
+            externalID: "broker-ride-1",
+            pollIntervalNanoseconds: 2_000_000
+        )
+        XCTAssertFalse(hitDirectStravaOAuth)
+        XCTAssertEqual(refreshBody, ["refresh_token": "broker-rt-1"])
+        XCTAssertEqual(uploadedAuthHeader, "Bearer broker-at-2")
+        XCTAssertEqual(polledAuthHeader, "Bearer broker-at-2")
+        XCTAssertEqual(activityID, 246810)
+
+        // Revoked refresh via broker transitions authState to .failed
+        MockStravaURLProtocol.handler = { request in
+            let urlStr = request.url?.absoluteString ?? ""
+            if urlStr == "https://www.strava.com/api/v3/uploads" {
+                return (401, Data(#"{"message":"Authorization Error"}"#.utf8))
+            }
+            if urlStr == "https://ride-strava.example.workers.dev/strava/refresh" {
+                return (401, Data(#"{"error":"strava_oauth_error","message":"Authorization Error"}"#.utf8))
+            }
+            return (404, Data())
+        }
+        do {
+            _ = try await uploader.uploadFITData(
+                Data([0x0E, 0x20]),
+                fileName: "revoked_broker.fit",
+                title: "Revoked",
+                description: "",
+                externalID: "broker-ride-2",
+                pollIntervalNanoseconds: 2_000_000
+            )
+            XCTFail("Expected httpError on revoked broker refresh")
+        } catch {
+            guard case .failed = uploader.authState else {
+                return XCTFail("Expected authState == .failed after revoked broker refresh, got \(uploader.authState)")
+            }
+        }
+
+        // Disconnect clears broker state cleanly
+        uploader.disconnect()
+        XCTAssertFalse(uploader.isConnected)
+        XCTAssertNil(uploader.connectedAuthMode)
+        XCTAssertEqual(uploader.authState, .disconnected)
+        let cleared = try JSONDecoder().decode(StravaCredentials.self, from: Data(contentsOf: credsURL))
+        XCTAssertNil(cleared.brokerBaseURL)
+        XCTAssertEqual(cleared.clientID, "")
+        XCTAssertNil(cleared.accessToken)
+        XCTAssertNil(cleared.refreshToken)
+    }
+
+    @MainActor
+    func testStravaBrokerAuthCancellationErrorsAndMissingConfig() async throws {
+        let brokerConfig = try XCTUnwrap(
+            StravaBrokerConfiguration(clientID: "99887", baseURLString: "https://ride-strava.example.workers.dev")
+        )
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockStravaURLProtocol.self]
+        let mockSession = URLSession(configuration: config)
+
+        // 1. Missing broker configuration fails cleanly with .brokerNotConfigured
+        let unconfigured = StravaUploader(
+            credentialsURL: tempRoot.appendingPathComponent("unconfigured.json"),
+            urlSession: mockSession,
+            userDefaults: makeIsolatedDefaults(),
+            brokerConfiguration: nil
+        )
+        XCTAssertFalse(unconfigured.isBrokerConfigured)
+        unconfigured.startBrokerAuthorization()
+        XCTAssertEqual(unconfigured.authState, .failed(message: StravaError.brokerNotConfigured.localizedDescription))
+
+        // 2. User dismissing ASWebAuthenticationSession restores .disconnected (no error banner)
+        let canceledController = MockStravaWebAuthSessionController { _, _, completion in
+            let err = NSError(
+                domain: ASWebAuthenticationSessionErrorDomain,
+                code: ASWebAuthenticationSessionError.canceledLogin.rawValue
+            )
+            completion(.failure(err))
+            return true
+        }
+        let canceledUploader = StravaUploader(
+            credentialsURL: tempRoot.appendingPathComponent("canceled.json"),
+            urlSession: mockSession,
+            userDefaults: makeIsolatedDefaults(),
+            brokerConfiguration: brokerConfig,
+            webAuthSessionFactory: { canceledController }
+        )
+        canceledUploader.startBrokerAuthorization()
+        await canceledUploader.waitForActiveAuthorizationForTesting()
+        XCTAssertEqual(canceledUploader.authState, .disconnected)
+
+        // 3. Explicit cancelAuthorization() cancels the active web auth session, finishes the captured task,
+        //    and ignores any late callback arriving after cancellation.
+        var lateCallback: (@MainActor (Result<URL, Error>) -> Void)?
+        let sessionStartedExp = expectation(description: "web auth session started")
+        let pendingController = MockStravaWebAuthSessionController { _, _, completion in
+            lateCallback = completion
+            sessionStartedExp.fulfill()
+            return true
+        }
+        let cancelableUploader = StravaUploader(
+            credentialsURL: tempRoot.appendingPathComponent("explicit_cancel.json"),
+            urlSession: mockSession,
+            userDefaults: makeIsolatedDefaults(),
+            brokerConfiguration: brokerConfig,
+            webAuthSessionFactory: { pendingController }
+        )
+        cancelableUploader.startBrokerAuthorization()
+        let capturedAuthTask = try XCTUnwrap(cancelableUploader.activeAuthTaskForTesting)
+        await fulfillment(of: [sessionStartedExp], timeout: 2.0)
+        XCTAssertEqual(cancelableUploader.authState, .waitingForBrowser)
+
+        let taskFinishedExp = expectation(description: "canceled auth task finished")
+        let taskWatcher = Task {
+            await capturedAuthTask.value
+            taskFinishedExp.fulfill()
+        }
+        cancelableUploader.cancelAuthorization()
+        await fulfillment(of: [taskFinishedExp], timeout: 2.0)
+        taskWatcher.cancel()
+        XCTAssertGreaterThanOrEqual(pendingController.cancelCount, 1)
+        XCTAssertEqual(cancelableUploader.authState, .disconnected)
+
+        // Late callback firing after cancellation must not crash or alter authState
+        lateCallback?(.success(URL(string: "ride://strava-callback?code=late&state=stale&scope=read,activity:write")!))
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(cancelableUploader.authState, .disconnected)
+
+        // 4. CSRF state mismatch rejects without calling /strava/exchange
+        var exchangeCalled = false
+        MockStravaURLProtocol.handler = { _ in
+            exchangeCalled = true
+            return (200, Data())
+        }
+        let badStateController = MockStravaWebAuthSessionController { _, _, completion in
+            completion(.success(URL(string: "ride://strava-callback?code=c1&state=wrong-nonce&scope=read,activity:write")!))
+            return true
+        }
+        let badStateUploader = StravaUploader(
+            credentialsURL: tempRoot.appendingPathComponent("bad_state.json"),
+            urlSession: mockSession,
+            userDefaults: makeIsolatedDefaults(),
+            brokerConfiguration: brokerConfig,
+            webAuthSessionFactory: { badStateController }
+        )
+        badStateUploader.startBrokerAuthorization()
+        await badStateUploader.waitForActiveAuthorizationForTesting()
+        XCTAssertFalse(exchangeCalled)
+        XCTAssertEqual(badStateUploader.authState, .failed(message: StravaError.oauthStateMismatch.localizedDescription))
+
+        // 5. Missing, blank, whitespace-only, or read-only scope all reject without calling /strava/exchange
+        let invalidScopeQueries = [
+            "scope=read",
+            "scope=",
+            "scope=%20%20",
+            nil
+        ]
+        for (idx, scopePart) in invalidScopeQueries.enumerated() {
+            let scopeController = MockStravaWebAuthSessionController { authURL, _, completion in
+                let comps = URLComponents(url: authURL, resolvingAgainstBaseURL: false)
+                let state = comps?.queryItems?.first(where: { $0.name == "state" })?.value ?? ""
+                let suffix = scopePart.map { "&\($0)" } ?? ""
+                completion(.success(URL(string: "ride://strava-callback?code=c1&state=\(state)\(suffix)")!))
+                return true
+            }
+            let scopeUploader = StravaUploader(
+                credentialsURL: tempRoot.appendingPathComponent("missing_scope_\(idx).json"),
+                urlSession: mockSession,
+                userDefaults: makeIsolatedDefaults(),
+                brokerConfiguration: brokerConfig,
+                webAuthSessionFactory: { scopeController }
+            )
+            scopeUploader.startBrokerAuthorization()
+            await scopeUploader.waitForActiveAuthorizationForTesting()
+            XCTAssertFalse(exchangeCalled, "Broker exchange must not be called for invalid scope case \(idx)")
+            guard case .failed(let scopeMsg) = scopeUploader.authState else {
+                return XCTFail("Expected .failed for invalid scope case \(idx), got \(scopeUploader.authState)")
+            }
+            XCTAssertTrue(scopeMsg.contains("Upload your activities"))
+        }
+
+        // 6. Session start() returning false reports failure cleanly
+        let failedStartController = MockStravaWebAuthSessionController { _, _, _ in false }
+        let failedStartUploader = StravaUploader(
+            credentialsURL: tempRoot.appendingPathComponent("failed_start.json"),
+            urlSession: mockSession,
+            userDefaults: makeIsolatedDefaults(),
+            brokerConfiguration: brokerConfig,
+            webAuthSessionFactory: { failedStartController }
+        )
+        failedStartUploader.startBrokerAuthorization()
+        await failedStartUploader.waitForActiveAuthorizationForTesting()
+        guard case .failed = failedStartUploader.authState else {
+            return XCTFail("Expected .failed when ASWebAuthenticationSession.start() returns false")
+        }
+    }
+
+    @MainActor
+    func testStravaBrokerSavedURLFallbackWhenBuildConfigMissing() async throws {
+        let credsURL = tempRoot.appendingPathComponent("saved_broker_fallback.json")
+        let expiredBrokerCreds = StravaCredentials(
+            authMode: .broker,
+            brokerBaseURL: "https://saved-broker.example.workers.dev",
+            clientID: "99887",
+            clientSecret: "",
+            accessToken: "expired-at",
+            refreshToken: "saved-rt-1",
+            expiresAt: Date().timeIntervalSince1970 - 120,
+            athleteName: "Saved Broker Rider",
+            athleteID: 88
+        )
+        try JSONEncoder().encode(expiredBrokerCreds).write(to: credsURL)
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockStravaURLProtocol.self]
+        let mockSession = URLSession(configuration: config)
+
+        var hitSavedBrokerRefresh = false
+        var hitDirectStravaOAuth = false
+        var uploadAuthHeader: String?
+        MockStravaURLProtocol.handler = { request in
+            let urlStr = request.url?.absoluteString ?? ""
+            if urlStr == "https://www.strava.com/oauth/token" {
+                hitDirectStravaOAuth = true
+                return (500, Data())
+            }
+            if urlStr == "https://saved-broker.example.workers.dev/strava/refresh" {
+                hitSavedBrokerRefresh = true
+                let body = Self.decodeJSONStringMap(from: request)
+                XCTAssertEqual(body, ["refresh_token": "saved-rt-1"])
+                let json = """
+                {"access_token":"refreshed-via-saved-broker","refresh_token":"saved-rt-2","expires_at":\(Int(Date().timeIntervalSince1970 + 21600))}
+                """
+                return (200, Data(json.utf8))
+            }
+            if urlStr == "https://www.strava.com/api/v3/uploads" {
+                uploadAuthHeader = request.value(forHTTPHeaderField: "Authorization")
+                return (201, Data(#"{"id":5151,"status":"ready","activity_id":777111,"error":null}"#.utf8))
+            }
+            return (404, Data())
+        }
+
+        let uploader = StravaUploader(
+            credentialsURL: credsURL,
+            urlSession: mockSession,
+            userDefaults: makeIsolatedDefaults(),
+            brokerConfiguration: nil
+        )
+        XCTAssertTrue(uploader.isConnected)
+        XCTAssertEqual(uploader.connectedAuthMode, .broker)
+
+        let activityID = try await uploader.uploadFITData(
+            Data([0x0E, 0x20, 0x00, 0x00]),
+            fileName: "fallback.fit",
+            title: "Fallback Ride",
+            description: "",
+            externalID: "fallback-1",
+            pollIntervalNanoseconds: 2_000_000
+        )
+        XCTAssertTrue(hitSavedBrokerRefresh)
+        XCTAssertFalse(hitDirectStravaOAuth)
+        XCTAssertEqual(uploadAuthHeader, "Bearer refreshed-via-saved-broker")
+        XCTAssertEqual(activityID, 777111)
+    }
+
+    @MainActor
+    func testInFlightUploadDoesNotRetryAgainstNewlyAuthorizedAccountOnDelayed401() async throws {
+        let credsURL = tempRoot.appendingPathComponent("account_switch_race.json")
+        let accountACreds = StravaCredentials(
+            authMode: .personalApp,
+            clientID: "11111",
+            clientSecret: "secret-a",
+            accessToken: "token-account-a",
+            refreshToken: "refresh-account-a",
+            expiresAt: Date().timeIntervalSince1970 + 3600,
+            athleteName: "Account A",
+            athleteID: 101
+        )
+        try JSONEncoder().encode(accountACreds).write(to: credsURL)
+
+        let brokerConfig = try XCTUnwrap(
+            StravaBrokerConfiguration(clientID: "99887", baseURLString: "https://ride-strava.example.workers.dev")
+        )
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockStravaURLProtocol.self]
+        let mockSession = URLSession(configuration: config)
+
+        let accountAUploadStartedExp = expectation(description: "Account A upload started")
+        var heldAccountARespond: (@Sendable (Int, Data) -> Void)?
+        var uploadAuthHeaders: [String] = []
+        var brokerRefreshCalled = false
+
+        MockStravaURLProtocol.asyncHandler = { request, respond in
+            let urlStr = request.url?.absoluteString ?? ""
+            let auth = request.value(forHTTPHeaderField: "Authorization") ?? ""
+            Task { @MainActor in
+                if urlStr == "https://www.strava.com/api/v3/uploads" {
+                    uploadAuthHeaders.append(auth)
+                    if auth == "Bearer token-account-a" {
+                        heldAccountARespond = respond
+                        accountAUploadStartedExp.fulfill()
+                        return
+                    }
+                    respond(201, Data(#"{"id":909,"status":"ready","activity_id":999999,"error":null}"#.utf8))
+                    return
+                }
+                if urlStr == "https://ride-strava.example.workers.dev/strava/exchange" {
+                    let json = """
+                    {
+                      "access_token": "token-account-b",
+                      "refresh_token": "refresh-account-b",
+                      "expires_at": \(Int(Date().timeIntervalSince1970 + 21600)),
+                      "athlete": {"id": 202, "firstname": "Account", "lastname": "B"}
+                    }
+                    """
+                    respond(200, Data(json.utf8))
+                    return
+                }
+                if urlStr == "https://ride-strava.example.workers.dev/strava/refresh" {
+                    brokerRefreshCalled = true
+                    let json = """
+                    {"access_token":"token-account-b-refreshed","refresh_token":"refresh-account-b-2","expires_at":\(Int(Date().timeIntervalSince1970 + 21600))}
+                    """
+                    respond(200, Data(json.utf8))
+                    return
+                }
+                respond(404, Data())
+            }
+        }
+
+        let accountBAuthController = MockStravaWebAuthSessionController { authURL, _, completion in
+            let comps = URLComponents(url: authURL, resolvingAgainstBaseURL: false)
+            let state = comps?.queryItems?.first(where: { $0.name == "state" })?.value ?? ""
+            completion(.success(URL(string: "ride://strava-callback?code=code-b&state=\(state)&scope=read,activity:write")!))
+            return true
+        }
+
+        let uploader = StravaUploader(
+            credentialsURL: credsURL,
+            urlSession: mockSession,
+            userDefaults: makeIsolatedDefaults(),
+            brokerConfiguration: brokerConfig,
+            webAuthSessionFactory: { accountBAuthController }
+        )
+
+        let accountAUploadTask = Task { @MainActor in
+            try await uploader.uploadFITData(
+                Data([0x0E, 0x20, 0x00, 0x00]),
+                fileName: "account_a.fit",
+                title: "Account A Ride",
+                description: "",
+                externalID: "race-1",
+                pollIntervalNanoseconds: 2_000_000
+            )
+        }
+
+        // Wait until Account A's upload request is actively in-flight on URLSession
+        await fulfillment(of: [accountAUploadStartedExp], timeout: 2.0)
+        XCTAssertNotNil(heldAccountARespond)
+
+        // Disconnect Account A and authorize Account B while Account A's HTTP 401 is still held
+        uploader.disconnect()
+        uploader.startBrokerAuthorization()
+        await uploader.waitForActiveAuthorizationForTesting()
+        XCTAssertEqual(uploader.connectedAthleteName, "Account B")
+        XCTAssertEqual(uploader.connectedAuthMode, .broker)
+
+        // Now deliver Account A's delayed HTTP 401 response
+        heldAccountARespond?(401, Data(#"{"message":"Authorization Error"}"#.utf8))
+        heldAccountARespond = nil
+
+        do {
+            _ = try await accountAUploadTask.value
+            XCTFail("Account A's in-flight upload must abort instead of retrying under Account B")
+        } catch let err as StravaError {
+            XCTAssertEqual(err, .notConnected)
+        }
+
+        XCTAssertEqual(uploadAuthHeaders, ["Bearer token-account-a"], "Account A's FIT file must never be retried with Account B's token")
+        XCTAssertFalse(brokerRefreshCalled, "Account A's delayed 401 must not trigger a refresh on Account B")
+        XCTAssertEqual(uploader.authState, .connected(athleteName: "Account B"))
+        XCTAssertEqual(uploader.uploadState, .idle, "Stale upload abort must not overwrite Account B's clean upload state")
+
+        // Also verify direct account replacement (without calling disconnect() first) resets uploadState
+        // so the replacement account is never stuck in .uploading.
+        let directCredsURL = tempRoot.appendingPathComponent("direct_replace_race.json")
+        try JSONEncoder().encode(accountACreds).write(to: directCredsURL)
+        let directStartedExp = expectation(description: "direct replace Account A upload started")
+        var directHeldRespond: (@Sendable (Int, Data) -> Void)?
+        var directUploadHeaders: [String] = []
+
+        MockStravaURLProtocol.asyncHandler = { request, respond in
+            let urlStr = request.url?.absoluteString ?? ""
+            let auth = request.value(forHTTPHeaderField: "Authorization") ?? ""
+            Task { @MainActor in
+                if urlStr == "https://www.strava.com/api/v3/uploads" {
+                    directUploadHeaders.append(auth)
+                    if auth == "Bearer token-account-a" {
+                        directHeldRespond = respond
+                        directStartedExp.fulfill()
+                        return
+                    }
+                    respond(201, Data(#"{"id":910,"status":"ready","activity_id":888777,"error":null}"#.utf8))
+                    return
+                }
+                if urlStr == "https://ride-strava.example.workers.dev/strava/exchange" {
+                    let json = """
+                    {
+                      "access_token": "token-account-c",
+                      "refresh_token": "refresh-account-c",
+                      "expires_at": \(Int(Date().timeIntervalSince1970 + 21600)),
+                      "athlete": {"id": 303, "firstname": "Account", "lastname": "C"}
+                    }
+                    """
+                    respond(200, Data(json.utf8))
+                    return
+                }
+                respond(404, Data())
+            }
+        }
+
+        let directUploader = StravaUploader(
+            credentialsURL: directCredsURL,
+            urlSession: mockSession,
+            userDefaults: makeIsolatedDefaults(),
+            brokerConfiguration: brokerConfig,
+            webAuthSessionFactory: { accountBAuthController }
+        )
+
+        let staleTask = Task { @MainActor in
+            try await directUploader.uploadFITData(
+                Data([0x0E, 0x20, 0x00, 0x00]),
+                fileName: "stale.fit",
+                title: "Stale Ride",
+                description: "",
+                externalID: "race-direct-1",
+                pollIntervalNanoseconds: 2_000_000
+            )
+        }
+        await fulfillment(of: [directStartedExp], timeout: 2.0)
+
+        // Replace Account A directly with Account C without calling disconnect()
+        directUploader.startBrokerAuthorization()
+        await directUploader.waitForActiveAuthorizationForTesting()
+        XCTAssertEqual(directUploader.connectedAthleteName, "Account C")
+        XCTAssertEqual(directUploader.uploadState, .idle)
+
+        directHeldRespond?(401, Data(#"{"message":"Authorization Error"}"#.utf8))
+        directHeldRespond = nil
+        do {
+            _ = try await staleTask.value
+            XCTFail("Stale upload must abort after direct account replacement")
+        } catch let err as StravaError {
+            XCTAssertEqual(err, .notConnected)
+        }
+
+        // Subsequent upload on Account C must succeed (not fail with uploadAlreadyInProgress)
+        let newActivityID = try await directUploader.uploadFITData(
+            Data([0x0E, 0x20, 0x00, 0x00]),
+            fileName: "account_c.fit",
+            title: "Account C Ride",
+            description: "",
+            externalID: "race-direct-2",
+            pollIntervalNanoseconds: 2_000_000
+        )
+        XCTAssertEqual(newActivityID, 888777)
+        XCTAssertEqual(directUploadHeaders, ["Bearer token-account-a", "Bearer token-account-c"])
+    }
+
+    private static func decodeJSONStringMap(from request: URLRequest) -> [String: String]? {
+        let data: Data
+        if let body = request.httpBody {
+            data = body
+        } else if let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var collected = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                if count <= 0 { break }
+                collected.append(buffer, count: count)
+            }
+            data = collected
+        } else {
+            return nil
+        }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: String]
     }
 
     // MARK: - BLE Sensor Status, Unified Settings Tabs & Live Power Trace Overlay Tests
@@ -1619,26 +2437,63 @@ final class ActivityAndStravaTests: XCTestCase {
 
 private final class MockStravaURLProtocol: URLProtocol, @unchecked Sendable {
     static var handler: ((URLRequest) -> (Int, Data))?
+    static var asyncHandler: ((URLRequest, @escaping @Sendable (Int, Data) -> Void) -> Void)?
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        guard let handler = Self.handler, let url = request.url else {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let deliver: @Sendable (Int, Data) -> Void = { [weak self] statusCode, data in
+            guard let self else { return }
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: statusCode,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            self.client?.urlProtocol(self, didLoad: data)
+            self.client?.urlProtocolDidFinishLoading(self)
+        }
+        if let asyncHandler = Self.asyncHandler {
+            asyncHandler(request, deliver)
+            return
+        }
+        guard let handler = Self.handler else {
             client?.urlProtocol(self, didFailWithError: URLError(.badURL))
             return
         }
         let (statusCode, data) = handler(request)
-        let response = HTTPURLResponse(
-            url: url,
-            statusCode: statusCode,
-            httpVersion: "HTTP/1.1",
-            headerFields: ["Content-Type": "application/json"]
-        )!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: data)
-        client?.urlProtocolDidFinishLoading(self)
+        deliver(statusCode, data)
     }
 
     override func stopLoading() {}
+}
+
+@MainActor
+private final class MockStravaWebAuthSessionController: StravaWebAuthSessionControlling {
+    typealias StartHandler = @MainActor (URL, String, @escaping @MainActor (Result<URL, Error>) -> Void) -> Bool
+
+    private let onStart: StartHandler
+    private(set) var cancelCount = 0
+
+    init(onStart: @escaping StartHandler) {
+        self.onStart = onStart
+    }
+
+    func start(
+        authURL: URL,
+        callbackURLScheme: String,
+        completion: @escaping @MainActor (Result<URL, Error>) -> Void
+    ) -> Bool {
+        onStart(authURL, callbackURLScheme, completion)
+    }
+
+    func cancel() {
+        cancelCount += 1
+    }
 }

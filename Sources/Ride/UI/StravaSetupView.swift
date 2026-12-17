@@ -8,8 +8,20 @@ public struct StravaSetupView: View {
     @ObservedObject var strava: StravaUploader
     var embeddedInScrollView: Bool = false
 
+    private static let stravaOrange = Color(red: 252.0 / 255.0, green: 76.0 / 255.0, blue: 2.0 / 255.0)
+
     @State private var uploadingRecordID: UUID?
     @State private var rowErrorMessage: String?
+    @State private var showAdvancedPersonalApp: Bool = false
+
+    private var isAuthInProgress: Bool {
+        switch strava.authState {
+        case .waitingForBrowser, .exchangingToken:
+            return true
+        default:
+            return false
+        }
+    }
 
     public init(
         engine: RideEngine,
@@ -50,46 +62,93 @@ public struct StravaSetupView: View {
                         .foregroundStyle(.secondary)
 
                     if !strava.isConnected {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 8) {
-                                Text("1. Create a free personal API app on Strava with Authorization Callback Domain set to")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Text("localhost")
-                                    .font(.caption.monospaced().bold())
-                                Button("Open Strava API Settings ↗") {
-                                    if let url = URL(string: "https://www.strava.com/settings/api") {
-                                        NSWorkspace.shared.open(url)
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 12) {
+                                Button {
+                                    strava.startBrokerAuthorization()
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "arrow.up.right.circle.fill")
+                                            .font(.system(size: 14, weight: .semibold))
+                                        Text("Connect with Strava")
+                                            .font(.system(size: 13, weight: .semibold))
                                     }
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 8)
+                                    .background(
+                                        Self.stravaOrange.opacity(strava.isBrokerConfigured && !isAuthInProgress ? 1.0 : 0.45),
+                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    )
+                                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                 }
-                                .controlSize(.small)
+                                .buttonStyle(.plain)
+                                .disabled(!strava.isBrokerConfigured || isAuthInProgress)
+                                .accessibilityLabel("Connect with Strava")
+
+                                if strava.isBrokerConfigured {
+                                    Text("One-click sign-in via Strava. Your .fit rides upload directly from your Mac to Strava.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
 
-                            HStack(spacing: 10) {
-                                TextField("Client ID", text: $strava.clientID)
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(width: 140)
-                                SecureField("Client Secret", text: $strava.clientSecret)
-                                    .textFieldStyle(.roundedBorder)
-
-                                if case .waitingForBrowser = strava.authState {
-                                    Button("Cancel") {
-                                        strava.cancelAuthorization()
-                                    }
-                                } else if case .exchangingToken = strava.authState {
-                                    ProgressView().controlSize(.small)
-                                } else {
-                                    Button {
-                                        strava.startAuthorization()
-                                    } label: {
-                                        Label("Connect with Strava", systemImage: "link")
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .disabled(
-                                        strava.clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                                        strava.clientSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                    )
+                            if !strava.isBrokerConfigured {
+                                HStack(alignment: .top, spacing: 6) {
+                                    Image(systemName: "info.circle")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .padding(.top, 1)
+                                    Text("1-click Strava sign-in isn't configured in this build yet (set RIDE_STRAVA_CLIENT_ID and RIDE_STRAVA_BROKER_URL when bundling, or expand Advanced below to use your own Strava API app).")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
                                 }
+                            }
+
+                            Divider()
+
+                            DisclosureGroup(isExpanded: $showAdvancedPersonalApp) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack(spacing: 8) {
+                                        Text("Create a personal API app on Strava with Authorization Callback Domain set to")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        Text("localhost")
+                                            .font(.caption.monospaced().bold())
+                                        Button("Open Strava API Settings ↗") {
+                                            if let url = URL(string: "https://www.strava.com/settings/api") {
+                                                NSWorkspace.shared.open(url)
+                                            }
+                                        }
+                                        .controlSize(.small)
+                                    }
+
+                                    HStack(spacing: 10) {
+                                        TextField("Client ID", text: $strava.clientID)
+                                            .textFieldStyle(.roundedBorder)
+                                            .frame(width: 140)
+                                            .disabled(isAuthInProgress)
+                                        SecureField("Client Secret", text: $strava.clientSecret)
+                                            .textFieldStyle(.roundedBorder)
+                                            .disabled(isAuthInProgress)
+
+                                        Button {
+                                            strava.startPersonalAppAuthorization()
+                                        } label: {
+                                            Label("Connect Personal App", systemImage: "link")
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .disabled(
+                                            isAuthInProgress ||
+                                            strava.clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                                            strava.clientSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                        )
+                                    }
+                                }
+                                .padding(.top, 8)
+                            } label: {
+                                Text("Advanced: Use personal Strava API app")
+                                    .font(.caption.weight(.medium))
                             }
                         }
                     } else {
@@ -100,7 +159,11 @@ public struct StravaSetupView: View {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(strava.connectedAthleteName.map { "Connected as \($0)" } ?? "Connected to Strava")
                                     .font(.subheadline.bold())
-                                Text("OAuth tokens refresh automatically and are stored locally with owner-only permissions.")
+                                Text(
+                                    strava.connectedAuthMode == .broker
+                                        ? "Tokens are stored locally with owner-only permissions. The sign-in service handles token exchange and refresh without storing them."
+                                        : "Connected via your personal Strava API app. OAuth tokens refresh automatically and are stored locally with owner-only permissions."
+                                )
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
@@ -109,13 +172,26 @@ public struct StravaSetupView: View {
                                 strava.disconnect()
                             }
                             .controlSize(.small)
+                            .disabled(strava.uploadState.isBusy)
                         }
                     }
 
                     if case .waitingForBrowser = strava.authState {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
-                            Text("Waiting for you to authorize Ride in your browser…")
+                            Text("Waiting for you to authorize Ride in Strava…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Cancel") {
+                                strava.cancelAuthorization()
+                            }
+                            .controlSize(.small)
+                        }
+                    } else if case .exchangingToken = strava.authState {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Finishing Strava sign-in…")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
