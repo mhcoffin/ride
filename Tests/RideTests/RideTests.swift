@@ -8,6 +8,57 @@ import simd
 @testable import Ride
 
 final class RideTests: XCTestCase {
+    private func makeIsolatedDefaults() -> UserDefaults {
+        let suite = "com.ride.tests.ride.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: suite)
+        }
+        return defaults
+    }
+
+    private func makeIsolatedTempDirectory(_ label: String = "ride-tests") -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(label)-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        return dir
+    }
+
+    @MainActor
+    private func makeIsolatedEngine(
+        workout: Workout = .arcadeShowcase,
+        loadPersistedCustomJersey: Bool = false,
+        activityRecorder: ActivityRecorder? = nil,
+        bluetoothTrainer: BluetoothFTMSTrainer? = nil,
+        startPlaying: Bool = true,
+        persistTrainerMode: Bool = false,
+        userDefaults: UserDefaults? = nil,
+        appSupportDirectory: URL? = nil,
+        audioCueHandler: ((IntervalAudioCue) -> Void)? = nil
+    ) -> RideEngine {
+        let defaults = userDefaults ?? makeIsolatedDefaults()
+        let tempRoot = makeIsolatedTempDirectory("ride-engine-test")
+        let recorder = activityRecorder ?? ActivityRecorder(
+            activitiesDirectory: tempRoot.appendingPathComponent("Activities", isDirectory: true),
+            iCloudMirrorDirectory: nil
+        )
+        let appSupport = appSupportDirectory ?? tempRoot.appendingPathComponent("AppSupport", isDirectory: true)
+        return RideEngine(
+            workout: workout,
+            loadPersistedCustomJersey: loadPersistedCustomJersey,
+            activityRecorder: recorder,
+            bluetoothTrainer: bluetoothTrainer,
+            startPlaying: startPlaying,
+            persistTrainerMode: persistTrainerMode,
+            userDefaults: defaults,
+            appSupportDirectory: appSupport,
+            audioCueHandler: audioCueHandler
+        )
+    }
+
     func testPowerToGradeMonotonicity() {
         let recoveryGrade = CourseGenerator.grade(forFTPFraction: 0.45)
         let enduranceGrade = CourseGenerator.grade(forFTPFraction: 0.68)
@@ -779,7 +830,7 @@ final class RideTests: XCTestCase {
     @MainActor
     func testAutoPauseCoastToStopUnclipAndWorldStaysAlive() {
         // 1. Live Bluetooth auto-pause when pedaling stops + auto-resume on pedaling + visualClock keeps ticking!
-        let engine = RideEngine(workout: .arcadeShowcase)
+        let engine = makeIsolatedEngine(workout: .arcadeShowcase)
         engine.trainerMode = .bluetooth
         engine.injectTelemetryForTesting(TrainerTelemetry(watts: 185, cadenceRPM: 88, heartRateBPM: 140, timestamp: Date()))
         engine.advanceClock(dt: 1.0)
@@ -888,7 +939,7 @@ final class RideTests: XCTestCase {
                 WorkoutInterval(name: "Cooldown", duration: 15, startPowerFraction: 0.55, endPowerFraction: 0.40)
             ]
         )
-        let engine = RideEngine(workout: shortWorkout)
+        let engine = makeIsolatedEngine(workout: shortWorkout)
         engine.ftp = 250
         engine.intensityBias = 1.0
         engine.continueAfterWorkout = true
@@ -917,7 +968,7 @@ final class RideTests: XCTestCase {
         XCTAssertTrue(farSample.position.x.isFinite && farSample.position.y.isFinite && farSample.position.z.isFinite)
 
         // When continueAfterWorkout is turned off, crossing finish stops the workout cleanly
-        let stopEngine = RideEngine(workout: shortWorkout)
+        let stopEngine = makeIsolatedEngine(workout: shortWorkout)
         stopEngine.continueAfterWorkout = false
         for _ in 0..<180 { // 36 seconds
             stopEngine.advanceClock(dt: 0.2)
@@ -954,7 +1005,7 @@ final class RideTests: XCTestCase {
         XCTAssertEqual(decoded, settings)
 
         // Engine snapshot forwards exact per-species map
-        let engine = RideEngine(workout: .arcadeShowcase)
+        let engine = makeIsolatedEngine(workout: .arcadeShowcase)
         engine.wildlifeDensities = settings
         let snap = engine.makeRenderSnapshot(frameDelta: 0.016)
         XCTAssertEqual(snap.wildlifeDensities[.stag], 0.80, accuracy: 1e-6)
@@ -963,15 +1014,6 @@ final class RideTests: XCTestCase {
 
     @MainActor
     func testSoftERGLocationProgressionSpeedAndGuardrail() {
-        let savedMode = UserDefaults.standard.object(forKey: "ride.ergControlMode")
-        defer {
-            if let savedMode {
-                UserDefaults.standard.set(savedMode, forKey: "ride.ergControlMode")
-            } else {
-                UserDefaults.standard.removeObject(forKey: "ride.ergControlMode")
-            }
-        }
-
         // 1. Speed physics: punching on a steep climb scales faster than flat; soft-pedaling slows honestly
         let climbNominal = 6.2
         let climbPunch = RideEngine.computeSoftErgSpeedMS(nominalSpeed: climbNominal, grade: 0.08, actualWatts: 351, targetWatts: 260)
@@ -991,7 +1033,7 @@ final class RideTests: XCTestCase {
         )
 
         func timeToReachSecondInterval(effortMultiplier: Double) -> TimeInterval {
-            let eng = RideEngine(workout: hillWorkout)
+            let eng = makeIsolatedEngine(workout: hillWorkout)
             eng.ftp = 260
             eng.intensityBias = 1.0
             eng.ergControlMode = .softERG
@@ -1015,7 +1057,7 @@ final class RideTests: XCTestCase {
         XCTAssertGreaterThan(tSoft, tSteady + 5.0, "Soft-pedaling -35% should take longer to reach the crest (\(tSoft)s vs \(tSteady)s)")
 
         // 3. Slow outer-loop Soft-ERG guardrail: quiet inside ±5% deadband, gently nudges outside
-        let guardEngine = RideEngine(workout: hillWorkout)
+        let guardEngine = makeIsolatedEngine(workout: hillWorkout)
         guardEngine.ftp = 260
         guardEngine.ergControlMode = .softERG
         for _ in 0..<80 {
@@ -1024,7 +1066,7 @@ final class RideTests: XCTestCase {
         }
         XCTAssertEqual(guardEngine.softErgGradeOffsetPercent, 0.0, accuracy: 0.05, "Within ±5% deadband guardrail should stay neutral")
 
-        let underEngine = RideEngine(workout: hillWorkout)
+        let underEngine = makeIsolatedEngine(workout: hillWorkout)
         underEngine.ftp = 260
         underEngine.ergControlMode = .softERG
         for _ in 0..<80 {
@@ -2349,7 +2391,7 @@ final class RideTests: XCTestCase {
     @MainActor
     func testRiderHeadTurnAndCameraGlanceLeftRight() throws {
         // 1. RideEngine keyboard hold state
-        let engine = RideEngine()
+        let engine = makeIsolatedEngine()
         XCTAssertEqual(engine.lookYawTarget, 0.0, accuracy: 1e-5)
 
         engine.setLookLeftHeld(true)
@@ -2819,7 +2861,7 @@ final class RideTests: XCTestCase {
 
     @MainActor
     func testDeskSimulatorFreezeSuspendsTimersAndRenderLoop() {
-        let engine = RideEngine(workout: .arcadeShowcase)
+        let engine = makeIsolatedEngine(workout: .arcadeShowcase)
         defer {
             engine.unfreeze()
             engine.trainerMode = .simulator
@@ -2910,14 +2952,7 @@ final class RideTests: XCTestCase {
 
     @MainActor
     func testCustomJerseyAtlasBakingUVMappingAndMetalRender() throws {
-        let savedDefaults = UserDefaults.standard.object(forKey: "ride.customJerseySettings")
-        defer {
-            if let savedDefaults {
-                UserDefaults.standard.set(savedDefaults, forKey: "ride.customJerseySettings")
-            } else {
-                UserDefaults.standard.removeObject(forKey: "ride.customJerseySettings")
-            }
-        }
+        let defaults = makeIsolatedDefaults()
 
         // 1. Settings clamping and Codable round-trip
         let extreme = CustomJerseySettings(
@@ -3127,7 +3162,7 @@ final class RideTests: XCTestCase {
         try CustomJerseyTextureBuilder.savePNG(testCGImage, to: tmpURL)
         defer { try? FileManager.default.removeItem(at: tmpURL) }
 
-        let engine = RideEngine(workout: .arcadeShowcase, loadPersistedCustomJersey: false)
+        let engine = makeIsolatedEngine(workout: .arcadeShowcase, userDefaults: defaults)
         XCTAssertTrue(engine.importCustomJerseyPhoto(from: tmpURL, persist: false))
         XCTAssertTrue(engine.hasCustomJerseyPhoto)
         XCTAssertTrue(engine.customJersey.isEnabled)
@@ -3136,7 +3171,7 @@ final class RideTests: XCTestCase {
         // Assigning out-of-range setting must clamp AND persist the clamped value to UserDefaults!
         engine.customJersey.zoom = 99.0
         XCTAssertEqual(engine.customJersey.zoom, 4.0, accuracy: 1e-6)
-        let savedData = try XCTUnwrap(UserDefaults.standard.data(forKey: "ride.customJerseySettings"))
+        let savedData = try XCTUnwrap(defaults.data(forKey: "ride.customJerseySettings"))
         let savedDecoded = try JSONDecoder().decode(CustomJerseySettings.self, from: savedData)
         XCTAssertEqual(savedDecoded.zoom, 4.0, accuracy: 1e-6, "Clamped settings must be persisted to UserDefaults")
 
@@ -4594,18 +4629,9 @@ final class RideTests: XCTestCase {
         XCTAssertLessThan(RenderPerformanceSettings.quiet.relativePixelLoad, 0.35)
 
         // 2. RideEngine persistence & snapshot propagation
-        let key = "ride.renderPerformanceSettings"
-        let savedData = UserDefaults.standard.data(forKey: key)
-        defer {
-            if let savedData {
-                UserDefaults.standard.set(savedData, forKey: key)
-            } else {
-                UserDefaults.standard.removeObject(forKey: key)
-            }
-        }
-        UserDefaults.standard.removeObject(forKey: key)
+        let defaults = makeIsolatedDefaults()
 
-        let engine1 = RideEngine(workout: .arcadeShowcase, loadPersistedCustomJersey: false)
+        let engine1 = makeIsolatedEngine(workout: .arcadeShowcase, userDefaults: defaults)
         XCTAssertEqual(engine1.renderPerformance, .high)
         engine1.renderPerformance = RenderPerformanceSettings(quality: .quiet, renderScale: 0.61, maxFPS: .fps30)
         XCTAssertEqual(engine1.renderPerformance.renderScale, 0.60, accuracy: 1e-6)
@@ -4613,7 +4639,7 @@ final class RideTests: XCTestCase {
         XCTAssertEqual(snapFromEngine.renderPerformance, engine1.renderPerformance)
 
         // Reload in a fresh RideEngine instance to verify UserDefaults persistence
-        let engine2 = RideEngine(workout: .arcadeShowcase, loadPersistedCustomJersey: false)
+        let engine2 = makeIsolatedEngine(workout: .arcadeShowcase, userDefaults: defaults)
         XCTAssertEqual(engine2.renderPerformance, engine1.renderPerformance)
 
         // 3. MetalRideView.Coordinator syncs preferredFramesPerSecond onto MTKView
@@ -7434,21 +7460,7 @@ final class RideTests: XCTestCase {
 
     @MainActor
     func testRiderAppearanceColorsPersistenceMeshAndMetalRender() throws {
-        let savedDefaults = UserDefaults.standard.object(forKey: "ride.riderAppearanceSettings")
-        let savedJerseyDefaults = UserDefaults.standard.object(forKey: "ride.customJerseySettings")
-        defer {
-            if let savedDefaults {
-                UserDefaults.standard.set(savedDefaults, forKey: "ride.riderAppearanceSettings")
-            } else {
-                UserDefaults.standard.removeObject(forKey: "ride.riderAppearanceSettings")
-            }
-            if let savedJerseyDefaults {
-                UserDefaults.standard.set(savedJerseyDefaults, forKey: "ride.customJerseySettings")
-            } else {
-                UserDefaults.standard.removeObject(forKey: "ride.customJerseySettings")
-            }
-        }
-        UserDefaults.standard.removeObject(forKey: "ride.riderAppearanceSettings")
+        let defaults = makeIsolatedDefaults()
 
         // 1. RiderColor clamping, NaN/Inf safety, hex formatting, and SwiftUI sRGB round-trip
         let extremeColor = RiderColor(red: 2.5, green: -0.4, blue: .nan)
@@ -7547,7 +7559,7 @@ final class RideTests: XCTestCase {
         XCTAssertLessThan(shoulderSleeves.right.red, 0.25)
 
         // 4. Hermetic RideEngine clamping, UserDefaults persistence, and snapshot forwarding
-        let engine = RideEngine(workout: .arcadeShowcase, loadPersistedCustomJersey: false)
+        let engine = makeIsolatedEngine(workout: .arcadeShowcase, userDefaults: defaults)
         var dirty = custom
         dirty.sockColor = RiderColor(red: 5.0, green: -1.0, blue: 0.5)
         engine.riderAppearance = dirty
@@ -7555,12 +7567,12 @@ final class RideTests: XCTestCase {
         XCTAssertEqual(engine.riderAppearance.sockColor.green, 0.0, accuracy: 1e-6)
         XCTAssertEqual(engine.makeRenderSnapshot(frameDelta: 0.016).riderAppearance, engine.riderAppearance)
 
-        let savedData = try XCTUnwrap(UserDefaults.standard.data(forKey: "ride.riderAppearanceSettings"))
+        let savedData = try XCTUnwrap(defaults.data(forKey: "ride.riderAppearanceSettings"))
         let reloaded = try JSONDecoder().decode(RiderAppearanceSettings.self, from: savedData)
         XCTAssertEqual(reloaded, engine.riderAppearance)
 
         // Fresh engine reloads persisted riderAppearance from UserDefaults
-        let engine2 = RideEngine(workout: .arcadeShowcase, loadPersistedCustomJersey: false)
+        let engine2 = makeIsolatedEngine(workout: .arcadeShowcase, userDefaults: defaults)
         XCTAssertEqual(engine2.riderAppearance, engine.riderAppearance)
 
         // 5. End-to-end Metal GPU render verification at 640x380: each of the 6 customizable colors changes multiple pixels!
@@ -7935,9 +7947,8 @@ final class RideTests: XCTestCase {
 
         // 1. Fresh install with no remembered trainer defaults to Desk Simulator
         let freshTrainer = BluetoothFTMSTrainer(userDefaults: defaults)
-        let engine1 = RideEngine(
+        let engine1 = makeIsolatedEngine(
             workout: .arcadeShowcase,
-            loadPersistedCustomJersey: false,
             bluetoothTrainer: freshTrainer,
             startPlaying: false,
             persistTrainerMode: true,
@@ -7949,9 +7960,8 @@ final class RideTests: XCTestCase {
         engine1.trainerMode = .bluetooth
         XCTAssertEqual(defaults.string(forKey: RideEngine.trainerModeDefaultsKey), "bluetooth")
 
-        let engine2 = RideEngine(
+        let engine2 = makeIsolatedEngine(
             workout: .arcadeShowcase,
-            loadPersistedCustomJersey: false,
             bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: defaults),
             startPlaying: true,
             persistTrainerMode: true,
@@ -7968,9 +7978,8 @@ final class RideTests: XCTestCase {
         rememberedDefaults.set(UUID().uuidString, forKey: "ride.ble.lastTrainerID")
         rememberedDefaults.set("Tacx NEO 2T", forKey: "ride.ble.lastTrainerName")
 
-        let autoBleEngine = RideEngine(
+        let autoBleEngine = makeIsolatedEngine(
             workout: .arcadeShowcase,
-            loadPersistedCustomJersey: false,
             bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: rememberedDefaults),
             startPlaying: false,
             persistTrainerMode: true,
@@ -7979,9 +7988,8 @@ final class RideTests: XCTestCase {
         XCTAssertEqual(autoBleEngine.trainerMode, .bluetooth, "Remembered trainer with no saved mode should default to Bluetooth")
 
         autoBleEngine.trainerMode = .simulator
-        let explicitSimEngine = RideEngine(
+        let explicitSimEngine = makeIsolatedEngine(
             workout: .arcadeShowcase,
-            loadPersistedCustomJersey: false,
             bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: rememberedDefaults),
             startPlaying: false,
             persistTrainerMode: true,
@@ -7990,9 +7998,8 @@ final class RideTests: XCTestCase {
         XCTAssertEqual(explicitSimEngine.trainerMode, .simulator)
 
         // 4. persistTrainerMode: false must remain hermetic in Simulator even if defaults hold "bluetooth"
-        let hermeticEngine = RideEngine(
+        let hermeticEngine = makeIsolatedEngine(
             workout: .arcadeShowcase,
-            loadPersistedCustomJersey: false,
             bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: defaults),
             startPlaying: false,
             persistTrainerMode: false,
@@ -8005,9 +8012,8 @@ final class RideTests: XCTestCase {
         let legacyDefaults = try XCTUnwrap(UserDefaults(suiteName: legacySuite))
         defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
         legacyDefaults.set("Wahoo KICKR (BLE)", forKey: RideEngine.trainerModeDefaultsKey)
-        let migratedEngine = RideEngine(
+        let migratedEngine = makeIsolatedEngine(
             workout: .arcadeShowcase,
-            loadPersistedCustomJersey: false,
             bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: legacyDefaults),
             startPlaying: false,
             persistTrainerMode: true,
@@ -8023,9 +8029,8 @@ final class RideTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let engine = RideEngine(
+        let engine = makeIsolatedEngine(
             workout: .arcadeShowcase,
-            loadPersistedCustomJersey: false,
             bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: defaults),
             startPlaying: true,
             userDefaults: defaults
@@ -8067,25 +8072,9 @@ final class RideTests: XCTestCase {
             ]
         )
 
-        let savedContinue = UserDefaults.standard.object(forKey: "ride.continueAfterWorkout")
-        let savedErg = UserDefaults.standard.object(forKey: "ride.ergControlMode")
-        defer {
-            if let savedContinue {
-                UserDefaults.standard.set(savedContinue, forKey: "ride.continueAfterWorkout")
-            } else {
-                UserDefaults.standard.removeObject(forKey: "ride.continueAfterWorkout")
-            }
-            if let savedErg {
-                UserDefaults.standard.set(savedErg, forKey: "ride.ergControlMode")
-            } else {
-                UserDefaults.standard.removeObject(forKey: "ride.ergControlMode")
-            }
-        }
-
         var cues: [IntervalAudioCue] = []
-        let engine = RideEngine(
+        let engine = makeIsolatedEngine(
             workout: workout,
-            loadPersistedCustomJersey: false,
             bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: defaults),
             startPlaying: true,
             userDefaults: defaults,
@@ -8144,9 +8133,8 @@ final class RideTests: XCTestCase {
         XCTAssertTrue(cues.isEmpty, "Disabled audio cues must not fire")
 
         // Verify audio-cue preference persists across relaunch
-        let restoredAudioEngine = RideEngine(
+        let restoredAudioEngine = makeIsolatedEngine(
             workout: workout,
-            loadPersistedCustomJersey: false,
             bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: defaults),
             startPlaying: false,
             userDefaults: defaults
@@ -8228,9 +8216,8 @@ final class RideTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let engine1 = RideEngine(
+        let engine1 = makeIsolatedEngine(
             workout: .arcadeShowcase,
-            loadPersistedCustomJersey: false,
             bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: defaults),
             startPlaying: false,
             userDefaults: defaults
@@ -8255,9 +8242,8 @@ final class RideTests: XCTestCase {
         XCTAssertEqual(engine1.riderWeightKg, 180.0)
         engine1.riderWeightKg = 64.5
 
-        let engine2 = RideEngine(
+        let engine2 = makeIsolatedEngine(
             workout: .arcadeShowcase,
-            loadPersistedCustomJersey: false,
             bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: defaults),
             startPlaying: false,
             userDefaults: defaults
@@ -10862,7 +10848,7 @@ final class RideTests: XCTestCase {
                 WorkoutInterval(name: "Recovery", duration: 60, startPowerFraction: 0.40)
             ]
         )
-        let engine = RideEngine(workout: workout, userDefaults: defaults)
+        let engine = makeIsolatedEngine(workout: workout, userDefaults: defaults)
         engine.ftp = 250
         engine.ergControlMode = .strictERG
         engine.softErgPreferredCadence = 88.0
@@ -11024,9 +11010,8 @@ final class RideTests: XCTestCase {
 
         let recRecorder1 = ActivityRecorder(activitiesDirectory: recTempDir, iCloudMirrorDirectory: nil)
         let recBle1 = BluetoothFTMSTrainer(userDefaults: recDefaults, persistRememberedDevices: false)
-        let recEngine1 = RideEngine(
+        let recEngine1 = makeIsolatedEngine(
             workout: recoveryWorkout,
-            loadPersistedCustomJersey: false,
             activityRecorder: recRecorder1,
             bluetoothTrainer: recBle1,
             startPlaying: false,
@@ -11046,9 +11031,8 @@ final class RideTests: XCTestCase {
 
         let recRecorder2 = ActivityRecorder(activitiesDirectory: recTempDir, iCloudMirrorDirectory: nil)
         let recBle2 = BluetoothFTMSTrainer(userDefaults: recDefaults, persistRememberedDevices: false)
-        let recEngine2 = RideEngine(
+        let recEngine2 = makeIsolatedEngine(
             workout: workout,
-            loadPersistedCustomJersey: false,
             activityRecorder: recRecorder2,
             bluetoothTrainer: recBle2,
             startPlaying: true,
@@ -11093,7 +11077,7 @@ final class RideTests: XCTestCase {
                 WorkoutInterval(name: "Easy 2", duration: 60, startPowerFraction: 0.40)
             ]
         )
-        let lowFtpEngine = RideEngine(workout: lowFtpWorkout, userDefaults: defaults)
+        let lowFtpEngine = makeIsolatedEngine(workout: lowFtpWorkout, userDefaults: defaults)
         lowFtpEngine.ftp = 50
         lowFtpEngine.setIntensityBias(0.50)
         XCTAssertEqual(lowFtpEngine.targetWatts, 30.0, accuracy: 0.5)
@@ -11169,5 +11153,74 @@ final class RideTests: XCTestCase {
             MetalRideRenderer.shouldRebuildSignTextures(geometryChanged: false, isSnapshot: false, previousKey: key100, newKey: keyFtp, now: 10.01, lastRebuildTime: 10.00),
             "FTP/mode/unit changes must rebuild immediately"
         )
+    }
+
+    @MainActor
+    func testRideEnginePersistedSettingsRespectInjectedUserDefaults() throws {
+        let suiteA = makeIsolatedDefaults()
+        let suiteB = makeIsolatedDefaults()
+        let jerseyAppSupport = makeIsolatedTempDirectory("ride-jersey-reload")
+
+        // Mutate all settings that previously read/wrote UserDefaults.standard directly.
+        let writer = makeIsolatedEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            userDefaults: suiteA,
+            appSupportDirectory: jerseyAppSupport
+        )
+        var customWildlife = WildlifeDensitySettings.default
+        customWildlife[.stag] = 0.25
+        customWildlife[.brachiosaurus] = 0.0
+        writer.wildlifeDensities = customWildlife
+        writer.sectionMarkerStyle = .overheadGate
+        writer.continueAfterWorkout = false
+        writer.renderPerformance = RenderPerformanceSettings(quality: .quiet, renderScale: 0.65, maxFPS: .fps30)
+        var customAppearance = RiderAppearanceSettings.default
+        customAppearance.useCustomJerseyColor = true
+        customAppearance.jerseyColor = RiderColor(red: 0.15, green: 0.72, blue: 0.44)
+        writer.riderAppearance = customAppearance
+        var customJersey = CustomJerseySettings.default
+        customJersey.isEnabled = true
+        customJersey.zoom = 2.25
+        customJersey.flipHorizontal = true
+        writer.customJersey = customJersey
+
+        // A second engine sharing suiteA reloads all persisted values, including customJersey via loadSavedCustomJersey().
+        let reloaded = makeIsolatedEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: true,
+            userDefaults: suiteA,
+            appSupportDirectory: jerseyAppSupport
+        )
+        XCTAssertEqual(reloaded.wildlifeDensities, customWildlife)
+        XCTAssertEqual(reloaded.sectionMarkerStyle, .overheadGate)
+        XCTAssertFalse(reloaded.continueAfterWorkout)
+        XCTAssertEqual(reloaded.renderPerformance, writer.renderPerformance)
+        XCTAssertEqual(reloaded.riderAppearance, customAppearance)
+        XCTAssertEqual(reloaded.customJersey.zoom, 2.25, accuracy: 1e-6)
+        XCTAssertTrue(reloaded.customJersey.flipHorizontal)
+        XCTAssertFalse(reloaded.customJersey.isEnabled, "Without a persisted jersey photo in isolated storage, reload must disable custom jersey cleanly")
+
+        // An engine using a separate suiteB stays completely isolated from suiteA.
+        let isolated = makeIsolatedEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: true,
+            userDefaults: suiteB,
+            appSupportDirectory: makeIsolatedTempDirectory("ride-jersey-isolated")
+        )
+        XCTAssertEqual(isolated.wildlifeDensities, .default)
+        XCTAssertEqual(isolated.sectionMarkerStyle, .roadSign)
+        XCTAssertTrue(isolated.continueAfterWorkout)
+        XCTAssertEqual(isolated.renderPerformance, .high)
+        XCTAssertEqual(isolated.riderAppearance, .default)
+        XCTAssertEqual(isolated.customJersey, .default)
+
+        // Legacy wildlife density keys migrate from the injected suite rather than UserDefaults.standard.
+        let legacySuite = makeIsolatedDefaults()
+        legacySuite.set(0.35, forKey: "ride.wildlifeDensity")
+        legacySuite.set(false, forKey: "ride.includePrehistoricWildlife")
+        let migrated = makeIsolatedEngine(workout: .arcadeShowcase, userDefaults: legacySuite)
+        XCTAssertEqual(migrated.wildlifeDensities[.stag], 0.35, accuracy: 1e-6)
+        XCTAssertEqual(migrated.wildlifeDensities[.brachiosaurus], 0.0, accuracy: 1e-6)
     }
 }

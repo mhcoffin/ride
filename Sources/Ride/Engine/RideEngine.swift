@@ -150,13 +150,13 @@ public final class RideEngine: ObservableObject {
     @Published public var wildlifeDensities: WildlifeDensitySettings = .default {
         didSet {
             if let data = try? JSONEncoder().encode(wildlifeDensities) {
-                UserDefaults.standard.set(data, forKey: Self.wildlifeDensitiesDefaultsKey)
+                userDefaults.set(data, forKey: Self.wildlifeDensitiesDefaultsKey)
             }
         }
     }
     @Published public var sectionMarkerStyle: SectionMarkerStyle = .roadSign {
         didSet {
-            UserDefaults.standard.set(sectionMarkerStyle.rawValue, forKey: Self.sectionMarkerStyleDefaultsKey)
+            userDefaults.set(sectionMarkerStyle.rawValue, forKey: Self.sectionMarkerStyleDefaultsKey)
         }
     }
     /// User-imported custom cycling jersey photo framing & appearance settings.
@@ -168,7 +168,7 @@ public final class RideEngine: ObservableObject {
                 return
             }
             if let data = try? JSONEncoder().encode(clamped) {
-                UserDefaults.standard.set(data, forKey: Self.customJerseyDefaultsKey)
+                userDefaults.set(data, forKey: Self.customJerseyDefaultsKey)
             }
         }
     }
@@ -181,7 +181,7 @@ public final class RideEngine: ObservableObject {
                 return
             }
             if let data = try? JSONEncoder().encode(clamped) {
-                UserDefaults.standard.set(data, forKey: Self.riderAppearanceDefaultsKey)
+                userDefaults.set(data, forKey: Self.riderAppearanceDefaultsKey)
             }
         }
     }
@@ -194,7 +194,7 @@ public final class RideEngine: ObservableObject {
                 return
             }
             if let data = try? JSONEncoder().encode(clamped) {
-                UserDefaults.standard.set(data, forKey: Self.renderPerformanceDefaultsKey)
+                userDefaults.set(data, forKey: Self.renderPerformanceDefaultsKey)
             }
         }
     }
@@ -210,7 +210,7 @@ public final class RideEngine: ObservableObject {
     /// Permits continued riding past the workout finish line while holding the final ERG target.
     @Published public var continueAfterWorkout: Bool = true {
         didSet {
-            UserDefaults.standard.set(continueAfterWorkout, forKey: Self.continueAfterWorkoutDefaultsKey)
+            userDefaults.set(continueAfterWorkout, forKey: Self.continueAfterWorkoutDefaultsKey)
             updateDerivedState()
         }
     }
@@ -589,6 +589,7 @@ public final class RideEngine: ObservableObject {
     private var lastBluetoothPowerDate: Date? = nil
     private var checkpointAccumulatedSeconds: TimeInterval = 0
     private let userDefaults: UserDefaults
+    private let customAppSupportDirectory: URL?
     private let persistTrainerMode: Bool
     private let audioCuePlayer = IntervalAudioCuePlayer()
     private let audioCueHandler: ((IntervalAudioCue) -> Void)?
@@ -604,9 +605,11 @@ public final class RideEngine: ObservableObject {
         startPlaying: Bool = true,
         persistTrainerMode: Bool = false,
         userDefaults: UserDefaults = .standard,
+        appSupportDirectory: URL? = nil,
         audioCueHandler: ((IntervalAudioCue) -> Void)? = nil
     ) {
         self.userDefaults = userDefaults
+        self.customAppSupportDirectory = appSupportDirectory
         self.persistTrainerMode = persistTrainerMode
         self.audioCueHandler = audioCueHandler
         self.activityRecorder = activityRecorder ?? ActivityRecorder()
@@ -643,22 +646,22 @@ public final class RideEngine: ObservableObject {
                 self._trainerMode = Published(initialValue: .bluetooth)
             }
         }
-        if let data = UserDefaults.standard.data(forKey: Self.wildlifeDensitiesDefaultsKey),
+        if let data = userDefaults.data(forKey: Self.wildlifeDensitiesDefaultsKey),
            let decoded = try? JSONDecoder().decode(WildlifeDensitySettings.self, from: data) {
             self.wildlifeDensities = decoded
-        } else if UserDefaults.standard.object(forKey: Self.legacyWildlifeDensityKey) != nil {
-            let legacyDensity = UserDefaults.standard.double(forKey: Self.legacyWildlifeDensityKey)
-            let legacyPre = UserDefaults.standard.object(forKey: Self.legacyIncludePrehistoricKey) != nil
-                ? UserDefaults.standard.bool(forKey: Self.legacyIncludePrehistoricKey)
+        } else if userDefaults.object(forKey: Self.legacyWildlifeDensityKey) != nil {
+            let legacyDensity = userDefaults.double(forKey: Self.legacyWildlifeDensityKey)
+            let legacyPre = userDefaults.object(forKey: Self.legacyIncludePrehistoricKey) != nil
+                ? userDefaults.bool(forKey: Self.legacyIncludePrehistoricKey)
                 : true
             self.wildlifeDensities = .uniform(legacyDensity, includePrehistoric: legacyPre)
         }
-        if UserDefaults.standard.object(forKey: Self.sectionMarkerStyleDefaultsKey) != nil,
-           let savedMarker = SectionMarkerStyle(rawValue: UserDefaults.standard.integer(forKey: Self.sectionMarkerStyleDefaultsKey)) {
+        if userDefaults.object(forKey: Self.sectionMarkerStyleDefaultsKey) != nil,
+           let savedMarker = SectionMarkerStyle(rawValue: userDefaults.integer(forKey: Self.sectionMarkerStyleDefaultsKey)) {
             self.sectionMarkerStyle = savedMarker
         }
-        if UserDefaults.standard.object(forKey: Self.continueAfterWorkoutDefaultsKey) != nil {
-            self.continueAfterWorkout = UserDefaults.standard.bool(forKey: Self.continueAfterWorkoutDefaultsKey)
+        if userDefaults.object(forKey: Self.continueAfterWorkoutDefaultsKey) != nil {
+            self.continueAfterWorkout = userDefaults.bool(forKey: Self.continueAfterWorkoutDefaultsKey)
         }
         if userDefaults.object(forKey: Self.ergControlModeDefaultsKey) != nil,
            let savedErgMode = ErgControlMode(rawValue: userDefaults.integer(forKey: Self.ergControlModeDefaultsKey)) {
@@ -676,11 +679,11 @@ public final class RideEngine: ObservableObject {
             self.lastPersistedDrivetrainScale = savedScale
         }
         self.softErgController.preferredCadenceRPM = self.softErgPreferredCadence
-        if let data = UserDefaults.standard.data(forKey: Self.renderPerformanceDefaultsKey),
+        if let data = userDefaults.data(forKey: Self.renderPerformanceDefaultsKey),
            let decoded = try? JSONDecoder().decode(RenderPerformanceSettings.self, from: data) {
             self.renderPerformance = decoded.clamped()
         }
-        if let data = UserDefaults.standard.data(forKey: Self.riderAppearanceDefaultsKey),
+        if let data = userDefaults.data(forKey: Self.riderAppearanceDefaultsKey),
            let decoded = try? JSONDecoder().decode(RiderAppearanceSettings.self, from: data) {
             self.riderAppearance = decoded.clamped()
         }
@@ -732,34 +735,39 @@ public final class RideEngine: ObservableObject {
         }
     }
 
-    private static var appSupportDirectoryURL: URL? {
-        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
-            return nil
+    private var appSupportDirectoryURL: URL? {
+        let dir: URL
+        if let customAppSupportDirectory {
+            dir = customAppSupportDirectory
+        } else {
+            guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+                return nil
+            }
+            dir = appSupport.appendingPathComponent("Ride", isDirectory: true)
         }
-        let dir = appSupport.appendingPathComponent("Ride", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
 
-    private static var savedWorkoutsURL: URL? {
+    private var savedWorkoutsURL: URL? {
         appSupportDirectoryURL?.appendingPathComponent("saved_workouts.json")
     }
 
-    private static var savedCustomJerseyImageURL: URL? {
+    private var savedCustomJerseyImageURL: URL? {
         appSupportDirectoryURL?.appendingPathComponent("custom_jersey_source.png")
     }
 
-    private static var legacyCustomJerseyJPEGURL: URL? {
+    private var legacyCustomJerseyJPEGURL: URL? {
         appSupportDirectoryURL?.appendingPathComponent("custom_jersey_source.jpg")
     }
 
     private func loadSavedCustomJersey() {
         var loadedSettings: CustomJerseySettings = .default
-        if let data = UserDefaults.standard.data(forKey: Self.customJerseyDefaultsKey),
+        if let data = userDefaults.data(forKey: Self.customJerseyDefaultsKey),
            let decoded = try? JSONDecoder().decode(CustomJerseySettings.self, from: data) {
             loadedSettings = decoded.clamped()
         }
-        let candidateURLs = [Self.savedCustomJerseyImageURL, Self.legacyCustomJerseyJPEGURL].compactMap { $0 }
+        let candidateURLs = [savedCustomJerseyImageURL, legacyCustomJerseyJPEGURL].compactMap { $0 }
         if let imgURL = candidateURLs.first(where: { FileManager.default.fileExists(atPath: $0.path) }),
            let cgImg = try? CustomJerseyTextureBuilder.loadOrientedImage(from: imgURL, maxDimension: 1536) {
             customJerseySourceCGImage = cgImg
@@ -778,9 +786,9 @@ public final class RideEngine: ObservableObject {
         customJerseyError = nil
         do {
             let cgImg = try CustomJerseyTextureBuilder.loadOrientedImage(from: url, maxDimension: 1536)
-            if persist, let destURL = Self.savedCustomJerseyImageURL {
+            if persist, let destURL = savedCustomJerseyImageURL {
                 try CustomJerseyTextureBuilder.savePNG(cgImg, to: destURL)
-                if let legacy = Self.legacyCustomJerseyJPEGURL {
+                if let legacy = legacyCustomJerseyJPEGURL {
                     try? FileManager.default.removeItem(at: legacy)
                 }
             }
@@ -829,10 +837,10 @@ public final class RideEngine: ObservableObject {
         customJerseySourceImage = nil
         customJerseyPhotoID = nil
         if removePersistedFile {
-            if let imgURL = Self.savedCustomJerseyImageURL {
+            if let imgURL = savedCustomJerseyImageURL {
                 try? FileManager.default.removeItem(at: imgURL)
             }
-            if let legacy = Self.legacyCustomJerseyJPEGURL {
+            if let legacy = legacyCustomJerseyJPEGURL {
                 try? FileManager.default.removeItem(at: legacy)
             }
         }
@@ -840,7 +848,7 @@ public final class RideEngine: ObservableObject {
     }
 
     private func loadSavedWorkouts() {
-        guard let url = Self.savedWorkoutsURL,
+        guard let url = savedWorkoutsURL,
               let data = try? Data(contentsOf: url),
               let saved = try? JSONDecoder().decode([Workout].self, from: data) else {
             return
@@ -853,7 +861,7 @@ public final class RideEngine: ObservableObject {
     }
 
     private func persistCustomWorkouts() {
-        guard let url = Self.savedWorkoutsURL else { return }
+        guard let url = savedWorkoutsURL else { return }
         let sampleNames = Set(Workout.sampleLibrary.map(\.name))
         let custom = workouts.filter { !sampleNames.contains($0.name) }
         if let data = try? JSONEncoder().encode(custom) {

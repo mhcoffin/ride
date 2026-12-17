@@ -12,16 +12,29 @@ final class ZwiftClickTests: XCTestCase {
         return defaults
     }
 
-    private func preserveStandardRenderPerformance() {
-        let key = "ride.renderPerformanceSettings"
-        let saved = UserDefaults.standard.object(forKey: key)
+    @MainActor
+    private func makeIsolatedEngine(
+        startPlaying: Bool = true,
+        persistTrainerMode: Bool = false,
+        userDefaults: UserDefaults
+    ) -> RideEngine {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ride-zwiftclick-tests-\(UUID().uuidString)", isDirectory: true)
         addTeardownBlock {
-            if let saved {
-                UserDefaults.standard.set(saved, forKey: key)
-            } else {
-                UserDefaults.standard.removeObject(forKey: key)
-            }
+            try? FileManager.default.removeItem(at: dir)
         }
+        let recorder = ActivityRecorder(
+            activitiesDirectory: dir.appendingPathComponent("Activities", isDirectory: true),
+            iCloudMirrorDirectory: nil
+        )
+        return RideEngine(
+            loadPersistedCustomJersey: false,
+            activityRecorder: recorder,
+            startPlaying: startPlaying,
+            persistTrainerMode: persistTrainerMode,
+            userDefaults: userDefaults,
+            appSupportDirectory: dir.appendingPathComponent("AppSupport", isDirectory: true)
+        )
     }
 
     private func encodeActiveLowReport(_ pressed: UInt32) -> Data {
@@ -83,7 +96,7 @@ final class ZwiftClickTests: XCTestCase {
     @MainActor
     func testLostReleaseExpiresAndSuppressesRepeatedDiscreteActionUntilHardwareRelease() async throws {
         let defaults = makeIsolatedDefaults()
-        let engine = RideEngine(startPlaying: true, persistTrainerMode: false, userDefaults: defaults)
+        let engine = makeIsolatedEngine(startPlaying: true, persistTrainerMode: false, userDefaults: defaults)
         let click = ZwiftClickController()
 
         // Press Pause (buttonB) and verify it pauses once.
@@ -185,7 +198,7 @@ final class ZwiftClickTests: XCTestCase {
     @MainActor
     func testCameraCombinesKeyboardAndClickWithoutChangingTrainer() {
         let defaults = makeIsolatedDefaults()
-        let engine = RideEngine(persistTrainerMode: false, userDefaults: defaults)
+        let engine = makeIsolatedEngine(persistTrainerMode: false, userDefaults: defaults)
         let target = engine.targetWatts
         engine.setClickHeld(.plus)
         XCTAssertEqual(engine.makeRenderSnapshot(frameDelta: 1 / 60).lookYaw, RideEngine.maxLookYawRadians)
@@ -214,7 +227,7 @@ final class ZwiftClickTests: XCTestCase {
     @MainActor
     func testCustomButtonMappingPersistsAndRemapsHoldAndDiscreteActions() {
         let defaults = makeIsolatedDefaults()
-        let engine = RideEngine(persistTrainerMode: false, userDefaults: defaults)
+        let engine = makeIsolatedEngine(persistTrainerMode: false, userDefaults: defaults)
 
         // Remap look left/right to D-Pad Left/Right and intensity to minus/plus.
         engine.clickButtonMapping.setAction(.lookLeft, for: .dpadLeft)
@@ -241,7 +254,7 @@ final class ZwiftClickTests: XCTestCase {
         XCTAssertEqual(engine.lookYawTarget, 0)
 
         // Mapping persists across RideEngine instances using the same UserDefaults.
-        let reloaded = RideEngine(persistTrainerMode: false, userDefaults: defaults)
+        let reloaded = makeIsolatedEngine(persistTrainerMode: false, userDefaults: defaults)
         XCTAssertEqual(reloaded.clickButtonMapping.action(for: .dpadLeft), .lookLeft)
         XCTAssertEqual(reloaded.clickButtonMapping.action(for: .plus), .intensityUp5)
 
@@ -251,9 +264,8 @@ final class ZwiftClickTests: XCTestCase {
 
     @MainActor
     func testDiscreteActionsFireOncePerPressAndCoverWorldPauseGraphicsAndIntensity() {
-        preserveStandardRenderPerformance()
         let defaults = makeIsolatedDefaults()
-        let engine = RideEngine(startPlaying: true, persistTrainerMode: false, userDefaults: defaults)
+        let engine = makeIsolatedEngine(startPlaying: true, persistTrainerMode: false, userDefaults: defaults)
         engine.visualStyle = .forestValley
         engine.renderPerformance = .high
 

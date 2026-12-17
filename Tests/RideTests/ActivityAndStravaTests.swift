@@ -21,6 +21,16 @@ final class ActivityAndStravaTests: XCTestCase {
         try super.tearDownWithError()
     }
 
+    private func makeIsolatedDefaults() -> UserDefaults {
+        let suite = "com.ride.tests.activity.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: suite)
+        }
+        return defaults
+    }
+
     // MARK: - Normalized Power & Summary Metrics
 
     func testNormalizedPowerAndTSSCalculation() {
@@ -456,7 +466,9 @@ final class ActivityAndStravaTests: XCTestCase {
         let engine = RideEngine(
             workout: .arcadeShowcase,
             loadPersistedCustomJersey: false,
-            activityRecorder: recorder
+            activityRecorder: recorder,
+            userDefaults: makeIsolatedDefaults(),
+            appSupportDirectory: tempRoot.appendingPathComponent("AppSupport", isDirectory: true)
         )
 
         // Simulator records 6s, then switching to Bluetooth discards fake simulator data & clears fake 122 bpm HR
@@ -493,7 +505,9 @@ final class ActivityAndStravaTests: XCTestCase {
             workout: .arcadeShowcase,
             loadPersistedCustomJersey: false,
             activityRecorder: recorder,
-            startPlaying: false
+            startPlaying: false,
+            userDefaults: makeIsolatedDefaults(),
+            appSupportDirectory: tempRoot.appendingPathComponent("AppSupport", isDirectory: true)
         )
         XCTAssertFalse(engine.isPlaying)
         XCTAssertTrue(engine.isWaitingToStart)
@@ -539,7 +553,9 @@ final class ActivityAndStravaTests: XCTestCase {
         let engine = RideEngine(
             workout: .arcadeShowcase,
             loadPersistedCustomJersey: false,
-            activityRecorder: recorder
+            activityRecorder: recorder,
+            userDefaults: makeIsolatedDefaults(),
+            appSupportDirectory: tempRoot.appendingPathComponent("AppSupport", isDirectory: true)
         )
         engine.trainerMode = .bluetooth
 
@@ -576,7 +592,9 @@ final class ActivityAndStravaTests: XCTestCase {
         let engine = RideEngine(
             workout: .arcadeShowcase,
             loadPersistedCustomJersey: false,
-            activityRecorder: recorder
+            activityRecorder: recorder,
+            userDefaults: makeIsolatedDefaults(),
+            appSupportDirectory: tempRoot.appendingPathComponent("AppSupport", isDirectory: true)
         )
         for _ in 0..<6 { engine.advanceClock(dt: 1.0) }
         XCTAssertFalse(recorder.isTimerPaused)
@@ -903,7 +921,9 @@ final class ActivityAndStravaTests: XCTestCase {
             loadPersistedCustomJersey: false,
             activityRecorder: recorder,
             bluetoothTrainer: ble,
-            startPlaying: false
+            startPlaying: false,
+            userDefaults: makeIsolatedDefaults(),
+            appSupportDirectory: tempRoot.appendingPathComponent("AppSupport", isDirectory: true)
         )
         engine.trainerMode = .bluetooth
 
@@ -1032,7 +1052,9 @@ final class ActivityAndStravaTests: XCTestCase {
             workout: .arcadeShowcase,
             loadPersistedCustomJersey: false,
             activityRecorder: recorder,
-            startPlaying: false
+            startPlaying: false,
+            userDefaults: makeIsolatedDefaults(),
+            appSupportDirectory: tempRoot.appendingPathComponent("AppSupport", isDirectory: true)
         )
         XCTAssertFalse(engine.isPreventingDisplaySleep, "Paused waiting-to-start ride must not hold display wake lock")
 
@@ -1131,7 +1153,9 @@ final class ActivityAndStravaTests: XCTestCase {
             loadPersistedCustomJersey: false,
             activityRecorder: recorder,
             bluetoothTrainer: ble,
-            startPlaying: false
+            startPlaying: false,
+            userDefaults: makeIsolatedDefaults(),
+            appSupportDirectory: tempRoot.appendingPathComponent("AppSupport", isDirectory: true)
         )
         engine.trainerMode = .bluetooth
 
@@ -1193,21 +1217,6 @@ final class ActivityAndStravaTests: XCTestCase {
 
     @MainActor
     func testCrashRecoveryCheckpointPersistResumeAndContinuousFITSave() throws {
-        let prevFTP = UserDefaults.standard.object(forKey: "ride.userFTP")
-        let prevErg = UserDefaults.standard.object(forKey: "ride.ergControlMode")
-        defer {
-            if let prevFTP {
-                UserDefaults.standard.set(prevFTP, forKey: "ride.userFTP")
-            } else {
-                UserDefaults.standard.removeObject(forKey: "ride.userFTP")
-            }
-            if let prevErg {
-                UserDefaults.standard.set(prevErg, forKey: "ride.ergControlMode")
-            } else {
-                UserDefaults.standard.removeObject(forKey: "ride.ergControlMode")
-            }
-        }
-
         let customWorkout = Workout(
             name: "Crash Recovery Climb",
             subtitle: "Test interval workout",
@@ -1226,7 +1235,9 @@ final class ActivityAndStravaTests: XCTestCase {
             loadPersistedCustomJersey: false,
             activityRecorder: recorder1,
             bluetoothTrainer: ble1,
-            startPlaying: false
+            startPlaying: false,
+            userDefaults: makeIsolatedDefaults(),
+            appSupportDirectory: tempRoot.appendingPathComponent("AppSupport", isDirectory: true)
         )
         engine1.trainerMode = .bluetooth
         engine1.ftp = 285
@@ -1255,7 +1266,9 @@ final class ActivityAndStravaTests: XCTestCase {
             loadPersistedCustomJersey: false,
             activityRecorder: recorder2,
             bluetoothTrainer: ble2,
-            startPlaying: false
+            startPlaying: false,
+            userDefaults: makeIsolatedDefaults(),
+            appSupportDirectory: tempRoot.appendingPathComponent("AppSupport", isDirectory: true)
         )
 
         XCTAssertNotNil(recorder2.pendingRecoveryCheckpoint, "Recovery checkpoint must survive app relaunch")
@@ -1386,7 +1399,9 @@ final class ActivityAndStravaTests: XCTestCase {
             loadPersistedCustomJersey: false,
             activityRecorder: recorder5,
             bluetoothTrainer: BluetoothFTMSTrainer(persistRememberedDevices: false),
-            startPlaying: false
+            startPlaying: false,
+            userDefaults: makeIsolatedDefaults(),
+            appSupportDirectory: tempRoot.appendingPathComponent("AppSupport", isDirectory: true)
         )
         engine5.trainerMode = .bluetooth
         XCTAssertNotNil(recorder5.pendingRecoveryCheckpoint)
@@ -1426,7 +1441,9 @@ final class ActivityAndStravaTests: XCTestCase {
             loadPersistedCustomJersey: false,
             activityRecorder: recorder,
             bluetoothTrainer: BluetoothFTMSTrainer(persistRememberedDevices: false),
-            startPlaying: true
+            startPlaying: true,
+            userDefaults: makeIsolatedDefaults(),
+            appSupportDirectory: tempRoot.appendingPathComponent("AppSupport", isDirectory: true)
         )
         let mtkView = MTKView()
         let coordinator = MetalRideView.Coordinator(engine: engine)
@@ -1512,7 +1529,9 @@ final class ActivityAndStravaTests: XCTestCase {
             loadPersistedCustomJersey: false,
             activityRecorder: recorder,
             bluetoothTrainer: BluetoothFTMSTrainer(persistRememberedDevices: false),
-            startPlaying: true
+            startPlaying: true,
+            userDefaults: makeIsolatedDefaults(),
+            appSupportDirectory: tempRoot.appendingPathComponent("AppSupport", isDirectory: true)
         )
         let mtkView = MTKView()
         let coordinator = MetalRideView(engine: engine).makeCoordinator()

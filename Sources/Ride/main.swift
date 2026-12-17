@@ -153,14 +153,8 @@ enum SnapshotRunner {
             timeForDistance(max(10.0, $0.distance - 15.0))
         } ?? 542.0
 
-        let savedErgMode = UserDefaults.standard.object(forKey: "ride.ergControlMode")
-        defer {
-            if let savedErgMode {
-                UserDefaults.standard.set(savedErgMode, forKey: "ride.ergControlMode")
-            } else {
-                UserDefaults.standard.removeObject(forKey: "ride.ergControlMode")
-            }
-        }
+        let preview = makeIsolatedPreviewContext()
+        defer { preview.cleanup() }
 
         // Pick dramatic moments along the Showcase workout:
         // t = 258s -> climbing the Threshold Pass approaching the Summit Kicker gate (+8-11% climb!)
@@ -188,7 +182,7 @@ enum SnapshotRunner {
         let height = 860
 
         for shot in shots {
-            let engine = RideEngine(workout: workout)
+            let engine = preview.makeEngine(workout: workout)
             engine.visualStyle = shot.style
             engine.wildlifeDensities = .uniform(shot.wildlifeDensity)
             engine.sectionMarkerStyle = shot.markerStyle
@@ -259,10 +253,13 @@ enum SnapshotRunner {
         default: .alpineHigh
         }
 
+        let preview = makeIsolatedPreviewContext()
+        defer { preview.cleanup() }
+
         let workout = Workout.arcadeShowcase
         let course = CourseGenerator.generate(from: workout)
         let sample = course.sample(atTime: elapsed)
-        let engine = RideEngine(workout: workout)
+        let engine = preview.makeEngine(workout: workout)
         engine.visualStyle = style
         engine.wildlifeDensities = .uniform(0.85)
         engine.sectionMarkerStyle = .roadSign
@@ -304,6 +301,45 @@ enum SnapshotRunner {
                 print("Wrote \(fileURL.path)")
             }
         }
+    }
+
+    private struct IsolatedPreviewContext {
+        let suiteName: String
+        let userDefaults: UserDefaults
+        let tempRoot: URL
+
+        @MainActor
+        func makeEngine(workout: Workout) -> RideEngine {
+            let recorder = ActivityRecorder(
+                activitiesDirectory: tempRoot.appendingPathComponent("Activities", isDirectory: true),
+                iCloudMirrorDirectory: nil
+            )
+            return RideEngine(
+                workout: workout,
+                loadPersistedCustomJersey: false,
+                activityRecorder: recorder,
+                bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: userDefaults, persistRememberedDevices: false),
+                userDefaults: userDefaults,
+                appSupportDirectory: tempRoot.appendingPathComponent("AppSupport", isDirectory: true)
+            )
+        }
+
+        func cleanup() {
+            userDefaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempRoot)
+        }
+    }
+
+    private static func makeIsolatedPreviewContext() -> IsolatedPreviewContext {
+        let suiteName = "com.ride.preview.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            fputs("Error: Could not initialize isolated preview UserDefaults suite '\(suiteName)'.\n", stderr)
+            exit(1)
+        }
+        defaults.removePersistentDomain(forName: suiteName)
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ride-preview-\(UUID().uuidString)", isDirectory: true)
+        return IsolatedPreviewContext(suiteName: suiteName, userDefaults: defaults, tempRoot: tempRoot)
     }
 
     private static func compositeHUD(metalImage: NSImage, engine: RideEngine, size: CGSize) -> NSImage? {

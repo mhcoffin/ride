@@ -1,0 +1,2 @@
+# Append-only review log: auto-merge rows added concurrently on parallel worktree branches.
+REVIEW_LOG.md merge=union
