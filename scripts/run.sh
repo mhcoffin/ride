@@ -44,8 +44,8 @@ fi
 
 # Optional 1-click Strava OAuth broker configuration (public Client ID + Worker base URL).
 # Set defaults below after deploying workers/strava-auth, or override via environment variables.
-DEFAULT_STRAVA_CLIENT_ID=""
-DEFAULT_STRAVA_BROKER_URL=""
+DEFAULT_STRAVA_CLIENT_ID="305968"
+DEFAULT_STRAVA_BROKER_URL="https://ride-strava-auth.trride.workers.dev"
 RIDE_STRAVA_CLIENT_ID="${RIDE_STRAVA_CLIENT_ID:-$DEFAULT_STRAVA_CLIENT_ID}"
 RIDE_STRAVA_BROKER_URL="${RIDE_STRAVA_BROKER_URL:-$DEFAULT_STRAVA_BROKER_URL}"
 

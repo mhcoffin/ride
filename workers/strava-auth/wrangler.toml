@@ -4,7 +4,6 @@ compatibility_date = "2026-01-01"
 
 [vars]
 # Public Strava API Client ID from https://www.strava.com/settings/api
-# Replace with your numeric Client ID before deploying.
 # Never put STRAVA_CLIENT_SECRET here — set it with:
 #   npx wrangler secret put STRAVA_CLIENT_SECRET
-STRAVA_CLIENT_ID = ""
+STRAVA_CLIENT_ID = "305968"
