@@ -78,6 +78,30 @@ public struct ContentView: View {
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 }
 
+                if let feedback = engine.clickActionFeedback {
+                    HStack(spacing: 7) {
+                        Image(systemName: feedback.iconName)
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.mint)
+                        Text(feedback.title)
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                        if let detail = feedback.detail {
+                            Text(detail)
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.white.opacity(0.78))
+                                .monospacedDigit()
+                        }
+                    }
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 6)
+                    .background(.black.opacity(0.68), in: Capsule())
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.20), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                    .allowsHitTesting(false)
+                }
+
                 Spacer()
 
                 if engine.isSafeMode2D {
@@ -140,6 +164,7 @@ public struct ContentView: View {
                 }
             }
             .padding(16)
+            .animation(.easeOut(duration: 0.18), value: engine.clickActionFeedback?.id)
             .allowsHitTesting(!engine.isFrozen)
 
             if engine.isFrozen {
@@ -248,6 +273,39 @@ public struct ContentView: View {
             lookKeyMonitor.detach()
         }
         .background(KeyboardShortcutCatcher(engine: engine, isSheetPresented: isAnySheetPresented))
+        .background(HostWindowAnchor { window in
+            lookKeyMonitor.setHostWindow(window)
+        })
+    }
+}
+
+private struct HostWindowAnchor: NSViewRepresentable {
+    var onResolve: (NSWindow?) -> Void
+
+    func makeNSView(context: Context) -> HostWindowTrackingView {
+        let view = HostWindowTrackingView()
+        view.onWindowChange = onResolve
+        return view
+    }
+
+    func updateNSView(_ nsView: HostWindowTrackingView, context: Context) {
+        nsView.onWindowChange = onResolve
+        let resolvedWindow = nsView.window
+        DispatchQueue.main.async {
+            onResolve(resolvedWindow)
+        }
+    }
+}
+
+private final class HostWindowTrackingView: NSView {
+    var onWindowChange: ((NSWindow?) -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        let resolvedWindow = window
+        DispatchQueue.main.async { [weak self] in
+            self?.onWindowChange?(resolvedWindow)
+        }
     }
 }
 
@@ -258,62 +316,117 @@ private final class HoldToLookKeyMonitor: ObservableObject {
     var isDisabled: Bool = false {
         didSet {
             if isDisabled {
-                clearAll()
+                clearAll(clearSharedEngine: hostWindow?.isKeyWindow == true)
+            } else if oldValue {
+                syncClickBaselineIfEligible()
             }
         }
     }
     private weak var engine: RideEngine?
+    private weak var hostWindow: NSWindow?
     private var clickSubscription: AnyCancellable?
     private var keyMonitor: Any?
+    private var becomeActiveObserver: NSObjectProtocol?
     private var resignActiveObserver: NSObjectProtocol?
+    private var becomeKeyObserver: NSObjectProtocol?
     private var resignKeyObserver: NSObjectProtocol?
     private var leftArrowHeld = false
     private var rightArrowHeld = false
     private var keyAHeld = false
     private var keyDHeld = false
 
+    private var canDispatchClick: Bool {
+        guard !isDisabled, NSApp.isActive else { return false }
+        guard let hostWindow else { return false }
+        return hostWindow.isKeyWindow
+    }
+
+    func setHostWindow(_ window: NSWindow?) {
+        guard hostWindow !== window else { return }
+        removeWindowObservers()
+        hostWindow = window
+        guard let window else { return }
+        becomeKeyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.syncClickBaselineIfEligible() }
+        }
+        resignKeyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.clearAll(clearSharedEngine: true) }
+        }
+        syncClickBaselineIfEligible()
+    }
+
+    private func syncClickBaselineIfEligible() {
+        guard canDispatchClick, let engine else { return }
+        engine.syncClickHeldBaseline(engine.clickController.buttons)
+    }
+
     func attach(to engine: RideEngine) {
         detach()
         self.engine = engine
-        clickSubscription = engine.clickController.$buttons.sink { [weak self] buttons in
-            guard let self, !self.isDisabled, NSApp.isActive else { return }
-            self.engine?.setClickHeld(buttons)
-        }
+        syncClickBaselineIfEligible()
+        clickSubscription = engine.clickController.$buttons
+            .dropFirst()
+            .sink { [weak self] buttons in
+                guard let self, self.canDispatchClick, let engine = self.engine else { return }
+                engine.setClickHeld(
+                    buttons,
+                    suppressedDiscrete: engine.clickController.suppressedDiscreteButtons
+                )
+            }
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
             guard let self else { return event }
             return self.handleKeyEvent(event)
+        }
+        becomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.syncClickBaselineIfEligible() }
         }
         resignActiveObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.clearAll() }
+            MainActor.assumeIsolated { self?.clearAll(clearSharedEngine: true) }
         }
-        resignKeyObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.didResignKeyNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in self?.clearAll() }
+    }
+
+    private func removeWindowObservers() {
+        if let obs = becomeKeyObserver {
+            NotificationCenter.default.removeObserver(obs)
+            becomeKeyObserver = nil
+        }
+        if let obs = resignKeyObserver {
+            NotificationCenter.default.removeObserver(obs)
+            resignKeyObserver = nil
         }
     }
 
     func detach() {
         clickSubscription = nil
-        clearAll()
+        clearAll(clearSharedEngine: hostWindow?.isKeyWindow == true)
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
             keyMonitor = nil
         }
+        if let obs = becomeActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+            becomeActiveObserver = nil
+        }
         if let obs = resignActiveObserver {
             NotificationCenter.default.removeObserver(obs)
             resignActiveObserver = nil
-        }
-        if let obs = resignKeyObserver {
-            NotificationCenter.default.removeObserver(obs)
-            resignKeyObserver = nil
         }
         engine = nil
     }
@@ -322,7 +435,13 @@ private final class HoldToLookKeyMonitor: ObservableObject {
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
         }
+        if let obs = becomeActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
         if let obs = resignActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let obs = becomeKeyObserver {
             NotificationCenter.default.removeObserver(obs)
         }
         if let obs = resignKeyObserver {
@@ -330,12 +449,14 @@ private final class HoldToLookKeyMonitor: ObservableObject {
         }
     }
 
-    private func clearAll() {
+    private func clearAll(clearSharedEngine: Bool) {
         leftArrowHeld = false
         rightArrowHeld = false
         keyAHeld = false
         keyDHeld = false
-        engine?.resetLook()
+        if clearSharedEngine {
+            engine?.resetLook()
+        }
     }
 
     private func syncEngine() {

@@ -235,7 +235,8 @@ public struct SetupSheetView: View {
 
     private var trainerAndSensorsTab: some View {
         ScrollView {
-            HStack(alignment: .top, spacing: 18) {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(alignment: .top, spacing: 18) {
                 // Left column: FTP + ERG Control + Finish Behavior
                 VStack(alignment: .leading, spacing: 16) {
                     // Rider Profile card: FTP (1 W precision), Weight, Units, Audio Cues
@@ -444,8 +445,6 @@ public struct SetupSheetView: View {
                     }
                     .pickerStyle(.segmented)
 
-                    ClickSettingsView(controller: engine.clickController)
-
                     if engine.trainerMode == .simulator {
                         Text("Desk Simulator tracks ERG power targets smoothly so you can preview generated courses, climbs, and visual styles right at your desk.")
                             .font(.caption)
@@ -496,6 +495,9 @@ public struct SetupSheetView: View {
                 .padding(16)
                 .frame(maxWidth: .infinity)
                 .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
+                }
+
+                ZwiftClickMappingCard(engine: engine, controller: engine.clickController)
             }
             .padding(20)
         }
@@ -1110,49 +1112,5 @@ private struct MiniWorkoutThumbnail: View {
         }
         .background(.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 6))
         .clipShape(RoundedRectangle(cornerRadius: 6))
-    }
-}
-
-private struct ClickSettingsView: View {
-    @ObservedObject var controller: ZwiftClickController
-    @AppStorage(ZwiftClickController.enabledKey) private var enabled = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Toggle("Zwift Click V2", isOn: $enabled)
-                .font(.subheadline.weight(.semibold))
-                .toggleStyle(.switch)
-                .controlSize(.small)
-            Text("Hold − to look left or + to look right. Release to center.")
-                .foregroundStyle(.secondary)
-            if enabled {
-                if let message = controller.bluetoothMessage {
-                    Text(message).foregroundStyle(.orange)
-                } else {
-                    HStack(spacing: 12) {
-                        podStatus(.left, "− Left", .minus)
-                        podStatus(.right, "+ Right", .plus)
-                    }
-                    if controller.status.count < 2 {
-                        Text("Press a button on each pod to wake it. Ride connects automatically.")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-        }
-        .font(.caption)
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(12)
-        .background(.background.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
-    }
-
-    private func podStatus(_ side: ClickPod, _ label: String, _ button: ClickButtons) -> some View {
-        let pressed = controller.buttons.contains(button)
-        return VStack(alignment: .leading, spacing: 2) {
-            Text(label).bold()
-            Text(pressed ? "Pressed" : controller.status[side] ?? "Searching…")
-                .foregroundStyle(pressed ? Color.green : .secondary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

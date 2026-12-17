@@ -64,6 +64,7 @@ public final class RideEngine: ObservableObject {
     private static let customJerseyDefaultsKey = "ride.customJerseySettings"
     private static let riderAppearanceDefaultsKey = "ride.riderAppearanceSettings"
     private static let renderPerformanceDefaultsKey = "ride.renderPerformanceSettings"
+    private static let clickButtonMappingDefaultsKey = "ride.zwiftClick.buttonMapping.v1"
 
     @Published public var ftp: Double = 260 {
         didSet {
@@ -278,15 +279,182 @@ public final class RideEngine: ObservableObject {
     /// Target rider head & camera glance yaw (- = look left, + = look right, 0 = straight ahead).
     /// Keyboard and Zwift Click holds are independent, so either can be released first.
     @Published public private(set) var lookYawTarget: Float = 0.0
+    /// Persistent mapping from Zwift Click V2 buttons to rider operations.
+    @Published public var clickButtonMapping: ClickButtonMapping = .default {
+        didSet {
+            guard oldValue != clickButtonMapping else { return }
+            if let data = clickButtonMapping.encodesToJSON() {
+                userDefaults.set(data, forKey: Self.clickButtonMappingDefaultsKey)
+            }
+            updateLookYawFromButtons()
+        }
+    }
+    /// Brief HUD confirmation pill shown when a discrete Zwift Click action fires.
+    @Published public private(set) var clickActionFeedback: ClickActionFeedback?
     let clickController = ZwiftClickController()
     private var clickHeld: ClickButtons = []
+    private var clickFeedbackClearWorkItem: DispatchWorkItem?
     private var lookLeftHeld: Bool = false
     private var lookRightHeld: Bool = false
 
-    func setClickHeld(_ buttons: ClickButtons) {
+    func setClickHeld(_ buttons: ClickButtons, suppressedDiscrete: ClickButtons = []) {
         guard !isFrozen, clickHeld != buttons else { return }
+        let newlyPressed = buttons.subtracting(clickHeld).subtracting(suppressedDiscrete)
         clickHeld = buttons
         updateLookYawFromButtons()
+        if !newlyPressed.isEmpty {
+            for button in ClickButton.allCases where newlyPressed.contains(button.flag) {
+                let action = clickButtonMapping.action(for: button)
+                if !action.isHoldAction && action != .none {
+                    performClickAction(action)
+                }
+            }
+        }
+    }
+
+    /// Updates held Click button baseline without firing rising-edge discrete actions
+    /// (used when focus returns or a Settings sheet dismisses while a button is already held).
+    func syncClickHeldBaseline(_ buttons: ClickButtons) {
+        guard !isFrozen else { return }
+        clickHeld = buttons
+        updateLookYawFromButtons()
+    }
+
+    public func resetClickButtonMapping() {
+        clickButtonMapping = .default
+    }
+
+    public func performClickAction(_ action: ClickAction) {
+        guard !isFrozen else { return }
+        switch action {
+        case .none, .lookLeft, .lookRight:
+            return
+        case .toggleMinimalHUD:
+            showMinimalHUD.toggle()
+            showClickActionFeedback(
+                iconName: showMinimalHUD ? "eye.slash.fill" : "eye.fill",
+                title: "Minimal HUD",
+                detail: showMinimalHUD ? "On" : "Off"
+            )
+        case .togglePlayPause:
+            togglePlayPause()
+            showClickActionFeedback(
+                iconName: isEffectivelyPaused ? "pause.fill" : "play.fill",
+                title: isEffectivelyPaused ? "Paused" : "Resumed"
+            )
+        case .intensityUp1:
+            adjustIntensity(delta: 0.01)
+            showClickActionFeedback(
+                iconName: action.iconName,
+                title: "Intensity",
+                detail: "\(Int((intensityBias * 100.0).rounded()))%"
+            )
+        case .intensityDown1:
+            adjustIntensity(delta: -0.01)
+            showClickActionFeedback(
+                iconName: action.iconName,
+                title: "Intensity",
+                detail: "\(Int((intensityBias * 100.0).rounded()))%"
+            )
+        case .intensityUp5:
+            adjustIntensity(delta: 0.05)
+            showClickActionFeedback(
+                iconName: action.iconName,
+                title: "Intensity",
+                detail: "\(Int((intensityBias * 100.0).rounded()))%"
+            )
+        case .intensityDown5:
+            adjustIntensity(delta: -0.05)
+            showClickActionFeedback(
+                iconName: action.iconName,
+                title: "Intensity",
+                detail: "\(Int((intensityBias * 100.0).rounded()))%"
+            )
+        case .resetIntensity:
+            resetIntensity()
+            showClickActionFeedback(
+                iconName: action.iconName,
+                title: "Intensity",
+                detail: "100%"
+            )
+        case .previousInterval:
+            skipInterval(delta: -1)
+            showClickActionFeedback(
+                iconName: action.iconName,
+                title: "Previous Interval",
+                detail: currentIntervalName
+            )
+        case .nextInterval:
+            skipInterval(delta: 1)
+            showClickActionFeedback(
+                iconName: action.iconName,
+                title: "Next Interval",
+                detail: currentIntervalName
+            )
+        case .nextWorld:
+            cycleVisualStyle(delta: 1)
+            showClickActionFeedback(
+                iconName: visualStyle.iconName,
+                title: "World",
+                detail: visualStyle.title
+            )
+        case .previousWorld:
+            cycleVisualStyle(delta: -1)
+            showClickActionFeedback(
+                iconName: visualStyle.iconName,
+                title: "World",
+                detail: visualStyle.title
+            )
+        case .worldForestValley:
+            visualStyle = .forestValley
+            showClickActionFeedback(
+                iconName: visualStyle.iconName,
+                title: "World",
+                detail: visualStyle.title
+            )
+        case .worldAlpineHigh:
+            visualStyle = .alpineHigh
+            showClickActionFeedback(
+                iconName: visualStyle.iconName,
+                title: "World",
+                detail: visualStyle.title
+            )
+        case .worldRiverValley:
+            visualStyle = .riverValley
+            showClickActionFeedback(
+                iconName: visualStyle.iconName,
+                title: "World",
+                detail: visualStyle.title
+            )
+        case .cycleGraphicsQuality:
+            cycleGraphicsQualityPreset()
+            showClickActionFeedback(
+                iconName: renderPerformance.quality.iconName,
+                title: "Graphics",
+                detail: renderPerformance.quality.title
+            )
+        case .toggleSafeMode2D:
+            toggleSafeMode2D()
+            showClickActionFeedback(
+                iconName: action.iconName,
+                title: "2D Safe Mode",
+                detail: isSafeMode2D ? "On" : "Off"
+            )
+        }
+    }
+
+    private func showClickActionFeedback(iconName: String, title: String, detail: String? = nil) {
+        clickFeedbackClearWorkItem?.cancel()
+        let feedback = ClickActionFeedback(iconName: iconName, title: title, detail: detail)
+        clickActionFeedback = feedback
+        let feedbackID = feedback.id
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self, self.clickActionFeedback?.id == feedbackID else { return }
+            self.clickActionFeedback = nil
+            self.clickFeedbackClearWorkItem = nil
+        }
+        clickFeedbackClearWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: workItem)
     }
 
     public func setLookLeftHeld(_ held: Bool) {
@@ -313,8 +481,14 @@ public final class RideEngine: ObservableObject {
     }
 
     private func updateLookYawFromButtons() {
-        let left = lookLeftHeld || clickHeld.contains(.minus)
-        let right = lookRightHeld || clickHeld.contains(.plus)
+        let clickLookLeft = ClickButton.allCases.contains {
+            clickHeld.contains($0.flag) && clickButtonMapping.action(for: $0) == .lookLeft
+        }
+        let clickLookRight = ClickButton.allCases.contains {
+            clickHeld.contains($0.flag) && clickButtonMapping.action(for: $0) == .lookRight
+        }
+        let left = lookLeftHeld || clickLookLeft
+        let right = lookRightHeld || clickLookRight
         let next: Float
         if left == right {
             next = 0.0
@@ -510,6 +684,10 @@ public final class RideEngine: ObservableObject {
            let decoded = try? JSONDecoder().decode(RiderAppearanceSettings.self, from: data) {
             self.riderAppearance = decoded.clamped()
         }
+        if let data = userDefaults.data(forKey: Self.clickButtonMappingDefaultsKey),
+           let decoded = ClickButtonMapping.decodeFromJSON(data) {
+            self._clickButtonMapping = Published(initialValue: decoded)
+        }
         if loadPersistedCustomJersey {
             loadSavedCustomJersey()
         }
@@ -530,6 +708,7 @@ public final class RideEngine: ObservableObject {
     }
 
     deinit {
+        clickFeedbackClearWorkItem?.cancel()
         if let obs = willTerminateObserver {
             NotificationCenter.default.removeObserver(obs)
         }
@@ -872,6 +1051,9 @@ public final class RideEngine: ObservableObject {
         syncDisplaySleepPrevention()
         stopClock()
         simulatedTrainer.stop()
+        clickFeedbackClearWorkItem?.cancel()
+        clickFeedbackClearWorkItem = nil
+        clickActionFeedback = nil
         resetLook()
     }
 
@@ -1093,6 +1275,26 @@ public final class RideEngine: ObservableObject {
 
     public func resetIntensity() {
         setIntensityBias(1.0)
+    }
+
+    public func cycleVisualStyle(delta: Int = 1) {
+        let styles = VisualStyle.allCases
+        guard !styles.isEmpty, let idx = styles.firstIndex(of: visualStyle) else { return }
+        let next = ((idx + delta) % styles.count + styles.count) % styles.count
+        visualStyle = styles[next]
+    }
+
+    public func cycleGraphicsQualityPreset() {
+        let presets = GraphicsQualityPreset.allCases
+        guard !presets.isEmpty else { return }
+        let current = renderPerformance.matchingQuickPreset ?? renderPerformance.quality
+        let idx = presets.firstIndex(of: current) ?? 0
+        let next = presets[(idx + 1) % presets.count]
+        switch next {
+        case .high: renderPerformance = .high
+        case .balanced: renderPerformance = .balanced
+        case .quiet: renderPerformance = .quiet
+        }
     }
 
     public func cyclePlaybackSpeed() {
