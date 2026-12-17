@@ -28,31 +28,69 @@ public struct WorkoutProfileView: View {
                     let totalDur = max(1, engine.currentWorkout.totalDuration)
                     let bias = engine.intensityBias
                     let ftp = max(1.0, engine.ftp)
-                    let maxP = max(1.25, engine.currentWorkout.maxPowerFraction * bias * 1.08)
+                    let floorFrac = 30.0 / ftp
+                    // Keep vertical scale anchored to at least the 100% workout ceiling when reducing intensity
+                    // so interval blocks visibly shrink down (matching TrainerRoad's profile view).
+                    let maxP = max(1.25, max(engine.currentWorkout.maxPowerFraction * max(1.0, bias), floorFrac) * 1.08)
                     let yBottom = padY + drawH
 
-                    // 1. Draw TrainerRoad-style target power interval blocks (scaled with intensity bias)
+                    // 1. Draw TrainerRoad-style target power interval blocks (scaled & recolored with intensity bias)
                     let progressTime = engine.timelineProgressTime
+                    let showBaselineGhost = abs(bias - 1.0) >= 0.005
+                    var baselinePath = Path()
                     var cursor: TimeInterval = 0
                     for interval in engine.currentWorkout.intervals {
                         let x0 = padX + CGFloat(cursor / totalDur) * drawW
                         let x1 = padX + CGFloat((cursor + interval.duration) / totalDur) * drawW
-                        let h0 = CGFloat((interval.startPowerFraction * bias) / maxP) * drawH
-                        let h1 = CGFloat((interval.endPowerFraction * bias) / maxP) * drawH
+                        let topProfile = Self.effectiveIntervalProfile(
+                            startPowerFraction: interval.startPowerFraction,
+                            endPowerFraction: interval.endPowerFraction,
+                            intensityBias: bias,
+                            ftp: ftp
+                        )
 
                         var path = Path()
                         path.move(to: CGPoint(x: x0, y: yBottom))
-                        path.addLine(to: CGPoint(x: x0, y: yBottom - h0))
-                        path.addLine(to: CGPoint(x: x1, y: yBottom - h1))
+                        for vertex in topProfile {
+                            let vx = x0 + CGFloat(vertex.t) * (x1 - x0)
+                            let vh = CGFloat(vertex.fraction / maxP) * drawH
+                            path.addLine(to: CGPoint(x: vx, y: yBottom - vh))
+                        }
                         path.addLine(to: CGPoint(x: x1, y: yBottom))
                         path.closeSubpath()
 
                         let isPast = (cursor + interval.duration) <= progressTime
-                        let zoneColor = interval.zone.swiftUIColor
+                        let zoneColor = PowerZone.from(ftpFraction: max(floorFrac, interval.averagePowerFraction * bias)).swiftUIColor
                         context.fill(path, with: .color(zoneColor.opacity(isPast ? 0.34 : 0.72)))
                         context.stroke(path, with: .color(zoneColor.opacity(0.88)), lineWidth: 0.75)
 
+                        if showBaselineGhost {
+                            let baseProfile = Self.effectiveIntervalProfile(
+                                startPowerFraction: interval.startPowerFraction,
+                                endPowerFraction: interval.endPowerFraction,
+                                intensityBias: 1.0,
+                                ftp: ftp
+                            )
+                            for (vIdx, vertex) in baseProfile.enumerated() {
+                                let vx = x0 + CGFloat(vertex.t) * (x1 - x0)
+                                let bh = CGFloat(vertex.fraction / maxP) * drawH
+                                let pt = CGPoint(x: vx, y: yBottom - bh)
+                                if cursor == 0 && vIdx == 0 {
+                                    baselinePath.move(to: pt)
+                                } else {
+                                    baselinePath.addLine(to: pt)
+                                }
+                            }
+                        }
+
                         cursor += interval.duration
+                    }
+                    if showBaselineGhost, !baselinePath.isEmpty {
+                        context.stroke(
+                            baselinePath,
+                            with: .color(.white.opacity(0.32)),
+                            style: StrokeStyle(lineWidth: 1.0, lineCap: .round, lineJoin: .round, dash: [3, 3])
+                        )
                     }
 
                     // 2. Subtle generated course elevation profile curve in background
@@ -157,6 +195,29 @@ public struct WorkoutProfileView: View {
             .help("Click or drag to scrub along the workout · Yellow line shows actual recorded power")
         }
         .frame(height: height)
+    }
+
+    /// Returns the piecewise-linear top profile `(t, effectiveFraction)` vertices (`t` in `0...1`) for a
+    /// workout interval scaled by `intensityBias` and floored at the engine's 30 W minimum target.
+    /// Inserts the exact crossing vertex whenever a ramp crosses the 30 W floor.
+    public nonisolated static func effectiveIntervalProfile(
+        startPowerFraction: Double,
+        endPowerFraction: Double,
+        intensityBias: Double,
+        ftp: Double
+    ) -> [(t: Double, fraction: Double)] {
+        let floorFrac = 30.0 / max(1.0, ftp)
+        let raw0 = startPowerFraction * intensityBias
+        let raw1 = endPowerFraction * intensityBias
+        let f0 = max(floorFrac, raw0)
+        let f1 = max(floorFrac, raw1)
+        if (raw0 < floorFrac && raw1 > floorFrac) || (raw0 > floorFrac && raw1 < floorFrac) {
+            let tCross = (floorFrac - raw0) / (raw1 - raw0)
+            if tCross > 1e-6 && tCross < 1.0 - 1e-6 {
+                return [(0.0, f0), (tCross, floorFrac), (1.0, f1)]
+            }
+        }
+        return [(0.0, f0), (1.0, f1)]
     }
 
     /// Builds contiguous screen-space polyline segments for the live actual power trace.

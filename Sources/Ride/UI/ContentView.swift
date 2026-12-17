@@ -346,9 +346,23 @@ private final class HoldToLookKeyMonitor: ObservableObject {
     private func handleKeyEvent(_ event: NSEvent) -> NSEvent? {
         let isLeftArrow = (event.keyCode == 123)
         let isRightArrow = (event.keyCode == 124)
+        let isDownArrow = (event.keyCode == 125)
+        let isUpArrow = (event.keyCode == 126)
         let ch = event.charactersIgnoringModifiers?.lowercased()
         let isA = (ch == "a")
         let isD = (ch == "d")
+
+        if isDownArrow || isUpArrow {
+            guard event.type == .keyDown else { return event }
+            guard !isDisabled, let engine, !engine.isFrozen else { return event }
+            if NSApp.keyWindow?.firstResponder is NSTextView { return event }
+            let blockedMods: NSEvent.ModifierFlags = [.command, .option, .control]
+            guard event.modifierFlags.intersection(blockedMods).isEmpty else { return event }
+            let step = event.modifierFlags.contains(.shift) ? 0.05 : 0.01
+            engine.adjustIntensity(delta: isUpArrow ? step : -step)
+            return nil
+        }
+
         guard isLeftArrow || isRightArrow || isA || isD else { return event }
 
         if event.type == .keyUp {
@@ -416,12 +430,20 @@ private struct KeyboardShortcutCatcher: View {
             }.keyboardShortcut("g", modifiers: [])
             Button("") {
                 guard !isSheetPresented, !engine.isFrozen else { return }
-                engine.adjustIntensity(delta: -0.05)
+                engine.adjustIntensity(delta: -0.01)
             }.keyboardShortcut("[", modifiers: [])
             Button("") {
                 guard !isSheetPresented, !engine.isFrozen else { return }
-                engine.adjustIntensity(delta: 0.05)
+                engine.adjustIntensity(delta: 0.01)
             }.keyboardShortcut("]", modifiers: [])
+            Button("") {
+                guard !isSheetPresented, !engine.isFrozen else { return }
+                engine.adjustIntensity(delta: -0.05)
+            }.keyboardShortcut("{", modifiers: [])
+            Button("") {
+                guard !isSheetPresented, !engine.isFrozen else { return }
+                engine.adjustIntensity(delta: 0.05)
+            }.keyboardShortcut("}", modifiers: [])
             Button("") {
                 guard !isSheetPresented, !engine.isFrozen else { return }
                 engine.skipInterval(delta: -1)

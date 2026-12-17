@@ -8,7 +8,7 @@ public final class SimulatedTrainer: TrainerController {
 
     private var timer: Timer?
     public var isRunning: Bool { timer != nil }
-    private var targetWatts: Double = 140
+    internal private(set) var targetWatts: Double = 140
     private var simGradePercent: Double = 0.0
     private var currentWatts: Double = 140
     private var currentCadence: Double = 88
@@ -22,7 +22,7 @@ public final class SimulatedTrainer: TrainerController {
     public init() {}
 
     public func setTargetERGPower(watts: Double) {
-        self.targetWatts = max(40, watts)
+        self.targetWatts = max(30, watts)
     }
 
     public func setSimulationGrade(gradePercent: Double) {

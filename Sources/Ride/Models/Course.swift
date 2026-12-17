@@ -39,10 +39,19 @@ public struct CourseGate: Identifiable, Sendable {
         !isFinish && abs(nextEndPowerFraction - nextStartPowerFraction) >= 0.015
     }
 
+    public func effectiveNextZone(ftp: Double, intensityBias: Double = 1.0) -> PowerZone {
+        guard !isFinish else { return nextZone }
+        let avgFrac = 0.5 * (nextStartPowerFraction + nextEndPowerFraction)
+        let bias = intensityBias.isFinite ? max(0.5, min(2.0, intensityBias)) : 1.0
+        let floorFrac = 30.0 / max(1.0, ftp)
+        return PowerZone.from(ftpFraction: max(floorFrac, avgFrac * bias))
+    }
+
     public func nextPowerWatts(ftp: Double, intensityBias: Double = 1.0) -> (start: Int, end: Int) {
-        let scale = max(1.0, ftp) * max(0.5, intensityBias)
-        let sW = Int((nextStartPowerFraction * scale).rounded())
-        let eW = Int((nextEndPowerFraction * scale).rounded())
+        let bias = intensityBias.isFinite ? max(0.5, min(2.0, intensityBias)) : 1.0
+        let safeFTP = max(1.0, ftp)
+        let sW = max(30, Int((nextStartPowerFraction * safeFTP * bias).rounded()))
+        let eW = max(30, Int((nextEndPowerFraction * safeFTP * bias).rounded()))
         return (sW, eW)
     }
 

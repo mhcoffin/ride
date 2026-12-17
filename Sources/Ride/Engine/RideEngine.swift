@@ -44,6 +44,15 @@ public final class RideEngine: ObservableObject {
     public nonisolated static let defaultRiderWeightKg: Double = 75.0
     public nonisolated static let minRiderWeightKg: Double = 35.0
     public nonisolated static let maxRiderWeightKg: Double = 180.0
+    public nonisolated static let minIntensityBias: Double = 0.50
+    public nonisolated static let maxIntensityBias: Double = 2.00
+
+    /// Clamps and quantizes a workout intensity multiplier to whole 1% increments within 50%–200% (matching TrainerRoad).
+    public nonisolated static func clampedIntensityBias(_ value: Double) -> Double {
+        guard value.isFinite else { return 1.0 }
+        let quantized = (value * 100.0).rounded() / 100.0
+        return max(minIntensityBias, min(maxIntensityBias, quantized))
+    }
     private static let wildlifeDensitiesDefaultsKey = "ride.wildlifeDensities"
     private static let legacyWildlifeDensityKey = "ride.wildlifeDensity"
     private static let legacyIncludePrehistoricKey = "ride.includePrehistoricWildlife"
@@ -92,8 +101,28 @@ public final class RideEngine: ObservableObject {
             userDefaults.set(intervalAudioCuesEnabled, forKey: Self.intervalAudioCuesDefaultsKey)
         }
     }
-    @Published public var intensityBias: Double = 1.0 { // 0.70 .. 1.30
-        didSet { pushERGTarget() }
+    private var suppressTrainerControlPush: Bool = false
+    internal var onTrainerControlPushForTesting: ((ErgControlMode, Double, Double) -> Void)?
+    @Published public var intensityBias: Double = 1.0 { // 0.50 .. 2.00 (1% steps)
+        didSet {
+            let clamped = Self.clampedIntensityBias(intensityBias)
+            if clamped != intensityBias {
+                intensityBias = clamped
+                return
+            }
+            if clamped == oldValue || suppressTrainerControlPush {
+                return
+            }
+            updateDerivedState()
+            if ergControlMode == .softERG {
+                softErgController.retarget(
+                    targetWatts: targetWatts,
+                    snapCommandedGrade: isEffectivelyPaused || isFrozen
+                )
+                syncSoftErgPublishedState()
+            }
+            pushERGTarget()
+        }
     }
     @Published public var visualStyle: VisualStyle = .alpineHigh
     @Published public var playbackSpeed: Double = 1.0 {   // 1x, 4x, 12x for desk preview (locked to 1x in Bluetooth)
@@ -188,7 +217,7 @@ public final class RideEngine: ObservableObject {
     @Published public var ergControlMode: ErgControlMode = .strictERG {
         didSet {
             guard oldValue != ergControlMode else { return }
-            UserDefaults.standard.set(ergControlMode.rawValue, forKey: Self.ergControlModeDefaultsKey)
+            userDefaults.set(ergControlMode.rawValue, forKey: Self.ergControlModeDefaultsKey)
             simulatedTrainer.isSoftERGMode = (ergControlMode == .softERG)
             if ergControlMode == .softERG {
                 let curSample = course.sampleForRide(atElapsed: elapsed)
@@ -214,7 +243,7 @@ public final class RideEngine: ObservableObject {
         didSet {
             let clamped = max(65.0, min(105.0, softErgPreferredCadence))
             if clamped != softErgPreferredCadence { softErgPreferredCadence = clamped; return }
-            UserDefaults.standard.set(clamped, forKey: Self.softErgPreferredCadenceDefaultsKey)
+            userDefaults.set(clamped, forKey: Self.softErgPreferredCadenceDefaultsKey)
             softErgController.preferredCadenceRPM = clamped
             if ergControlMode == .softERG {
                 softErgController.resetForSegment(targetWatts: targetWatts)
@@ -457,16 +486,16 @@ public final class RideEngine: ObservableObject {
         if UserDefaults.standard.object(forKey: Self.continueAfterWorkoutDefaultsKey) != nil {
             self.continueAfterWorkout = UserDefaults.standard.bool(forKey: Self.continueAfterWorkoutDefaultsKey)
         }
-        if UserDefaults.standard.object(forKey: Self.ergControlModeDefaultsKey) != nil,
-           let savedErgMode = ErgControlMode(rawValue: UserDefaults.standard.integer(forKey: Self.ergControlModeDefaultsKey)) {
+        if userDefaults.object(forKey: Self.ergControlModeDefaultsKey) != nil,
+           let savedErgMode = ErgControlMode(rawValue: userDefaults.integer(forKey: Self.ergControlModeDefaultsKey)) {
             self.ergControlMode = savedErgMode
             self.simulatedTrainer.isSoftERGMode = (savedErgMode == .softERG)
         }
-        let savedCad = UserDefaults.standard.double(forKey: Self.softErgPreferredCadenceDefaultsKey)
+        let savedCad = userDefaults.double(forKey: Self.softErgPreferredCadenceDefaultsKey)
         if savedCad >= 65.0 && savedCad <= 105.0 {
             self.softErgPreferredCadence = savedCad
         }
-        let savedScale = UserDefaults.standard.double(forKey: Self.softErgDrivetrainScaleDefaultsKey)
+        let savedScale = userDefaults.double(forKey: Self.softErgDrivetrainScaleDefaultsKey)
         if savedScale >= 0.45 && savedScale <= 2.20 {
             self.softErgController.drivetrainScale = savedScale
             self.softErgDrivetrainScale = savedScale
@@ -813,11 +842,16 @@ public final class RideEngine: ObservableObject {
             currentWatts = 0
             cadenceRPM = 0
         }
+        suppressTrainerControlPush = true
+        if intensityBias != 1.0 {
+            intensityBias = 1.0
+        }
         lastTickDate = Date()
         updateDerivedState()
         syncAudioCueBaseline()
         softErgController.resetForSegment(targetWatts: targetWatts)
         syncSoftErgPublishedState()
+        suppressTrainerControlPush = false
         pushTrainerControl()
     }
 
@@ -899,6 +933,9 @@ public final class RideEngine: ObservableObject {
             workouts.insert(cp.workout, at: 0)
         }
 
+        suppressTrainerControlPush = true
+        defer { suppressTrainerControlPush = false }
+
         let targetMode: TrainerMode = cp.isSimulated ? .simulator : .bluetooth
         if trainerMode != targetMode {
             trainerMode = targetMode
@@ -938,6 +975,7 @@ public final class RideEngine: ObservableObject {
         syncAudioCueBaseline()
         softErgController.resetForSegment(targetWatts: targetWatts)
         syncSoftErgPublishedState()
+        suppressTrainerControlPush = false
         pushTrainerControl()
         return true
     }
@@ -1028,7 +1066,7 @@ public final class RideEngine: ObservableObject {
     /// Resets the auto-learned bike/chainring calibration (useful if swapping bikes or front chainrings).
     public func resetSoftErgCalibration() {
         softErgController.resetDrivetrainCalibration(currentTargetWatts: targetWatts)
-        UserDefaults.standard.set(1.0, forKey: Self.softErgDrivetrainScaleDefaultsKey)
+        userDefaults.set(1.0, forKey: Self.softErgDrivetrainScaleDefaultsKey)
         lastPersistedDrivetrainScale = 1.0
         syncSoftErgPublishedState()
         pushTrainerControl()
@@ -1043,8 +1081,18 @@ public final class RideEngine: ObservableObject {
         seek(to: t)
     }
 
+    public func setIntensityBias(_ value: Double) {
+        let clamped = Self.clampedIntensityBias(value)
+        guard clamped != intensityBias else { return }
+        intensityBias = clamped
+    }
+
     public func adjustIntensity(delta: Double) {
-        intensityBias = max(0.70, min(1.30, ((intensityBias + delta) * 100).rounded() / 100))
+        setIntensityBias(intensityBias + delta)
+    }
+
+    public func resetIntensity() {
+        setIntensityBias(1.0)
     }
 
     public func cyclePlaybackSpeed() {
@@ -1328,7 +1376,7 @@ public final class RideEngine: ObservableObject {
             syncSoftErgPublishedState()
             if abs(softErgController.drivetrainScale - lastPersistedDrivetrainScale) >= 0.015 {
                 lastPersistedDrivetrainScale = softErgController.drivetrainScale
-                UserDefaults.standard.set(lastPersistedDrivetrainScale, forKey: Self.softErgDrivetrainScaleDefaultsKey)
+                userDefaults.set(lastPersistedDrivetrainScale, forKey: Self.softErgDrivetrainScaleDefaultsKey)
             }
 
             let nextSample = course.sampleForRide(atDistance: rideDistanceMeters)
@@ -1458,8 +1506,10 @@ public final class RideEngine: ObservableObject {
     }
 
     private func pushTrainerControl() {
+        guard !suppressTrainerControlPush else { return }
         let watts = computeCurrentTargetWatts()
         targetWatts = watts
+        onTrainerControlPushForTesting?(ergControlMode, watts, softErgController.commandedGradePercent)
         switch trainerMode {
         case .simulator:
             simulatedTrainer.isSoftERGMode = (ergControlMode == .softERG)
@@ -1600,9 +1650,10 @@ public final class RideEngine: ObservableObject {
         currentElevationMeters = sample.physicalElevation
         targetWatts = computeCurrentTargetWatts()
 
+        let floorFrac = 30.0 / max(1.0, ftp)
         if isExtendedRide {
             let finalFrac = currentWorkout.intervals.last?.endPowerFraction ?? 0.5
-            currentZone = PowerZone.from(ftpFraction: finalFrac)
+            currentZone = PowerZone.from(ftpFraction: max(floorFrac, finalFrac * intensityBias))
             currentIntervalIndex = max(0, currentWorkout.intervals.count - 1)
             currentIntervalName = "Extended Ride"
             currentTargetCadence = currentWorkout.intervals.last?.targetCadence
@@ -1612,7 +1663,7 @@ public final class RideEngine: ObservableObject {
             nextIntervalSummary = "Workout complete · Holding final ERG target (\(Int(targetWatts.rounded()))W)"
         } else if ergControlMode == .softERG, let seg = course.segment(atDistance: rideDistanceMeters) {
             let frac = seg.targetPowerFraction(atDistance: rideDistanceMeters)
-            currentZone = PowerZone.from(ftpFraction: frac)
+            currentZone = PowerZone.from(ftpFraction: max(floorFrac, frac * intensityBias))
             currentIntervalIndex = seg.id
             currentIntervalName = seg.interval.name
             currentTargetCadence = seg.interval.targetCadence
@@ -1624,7 +1675,7 @@ public final class RideEngine: ObservableObject {
 
             if seg.id + 1 < currentWorkout.intervals.count {
                 let next = currentWorkout.intervals[seg.id + 1]
-                let nextW = Int((next.startPowerFraction * ftp * intensityBias).rounded())
+                let nextW = max(30, Int((next.startPowerFraction * ftp * intensityBias).rounded()))
                 let nextGrade = CourseGenerator.grade(forFTPFraction: next.startPowerFraction) * 100
                 let sign = nextGrade >= 0 ? "+" : ""
                 nextIntervalSummary = "\(next.name) · \(nextW)W · \(sign)\(String(format: "%.1f", nextGrade))%"
@@ -1632,7 +1683,8 @@ public final class RideEngine: ObservableObject {
                 nextIntervalSummary = continueAfterWorkout ? "Finish · Continue at Final ERG" : "Finish Line"
             }
         } else if let info = currentWorkout.interval(at: elapsed) {
-            currentZone = sample.zone
+            let frac = currentWorkout.targetPowerFraction(at: min(elapsed, currentWorkout.totalDuration))
+            currentZone = PowerZone.from(ftpFraction: max(floorFrac, frac * intensityBias))
             currentIntervalIndex = info.index
             currentIntervalName = info.interval.name
             currentTargetCadence = info.interval.targetCadence
@@ -1646,7 +1698,7 @@ public final class RideEngine: ObservableObject {
 
             if info.index + 1 < currentWorkout.intervals.count {
                 let next = currentWorkout.intervals[info.index + 1]
-                let nextW = Int((next.startPowerFraction * ftp * intensityBias).rounded())
+                let nextW = max(30, Int((next.startPowerFraction * ftp * intensityBias).rounded()))
                 let nextGrade = CourseGenerator.grade(forFTPFraction: next.startPowerFraction) * 100
                 let sign = nextGrade >= 0 ? "+" : ""
                 nextIntervalSummary = "\(next.name) · \(nextW)W · \(sign)\(String(format: "%.1f", nextGrade))%"

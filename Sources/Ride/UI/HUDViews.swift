@@ -531,49 +531,96 @@ public struct PowerAndMetricsHUD: View {
                         }
                     }
 
-                    // ERG Bias Control
-                    HStack(spacing: 8) {
-                        Text(engine.ergControlMode == .softERG ? "BIAS" : "ERG")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.6))
-                        Button { engine.adjustIntensity(delta: -0.05) } label: {
-                            Image(systemName: "minus")
-                                .font(.system(size: 10, weight: .bold))
-                                .frame(width: 22, height: 20)
-                                .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
-                        }
-                        .buttonStyle(.plain)
-
-                        Text("\(Int((engine.intensityBias * 100).rounded()))%")
-                            .font(.system(size: 12, weight: .bold, design: .monospaced))
-                            .monospacedDigit()
-                            .frame(minWidth: 38)
-
-                        Button { engine.adjustIntensity(delta: 0.05) } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 10, weight: .bold))
-                                .frame(width: 22, height: 20)
-                                .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
-                        }
-                        .buttonStyle(.plain)
-
-                        if engine.ergControlMode == .softERG {
-                            Spacer(minLength: 6)
-                            Text("SOFT-ERG")
-                                .font(.system(size: 9.5, weight: .black, design: .rounded))
+                    // Workout Intensity Control (TrainerRoad-style 1% multiplicative scaling, 50%–200%)
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 4) {
+                            Text("INTENSITY")
+                                .font(.system(size: 9.5, weight: .bold, design: .rounded))
                                 .tracking(0.6)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(Color.orange.opacity(0.24), in: Capsule())
-                                .overlay(Capsule().strokeBorder(Color.orange.opacity(0.65), lineWidth: 0.8))
-                                .foregroundStyle(Color.orange)
+                                .foregroundStyle(.white.opacity(0.62))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+
+                            Button { engine.adjustIntensity(delta: -0.01) } label: {
+                                Image(systemName: "minus")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .frame(width: 22, height: 20)
+                                    .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(engine.intensityBias <= RideEngine.minIntensityBias)
+                            .accessibilityLabel("Decrease workout intensity by 1%")
+                            .help("Decrease intensity 1% (↓ or [ · Shift for 5%)")
+
+                            Button { engine.resetIntensity() } label: {
+                                Text("\(Int((engine.intensityBias * 100).rounded()))%")
+                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(intensityAccentColor)
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        abs(engine.intensityBias - 1.0) >= 0.005
+                                            ? intensityAccentColor.opacity(0.18)
+                                            : Color.clear,
+                                        in: Capsule()
+                                    )
+                                    .frame(minWidth: 44)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Workout intensity \(Int((engine.intensityBias * 100).rounded())) percent")
+                            .help(abs(engine.intensityBias - 1.0) >= 0.005 ? "Click to reset intensity to 100%" : "Workout intensity (100%)")
+
+                            Button { engine.adjustIntensity(delta: 0.01) } label: {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .frame(width: 22, height: 20)
+                                    .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(engine.intensityBias >= RideEngine.maxIntensityBias)
+                            .accessibilityLabel("Increase workout intensity by 1%")
+                            .help("Increase intensity 1% (↑ or ] · Shift for 5%)")
+
+                            if engine.ergControlMode == .softERG {
+                                Spacer(minLength: 2)
+                                Text("SOFT-ERG")
+                                    .font(.system(size: 8.5, weight: .black, design: .rounded))
+                                    .tracking(0.4)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.24), in: Capsule())
+                                    .overlay(Capsule().strokeBorder(Color.orange.opacity(0.65), lineWidth: 0.8))
+                                    .foregroundStyle(Color.orange)
+                            }
+                        }
+
+                        HStack(spacing: 6) {
+                            Text("50%")
+                                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.45))
+
+                            IntensitySliderTrack(
+                                value: Binding(
+                                    get: { engine.intensityBias },
+                                    set: { engine.setIntensityBias($0) }
+                                ),
+                                accentColor: intensityAccentColor
+                            )
+
+                            Text("200%")
+                                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.45))
                         }
                     }
                     .foregroundStyle(.white)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
-                .frame(width: engine.ergControlMode == .softERG ? 272 : nil, alignment: .leading)
+                .frame(width: 272, alignment: .leading)
                 .background(.black.opacity(0.54), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -608,6 +655,12 @@ public struct PowerAndMetricsHUD: View {
                     .strokeBorder(.white.opacity(0.15), lineWidth: 1)
             )
         }
+    }
+
+    private var intensityAccentColor: Color {
+        if engine.intensityBias < 0.995 { return Color(red: 0.36, green: 0.84, blue: 1.0) }
+        if engine.intensityBias > 1.005 { return Color.orange }
+        return .white
     }
 
     private var powerReadoutColor: Color {
@@ -834,6 +887,137 @@ public struct SoftErgEffortCard: View {
         let pct = Int(((engine.simulatedEffortMultiplier - 1.0) * 100.0).rounded())
         if abs(pct) <= 1 { return "100%" }
         return pct > 0 ? "+\(pct)%" : "\(pct)%"
+    }
+}
+
+/// Piecewise-linear mapping for the workout intensity slider:
+/// `50%–99%` occupies the left side (`0.0 ..< 0.5 - d`) for fine control when easing hard intervals,
+/// `100%` sits in a magnetic center detent (`0.5 ± d`, rendered at `0.5`), and `101%–200%` occupies
+/// the right side (`0.5 + d < .. 1.0`). Every integer percentage `50...200` is reachable and round-trips
+/// without jumping when grabbed at its displayed thumb position.
+public enum IntensitySliderMapping {
+    public static let defaultDetentHalfWidth: Double = 0.015
+    public static let thumbRadius: CGFloat = 6.5
+
+    public static func normalizedPosition(
+        for bias: Double,
+        detentHalfWidth: Double = defaultDetentHalfWidth
+    ) -> Double {
+        let b = RideEngine.clampedIntensityBias(bias)
+        let d = max(0.0, min(0.25, detentHalfWidth))
+        let sideSpan = 0.5 - d
+        let pct = Int((b * 100.0).rounded())
+        if pct == 100 {
+            return 0.5
+        } else if pct < 100 {
+            return ((b - RideEngine.minIntensityBias) / 0.495) * sideSpan
+        } else {
+            return (0.5 + d) + ((b - 1.005) / 0.995) * sideSpan
+        }
+    }
+
+    public static func bias(
+        forNormalizedPosition norm: Double,
+        detentHalfWidth: Double = defaultDetentHalfWidth
+    ) -> Double {
+        guard norm.isFinite else { return 1.0 }
+        let n = max(0.0, min(1.0, norm))
+        let d = max(0.0, min(0.25, detentHalfWidth))
+        let sideSpan = 0.5 - d
+        if n < 0.5 - d {
+            let raw = RideEngine.minIntensityBias + (n / sideSpan) * 0.495
+            return min(0.99, RideEngine.clampedIntensityBias(raw))
+        } else if n > 0.5 + d {
+            let raw = 1.005 + ((n - (0.5 + d)) / sideSpan) * 0.995
+            return max(1.01, RideEngine.clampedIntensityBias(raw))
+        } else {
+            return 1.0
+        }
+    }
+
+    public static func thumbX(
+        for bias: Double,
+        trackWidth: CGFloat,
+        detentHalfWidth: Double = defaultDetentHalfWidth
+    ) -> CGFloat {
+        let inset = min(thumbRadius, trackWidth * 0.5)
+        let travel = max(0, trackWidth - 2 * inset)
+        let norm = CGFloat(normalizedPosition(for: bias, detentHalfWidth: detentHalfWidth))
+        return inset + norm * travel
+    }
+
+    public static func bias(
+        forTrackX x: CGFloat,
+        trackWidth: CGFloat,
+        detentHalfWidth: Double = defaultDetentHalfWidth
+    ) -> Double {
+        let inset = min(thumbRadius, trackWidth * 0.5)
+        let travel = trackWidth - 2 * inset
+        guard travel > 0 else { return 1.0 }
+        let norm = Double(max(0, min(1, (x - inset) / travel)))
+        return bias(forNormalizedPosition: norm, detentHalfWidth: detentHalfWidth)
+    }
+}
+
+/// Custom tactile SwiftUI workout intensity slider centered at 100% (`50% | 100% | 200%`).
+private struct IntensitySliderTrack: View {
+    @Binding var value: Double
+    let accentColor: Color
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = max(1, geo.size.width)
+            let thumbX = IntensitySliderMapping.thumbX(for: value, trackWidth: w)
+            let centerX = IntensitySliderMapping.thumbX(for: 1.0, trackWidth: w)
+            let trackY = geo.size.height * 0.5
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(.white.opacity(0.16))
+                    .frame(height: 5)
+
+                let rawDelta = abs(thumbX - centerX)
+                let fillWidth = max(3, rawDelta)
+                let fillStart = rawDelta < 3 ? (centerX - fillWidth * 0.5) : min(centerX, thumbX)
+                Capsule()
+                    .fill(accentColor.opacity(abs(value - 1.0) >= 0.005 ? 0.90 : 0.45))
+                    .frame(width: fillWidth, height: 5)
+                    .offset(x: fillStart)
+
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(.white.opacity(0.72))
+                    .frame(width: 2, height: 11)
+                    .offset(x: centerX - 1)
+
+                Circle()
+                    .fill(.white)
+                    .frame(width: IntensitySliderMapping.thumbRadius * 2, height: IntensitySliderMapping.thumbRadius * 2)
+                    .overlay(Circle().strokeBorder(accentColor, lineWidth: 2.0))
+                    .shadow(color: accentColor.opacity(0.55), radius: 3.5, y: 0)
+                    .position(x: thumbX, y: trackY)
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { drag in
+                        value = IntensitySliderMapping.bias(forTrackX: drag.location.x, trackWidth: w)
+                    }
+            )
+        }
+        .frame(height: 16)
+        .accessibilityElement()
+        .accessibilityLabel("Workout intensity")
+        .accessibilityValue("\(Int((value * 100).rounded()))%")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment:
+                value = RideEngine.clampedIntensityBias(value + 0.01)
+            case .decrement:
+                value = RideEngine.clampedIntensityBias(value - 0.01)
+            @unknown default:
+                break
+            }
+        }
     }
 }
 

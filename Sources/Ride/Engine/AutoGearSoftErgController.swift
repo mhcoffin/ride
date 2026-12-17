@@ -102,6 +102,26 @@ public struct AutoGearSoftErgController {
         commandedGradePercent = baseGradePercent
     }
 
+    /// Re-targets the controller after a live workout intensity adjustment while preserving learned
+    /// `drivetrainScale`, accumulated `guardrailOffsetPercent`, and `rollingWatts`.
+    /// When `snapCommandedGrade` is `false` (active riding), `commandedGradePercent` slews smoothly at
+    /// the normal 5%/s rate on subsequent `step(...)` ticks instead of jumping instantaneously.
+    public mutating func retarget(targetWatts: Double, snapCommandedGrade: Bool = false) {
+        let deltaWatts = abs(targetWatts - lastTargetWatts)
+        lastTargetWatts = targetWatts
+        if deltaWatts > 2.0 {
+            transitionSettleTimer = max(transitionSettleTimer, 1.2)
+        }
+        baseGradePercent = Self.solveBaseGradePercent(
+            targetWatts: targetWatts,
+            preferredCadenceRPM: preferredCadenceRPM,
+            drivetrainScale: drivetrainScale
+        )
+        if snapCommandedGrade {
+            commandedGradePercent = max(-4.0, min(16.0, baseGradePercent + guardrailOffsetPercent))
+        }
+    }
+
     /// Resets the learned chainring/drivetrain scale back to nominal `1.0` (e.g. if swapping bikes/chainrings).
     public mutating func resetDrivetrainCalibration(currentTargetWatts: Double) {
         drivetrainScale = 1.0

@@ -395,7 +395,37 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private var uploadedSignCourseVersion: Int = -1
     private var uploadedSignUsesValleyCourse: Bool = false
     private var uploadedSignSnapshotKey: String? = nil
-    private var uploadedSignWattKey: Int = -1
+    internal struct SignCacheKey: Equatable {
+        let ftpTenths: Int
+        let biasPercent: Int
+        let ergMode: ErgControlMode
+        let unitSystem: MeasurementUnitSystem
+    }
+    private var uploadedSignCacheKey: SignCacheKey?
+    private var lastSignTextureRebuildMediaTime: CFTimeInterval = -Double.greatestFiniteMagnitude
+    internal nonisolated static let signBiasRebuildMinInterval: CFTimeInterval = 0.22
+
+    internal nonisolated static func shouldRebuildSignTextures(
+        geometryChanged: Bool,
+        isSnapshot: Bool,
+        previousKey: SignCacheKey?,
+        newKey: SignCacheKey,
+        now: CFTimeInterval,
+        lastRebuildTime: CFTimeInterval,
+        minBiasInterval: CFTimeInterval = signBiasRebuildMinInterval
+    ) -> Bool {
+        if geometryChanged { return true }
+        guard let prev = previousKey else { return true }
+        guard prev != newKey else { return false }
+        if isSnapshot { return true }
+        let onlyBiasChanged = prev.ftpTenths == newKey.ftpTenths
+            && prev.ergMode == newKey.ergMode
+            && prev.unitSystem == newKey.unitSystem
+        if onlyBiasChanged {
+            return (now - lastRebuildTime) >= minBiasInterval
+        }
+        return true
+    }
 
     // Custom cycling jersey photo atlas (1024x1024 sRGB mipmapped texture bound at fragment slot 7)
     private let fallbackJerseyTexture: MTLTexture
@@ -1274,11 +1304,17 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         ergMode: ErgControlMode,
         unitSystem: MeasurementUnitSystem = .metric
     ) {
-        let unitBit = (unitSystem == .imperial) ? 1 : 0
-        let wattKey = (Int((ftp * intensityBias * 10.0).rounded()) * 4 + ergMode.rawValue) * 2 + unitBit
+        let cacheKey = SignCacheKey(
+            ftpTenths: Int((ftp * 10.0).rounded()),
+            biasPercent: Int((intensityBias * 100.0).rounded()),
+            ergMode: ergMode,
+            unitSystem: unitSystem
+        )
+        let isSnapshot = (version == -999)
         let geometryChanged = uploadedSignCourseVersion != version
             || uploadedSignUsesValleyCourse != usesValleyCourse
-            || (version == -999 && uploadedSignSnapshotKey != snapshotKey)
+            || (isSnapshot && uploadedSignSnapshotKey != snapshotKey)
+        let now = CACurrentMediaTime()
         if geometryChanged {
             let mesh = SectionSignBuilder.buildMesh(gates: course.gates)
             signVertexCount = mesh.vertices.count
@@ -1304,8 +1340,16 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             uploadedSignCourseVersion = version
             uploadedSignUsesValleyCourse = usesValleyCourse
             uploadedSignSnapshotKey = snapshotKey
-            uploadedSignWattKey = wattKey
-        } else if uploadedSignWattKey != wattKey {
+            uploadedSignCacheKey = cacheKey
+            lastSignTextureRebuildMediaTime = now
+        } else if Self.shouldRebuildSignTextures(
+            geometryChanged: false,
+            isSnapshot: isSnapshot,
+            previousKey: uploadedSignCacheKey,
+            newKey: cacheKey,
+            now: now,
+            lastRebuildTime: lastSignTextureRebuildMediaTime
+        ) {
             signTextureArray = SectionSignBuilder.buildTextureArray(
                 device: device,
                 commandQueue: commandQueue,
@@ -1315,7 +1359,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 ergControlMode: ergMode,
                 unitSystem: unitSystem
             )
-            uploadedSignWattKey = wattKey
+            uploadedSignCacheKey = cacheKey
+            lastSignTextureRebuildMediaTime = now
         }
     }
 

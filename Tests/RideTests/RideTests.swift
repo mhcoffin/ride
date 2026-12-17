@@ -10845,4 +10845,329 @@ final class RideTests: XCTestCase {
             XCTAssertTrue(sawStagReturningNear4474, "ForestValley returning Stag antler regression must exercise returning near d=4474 m conifer")
         }
     }
+
+    @MainActor
+    func testWorkoutIntensitySliderScalingZonesSoftErgAndReset() {
+        let suiteName = "com.ride.tests.intensity.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let workout = Workout(
+            name: "VO2 Intensity Test",
+            subtitle: "120% intervals",
+            category: "Test",
+            intervals: [
+                WorkoutInterval(name: "VO2 Push", duration: 60, startPowerFraction: 1.20),
+                WorkoutInterval(name: "Tempo Parity", duration: 60, startPowerFraction: 0.70),
+                WorkoutInterval(name: "Recovery", duration: 60, startPowerFraction: 0.40)
+            ]
+        )
+        let engine = RideEngine(workout: workout, userDefaults: defaults)
+        engine.ftp = 250
+        engine.ergControlMode = .strictERG
+        engine.softErgPreferredCadence = 88.0
+        engine.resetSoftErgCalibration()
+
+        // 1. Baseline 100% -> 120% of 250 W = 300 W (VO2 Max)
+        XCTAssertEqual(engine.intensityBias, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(engine.targetWatts, 300.0, accuracy: 0.5)
+        XCTAssertEqual(engine.currentZone, .vo2Max)
+
+        // 2. TrainerRoad multiplicative 1% stepping: 95% of 120% = 114% FTP = 285 W
+        for _ in 0..<5 {
+            engine.adjustIntensity(delta: -0.01)
+        }
+        XCTAssertEqual(engine.intensityBias, 0.95, accuracy: 1e-6)
+        XCTAssertEqual(engine.targetWatts, 285.0, accuracy: 0.5)
+        XCTAssertEqual(engine.currentZone, .vo2Max)
+        // Next interval is 70% * 250 * 0.95 = 166.25 -> 166 W
+        XCTAssertEqual(engine.nextIntervalSummary?.contains("166W"), true, "Next interval summary should scale 175W * 0.95 -> 166W, got \(engine.nextIntervalSummary ?? "nil")")
+
+        // 3. Dropping further updates currentZone live (120% * 75% = 90% -> Sweet Spot)
+        engine.setIntensityBias(0.75)
+        XCTAssertEqual(engine.targetWatts, 225.0, accuracy: 0.5)
+        XCTAssertEqual(engine.currentZone, .sweetSpot)
+
+        // 4. Bounds (50%–200%), 1% quantization, and non-finite guards
+        engine.setIntensityBias(0.20)
+        XCTAssertEqual(engine.intensityBias, 0.50, accuracy: 1e-6)
+        XCTAssertEqual(engine.targetWatts, 150.0, accuracy: 0.5)
+        XCTAssertEqual(engine.currentZone, .endurance)
+
+        engine.setIntensityBias(2.80)
+        XCTAssertEqual(engine.intensityBias, 2.00, accuracy: 1e-6)
+        XCTAssertEqual(engine.targetWatts, 600.0, accuracy: 0.5)
+        XCTAssertEqual(engine.currentZone, .anaerobic)
+
+        engine.setIntensityBias(0.934)
+        XCTAssertEqual(engine.intensityBias, 0.93, accuracy: 1e-6)
+
+        XCTAssertEqual(RideEngine.clampedIntensityBias(.nan), 1.0, accuracy: 1e-6)
+        XCTAssertEqual(RideEngine.clampedIntensityBias(.infinity), 1.0, accuracy: 1e-6)
+
+        // 5. CourseGate road-sign parity: scaled watts (with 30W floor), exact half-watt rounding, and scaled zones
+        let recoveryGate = engine.course.gates.first { !$0.isFinish && $0.nextStartPowerFraction < 0.5 }
+        XCTAssertNotNil(recoveryGate)
+        if let gate = recoveryGate {
+            XCTAssertEqual(gate.nextPowerWatts(ftp: 250, intensityBias: 0.50).start, 50)
+            XCTAssertEqual(gate.nextPowerWatts(ftp: 100, intensityBias: 0.50).start, 30, "Road signs must match 30W floor")
+            XCTAssertEqual(gate.effectiveNextZone(ftp: 250, intensityBias: 2.00), .tempo, "40% * 200% = 80% -> Tempo")
+        }
+        // Half-watt tie-break parity: 0.70 * 250 * 0.66 = 115.5 -> 116 W on both engine and road sign
+        let tempoGate = engine.course.gates.first { !$0.isFinish && abs($0.nextStartPowerFraction - 0.70) < 0.01 }
+        XCTAssertNotNil(tempoGate)
+        if let gate = tempoGate {
+            let engineWatts = Int(workout.targetWatts(at: 70, ftp: 250, intensityBias: 0.66).rounded())
+            XCTAssertEqual(engineWatts, 116)
+            XCTAssertEqual(gate.nextPowerWatts(ftp: 250, intensityBias: 0.66).start, engineWatts, "Road sign watts must match engine rounding")
+        }
+
+        // 6. Soft-ERG non-destructive intensity re-targeting: preserves guardrail & slews smoothly while riding, updates immediately when paused
+        var ctrl = AutoGearSoftErgController(preferredCadenceRPM: 88.0, drivetrainScale: 1.0)
+        ctrl.resetForSegment(targetWatts: 300.0)
+        // Build up a real positive guardrail offset by pedaling below target
+        for _ in 0..<25 {
+            ctrl.step(targetWatts: 300.0, actualWatts: 220.0, actualCadenceRPM: 88.0, dt: 0.5, allowDrivetrainLearning: false)
+        }
+        let guardrailBefore = ctrl.guardrailOffsetPercent
+        let rollingBefore = ctrl.rollingWatts
+        let commandedBefore = ctrl.commandedGradePercent
+        XCTAssertGreaterThan(guardrailBefore, 0.25, "Expected positive Soft-ERG guardrail before intensity nudge")
+        // Live 1% nudge (300W -> 297W): must NOT wipe guardrail, rollingWatts, or jump commandedGrade instantaneously
+        ctrl.retarget(targetWatts: 297.0, snapCommandedGrade: false)
+        XCTAssertEqual(ctrl.guardrailOffsetPercent, guardrailBefore, accuracy: 1e-9, "Live intensity change must preserve Soft-ERG guardrail")
+        XCTAssertEqual(ctrl.rollingWatts, rollingBefore, accuracy: 1e-9, "Live intensity change must preserve Soft-ERG rolling watts")
+        XCTAssertEqual(ctrl.commandedGradePercent, commandedBefore, accuracy: 1e-9, "Live riding retarget must let step() slew grade smoothly")
+        XCTAssertLessThan(ctrl.baseGradePercent, AutoGearSoftErgController.solveBaseGradePercent(targetWatts: 300.0, preferredCadenceRPM: 88.0, drivetrainScale: 1.0))
+
+        // Large intensity drop during live riding must slew smoothly (<= 5%/s) rather than jumping instantaneously
+        let preDropCommanded = ctrl.commandedGradePercent
+        ctrl.retarget(targetWatts: 210.0, snapCommandedGrade: false)
+        ctrl.step(targetWatts: 210.0, actualWatts: 220.0, actualCadenceRPM: 88.0, dt: 0.1, allowDrivetrainLearning: false)
+        XCTAssertLessThan(ctrl.commandedGradePercent, preDropCommanded)
+        XCTAssertLessThanOrEqual(preDropCommanded - ctrl.commandedGradePercent, 0.51, "Soft-ERG grade slew must respect 5%/s rate limit")
+
+        // Engine-level Soft-ERG check (isolated calibration: 88 RPM, 1.0 scale)
+        engine.ergControlMode = .softERG
+        engine.resetIntensity()
+        XCTAssertEqual(engine.intensityBias, 1.0, accuracy: 1e-6)
+        let gradeAt100 = engine.softErgCommandedGradePercent
+        engine.setIntensityBias(0.70)
+        // Advance clock so live Soft-ERG slews smoothly toward 70% target
+        for _ in 0..<20 {
+            engine.advanceClock(dt: 0.05)
+        }
+        let gradeAt70 = engine.softErgCommandedGradePercent
+        XCTAssertLessThan(gradeAt70, gradeAt100, "Lowering intensity in Soft-ERG should smoothly reduce commanded grade")
+
+        // When paused, Soft-ERG updates commandedGradePercent immediately without waiting for clock ticks
+        engine.togglePlayPause()
+        XCTAssertFalse(engine.isPlaying)
+        let pausedGradeAt70 = engine.softErgCommandedGradePercent
+        engine.setIntensityBias(1.00)
+        XCTAssertGreaterThan(engine.softErgCommandedGradePercent, pausedGradeAt70, "Paused Soft-ERG intensity change should update previewed grade immediately")
+
+        // 7. Selecting a new workout resets intensity back to 100% WITHOUT pushing a stale Soft-ERG guardrail first,
+        //    and every arcadeShowcase gate matches nextZone at 100%
+        engine.togglePlayPause() // resume playing so we can build up a real Soft-ERG guardrail
+        XCTAssertTrue(engine.isPlaying)
+        engine.setIntensityBias(0.85)
+        engine.simulatedEffortMultiplier = 0.50 // pedal well below target so guardrail climbs
+        for _ in 0..<80 {
+            engine.advanceClock(dt: 0.25)
+        }
+        XCTAssertGreaterThan(engine.softErgGradeOffsetPercent, 0.25, "Expected non-zero guardrail before selectWorkout regression check")
+        let expectedNewGrade = AutoGearSoftErgController.solveBaseGradePercent(
+            targetWatts: Workout.arcadeShowcase.targetWatts(at: 0, ftp: engine.ftp, intensityBias: 1.0),
+            preferredCadenceRPM: 88.0,
+            drivetrainScale: engine.softErgDrivetrainScale
+        )
+        var publishedGradesDuringSelect: [Double] = []
+        var pushedDuringSelect: [(ErgControlMode, Double, Double)] = []
+        let gradeSub = engine.$softErgCommandedGradePercent.dropFirst().sink { publishedGradesDuringSelect.append($0) }
+        engine.onTrainerControlPushForTesting = { mode, watts, grade in
+            pushedDuringSelect.append((mode, watts, grade))
+        }
+        engine.selectWorkout(Workout.arcadeShowcase, startPlaying: false)
+        engine.onTrainerControlPushForTesting = nil
+        gradeSub.cancel()
+        XCTAssertEqual(engine.intensityBias, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(engine.softErgGradeOffsetPercent, 0.0, accuracy: 1e-9, "selectWorkout must clear prior guardrail")
+        XCTAssertEqual(engine.softErgCommandedGradePercent, expectedNewGrade, accuracy: 1e-6)
+        XCTAssertEqual(pushedDuringSelect.count, 1, "selectWorkout must emit exactly one post-reset trainer control command")
+        if let first = pushedDuringSelect.first {
+            XCTAssertEqual(first.0, .softERG)
+            XCTAssertEqual(first.2, expectedNewGrade, accuracy: 1e-6, "selectWorkout command must carry post-reset Soft-ERG grade")
+        }
+        XCTAssertFalse(
+            publishedGradesDuringSelect.contains(where: { abs($0 - expectedNewGrade) > 1e-4 }),
+            "selectWorkout must not emit a stale pre-reset Soft-ERG grade before controller reset: \(publishedGradesDuringSelect)"
+        )
+        for gate in engine.course.gates {
+            XCTAssertEqual(gate.effectiveNextZone(ftp: engine.ftp, intensityBias: 1.0), gate.nextZone, "Gate '\(gate.label)' effectiveNextZone(1.0) must match nextZone")
+        }
+
+        // 7a. Recovery restoration must suppress intermediate trainer pushes across FTP, mode, and intensity updates
+        let recTempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ride_intensity_rec_\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: recTempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: recTempDir) }
+
+        let recoveryWorkout = Workout(
+            name: "Recovery Target Test",
+            intervals: [
+                WorkoutInterval(name: "Steady", duration: 120, startPowerFraction: 0.65)
+            ]
+        )
+        let recSuite = "com.ride.tests.intensity.rec.\(UUID().uuidString)"
+        let recDefaults = UserDefaults(suiteName: recSuite)!
+        defer { recDefaults.removePersistentDomain(forName: recSuite) }
+
+        let recRecorder1 = ActivityRecorder(activitiesDirectory: recTempDir, iCloudMirrorDirectory: nil)
+        let recBle1 = BluetoothFTMSTrainer(userDefaults: recDefaults, persistRememberedDevices: false)
+        let recEngine1 = RideEngine(
+            workout: recoveryWorkout,
+            loadPersistedCustomJersey: false,
+            activityRecorder: recRecorder1,
+            bluetoothTrainer: recBle1,
+            startPlaying: false,
+            userDefaults: recDefaults
+        )
+        recEngine1.trainerMode = .bluetooth
+        recEngine1.ftp = 285
+        recEngine1.ergControlMode = .softERG
+        recEngine1.setIntensityBias(1.05)
+        let tRec0 = Date(timeIntervalSince1970: 1_760_000_000)
+        for sec in 0..<5 {
+            let ts = tRec0.addingTimeInterval(Double(sec))
+            recEngine1.injectTelemetryForTesting(TrainerTelemetry(watts: 190, cadenceRPM: 88, heartRateBPM: 140, timestamp: ts))
+            recEngine1.advanceClock(dt: 1.0, now: ts)
+        }
+        recEngine1.flushRecoveryCheckpoint(now: tRec0.addingTimeInterval(5), sync: true)
+
+        let recRecorder2 = ActivityRecorder(activitiesDirectory: recTempDir, iCloudMirrorDirectory: nil)
+        let recBle2 = BluetoothFTMSTrainer(userDefaults: recDefaults, persistRememberedDevices: false)
+        let recEngine2 = RideEngine(
+            workout: workout,
+            loadPersistedCustomJersey: false,
+            activityRecorder: recRecorder2,
+            bluetoothTrainer: recBle2,
+            startPlaying: true,
+            userDefaults: recDefaults
+        )
+        // Build up a stale Soft-ERG guardrail + different FTP/bias before resuming the recovered ride
+        recEngine2.ftp = 240
+        recEngine2.ergControlMode = .softERG
+        recEngine2.softErgPreferredCadence = 88.0
+        recEngine2.resetSoftErgCalibration()
+        recEngine2.setIntensityBias(0.85)
+        for _ in 0..<80 {
+            recEngine2.advanceClock(dt: 0.25)
+        }
+        XCTAssertGreaterThan(recEngine2.softErgGradeOffsetPercent, 0.25)
+
+        var pushedDuringRecovery: [(ErgControlMode, Double, Double)] = []
+        recEngine2.onTrainerControlPushForTesting = { mode, watts, grade in
+            pushedDuringRecovery.append((mode, watts, grade))
+        }
+        XCTAssertTrue(recEngine2.resumeRecoveredRide())
+        recEngine2.onTrainerControlPushForTesting = nil
+
+        let expectedRecWatts = max(30.0, (0.65 * 285.0 * 1.05).rounded())
+        let expectedRecGrade = AutoGearSoftErgController.solveBaseGradePercent(
+            targetWatts: expectedRecWatts,
+            preferredCadenceRPM: 88.0,
+            drivetrainScale: recEngine2.softErgDrivetrainScale
+        )
+        XCTAssertEqual(pushedDuringRecovery.count, 1, "resumeRecoveredRide must send exactly one post-reset trainer control command, got \(pushedDuringRecovery)")
+        if let cmd = pushedDuringRecovery.first {
+            XCTAssertEqual(cmd.0, .softERG)
+            XCTAssertEqual(cmd.1, expectedRecWatts, accuracy: 0.5)
+            XCTAssertEqual(cmd.2, expectedRecGrade, accuracy: 1e-6, "resumeRecoveredRide command must not carry stale pre-recovery guardrail")
+        }
+
+        // 7b. Low-FTP 30W floor zone parity across HUD, road signs, and workout profile (50 W FTP, 40% * 50% -> 30 W = 60% FTP = Endurance)
+        let lowFtpWorkout = Workout(
+            name: "Low FTP Floor Test",
+            intervals: [
+                WorkoutInterval(name: "Easy", duration: 60, startPowerFraction: 0.40),
+                WorkoutInterval(name: "Easy 2", duration: 60, startPowerFraction: 0.40)
+            ]
+        )
+        let lowFtpEngine = RideEngine(workout: lowFtpWorkout, userDefaults: defaults)
+        lowFtpEngine.ftp = 50
+        lowFtpEngine.setIntensityBias(0.50)
+        XCTAssertEqual(lowFtpEngine.targetWatts, 30.0, accuracy: 0.5)
+        XCTAssertEqual(lowFtpEngine.currentZone, .endurance, "30 W at 50 W FTP is 60% FTP -> Endurance")
+        if let lowGate = lowFtpEngine.course.gates.first(where: { !$0.isFinish }) {
+            XCTAssertEqual(lowGate.effectiveNextZone(ftp: 50, intensityBias: 0.50), .endurance, "Road sign zone must honor 30 W floor at low FTP")
+        }
+
+        // 7c. Four-digit ramp wattage fits inside road-sign plate width without truncation
+        let wideRampText = "1000→1200W"
+        let wideRampFontSize = SectionSignBuilder.heroPowerFontSize(for: wideRampText, isRamp: true, maxWidth: 464)
+        let wideRampWidth = (wideRampText as NSString).size(withAttributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: wideRampFontSize, weight: .black)]).width
+        XCTAssertLessThanOrEqual(wideRampWidth, 464.0, "4-digit ramp road sign label must fit within 464 pt plate width")
+
+        // 7d. Desk Simulator aligns with the engine's 30 W minimum floor
+        let simTrainer = SimulatedTrainer()
+        simTrainer.setTargetERGPower(watts: 30)
+        XCTAssertEqual(simTrainer.targetWatts, 30.0, accuracy: 1e-6)
+        simTrainer.setTargetERGPower(watts: 15)
+        XCTAssertEqual(simTrainer.targetWatts, 30.0, accuracy: 1e-6)
+
+        // 8. Slider mapping: all 151 percentages (50..200) must be monotonic, reachable, and round-trip in both normalized and inset pixel coordinates
+        let trackWidth: CGFloat = 190.0
+        var prevNorm = -1.0
+        for pct in 50...200 {
+            let b = Double(pct) / 100.0
+            let norm = IntensitySliderMapping.normalizedPosition(for: b)
+            XCTAssertGreaterThan(norm, prevNorm, "Slider mapping must be strictly monotonic at \(pct)%")
+            prevNorm = norm
+            XCTAssertEqual(IntensitySliderMapping.bias(forNormalizedPosition: norm), b, accuracy: 1e-6, "Normalized round-trip failed at \(pct)%")
+            let x = IntensitySliderMapping.thumbX(for: b, trackWidth: trackWidth)
+            XCTAssertEqual(IntensitySliderMapping.bias(forTrackX: x, trackWidth: trackWidth), b, accuracy: 1e-6, "Track pixel round-trip failed at \(pct)% (x=\(x))")
+        }
+        XCTAssertEqual(IntensitySliderMapping.normalizedPosition(for: 0.50), 0.0, accuracy: 1e-6)
+        XCTAssertEqual(IntensitySliderMapping.normalizedPosition(for: 1.00), 0.5, accuracy: 1e-6)
+        XCTAssertEqual(IntensitySliderMapping.normalizedPosition(for: 2.00), 1.0, accuracy: 1e-6)
+        XCTAssertEqual(IntensitySliderMapping.bias(forNormalizedPosition: 0.49), 1.00, accuracy: 1e-6, "Magnetic detent near 100%")
+        XCTAssertEqual(IntensitySliderMapping.bias(forNormalizedPosition: 0.51), 1.00, accuracy: 1e-6, "Magnetic detent near 100%")
+        XCTAssertEqual(IntensitySliderMapping.bias(forNormalizedPosition: .nan), 1.00, accuracy: 1e-6)
+
+        // 9. Workout profile 30 W floor (including ramps crossing 30 W)
+        let flatLow = WorkoutProfileView.effectiveIntervalProfile(startPowerFraction: 0.40, endPowerFraction: 0.40, intensityBias: 0.50, ftp: 100.0)
+        XCTAssertEqual(flatLow.count, 2)
+        XCTAssertEqual(flatLow[0].fraction, 0.30, accuracy: 1e-6, "40% * 50% of 100W = 20W must clamp to 30W (0.30 FTP)")
+        XCTAssertEqual(flatLow[1].fraction, 0.30, accuracy: 1e-6)
+
+        let rampCross = WorkoutProfileView.effectiveIntervalProfile(startPowerFraction: 0.40, endPowerFraction: 0.80, intensityBias: 0.50, ftp: 100.0)
+        XCTAssertEqual(rampCross.count, 3, "Ramp crossing 30W floor (20W -> 40W) should insert inflection vertex")
+        XCTAssertEqual(rampCross[0].t, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(rampCross[0].fraction, 0.30, accuracy: 1e-6)
+        XCTAssertEqual(rampCross[1].t, 0.5, accuracy: 1e-6)
+        XCTAssertEqual(rampCross[1].fraction, 0.30, accuracy: 1e-6)
+        XCTAssertEqual(rampCross[2].t, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(rampCross[2].fraction, 0.40, accuracy: 1e-6)
+
+        // 10. 3D sign texture rebuild coalescing during live intensity drag vs immediate rebuild on snapshot/FTP change
+        let key100 = MetalRideRenderer.SignCacheKey(ftpTenths: 2500, biasPercent: 100, ergMode: .strictERG, unitSystem: .metric)
+        let key99 = MetalRideRenderer.SignCacheKey(ftpTenths: 2500, biasPercent: 99, ergMode: .strictERG, unitSystem: .metric)
+        let keyFtp = MetalRideRenderer.SignCacheKey(ftpTenths: 2600, biasPercent: 100, ergMode: .strictERG, unitSystem: .metric)
+        XCTAssertFalse(
+            MetalRideRenderer.shouldRebuildSignTextures(geometryChanged: false, isSnapshot: false, previousKey: key100, newKey: key99, now: 10.05, lastRebuildTime: 10.00),
+            "Rapid bias-only changes within throttle window must coalesce"
+        )
+        XCTAssertTrue(
+            MetalRideRenderer.shouldRebuildSignTextures(geometryChanged: false, isSnapshot: false, previousKey: key100, newKey: key99, now: 10.25, lastRebuildTime: 10.00),
+            "Bias-only change must catch up once throttle interval elapses"
+        )
+        XCTAssertTrue(
+            MetalRideRenderer.shouldRebuildSignTextures(geometryChanged: false, isSnapshot: true, previousKey: key100, newKey: key99, now: 10.01, lastRebuildTime: 10.00),
+            "Offline snapshot rendering must bypass bias throttle"
+        )
+        XCTAssertTrue(
+            MetalRideRenderer.shouldRebuildSignTextures(geometryChanged: false, isSnapshot: false, previousKey: key100, newKey: keyFtp, now: 10.01, lastRebuildTime: 10.00),
+            "FTP/mode/unit changes must rebuild immediately"
+        )
+    }
 }

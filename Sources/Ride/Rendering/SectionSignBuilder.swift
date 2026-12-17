@@ -257,7 +257,8 @@ public enum SectionSignBuilder {
         // 3. Top Zone Header Banner
         let headerH: CGFloat = 86
         let headerRect = CGRect(x: plateRect.minX, y: plateRect.minY, width: plateRect.width, height: headerH)
-        let zRGB = gate.nextZone.rgb
+        let effectiveZone = gate.effectiveNextZone(ftp: ftp, intensityBias: intensityBias)
+        let zRGB = effectiveZone.rgb
         // Slightly deepen bright yellow/cyan zones so white header text stays super legible
         let headerR = CGFloat(zRGB.x) * 0.82
         let headerG = CGFloat(zRGB.y) * 0.82
@@ -323,9 +324,9 @@ public enum SectionSignBuilder {
             let headerTitle: String
             if isRamp {
                 let arrow = endW > startW ? "↗" : "↘"
-                headerTitle = "\(gate.nextZone.shortCode) · RAMP \(arrow)"
+                headerTitle = "\(effectiveZone.shortCode) · RAMP \(arrow)"
             } else {
-                headerTitle = "\(gate.nextZone.shortCode) · \(gate.nextZone.label.uppercased())"
+                headerTitle = "\(effectiveZone.shortCode) · \(effectiveZone.label.uppercased())"
             }
 
             // Pick dark ink on very light zone banners (like bright yellow Z3/Z4) for max contrast
@@ -342,13 +343,16 @@ public enum SectionSignBuilder {
                 paragraph: centerPara
             )
 
-            // Center Hero Wattage (steady: "260 W", ramp: "130 → 220 W")
+            // Center Hero Wattage (steady: "260 W", ramp: "130→220W")
             let powerText = isRamp ? "\(startW)→\(endW)W" : "\(startW) W"
-            let powerFontSize: CGFloat = isRamp ? (powerText.count >= 9 ? 68 : 76) : 104
-            let powerY: CGFloat = isRamp ? 120 : 106
+            let maxPowerWidth = plateRect.width - 28
+            let powerFontSize = Self.heroPowerFontSize(for: powerText, isRamp: isRamp, maxWidth: maxPowerWidth)
+            let powerY: CGFloat = isRamp
+                ? (120 + max(0, (76 - powerFontSize) * 0.45))
+                : (106 + max(0, (104 - powerFontSize) * 0.45))
             drawCenteredText(
                 powerText,
-                in: CGRect(x: plateRect.minX + 14, y: powerY, width: plateRect.width - 28, height: 118),
+                in: CGRect(x: plateRect.minX + 14, y: powerY, width: maxPowerWidth, height: 118),
                 font: .monospacedDigitSystemFont(ofSize: powerFontSize, weight: .black),
                 color: NSColor(srgbRed: 0.09, green: 0.11, blue: 0.15, alpha: 1.0),
                 paragraph: centerPara
@@ -548,5 +552,24 @@ public enum SectionSignBuilder {
             out.append(RideVertex(position: b + n0 * radius, normal: dir, color: color, uv: z, extra: extra))
             out.append(RideVertex(position: b + n1 * radius, normal: dir, color: color, uv: z, extra: extra))
         }
+    }
+
+    /// Picks the largest monospaced hero wattage font size that fits cleanly inside `maxWidth`
+    /// without tail-truncating 4-digit ramps (e.g., `1000→1200W` at high FTP + 200% intensity).
+    internal static func heroPowerFontSize(for text: String, isRamp: Bool, maxWidth: CGFloat) -> CGFloat {
+        var fontSize: CGFloat = isRamp ? (text.count >= 9 ? 68 : 76) : 104
+        let font = NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .black)
+        let measured = (text as NSString).size(withAttributes: [.font: font]).width
+        if measured > maxWidth, measured > 1 {
+            fontSize = max(40, floor(fontSize * (maxWidth / measured)))
+        }
+        while fontSize > 40 {
+            let candidate = NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .black)
+            if (text as NSString).size(withAttributes: [.font: candidate]).width <= maxWidth {
+                break
+            }
+            fontSize -= 1
+        }
+        return fontSize
     }
 }
