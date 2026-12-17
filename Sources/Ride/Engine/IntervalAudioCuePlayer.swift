@@ -15,51 +15,109 @@ public enum IntervalAudioCue: Equatable, Sendable {
 /// using standard PCM WAV buffers via `NSSound` (no external audio assets required).
 @MainActor
 public final class IntervalAudioCuePlayer {
+    public nonisolated static let minVolume: Double = 0.0
+    public nonisolated static let maxVolume: Double = 1.0
+    public nonisolated static let defaultVolume: Double = 0.50
+
+    /// Clamps and quantizes a normalized interval audio volume to whole 1% increments in `0.0...1.0`.
+    public nonisolated static func clampedVolume(_ value: Double) -> Double {
+        guard value.isFinite else { return defaultVolume }
+        let quantized = (value * 100.0).rounded() / 100.0
+        return max(minVolume, min(maxVolume, quantized))
+    }
+
+    /// Maps a UI volume (`0.0...1.0`) to a perceptually smooth linear `NSSound.volume` gain (`0.0...1.0`).
+    /// At `defaultVolume` (`0.50`), gain is `~0.354`, matching the baseline subtle cue level while
+    /// leaving ~+9.5 dB of clean headroom at `1.00` to cut through fans and music.
+    public nonisolated static func playbackGain(for volume: Double) -> Float {
+        let clamped = clampedVolume(volume)
+        guard clamped > 0.0 else { return 0.0 }
+        return Float(pow(clamped, 1.5))
+    }
+
     private let sampleRate: Int = 22_050
     private lazy var countdownData: Data = Self.synthesizeWAV(
-        notes: [(frequency: 660.0, duration: 0.085, amplitude: 0.22)],
+        notes: [(frequency: 660.0, duration: 0.085, amplitude: 0.66)],
         sampleRate: sampleRate
     )
     private lazy var finalTickData: Data = Self.synthesizeWAV(
-        notes: [(frequency: 784.0, duration: 0.095, amplitude: 0.24)],
+        notes: [(frequency: 784.0, duration: 0.095, amplitude: 0.72)],
         sampleRate: sampleRate
     )
     private lazy var harderChimeData: Data = Self.synthesizeWAV(
         notes: [
-            (frequency: 587.33, duration: 0.09, amplitude: 0.24),
-            (frequency: 880.00, duration: 0.16, amplitude: 0.26)
+            (frequency: 587.33, duration: 0.09, amplitude: 0.72),
+            (frequency: 880.00, duration: 0.16, amplitude: 0.78)
         ],
         sampleRate: sampleRate
     )
     private lazy var easierChimeData: Data = Self.synthesizeWAV(
         notes: [
-            (frequency: 659.25, duration: 0.09, amplitude: 0.22),
-            (frequency: 523.25, duration: 0.16, amplitude: 0.22)
+            (frequency: 659.25, duration: 0.09, amplitude: 0.66),
+            (frequency: 523.25, duration: 0.16, amplitude: 0.66)
         ],
         sampleRate: sampleRate
     )
     private lazy var finishChimeData: Data = Self.synthesizeWAV(
         notes: [
-            (frequency: 523.25, duration: 0.10, amplitude: 0.24),
-            (frequency: 659.25, duration: 0.10, amplitude: 0.25),
-            (frequency: 783.99, duration: 0.22, amplitude: 0.26)
+            (frequency: 523.25, duration: 0.10, amplitude: 0.72),
+            (frequency: 659.25, duration: 0.10, amplitude: 0.75),
+            (frequency: 783.99, duration: 0.22, amplitude: 0.78)
         ],
         sampleRate: sampleRate
     )
 
     /// Retain currently playing `NSSound` instances until finished so ARC does not clip playback.
     private var activeSounds: [NSSound] = []
+    internal var onPlayForTesting: ((IntervalAudioCue, Double, Float, Bool) -> Void)?
 
     public init() {}
 
-    public func play(_ cue: IntervalAudioCue) {
+    public func play(
+        _ cue: IntervalAudioCue,
+        volume: Double = IntervalAudioCuePlayer.defaultVolume,
+        replaceActive: Bool = false
+    ) {
+        let clamped = Self.clampedVolume(volume)
+        let gain = Self.playbackGain(for: clamped)
+        guard gain > 0 else {
+            if replaceActive { stopAll() }
+            return
+        }
+        if let onPlayForTesting {
+            onPlayForTesting(cue, clamped, gain, replaceActive)
+            return
+        }
         // Keep automated test runs silent unless a test explicitly supplies a custom cue handler.
         guard !Self.isRunningUnderXCTest else { return }
+        if replaceActive {
+            stopAll()
+        }
         let data = wavData(for: cue)
         guard let sound = NSSound(data: data) else { return }
+        sound.volume = gain
         activeSounds.removeAll { !$0.isPlaying }
         activeSounds.append(sound)
         sound.play()
+    }
+
+    public func updateActiveVolume(_ volume: Double) {
+        let gain = Self.playbackGain(for: volume)
+        activeSounds.removeAll { !$0.isPlaying }
+        if gain <= 0 {
+            stopAll()
+        } else {
+            for sound in activeSounds {
+                sound.volume = gain
+            }
+        }
+    }
+
+    public func stopAll() {
+        for sound in activeSounds {
+            sound.stop()
+        }
+        activeSounds.removeAll()
     }
 
     public func wavData(for cue: IntervalAudioCue) -> Data {

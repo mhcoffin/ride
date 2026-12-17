@@ -330,18 +330,70 @@ public struct SetupSheetView: View {
                             .frame(width: 170)
                         }
 
-                        // Interval Audio Cues
-                        Toggle(isOn: $engine.intervalAudioCuesEnabled) {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text("Interval Audio Cues")
-                                    .font(.caption.weight(.semibold))
-                                Text("3-2-1 countdown ticks and transition chimes before each interval.")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                        Divider()
+
+                        // Interval Audio Cues & Volume
+                        VStack(alignment: .leading, spacing: 8) {
+                            Toggle(isOn: $engine.intervalAudioCuesEnabled) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text("Interval Audio Cues")
+                                        .font(.caption.weight(.semibold))
+                                    Text("3-2-1 countdown ticks and transition chimes before each interval.")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+
+                            let volumePercent = Int((engine.intervalAudioVolume * 100.0).rounded())
+                            let canPlayAudio = engine.intervalAudioCuesEnabled && engine.intervalAudioVolume > 0
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 8) {
+                                    Image(systemName: intervalAudioVolumeIcon)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 16, alignment: .leading)
+                                    Text("Cue Volume")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text("\(volumePercent)%")
+                                        .font(.caption.bold().monospaced())
+                                        .monospacedDigit()
+                                        .foregroundStyle(canPlayAudio ? .primary : .secondary)
+                                    Button {
+                                        engine.previewIntervalAudioCue()
+                                    } label: {
+                                        Text("Test")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(canPlayAudio ? Color.accentColor : Color.secondary)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(Color.primary.opacity(0.06), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(!canPlayAudio)
+                                    .help("Play a sample interval chime at the current volume")
+                                    .accessibilityLabel("Test interval audio cue")
+                                }
+
+                                Slider(
+                                    value: $engine.intervalAudioVolume,
+                                    in: RideEngine.minIntervalAudioVolume...RideEngine.maxIntervalAudioVolume,
+                                    onEditingChanged: { isEditing in
+                                        if !isEditing {
+                                            engine.previewIntervalAudioCue()
+                                        }
+                                    }
+                                )
+                                .controlSize(.small)
+                                .accessibilityLabel("Interval Audio Volume")
+                                .accessibilityValue("\(volumePercent)%")
+                            }
+                            .disabled(!engine.intervalAudioCuesEnabled)
+                            .opacity(engine.intervalAudioCuesEnabled ? 1.0 : 0.45)
                         }
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
                     }
                     .padding(16)
                     .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
@@ -938,6 +990,18 @@ public struct SetupSheetView: View {
     }
 
     // MARK: - Helpers
+
+    private var intervalAudioVolumeIcon: String {
+        if !engine.intervalAudioCuesEnabled || engine.intervalAudioVolume <= 0.005 {
+            return "speaker.slash.fill"
+        } else if engine.intervalAudioVolume < 0.34 {
+            return "speaker.wave.1.fill"
+        } else if engine.intervalAudioVolume < 0.67 {
+            return "speaker.wave.2.fill"
+        } else {
+            return "speaker.wave.3.fill"
+        }
+    }
 
     private var graphicsSummaryText: String {
         let pct = Int((engine.renderPerformance.renderScale * 100.0).rounded())

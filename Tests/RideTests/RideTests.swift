@@ -8183,6 +8183,213 @@ final class RideTests: XCTestCase {
     }
 
     @MainActor
+    func testIntervalAudioVolumeClampingPersistenceAndPlayback() throws {
+        // 1. Clamping, 1% quantization idempotency, and perceptual playback gain curve
+        XCTAssertEqual(IntervalAudioCuePlayer.defaultVolume, 0.50, accuracy: 1e-9)
+        XCTAssertEqual(IntervalAudioCuePlayer.clampedVolume(-0.4), 0.0, accuracy: 1e-9)
+        XCTAssertEqual(IntervalAudioCuePlayer.clampedVolume(1.8), 1.0, accuracy: 1e-9)
+        XCTAssertEqual(IntervalAudioCuePlayer.clampedVolume(.nan), IntervalAudioCuePlayer.defaultVolume, accuracy: 1e-9)
+        XCTAssertEqual(IntervalAudioCuePlayer.clampedVolume(.infinity), IntervalAudioCuePlayer.defaultVolume, accuracy: 1e-9)
+        XCTAssertEqual(IntervalAudioCuePlayer.clampedVolume(-.infinity), IntervalAudioCuePlayer.defaultVolume, accuracy: 1e-9)
+        XCTAssertEqual(IntervalAudioCuePlayer.clampedVolume(0.334), 0.33, accuracy: 1e-9)
+        XCTAssertEqual(IntervalAudioCuePlayer.clampedVolume(0.336), 0.34, accuracy: 1e-9)
+
+        for pct in 0...100 {
+            let v = Double(pct) / 100.0
+            XCTAssertEqual(IntervalAudioCuePlayer.clampedVolume(v), v, "1% quantized volume \(pct)% must be idempotent")
+        }
+
+        let g0 = IntervalAudioCuePlayer.playbackGain(for: 0.0)
+        let g25 = IntervalAudioCuePlayer.playbackGain(for: 0.25)
+        let g50 = IntervalAudioCuePlayer.playbackGain(for: 0.50)
+        let g75 = IntervalAudioCuePlayer.playbackGain(for: 0.75)
+        let g100 = IntervalAudioCuePlayer.playbackGain(for: 1.0)
+        XCTAssertEqual(g0, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(g50, Float(pow(0.5, 1.5)), accuracy: 1e-5)
+        XCTAssertEqual(g100, 1.0, accuracy: 1e-6)
+        XCTAssertLessThan(g0, g25)
+        XCTAssertLessThan(g25, g50)
+        XCTAssertLessThan(g50, g75)
+        XCTAssertLessThan(g75, g100)
+
+        // 2. All cue WAVs have clean headroom without clipping and load into NSSound with settable volume
+        let player = IntervalAudioCuePlayer()
+        let allCues: [IntervalAudioCue] = [
+            .countdown(secondsRemaining: 3),
+            .countdown(secondsRemaining: 1),
+            .intervalStart(isHarder: true),
+            .intervalStart(isHarder: false),
+            .workoutComplete
+        ]
+        for cue in allCues {
+            let data = player.wavData(for: cue)
+            XCTAssertGreaterThan(data.count, 44)
+            XCTAssertEqual(String(data: data.subdata(in: 0..<4), encoding: .ascii), "RIFF")
+            XCTAssertEqual(String(data: data.subdata(in: 8..<12), encoding: .ascii), "WAVE")
+
+            var maxAbsSample: Int32 = 0
+            data.withUnsafeBytes { raw in
+                let sampleCount = (data.count - 44) / MemoryLayout<Int16>.size
+                for i in 0..<sampleCount {
+                    let offset = 44 + i * 2
+                    let lo = UInt16(raw[offset])
+                    let hi = UInt16(raw[offset + 1]) << 8
+                    let sample = Int16(bitPattern: lo | hi)
+                    maxAbsSample = max(maxAbsSample, abs(Int32(sample)))
+                }
+            }
+            XCTAssertGreaterThan(maxAbsSample, 10_000, "Cue \(cue) should have clean headroom for full-scale playback")
+            XCTAssertLessThan(maxAbsSample, Int32(Int16.max), "Cue \(cue) must not clip 16-bit PCM")
+        }
+
+        let sound = try XCTUnwrap(NSSound(data: player.wavData(for: .intervalStart(isHarder: true))))
+        sound.volume = g50
+        XCTAssertEqual(sound.volume, g50, accuracy: 1e-4)
+
+        // 3. RideEngine clamping, persistence (including 0.0), and corrupt UserDefaults fallback
+        let suiteName = "com.ride.tests.audio-volume.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let workout = Workout(
+            name: "Volume Cue Test",
+            subtitle: "2 short intervals",
+            category: "Intervals",
+            intervals: [
+                WorkoutInterval(name: "Warmup", duration: 10, startPowerFraction: 0.60),
+                WorkoutInterval(name: "Effort", duration: 10, startPowerFraction: 1.00)
+            ]
+        )
+
+        let engine = makeIsolatedEngine(
+            workout: workout,
+            bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: defaults),
+            startPlaying: true,
+            userDefaults: defaults
+        )
+        engine.ergControlMode = .strictERG
+        XCTAssertEqual(engine.intervalAudioVolume, RideEngine.defaultIntervalAudioVolume, accuracy: 1e-9)
+
+        engine.intervalAudioVolume = 0.834
+        XCTAssertEqual(engine.intervalAudioVolume, 0.83, accuracy: 1e-9)
+        let restored83 = makeIsolatedEngine(
+            workout: workout,
+            bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: defaults),
+            startPlaying: false,
+            userDefaults: defaults
+        )
+        XCTAssertEqual(restored83.intervalAudioVolume, 0.83, accuracy: 1e-9)
+
+        // Muting via 0% volume must persist and restore as 0.0 (not revert to default)
+        engine.intervalAudioVolume = 0.0
+        XCTAssertEqual(engine.intervalAudioVolume, 0.0, accuracy: 1e-9)
+        let restoredMuted = makeIsolatedEngine(
+            workout: workout,
+            bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: defaults),
+            startPlaying: false,
+            userDefaults: defaults
+        )
+        XCTAssertEqual(restoredMuted.intervalAudioVolume, 0.0, accuracy: 1e-9)
+
+        // Out-of-range and non-finite assignments clamp immediately
+        engine.intervalAudioVolume = -0.5
+        XCTAssertEqual(engine.intervalAudioVolume, 0.0, accuracy: 1e-9)
+        engine.intervalAudioVolume = 2.5
+        XCTAssertEqual(engine.intervalAudioVolume, 1.0, accuracy: 1e-9)
+        engine.intervalAudioVolume = .nan
+        XCTAssertEqual(engine.intervalAudioVolume, RideEngine.defaultIntervalAudioVolume, accuracy: 1e-9)
+
+        // Out-of-range and corrupt UserDefaults values recover safely on launch
+        defaults.set(1.75, forKey: RideEngine.intervalAudioVolumeDefaultsKey)
+        let clampedHigh = makeIsolatedEngine(
+            workout: workout,
+            bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: defaults),
+            startPlaying: false,
+            userDefaults: defaults
+        )
+        XCTAssertEqual(clampedHigh.intervalAudioVolume, 1.0, accuracy: 1e-9)
+
+        defaults.set("corrupt", forKey: RideEngine.intervalAudioVolumeDefaultsKey)
+        let recoveredString = makeIsolatedEngine(
+            workout: workout,
+            bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: defaults),
+            startPlaying: false,
+            userDefaults: defaults
+        )
+        XCTAssertEqual(recoveredString.intervalAudioVolume, RideEngine.defaultIntervalAudioVolume, accuracy: 1e-9)
+
+        defaults.set(true, forKey: RideEngine.intervalAudioVolumeDefaultsKey)
+        let recoveredBool = makeIsolatedEngine(
+            workout: workout,
+            bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: defaults),
+            startPlaying: false,
+            userDefaults: defaults
+        )
+        XCTAssertEqual(recoveredBool.intervalAudioVolume, RideEngine.defaultIntervalAudioVolume, accuracy: 1e-9)
+
+        // 4. End-to-end playback volume forwarding for live cues and Settings preview
+        var playedEvents: [(cue: IntervalAudioCue, volume: Double, gain: Float, replaceActive: Bool)] = []
+        engine.audioCuePlayer.onPlayForTesting = { cue, volume, gain, replaceActive in
+            playedEvents.append((cue, volume, gain, replaceActive))
+        }
+
+        engine.intervalAudioCuesEnabled = true
+        engine.intervalAudioVolume = 0.75
+        engine.selectWorkout(workout, startPlaying: true)
+        engine.seek(to: 6.5)
+
+        var t = Date()
+        for _ in 0..<8 {
+            t = t.addingTimeInterval(0.5)
+            engine.advanceClock(dt: 0.5, now: t)
+        }
+        XCTAssertEqual(
+            playedEvents.map(\.cue),
+            [
+                .countdown(secondsRemaining: 3),
+                .countdown(secondsRemaining: 2),
+                .countdown(secondsRemaining: 1),
+                .intervalStart(isHarder: true)
+            ]
+        )
+        for event in playedEvents {
+            XCTAssertEqual(event.volume, 0.75, accuracy: 1e-9)
+            XCTAssertEqual(event.gain, IntervalAudioCuePlayer.playbackGain(for: 0.75), accuracy: 1e-5)
+            XCTAssertFalse(event.replaceActive)
+        }
+
+        // Preview cue works while paused, replaces active preview audio, and uses current volume
+        playedEvents.removeAll()
+        engine.pause()
+        engine.intervalAudioVolume = 0.30
+        engine.previewIntervalAudioCue()
+        XCTAssertEqual(playedEvents.count, 1)
+        XCTAssertEqual(playedEvents.first?.cue, .intervalStart(isHarder: true))
+        XCTAssertEqual(playedEvents.first?.volume ?? -1, 0.30, accuracy: 1e-9)
+        XCTAssertEqual(playedEvents.first?.gain ?? -1, IntervalAudioCuePlayer.playbackGain(for: 0.30), accuracy: 1e-5)
+        XCTAssertEqual(playedEvents.first?.replaceActive, true)
+
+        // Volume 0% silences both preview and live cues without turning off intervalAudioCuesEnabled
+        playedEvents.removeAll()
+        engine.intervalAudioVolume = 0.0
+        XCTAssertTrue(engine.intervalAudioCuesEnabled)
+        engine.previewIntervalAudioCue()
+        engine.selectWorkout(workout, startPlaying: true)
+        engine.seek(to: 6.5)
+        for _ in 0..<8 {
+            t = t.addingTimeInterval(0.5)
+            engine.advanceClock(dt: 0.5, now: t)
+        }
+        XCTAssertTrue(playedEvents.isEmpty, "0% volume must silence preview and live interval audio cues")
+
+        // Disabling cues also silences preview even with non-zero volume
+        engine.intervalAudioVolume = 0.60
+        engine.intervalAudioCuesEnabled = false
+        engine.previewIntervalAudioCue()
+        XCTAssertTrue(playedEvents.isEmpty, "Disabling interval audio cues must silence Settings preview")
+    }
+
+    @MainActor
     func testUnitsRiderWeightWattsPerKgAnd1WattFTP() throws {
         // Unit conversion & formatting checks
         XCTAssertEqual(MeasurementUnitSystem.metric.speedValue(fromKmh: 32.18688), 32.18688, accuracy: 0.001)

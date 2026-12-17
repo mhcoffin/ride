@@ -41,6 +41,10 @@ public final class RideEngine: ObservableObject {
     public static let riderWeightKgDefaultsKey = "ride.riderWeightKg"
     public static let unitSystemDefaultsKey = "ride.unitSystem"
     public static let intervalAudioCuesDefaultsKey = "ride.intervalAudioCuesEnabled"
+    public static let intervalAudioVolumeDefaultsKey = "ride.intervalAudioVolume"
+    public nonisolated static let defaultIntervalAudioVolume: Double = IntervalAudioCuePlayer.defaultVolume
+    public nonisolated static let minIntervalAudioVolume: Double = IntervalAudioCuePlayer.minVolume
+    public nonisolated static let maxIntervalAudioVolume: Double = IntervalAudioCuePlayer.maxVolume
     public nonisolated static let defaultRiderWeightKg: Double = 75.0
     public nonisolated static let minRiderWeightKg: Double = 35.0
     public nonisolated static let maxRiderWeightKg: Double = 180.0
@@ -100,6 +104,21 @@ public final class RideEngine: ObservableObject {
     @Published public var intervalAudioCuesEnabled: Bool = true {
         didSet {
             userDefaults.set(intervalAudioCuesEnabled, forKey: Self.intervalAudioCuesDefaultsKey)
+            if !intervalAudioCuesEnabled {
+                audioCuePlayer.stopAll()
+            }
+        }
+    }
+    /// Volume for interval countdown ticks and transition chimes in `0.0...1.0` (1% steps).
+    @Published public var intervalAudioVolume: Double = IntervalAudioCuePlayer.defaultVolume {
+        didSet {
+            let clamped = IntervalAudioCuePlayer.clampedVolume(intervalAudioVolume)
+            if clamped != intervalAudioVolume {
+                intervalAudioVolume = clamped
+                return
+            }
+            userDefaults.set(clamped, forKey: Self.intervalAudioVolumeDefaultsKey)
+            audioCuePlayer.updateActiveVolume(clamped)
         }
     }
     private var suppressTrainerControlPush: Bool = false
@@ -591,7 +610,7 @@ public final class RideEngine: ObservableObject {
     private let userDefaults: UserDefaults
     private let customAppSupportDirectory: URL?
     private let persistTrainerMode: Bool
-    private let audioCuePlayer = IntervalAudioCuePlayer()
+    internal let audioCuePlayer = IntervalAudioCuePlayer()
     private let audioCueHandler: ((IntervalAudioCue) -> Void)?
     private var lastAudioIntervalIndex: Int = 0
     private var lastAudioCountdownSecond: Int? = nil
@@ -634,6 +653,12 @@ public final class RideEngine: ObservableObject {
         }
         if userDefaults.object(forKey: Self.intervalAudioCuesDefaultsKey) != nil {
             self._intervalAudioCuesEnabled = Published(initialValue: userDefaults.bool(forKey: Self.intervalAudioCuesDefaultsKey))
+        }
+        if let savedVolume = userDefaults.object(forKey: Self.intervalAudioVolumeDefaultsKey) as? NSNumber,
+           CFGetTypeID(savedVolume) != CFBooleanGetTypeID() {
+            self._intervalAudioVolume = Published(
+                initialValue: IntervalAudioCuePlayer.clampedVolume(savedVolume.doubleValue)
+            )
         }
         if persistTrainerMode {
             if let savedModeRaw = userDefaults.string(forKey: Self.trainerModeDefaultsKey),
@@ -1774,12 +1799,17 @@ public final class RideEngine: ObservableObject {
         }
     }
 
-    private func emitAudioCue(_ cue: IntervalAudioCue) {
-        guard intervalAudioCuesEnabled else { return }
+    /// Plays a sample interval chime at the current volume so the rider can audition changes in Settings.
+    public func previewIntervalAudioCue() {
+        emitAudioCue(.intervalStart(isHarder: true), replaceActive: true)
+    }
+
+    private func emitAudioCue(_ cue: IntervalAudioCue, replaceActive: Bool = false) {
+        guard intervalAudioCuesEnabled, intervalAudioVolume > 0 else { return }
         if let handler = audioCueHandler {
             handler(cue)
         } else {
-            audioCuePlayer.play(cue)
+            audioCuePlayer.play(cue, volume: intervalAudioVolume, replaceActive: replaceActive)
         }
     }
 
