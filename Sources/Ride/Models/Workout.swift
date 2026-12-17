@@ -162,6 +162,24 @@ public struct Workout: Identifiable, Hashable, Codable, Sendable {
 }
 
 public extension Workout {
+    static let arcadeShowcaseID = UUID(uuidString: "A1D00001-5A3B-4E1C-9F01-000000000001")!
+    static let sweetSpotClimbID = UUID(uuidString: "A1D00002-5A3B-4E1C-9F01-000000000002")!
+    static let thresholdOverUndersID = UUID(uuidString: "A1D00003-5A3B-4E1C-9F01-000000000003")!
+    static let vo2MaxSummitRepeatsID = UUID(uuidString: "A1D00004-5A3B-4E1C-9F01-000000000004")!
+    static let enduranceAlpineTourID = UUID(uuidString: "A1D00005-5A3B-4E1C-9F01-000000000005")!
+
+    static let sampleLibraryIDs: Set<UUID> = [
+        arcadeShowcaseID,
+        sweetSpotClimbID,
+        thresholdOverUndersID,
+        vo2MaxSummitRepeatsID,
+        enduranceAlpineTourID
+    ]
+
+    var isBuiltInSample: Bool {
+        Self.sampleLibraryIDs.contains(id)
+    }
+
     static let sampleLibrary: [Workout] = [
         .arcadeShowcase,
         .sweetSpotClimb,
@@ -173,6 +191,7 @@ public extension Workout {
     /// Fast-paced 12-minute workout showcasing every terrain/power zone rapidly.
     static var arcadeShowcase: Workout {
         Workout(
+            id: arcadeShowcaseID,
             name: "Summit Sprint Showcase",
             subtitle: "Fast tour of climbs, descents, over-unders & a VO2max kicker",
             category: "Showcase",
@@ -195,6 +214,7 @@ public extension Workout {
     /// Classic TrainerRoad-style Sweet Spot (3x10 min @ 88-92% FTP).
     static var sweetSpotClimb: Workout {
         Workout(
+            id: sweetSpotClimbID,
             name: "Mount Goode — Sweet Spot",
             subtitle: "3 × 10 min steady alpine climbs at 90% FTP with valley recoveries",
             category: "Sweet Spot",
@@ -229,6 +249,7 @@ public extension Workout {
         }
         list.append(WorkoutInterval(name: "Long Cooldown", duration: 300, startPowerFraction: 0.52, endPowerFraction: 0.38, targetCadence: 80))
         return Workout(
+            id: thresholdOverUndersID,
             name: "Palisade Ridge — Over-Unders",
             subtitle: "3 sets alternating 95% and 106–108% FTP terraced mountain ramps",
             category: "Threshold",
@@ -249,6 +270,7 @@ public extension Workout {
         }
         list.append(WorkoutInterval(name: "Cooldown Cruise", duration: 240, startPowerFraction: 0.50, endPowerFraction: 0.38, targetCadence: 80))
         return Workout(
+            id: vo2MaxSummitRepeatsID,
             name: "Baird Peaks — VO2 Max",
             subtitle: "6 × 2 min steep 118% FTP climbs with exhilarating descents",
             category: "VO2 Max",
@@ -259,6 +281,7 @@ public extension Workout {
     /// Rolling Endurance ride.
     static var enduranceAlpineTour: Workout {
         Workout(
+            id: enduranceAlpineTourID,
             name: "Pettit Pass — Endurance",
             subtitle: "45 min rolling endurance terrain at 62–72% FTP",
             category: "Endurance",
