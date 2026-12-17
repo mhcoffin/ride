@@ -3,6 +3,7 @@
 ## Parallel Worktrees & Landing
 
 - Each parallel thread works in its own git worktree and branch. Do not edit files, git state, or build outputs in the primary checkout or in another worktree.
+- Base new worktrees on local `main` (`baseRef: "main"`, `startFromOrigin: false`), not `origin/main`, since development happens locally on this machine.
 - Feature worktree threads should commit reviewed changes on their own branch and stop there; do not merge into `main` unless the user asks.
 - When landing a branch onto `main`, merge or rebase onto `main` and re-run `swift test -c release`. Request fresh paired reviews only if conflict resolution or integration changes are non-trivial.
 - Keep tests hermetic for concurrent worktree runs: inject an isolated `UserDefaults(suiteName:)` (cleaned up in `defer` / teardown) and temp directories rather than mutating `UserDefaults.standard` or shared `Application Support` state.
