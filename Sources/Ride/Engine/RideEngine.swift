@@ -69,6 +69,7 @@ public final class RideEngine: ObservableObject {
     private static let riderAppearanceDefaultsKey = "ride.riderAppearanceSettings"
     private static let renderPerformanceDefaultsKey = "ride.renderPerformanceSettings"
     private static let clickButtonMappingDefaultsKey = "ride.zwiftClick.buttonMapping.v1"
+    public static let deletedSampleWorkoutIDsDefaultsKey = "ride.deletedSampleWorkoutIDs"
 
     @Published public var ftp: Double = 260 {
         didSet {
@@ -615,6 +616,7 @@ public final class RideEngine: ObservableObject {
     private var lastAudioIntervalIndex: Int = 0
     private var lastAudioCountdownSecond: Int? = nil
     private var didPlayWorkoutCompleteCue: Bool = false
+    private var deletedSampleWorkoutIDs: Set<UUID> = []
 
     public init(
         workout: Workout = .arcadeShowcase,
@@ -722,7 +724,13 @@ public final class RideEngine: ObservableObject {
         loadSavedWorkouts()
         setupTrainers()
         let effectiveStartPlaying = (trainerMode == .bluetooth) ? false : startPlaying
-        selectWorkout(workout, startPlaying: effectiveStartPlaying)
+        let initialWorkout: Workout
+        if deletedSampleWorkoutIDs.contains(workout.id), let fallback = workouts.first {
+            initialWorkout = fallback
+        } else {
+            initialWorkout = workouts.first(where: { $0.id == workout.id }) ?? workout
+        }
+        selectWorkout(initialWorkout, startPlaying: effectiveStartPlaying)
         startClock()
         willTerminateObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
@@ -873,24 +881,53 @@ public final class RideEngine: ObservableObject {
     }
 
     private func loadSavedWorkouts() {
-        guard let url = savedWorkoutsURL,
-              let data = try? Data(contentsOf: url),
-              let saved = try? JSONDecoder().decode([Workout].self, from: data) else {
-            return
+        if let savedDeleted = userDefaults.stringArray(forKey: Self.deletedSampleWorkoutIDsDefaultsKey) {
+            deletedSampleWorkoutIDs = Set(savedDeleted.compactMap(UUID.init(uuidString:)))
+        } else {
+            deletedSampleWorkoutIDs = []
         }
-        let existingIDs = Set(workouts.map(\.id))
-        let fresh = saved.filter { !existingIDs.contains($0.id) }
-        if !fresh.isEmpty {
-            workouts.insert(contentsOf: fresh, at: 0)
+
+        var loadedCustom: [Workout] = []
+        if let url = savedWorkoutsURL,
+           let data = try? Data(contentsOf: url),
+           let saved = try? JSONDecoder().decode([Workout].self, from: data) {
+            var seenIDs = Set<UUID>()
+            for workout in saved where !workout.isBuiltInSample && seenIDs.insert(workout.id).inserted {
+                loadedCustom.append(workout)
+            }
+        }
+
+        let remainingSamples = Workout.sampleLibrary.filter { !deletedSampleWorkoutIDs.contains($0.id) }
+        let combined = loadedCustom + remainingSamples
+        if combined.isEmpty {
+            // Never allow an empty library (e.g., if saved_workouts.json was deleted externally while all samples were hidden).
+            deletedSampleWorkoutIDs.removeAll()
+            persistDeletedSampleWorkoutIDs()
+            workouts = Workout.sampleLibrary
+        } else {
+            workouts = combined
         }
     }
 
+    private func writeCustomWorkouts(_ custom: [Workout]) throws {
+        guard let url = savedWorkoutsURL else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        let data = try JSONEncoder().encode(custom)
+        try data.write(to: url, options: .atomic)
+    }
+
     private func persistCustomWorkouts() {
-        guard let url = savedWorkoutsURL else { return }
-        let sampleNames = Set(Workout.sampleLibrary.map(\.name))
-        let custom = workouts.filter { !sampleNames.contains($0.name) }
-        if let data = try? JSONEncoder().encode(custom) {
-            try? data.write(to: url, options: .atomic)
+        let custom = workouts.filter { !$0.isBuiltInSample }
+        try? writeCustomWorkouts(custom)
+    }
+
+    private func persistDeletedSampleWorkoutIDs() {
+        if deletedSampleWorkoutIDs.isEmpty {
+            userDefaults.removeObject(forKey: Self.deletedSampleWorkoutIDsDefaultsKey)
+        } else {
+            let encoded = deletedSampleWorkoutIDs.map(\.uuidString).sorted()
+            userDefaults.set(encoded, forKey: Self.deletedSampleWorkoutIDsDefaultsKey)
         }
     }
 
@@ -941,11 +978,15 @@ public final class RideEngine: ObservableObject {
         }
     }
 
-    private func autoSaveActiveRealRideIfNeeded() {
+    private func autoSaveActiveRealRideIfNeededThrowing() throws {
         guard activityRecorder.canFinishRide, !activityRecorder.isCurrentSessionSimulated else { return }
         if let snapshot = activityRecorder.makeSnapshot(workoutName: currentWorkout.name, ftp: ftp) {
-            _ = try? activityRecorder.saveActivity(snapshot, title: currentWorkout.name)
+            _ = try activityRecorder.saveActivity(snapshot, title: currentWorkout.name)
         }
+    }
+
+    private func autoSaveActiveRealRideIfNeeded() {
+        try? autoSaveActiveRealRideIfNeededThrowing()
     }
 
     private func switchTrainerMode() {
@@ -1009,12 +1050,120 @@ public final class RideEngine: ObservableObject {
 
     public func addAndSelectWorkout(_ workout: Workout, persist: Bool = true) {
         importError = nil
-        workouts.removeAll { $0.name == workout.name && $0.category == workout.category }
+        workouts.removeAll {
+            $0.id == workout.id || (!$0.isBuiltInSample && !workout.isBuiltInSample && $0.name == workout.name && $0.category == workout.category)
+        }
         workouts.insert(workout, at: 0)
-        if persist {
+        if workout.isBuiltInSample {
+            deletedSampleWorkoutIDs.remove(workout.id)
+            if persist {
+                persistDeletedSampleWorkoutIDs()
+            }
+        } else if persist {
             persistCustomWorkouts()
         }
         selectWorkout(workout, startPlaying: false)
+    }
+
+    /// True if one or more built-in sample workouts have been deleted from the Library.
+    public var hasDeletedSampleWorkouts: Bool {
+        Workout.sampleLibrary.contains { sample in
+            !workouts.contains(where: { $0.id == sample.id })
+        }
+    }
+
+    /// Returns whether the given workout can be deleted from the Library.
+    /// At least one workout must always remain in the Library.
+    public func canDeleteWorkout(_ workout: Workout) -> Bool {
+        canDeleteWorkout(id: workout.id)
+    }
+
+    /// Returns whether the workout with the given ID can be deleted from the Library.
+    public func canDeleteWorkout(id: UUID) -> Bool {
+        workouts.count > 1 && workouts.contains(where: { $0.id == id })
+    }
+
+    /// Returns the adjacent workout that will become active if `workout` is deleted while currently loaded.
+    public func fallbackWorkoutIfDeleted(_ workout: Workout) -> Workout? {
+        guard workouts.count > 1,
+              let index = workouts.firstIndex(where: { $0.id == workout.id }) else {
+            return nil
+        }
+        let nextIndex = (index + 1 < workouts.count) ? (index + 1) : (index - 1)
+        return workouts[nextIndex]
+    }
+
+    /// Deletes a workout from the Library and persists the change.
+    /// If the deleted workout is currently loaded, switches to an adjacent workout in the Library.
+    @discardableResult
+    public func deleteWorkout(_ workout: Workout, persist: Bool = true) -> Bool {
+        deleteWorkout(id: workout.id, persist: persist)
+    }
+
+    /// Deletes the workout with the given ID from the Library and persists the change.
+    @discardableResult
+    public func deleteWorkout(id: UUID, persist: Bool = true) -> Bool {
+        guard workouts.count > 1,
+              let index = workouts.firstIndex(where: { $0.id == id }) else {
+            return false
+        }
+        let candidate = workouts[index]
+        let isDeletingActive = (currentWorkout.id == candidate.id)
+        let previousCustom = (!candidate.isBuiltInSample && persist)
+            ? workouts.filter { !$0.isBuiltInSample }
+            : nil
+
+        if let previousCustom {
+            let proposedCustom = previousCustom.filter { $0.id != candidate.id }
+            do {
+                try writeCustomWorkouts(proposedCustom)
+            } catch {
+                importError = "Could not delete “\(candidate.name)”: \(error.localizedDescription)"
+                return false
+            }
+        }
+
+        if isDeletingActive && activityRecorder.canFinishRide && !activityRecorder.isCurrentSessionSimulated {
+            do {
+                try autoSaveActiveRealRideIfNeededThrowing()
+            } catch {
+                if let previousCustom {
+                    try? writeCustomWorkouts(previousCustom)
+                }
+                importError = "Could not save your active ride before deleting “\(candidate.name)”: \(error.localizedDescription)"
+                return false
+            }
+            activityRecorder.discardCurrentRecording()
+        }
+
+        importError = nil
+        let removed = workouts.remove(at: index)
+        if removed.isBuiltInSample {
+            deletedSampleWorkoutIDs.insert(removed.id)
+            if persist {
+                persistDeletedSampleWorkoutIDs()
+            }
+        }
+        if isDeletingActive {
+            let fallback = workouts[min(index, workouts.count - 1)]
+            selectWorkout(fallback, startPlaying: false)
+        }
+        return true
+    }
+
+    /// Restores any deleted built-in sample workouts to the Library while keeping custom workouts at the top.
+    public func restoreBuiltInWorkouts(persist: Bool = true) {
+        deletedSampleWorkoutIDs.removeAll()
+        if persist {
+            persistDeletedSampleWorkoutIDs()
+        }
+        let customWorkouts = workouts.filter { !$0.isBuiltInSample }
+        let existingBuiltInsByID = Dictionary(
+            workouts.filter(\.isBuiltInSample).map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let restoredBuiltIns = Workout.sampleLibrary.map { existingBuiltInsByID[$0.id] ?? $0 }
+        workouts = customWorkouts + restoredBuiltIns
     }
 
     public func handleIncomingURL(_ url: URL) {
@@ -1143,9 +1292,6 @@ public final class RideEngine: ObservableObject {
         autoSaveActiveRealRideIfNeeded()
         if isFrozen {
             unfreeze()
-        }
-        if !workouts.contains(where: { $0.id == cp.workout.id }) {
-            workouts.insert(cp.workout, at: 0)
         }
 
         suppressTrainerControlPush = true

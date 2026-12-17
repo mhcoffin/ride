@@ -41,6 +41,7 @@ public struct SetupSheetView: View {
 
     @State private var selectedTab: SetupTab = .workouts
     @State private var workoutSubTab: WorkoutSubTab = .library
+    @State private var workoutPendingDeletion: Workout?
 
     private let wildlifePresets: [(label: String, value: Double)] = [
         ("All Off", 0.0),
@@ -118,6 +119,27 @@ public struct SetupSheetView: View {
             }
         }
         .frame(width: preferredSize.width, height: preferredSize.height)
+        .confirmationDialog(
+            workoutPendingDeletion.map { "Delete “\($0.name)”?" } ?? "Delete Workout?",
+            isPresented: Binding(
+                get: { workoutPendingDeletion != nil },
+                set: { if !$0 { workoutPendingDeletion = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: workoutPendingDeletion
+        ) { workout in
+            Button("Delete Workout", role: .destructive) {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    _ = engine.deleteWorkout(workout)
+                }
+                workoutPendingDeletion = nil
+            }
+            Button("Cancel", role: .cancel) {
+                workoutPendingDeletion = nil
+            }
+        } message: { workout in
+            Text(deleteConfirmationMessage(for: workout))
+        }
     }
 
     // MARK: - Tab 1: Workouts
@@ -135,6 +157,18 @@ public struct SetupSheetView: View {
                 .frame(width: 320)
 
                 Spacer()
+
+                if workoutSubTab == .library && engine.hasDeletedSampleWorkouts {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            engine.restoreBuiltInWorkouts()
+                        }
+                    } label: {
+                        Label("Restore Built-in", systemImage: "arrow.counterclockwise")
+                    }
+                    .controlSize(.small)
+                    .help("Restore deleted built-in workouts to the Library")
+                }
 
                 Button {
                     openWorkoutFilePicker()
@@ -174,56 +208,20 @@ public struct SetupSheetView: View {
 
                 VStack(spacing: 8) {
                     ForEach(engine.workouts) { workout in
-                        let isSelected = workout.id == engine.currentWorkout.id
-                        Button {
-                            engine.selectWorkout(workout, startPlaying: false)
-                            dismiss()
-                        } label: {
-                            HStack(spacing: 14) {
-                                MiniWorkoutThumbnail(workout: workout)
-                                    .frame(width: 118, height: 44)
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(workout.name)
-                                            .font(.system(size: 14, weight: .semibold))
-                                        Text(workout.category)
-                                            .font(.caption2.bold())
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(.quaternary, in: Capsule())
-                                    }
-                                    if !workout.subtitle.isEmpty {
-                                        Text(workout.subtitle)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                }
-
-                                Spacer()
-
-                                VStack(alignment: .trailing, spacing: 2) {
-                                    Text(formatTime(workout.totalDuration))
-                                        .font(.system(size: 13, weight: .bold, design: .monospaced))
-                                    Text("\(workout.intervals.count) intervals")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                        WorkoutLibraryRow(
+                            workout: workout,
+                            isSelected: workout.id == engine.currentWorkout.id,
+                            canDelete: engine.canDeleteWorkout(workout),
+                            onSelect: {
+                                engine.selectWorkout(workout, startPlaying: false)
+                                dismiss()
+                            },
+                            onDelete: {
+                                if engine.canDeleteWorkout(workout) {
+                                    workoutPendingDeletion = workout
                                 }
                             }
-                            .padding(10)
-                            .background(
-                                isSelected
-                                    ? Color.accentColor.opacity(0.18)
-                                    : Color.secondary.opacity(0.08),
-                                in: RoundedRectangle(cornerRadius: 10)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10)
-                                    .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 1.5)
-                            )
-                        }
-                        .buttonStyle(.plain)
+                        )
                     }
                 }
             }
@@ -1060,6 +1058,23 @@ public struct SetupSheetView: View {
         }
     }
 
+    private func deleteConfirmationMessage(for workout: Workout) -> String {
+        let base: String
+        if workout.isBuiltInSample {
+            base = "This built-in workout will be removed from your Library. You can restore built-in workouts at any time."
+        } else {
+            base = "This workout will be permanently removed from your Library."
+        }
+        guard workout.id == engine.currentWorkout.id,
+              let fallback = engine.fallbackWorkoutIfDeleted(workout) else {
+            return base
+        }
+        if engine.activityRecorder.canFinishRide && !engine.activityRecorder.isCurrentSessionSimulated {
+            return "\(base) Your active ride will be saved before switching to “\(fallback.name)”."
+        }
+        return "\(base) Ride will switch to “\(fallback.name)”."
+    }
+
     private func openWorkoutFilePicker() {
         let panel = NSOpenPanel()
         panel.title = "Import Structured Workout"
@@ -1076,6 +1091,117 @@ public struct SetupSheetView: View {
                 dismiss()
             }
         }
+    }
+}
+
+private struct WorkoutLibraryRow: View {
+    let workout: Workout
+    let isSelected: Bool
+    let canDelete: Bool
+    let onSelect: () -> Void
+    let onDelete: () -> Void
+
+    @State private var isHoveringRow = false
+    @State private var isHoveringDelete = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button(action: onSelect) {
+                HStack(spacing: 14) {
+                    MiniWorkoutThumbnail(workout: workout)
+                        .frame(width: 118, height: 44)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(workout.name)
+                                .font(.system(size: 14, weight: .semibold))
+                                .lineLimit(1)
+                            Text(workout.category)
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(.quaternary, in: Capsule())
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        if !workout.subtitle.isEmpty {
+                            Text(workout.subtitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer(minLength: 8)
+
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(formatTime(workout.totalDuration))
+                            .font(.system(size: 13, weight: .bold, design: .monospaced))
+                        Text("\(workout.intervals.count) intervals")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+                .padding(.vertical, 10)
+                .padding(.leading, 10)
+                .padding(.trailing, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button(role: .destructive, action: onDelete) {
+                Image(systemName: "trash")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(deleteIconColor)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        isHoveringDelete && canDelete
+                            ? Color.red.opacity(0.16)
+                            : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 7)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 7))
+            }
+            .buttonStyle(.plain)
+            .disabled(!canDelete)
+            .onHover { isHoveringDelete = $0 }
+            .help(canDelete ? "Delete “\(workout.name)”" : "At least one workout must remain in the library.")
+            .accessibilityLabel("Delete \(workout.name)")
+            .padding(.trailing, 8)
+        }
+        .background(
+            isSelected
+                ? Color.accentColor.opacity(0.18)
+                : (isHoveringRow ? Color.secondary.opacity(0.13) : Color.secondary.opacity(0.08)),
+            in: RoundedRectangle(cornerRadius: 10)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 1.5)
+        )
+        .onHover { isHoveringRow = $0 }
+        .contextMenu {
+            Button {
+                onSelect()
+            } label: {
+                Label("Load Workout", systemImage: "play.fill")
+            }
+            Divider()
+            Button(role: .destructive, action: onDelete) {
+                Label("Delete Workout…", systemImage: "trash")
+            }
+            .disabled(!canDelete)
+        }
+    }
+
+    private var deleteIconColor: Color {
+        if !canDelete {
+            return Color.secondary.opacity(0.30)
+        }
+        if isHoveringDelete {
+            return .red
+        }
+        return isHoveringRow ? .secondary : Color.secondary.opacity(0.65)
     }
 }
 
