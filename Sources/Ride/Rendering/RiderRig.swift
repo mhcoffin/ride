@@ -60,7 +60,7 @@ public struct RiderPoseState: Sendable {
 public final class RiderAnimator {
     /// Active pedaling cadences strictly below this threshold trigger out-of-the-saddle standing posture.
     public static let standingCadenceThresholdRPM: Double = 50.0
-    public static let wheelRadiusMeters: Float = 0.35
+    public static let wheelRadiusMeters: Float = Float(CyclingPhysics.wheelRadiusMeters)
 
     public private(set) var crankAngle: Float = 0.9
     public private(set) var wheelAngle: Float = 0.0

@@ -70,6 +70,8 @@ public struct ActivityRecoveryCheckpoint: Codable, Equatable, Sendable {
     public let currentLapStartAscentMeters: Double
     public let currentLapTimerSeconds: TimeInterval
     public let powerTrace: [PowerTracePoint]?
+    public let riderWeightKg: Double?
+    public let drivetrainPresetRaw: String?
 
     public init(
         version: Int,
@@ -99,7 +101,9 @@ public struct ActivityRecoveryCheckpoint: Codable, Equatable, Sendable {
         currentLapStartDistanceMeters: Double,
         currentLapStartAscentMeters: Double,
         currentLapTimerSeconds: TimeInterval,
-        powerTrace: [PowerTracePoint]? = nil
+        powerTrace: [PowerTracePoint]? = nil,
+        riderWeightKg: Double? = nil,
+        drivetrainPresetRaw: String? = nil
     ) {
         self.version = version
         self.savedAt = savedAt
@@ -129,6 +133,8 @@ public struct ActivityRecoveryCheckpoint: Codable, Equatable, Sendable {
         self.currentLapStartAscentMeters = currentLapStartAscentMeters
         self.currentLapTimerSeconds = currentLapTimerSeconds
         self.powerTrace = powerTrace
+        self.riderWeightKg = riderWeightKg
+        self.drivetrainPresetRaw = drivetrainPresetRaw
     }
 
     public var summary: RecordedActivitySummary {
@@ -559,6 +565,12 @@ public final class ActivityRecorder: ObservableObject {
         }
     }
 
+    /// Updates the baseline altitude without accruing ascent when course geometry is rebuilt mid-ride.
+    public func rebaseAltitude(to altitudeMeters: Double) {
+        guard isRecording, lastAltitudeMeters != nil, altitudeMeters.isFinite else { return }
+        lastAltitudeMeters = altitudeMeters
+    }
+
     /// Captures the full in-progress recording + workout position as a crash-recovery checkpoint.
     public func makeRecoveryCheckpoint(
         workout: Workout,
@@ -568,6 +580,8 @@ public final class ActivityRecorder: ObservableObject {
         workoutElapsedSeconds: TimeInterval,
         rideDistanceMeters: Double,
         elevationGainedMeters: Double,
+        riderWeightKg: Double? = nil,
+        drivetrainPresetRaw: String? = nil,
         now: Date = Date(),
         allowSimulated: Bool = false
     ) -> ActivityRecoveryCheckpoint? {
@@ -608,7 +622,9 @@ public final class ActivityRecorder: ObservableObject {
             currentLapStartDistanceMeters: currentLapStartDistanceMeters,
             currentLapStartAscentMeters: currentLapStartAscentMeters,
             currentLapTimerSeconds: currentLapTimerSeconds,
-            powerTrace: livePowerTrace
+            powerTrace: livePowerTrace,
+            riderWeightKg: riderWeightKg,
+            drivetrainPresetRaw: drivetrainPresetRaw
         )
     }
 

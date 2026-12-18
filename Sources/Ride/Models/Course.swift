@@ -124,13 +124,43 @@ public struct Course: Sendable {
     public let workoutEndDistance: Double
     /// Final timestamp available in `samples` (includes post-finish extension + horizon runoff).
     public let maxSampleTime: TimeInterval
+    /// Horizon runoff duration reserved past `maxSafeRideTime` so the 3D world extends well ahead even on slow climbs.
+    public let horizonRunoffTime: TimeInterval
     public let totalElevationGain: Double
     public let minElevation: Double
     public let maxElevation: Double
 
-    /// Safe upper time bound for live riding before wrapping (leaves 60s of full scenic horizon ahead!).
+    public init(
+        workout: Workout,
+        sampleStep: TimeInterval,
+        samples: [CourseSample],
+        gates: [CourseGate],
+        segments: [CourseSegment],
+        totalDistance: Double,
+        workoutEndDistance: Double,
+        maxSampleTime: TimeInterval,
+        horizonRunoffTime: TimeInterval = 60.0,
+        totalElevationGain: Double,
+        minElevation: Double,
+        maxElevation: Double
+    ) {
+        self.workout = workout
+        self.sampleStep = sampleStep
+        self.samples = samples
+        self.gates = gates
+        self.segments = segments
+        self.totalDistance = totalDistance
+        self.workoutEndDistance = workoutEndDistance
+        self.maxSampleTime = maxSampleTime
+        self.horizonRunoffTime = max(60.0, horizonRunoffTime)
+        self.totalElevationGain = totalElevationGain
+        self.minElevation = minElevation
+        self.maxElevation = maxElevation
+    }
+
+    /// Safe upper time bound for live riding before wrapping (leaves full scenic horizon ahead even on slow climbs).
     public var maxSafeRideTime: TimeInterval {
-        max(workout.totalDuration, maxSampleTime - 60.0)
+        max(workout.totalDuration, maxSampleTime - horizonRunoffTime)
     }
 
     /// Safe upper distance bound for live riding before wrapping (leaves 60s of full scenic horizon ahead!).
@@ -258,8 +288,14 @@ public struct Course: Sendable {
 public enum CourseGenerator {
     /// Visual vertical scale factor so grades feel dramatic on screen while HUD shows true % grade.
     public static let visualVerticalExaggeration: Double = 1.85
+    /// Default nominal FTP (W) used when generating standalone preview/test courses.
+    public static let defaultFTP: Double = 260.0
+    /// Default rider weight (kg) used when generating standalone preview/test courses.
+    public static let defaultRiderWeightKg: Double = CyclingPhysics.referenceRiderWeightKg
+    /// Minimum post-ride scenic horizon distance (m) so far mountains & trees never clip off during slow climbs.
+    public static let minimumHorizonRunoffMeters: Double = 750.0
 
-    /// Maps target %FTP to physical road grade fraction (-0.045 to +0.145).
+    /// Maps target %FTP to base physical road grade fraction (-0.045 to +0.148).
     public static func grade(forFTPFraction p: Double) -> Double {
         let clamped = max(0.30, min(1.50, p))
         switch clamped {
@@ -294,49 +330,108 @@ public enum CourseGenerator {
         }
     }
 
-    /// Computes engaging arcade-realistic speed (m/s) from target %FTP and grade.
-    public static func arcadeSpeed(forFTPFraction p: Double, grade: Double) -> Double {
-        // Higher speed on descents, brisk engaging climb speed so terrain flows smoothly.
-        if grade < 0 {
-            return min(17.5, 12.0 + abs(grade) * 115.0)
-        } else {
-            let base = 11.5 - grade * 38.0 + (p - 0.7) * 1.4
-            return max(7.2, min(14.0, base))
-        }
+    /// Maps target %FTP to physical road grade constrained only at extremes so computed speed stays >= 3 mph
+    /// and nominal cadence stays within comfortable limits for the chosen drivetrain.
+    public static func constrainedGrade(
+        forFTPFraction p: Double,
+        ftp: Double = defaultFTP,
+        riderWeightKg: Double = defaultRiderWeightKg,
+        drivetrain: DrivetrainPreset = .road
+    ) -> Double {
+        let safeFTP = max(50.0, min(600.0, ftp.isFinite ? ftp : defaultFTP))
+        let nominalWatts = max(30.0, p * safeFTP)
+        return CyclingPhysics.constrainedCourseGrade(
+            baseGrade: grade(forFTPFraction: p),
+            nominalWatts: nominalWatts,
+            riderWeightKg: riderWeightKg,
+            drivetrain: drivetrain
+        )
     }
 
-    public static func generate(from workout: Workout, sampleStep: TimeInterval = 0.5) -> Course {
+    public static func generate(
+        from workout: Workout,
+        ftp: Double = defaultFTP,
+        riderWeightKg: Double = defaultRiderWeightKg,
+        drivetrain: DrivetrainPreset = .road,
+        sampleStep: TimeInterval = 0.5
+    ) -> Course {
+        let safeFTP = max(50.0, min(600.0, ftp.isFinite ? ftp : defaultFTP))
+        let safeWeight = CyclingPhysics.clampedRiderWeightKg(riderWeightKg)
         let totalDur = max(10, workout.totalDuration)
-        // Generate 3 full minutes of continuous scenic post-finish road at the final ERG target
-        // (including 60s of distant horizon runoff so continued riding never clips off into void!)
-        let paddedDuration = totalDur + 180.0
+
+        // Size post-finish horizon runoff so continued riding always has >= 120s of playable extension
+        // AND >= 60s / >= 750m of distant horizon road ahead (even when finishing on a slow climb).
+        let finalFrac = workout.targetPowerFraction(at: totalDur)
+        let finalWatts = max(30.0, finalFrac * safeFTP)
+        let finalGrade = constrainedGrade(forFTPFraction: finalFrac, ftp: safeFTP, riderWeightKg: safeWeight, drivetrain: drivetrain)
+        let finalSteadySpeed = max(
+            CyclingPhysics.minimumSpeedMS,
+            CyclingPhysics.steadyStateSpeedMS(watts: finalWatts, grade: finalGrade, riderWeightKg: safeWeight)
+        )
+        let horizonRunoffTime = max(60.0, min(600.0, ceil(minimumHorizonRunoffMeters / finalSteadySpeed)))
+        let paddedDuration = totalDur + 120.0 + horizonRunoffTime
         let count = Int(ceil(paddedDuration / sampleStep)) + 1
 
-        // 1. Raw target power & raw grades at each time step
+        // 1. Raw nominal target power (ignoring intensityBias) & rider-independent base grades
         var rawPower = [Double](repeating: 0.5, count: count)
-        var rawGrade = [Double](repeating: 0.0, count: count)
+        var rawWatts = [Double](repeating: 130.0, count: count)
+        var rawBaseGrade = [Double](repeating: 0.0, count: count)
         for i in 0..<count {
             let t = min(totalDur, Double(i) * sampleStep)
             let p = workout.targetPowerFraction(at: t)
             rawPower[i] = p
-            rawGrade[i] = grade(forFTPFraction: p)
+            rawWatts[i] = max(30.0, p * safeFTP)
+            rawBaseGrade[i] = grade(forFTPFraction: p)
         }
 
-        // 2. Smooth grade transitions (~3.5s Gaussian/box smoothing) so climbs & summits curve cleanly
-        let smoothRadius = max(1, Int(round(3.5 / sampleStep)))
+        // 2. Smooth the rider-independent base grade profile using a common reference rider (260 W, 75 kg)
+        //    with both a time minimum (~3.5s) and road-distance minimum (~28m), so unconstrained riders
+        //    share identical road grades at every timestamp without sharp terrain chord kinks.
+        //    Then apply rider/drivetrain rideability constraints AFTER smoothing so interval transitions
+        //    also stay within the 3 mph speed floor and comfortable cadence bounds.
+        var refDist = [Double](repeating: 0.0, count: count)
+        var refSpeed = [Double](repeating: 10.0, count: count)
+        for i in 0..<count {
+            let refWatts = max(30.0, rawPower[i] * defaultFTP)
+            let vRef = max(
+                CyclingPhysics.minimumSpeedMS,
+                CyclingPhysics.steadyStateSpeedMS(watts: refWatts, grade: rawBaseGrade[i], riderWeightKg: defaultRiderWeightKg)
+            )
+            refSpeed[i] = vRef
+            if i > 0 {
+                refDist[i] = refDist[i - 1] + 0.5 * (refSpeed[i - 1] + vRef) * sampleStep
+            }
+        }
+        let minSmoothDistanceMeters = 28.0
         var smoothGrade = [Double](repeating: 0.0, count: count)
         var smoothMountain = [Float](repeating: 1.0, count: count)
         for i in 0..<count {
-            var sumG = 0.0
-            var sumP = 0.0
-            var wSum = 0.0
-            for k in -smoothRadius...smoothRadius {
-                let idx = max(0, min(count - 1, i + k))
-                let u = Double(k) / Double(smoothRadius + 1)
+            let radiusMeters = max(minSmoothDistanceMeters, refSpeed[i] * 3.5)
+            let centerD = refDist[i]
+            var sumG = rawBaseGrade[i]
+            var sumP = rawPower[i]
+            var wSum = 1.0
+            var j = i - 1
+            while j >= 0 {
+                let dOff = centerD - refDist[j]
+                if dOff >= radiusMeters { break }
+                let u = dOff / radiusMeters
                 let w = 1.0 - u * u
-                sumG += rawGrade[idx] * w
-                sumP += rawPower[idx] * w
+                sumG += rawBaseGrade[j] * w
+                sumP += rawPower[j] * w
                 wSum += w
+                j -= 1
+            }
+            j = i + 1
+            while j < count {
+                let dOff = refDist[j] - centerD
+                if dOff >= radiusMeters { break }
+                let u = dOff / radiusMeters
+                let w = 1.0 - u * u
+                sumG += rawBaseGrade[j] * w
+                sumP += rawPower[j] * w
+                wSum += w
+                j += 1
             }
             smoothGrade[i] = sumG / wSum
             let avgP = sumP / wSum
@@ -345,7 +440,63 @@ public enum CourseGenerator {
             smoothMountain[i] = Float(drama)
         }
 
-        // 3. Integrate 3D road path (distance, elevation, sweeping curves)
+        // 2b. Check whether the rider's dynamic physics speed on the reference-smoothed profile ever
+        //     violates the drivetrain's rideable speed/cadence window [minCourseSpeedMS, maxCourseSpeedMS].
+        //     Unconstrained riders keep the exact reference-smoothed profile untouched; riders hitting
+        //     an extreme have only the extreme samples constrained + slope-rate-limited (<= 5%/s) so
+        //     both transition cadences (>= 55 RPM) and 3D vertical terrain curves stay smooth.
+        let minAllowedSpeed = drivetrain.minCourseSpeedMS
+        let maxAllowedSpeed = drivetrain.maxCourseSpeedMS
+        var probeSpeed = max(
+            CyclingPhysics.minimumSpeedMS,
+            CyclingPhysics.steadyStateSpeedMS(watts: rawWatts[0], grade: smoothGrade[0], riderWeightKg: safeWeight)
+        )
+        var violatesWindow = (probeSpeed < minAllowedSpeed - 1e-4 || probeSpeed > maxAllowedSpeed + 1e-4)
+        if !violatesWindow {
+            for i in 0..<(count - 1) {
+                probeSpeed = CyclingPhysics.stepSpeedMS(
+                    currentSpeedMS: probeSpeed,
+                    watts: rawWatts[i],
+                    grade: smoothGrade[i],
+                    riderWeightKg: safeWeight,
+                    dt: sampleStep,
+                    maintainActiveSpeedFloor: true
+                )
+                if probeSpeed < minAllowedSpeed - 1e-4 || probeSpeed > maxAllowedSpeed + 1e-4 {
+                    violatesWindow = true
+                    break
+                }
+            }
+        }
+        if violatesWindow {
+            for i in 0..<count {
+                smoothGrade[i] = CyclingPhysics.constrainedCourseGrade(
+                    baseGrade: smoothGrade[i],
+                    nominalWatts: rawWatts[i],
+                    riderWeightKg: safeWeight,
+                    drivetrain: drivetrain
+                )
+            }
+            let maxGradeStep = 0.05 * sampleStep
+            if count >= 2 {
+                for i in stride(from: count - 2, through: 0, by: -1) {
+                    if smoothGrade[i] > 0 && smoothGrade[i] > smoothGrade[i + 1] + maxGradeStep {
+                        smoothGrade[i] = smoothGrade[i + 1] + maxGradeStep
+                    } else if smoothGrade[i] < 0 && smoothGrade[i] < smoothGrade[i + 1] - maxGradeStep {
+                        smoothGrade[i] = smoothGrade[i + 1] - maxGradeStep
+                    }
+                }
+                for i in 1..<count {
+                    if smoothGrade[i] > 0 && smoothGrade[i] > smoothGrade[i - 1] + maxGradeStep {
+                        smoothGrade[i] = smoothGrade[i - 1] + maxGradeStep
+                    } else if smoothGrade[i] < 0 && smoothGrade[i] < smoothGrade[i - 1] - maxGradeStep {
+                        smoothGrade[i] = smoothGrade[i - 1] - maxGradeStep
+                    }
+                }
+            }
+        }
+
+        // 3. Integrate 3D road path with realistic cycling physics (weight, power, grade, aero, Crr, inertia)
         var positions = [SIMD3<Float>](repeating: .zero, count: count)
         var distances = [Double](repeating: 0, count: count)
         var physElevs = [Double](repeating: 0, count: count)
@@ -359,12 +510,14 @@ public enum CourseGenerator {
         var elevGain: Double = 0
         var minElev = yPhys
         var maxElev = yPhys
+        var currentSpeed = max(
+            CyclingPhysics.minimumSpeedMS,
+            CyclingPhysics.steadyStateSpeedMS(watts: rawWatts[0], grade: smoothGrade[0], riderWeightKg: safeWeight)
+        )
 
         for i in 0..<count {
             let g = smoothGrade[i]
-            let p = rawPower[i]
-            let spd = arcadeSpeed(forFTPFraction: p, grade: g)
-            speeds[i] = spd
+            speeds[i] = currentSpeed
             distances[i] = dist
             physElevs[i] = yPhys
             positions[i] = SIMD3<Float>(
@@ -374,7 +527,15 @@ public enum CourseGenerator {
             )
 
             if i < count - 1 {
-                let ds = spd * sampleStep
+                let nextSpeed = CyclingPhysics.stepSpeedMS(
+                    currentSpeedMS: currentSpeed,
+                    watts: rawWatts[i],
+                    grade: g,
+                    riderWeightKg: safeWeight,
+                    dt: sampleStep,
+                    maintainActiveSpeedFloor: true
+                )
+                let ds = 0.5 * (currentSpeed + nextSpeed) * sampleStep
                 // Gentle sweeping curves — tighter switchback feel on steep climbs, sweeping bends in valleys
                 let curveFreq1 = 0.0042
                 let curveFreq2 = 0.0017
@@ -384,13 +545,15 @@ public enum CourseGenerator {
                 // Keep general forward drift bounded so horizon sun stays framed nicely!
                 heading = max(-0.58, min(0.58, heading))
 
-                let dy = ds * g
-                let horizDs = sqrt(max(0.01, ds * ds - dy * dy))
+                let theta = atan(g)
+                let dy = ds * sin(theta)
+                let horizDs = ds * cos(theta)
 
                 x += sin(heading) * horizDs
                 z -= cos(heading) * horizDs
                 yPhys += dy
                 dist += ds
+                currentSpeed = nextSpeed
 
                 let tCurrent = Double(i) * sampleStep
                 if tCurrent <= totalDur {
@@ -520,6 +683,7 @@ public enum CourseGenerator {
             totalDistance: fullCourseDistance,
             workoutEndDistance: workoutEndDistance,
             maxSampleTime: maxTime,
+            horizonRunoffTime: horizonRunoffTime,
             totalElevationGain: elevGain,
             minElevation: minElev,
             maxElevation: maxElev

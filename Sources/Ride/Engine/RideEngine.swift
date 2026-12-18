@@ -39,6 +39,7 @@ public final class RideEngine: ObservableObject {
     public static let ftpDefaultsKey = "ride.userFTP"
     public static let trainerModeDefaultsKey = "ride.trainerMode"
     public static let riderWeightKgDefaultsKey = "ride.riderWeightKg"
+    public static let drivetrainPresetDefaultsKey = "ride.drivetrainPreset"
     public static let unitSystemDefaultsKey = "ride.unitSystem"
     public static let intervalAudioCuesDefaultsKey = "ride.intervalAudioCuesEnabled"
     public static let intervalAudioVolumeDefaultsKey = "ride.intervalAudioVolume"
@@ -71,6 +72,12 @@ public final class RideEngine: ObservableObject {
     private static let clickButtonMappingDefaultsKey = "ride.zwiftClick.buttonMapping.v1"
     public static let deletedSampleWorkoutIDsDefaultsKey = "ride.deletedSampleWorkoutIDs"
 
+    private struct CoursePhysicsProfile: Equatable {
+        let ftp: Double
+        let riderWeightKg: Double
+        let drivetrain: DrivetrainPreset
+    }
+
     @Published public var ftp: Double = 260 {
         didSet {
             let clamped = max(50.0, min(600.0, ftp.rounded()))
@@ -81,10 +88,13 @@ public final class RideEngine: ObservableObject {
             userDefaults.set(clamped, forKey: Self.ftpDefaultsKey)
             simulatedTrainer.ftp = clamped
             updateDerivedState()
+            if !suppressCourseRebuild {
+                scheduleCourseRebuildIfNeeded(immediate: false)
+            }
             pushERGTarget()
         }
     }
-    /// Rider body weight in kilograms (used for live W/kg and weight-aware climbing physics).
+    /// Rider body weight in kilograms (used for live W/kg and first-principles cycling physics).
     @Published public var riderWeightKg: Double = 75.0 {
         didSet {
             let clamped = max(Self.minRiderWeightKg, min(Self.maxRiderWeightKg, (riderWeightKg * 10.0).rounded() / 10.0))
@@ -93,6 +103,21 @@ public final class RideEngine: ObservableObject {
                 return
             }
             userDefaults.set(clamped, forKey: Self.riderWeightKgDefaultsKey)
+            updateDerivedState()
+            if !suppressCourseRebuild {
+                scheduleCourseRebuildIfNeeded(immediate: false)
+            }
+        }
+    }
+    /// Selected virtual drivetrain preset (Road 50/34 × 11–34 vs Climbing 46/30 × 11–36).
+    @Published public var drivetrainPreset: DrivetrainPreset = .road {
+        didSet {
+            userDefaults.set(drivetrainPreset.rawValue, forKey: Self.drivetrainPresetDefaultsKey)
+            simulatedTrainer.drivetrainPreset = drivetrainPreset
+            updateDerivedState()
+            if !suppressCourseRebuild {
+                scheduleCourseRebuildIfNeeded(immediate: true)
+            }
         }
     }
     /// Preferred display unit system (metric km/h & kg vs imperial mph & lb).
@@ -123,6 +148,7 @@ public final class RideEngine: ObservableObject {
         }
     }
     private var suppressTrainerControlPush: Bool = false
+    private var suppressCourseRebuild: Bool = false
     internal var onTrainerControlPushForTesting: ((ErgControlMode, Double, Double) -> Void)?
     @Published public var intensityBias: Double = 1.0 { // 0.50 .. 2.00 (1% steps)
         didSet {
@@ -236,6 +262,11 @@ public final class RideEngine: ObservableObject {
     }
     /// Strict ERG (time-based fixed target) vs Soft-ERG (location-based goals with elastic resistance & live effort speed).
     @Published public var ergControlMode: ErgControlMode = .strictERG {
+        willSet {
+            if newValue != ergControlMode && !suppressCourseRebuild && courseRebuildWorkItem != nil {
+                flushPendingCourseRebuildIfNeeded()
+            }
+        }
         didSet {
             guard oldValue != ergControlMode else { return }
             userDefaults.set(ergControlMode.rawValue, forKey: Self.ergControlModeDefaultsKey)
@@ -557,6 +588,7 @@ public final class RideEngine: ObservableObject {
     @Published public private(set) var heartRateBPM: Int? = 122
     @Published public private(set) var currentGrade: Double = 0
     @Published public private(set) var currentSpeedKmh: Double = 32
+    @Published public private(set) var currentGear: BicycleGear = DrivetrainPreset.road.lowestGear
     @Published public private(set) var currentDistanceMeters: Double = 0
     @Published public private(set) var currentElevationMeters: Double = 20
     @Published public private(set) var elevationGainedMeters: Double = 0
@@ -598,6 +630,16 @@ public final class RideEngine: ObservableObject {
     public private(set) var rideDistanceMeters: Double = 0
     /// Smoothed live road speed (m/s) with realistic bicycle+rider momentum inertia in Soft-ERG mode.
     private var liveRoadSpeedMS: Double = 10.0
+    /// Speed captured when Bluetooth zero-pedal coasting begins in Soft-ERG so the bike coasts smoothly to 0 m/s by auto-pause.
+    private var softErgCoastStartSpeedMS: Double? = nil
+    /// Debounce delay before rebuilding course & 3D terrain after slider/text edits to FTP or rider weight.
+    public var courseRebuildDebounceSeconds: TimeInterval = 0.35
+    private var courseRebuildWorkItem: DispatchWorkItem?
+    private var lastBuiltCourseProfile: CoursePhysicsProfile = CoursePhysicsProfile(
+        ftp: 260.0,
+        riderWeightKg: RideEngine.defaultRiderWeightKg,
+        drivetrain: .road
+    )
     /// Auto-geared, cadence-calibrated Soft-ERG controller (zero shifting required on Zwift Cog!).
     public private(set) var softErgController = AutoGearSoftErgController()
     private var lastPersistedDrivetrainScale: Double = 1.0
@@ -636,19 +678,39 @@ public final class RideEngine: ObservableObject {
         self.activityRecorder = activityRecorder ?? ActivityRecorder()
         let resolvedBluetoothTrainer = bluetoothTrainer ?? BluetoothFTMSTrainer(userDefaults: userDefaults)
         self.bluetoothTrainer = resolvedBluetoothTrainer
-        self.currentWorkout = workout
-        self.course = CourseGenerator.generate(from: workout)
-
         let savedFTP = userDefaults.double(forKey: Self.ftpDefaultsKey)
-        if savedFTP >= 50 && savedFTP <= 600 {
-            self._ftp = Published(initialValue: savedFTP.rounded())
-        }
-        self.simulatedTrainer.ftp = self.ftp
+        let resolvedFTP = (savedFTP >= 50 && savedFTP <= 600) ? savedFTP.rounded() : 260.0
+        self._ftp = Published(initialValue: resolvedFTP)
+        self.simulatedTrainer.ftp = resolvedFTP
 
         let savedWeight = userDefaults.double(forKey: Self.riderWeightKgDefaultsKey)
-        if savedWeight >= Self.minRiderWeightKg && savedWeight <= Self.maxRiderWeightKg {
-            self._riderWeightKg = Published(initialValue: (savedWeight * 10.0).rounded() / 10.0)
+        let resolvedWeight = (savedWeight >= Self.minRiderWeightKg && savedWeight <= Self.maxRiderWeightKg)
+            ? (savedWeight * 10.0).rounded() / 10.0
+            : Self.defaultRiderWeightKg
+        self._riderWeightKg = Published(initialValue: resolvedWeight)
+
+        let resolvedDrivetrain: DrivetrainPreset
+        if let rawDrivetrain = userDefaults.string(forKey: Self.drivetrainPresetDefaultsKey),
+           let savedDrivetrain = DrivetrainPreset(rawValue: rawDrivetrain) {
+            resolvedDrivetrain = savedDrivetrain
+        } else {
+            resolvedDrivetrain = .road
         }
+        self._drivetrainPreset = Published(initialValue: resolvedDrivetrain)
+        self.simulatedTrainer.drivetrainPreset = resolvedDrivetrain
+
+        self.currentWorkout = workout
+        self.lastBuiltCourseProfile = CoursePhysicsProfile(
+            ftp: resolvedFTP,
+            riderWeightKg: resolvedWeight,
+            drivetrain: resolvedDrivetrain
+        )
+        self.course = CourseGenerator.generate(
+            from: workout,
+            ftp: resolvedFTP,
+            riderWeightKg: resolvedWeight,
+            drivetrain: resolvedDrivetrain
+        )
         if let rawUnits = userDefaults.string(forKey: Self.unitSystemDefaultsKey),
            let savedUnits = MeasurementUnitSystem(rawValue: rawUnits) {
             self._unitSystem = Published(initialValue: savedUnits)
@@ -745,6 +807,7 @@ public final class RideEngine: ObservableObject {
 
     deinit {
         clickFeedbackClearWorkItem?.cancel()
+        courseRebuildWorkItem?.cancel()
         if let obs = willTerminateObserver {
             NotificationCenter.default.removeObserver(obs)
         }
@@ -1187,12 +1250,21 @@ public final class RideEngine: ObservableObject {
         if isFrozen {
             unfreeze()
         }
+        courseRebuildWorkItem?.cancel()
+        courseRebuildWorkItem = nil
         currentWorkout = workout
-        course = CourseGenerator.generate(from: workout)
+        lastBuiltCourseProfile = CoursePhysicsProfile(ftp: ftp, riderWeightKg: riderWeightKg, drivetrain: drivetrainPreset)
+        course = CourseGenerator.generate(
+            from: workout,
+            ftp: ftp,
+            riderWeightKg: riderWeightKg,
+            drivetrain: drivetrainPreset
+        )
         courseVersion += 1
         elapsed = 0
         rideDistanceMeters = 0
         liveRoadSpeedMS = startPlaying ? (course.samples.first?.speed ?? 10.0) : 0.0
+        softErgCoastStartSpeedMS = nil
         softErgFinishElapsed = nil
         elevationGainedMeters = 0
         isPlaying = startPlaying
@@ -1267,6 +1339,9 @@ public final class RideEngine: ObservableObject {
 
     /// Writes a crash-recovery checkpoint of the current in-progress ride to disk (async by default).
     public func flushRecoveryCheckpoint(now: Date = Date(), sync: Bool = false, allowSimulated: Bool = false) {
+        if courseRebuildWorkItem != nil {
+            flushPendingCourseRebuildIfNeeded()
+        }
         guard let checkpoint = activityRecorder.makeRecoveryCheckpoint(
             workout: currentWorkout,
             ftp: ftp,
@@ -1275,6 +1350,8 @@ public final class RideEngine: ObservableObject {
             workoutElapsedSeconds: elapsed,
             rideDistanceMeters: rideDistanceMeters,
             elevationGainedMeters: elevationGainedMeters,
+            riderWeightKg: riderWeightKg,
+            drivetrainPresetRaw: drivetrainPreset.rawValue,
             now: now,
             allowSimulated: allowSimulated
         ) else {
@@ -1296,7 +1373,11 @@ public final class RideEngine: ObservableObject {
         }
 
         suppressTrainerControlPush = true
-        defer { suppressTrainerControlPush = false }
+        suppressCourseRebuild = true
+        defer {
+            suppressTrainerControlPush = false
+            suppressCourseRebuild = false
+        }
 
         let targetMode: TrainerMode = cp.isSimulated ? .simulator : .bluetooth
         if trainerMode != targetMode {
@@ -1304,22 +1385,55 @@ public final class RideEngine: ObservableObject {
         }
 
         ftp = cp.ftp
+        if let savedWeight = cp.riderWeightKg {
+            riderWeightKg = savedWeight
+        }
+        if let rawDrivetrain = cp.drivetrainPresetRaw,
+           let savedDrivetrain = DrivetrainPreset(rawValue: rawDrivetrain) {
+            drivetrainPreset = savedDrivetrain
+        }
         intensityBias = cp.intensityBias
         if let savedErg = ErgControlMode(rawValue: cp.ergControlModeRaw), ergControlMode != savedErg {
             ergControlMode = savedErg
         }
 
+        courseRebuildWorkItem?.cancel()
+        courseRebuildWorkItem = nil
         currentWorkout = cp.workout
-        course = CourseGenerator.generate(from: cp.workout)
+        lastBuiltCourseProfile = CoursePhysicsProfile(ftp: ftp, riderWeightKg: riderWeightKg, drivetrain: drivetrainPreset)
+        course = CourseGenerator.generate(
+            from: cp.workout,
+            ftp: ftp,
+            riderWeightKg: riderWeightKg,
+            drivetrain: drivetrainPreset
+        )
         courseVersion += 1
 
+        let isLegacyPrePhysicsCheckpoint = (cp.riderWeightKg == nil && cp.drivetrainPresetRaw == nil)
         elapsed = cp.workoutElapsedSeconds
-        rideDistanceMeters = cp.rideDistanceMeters
+        if ergControlMode == .softERG && isLegacyPrePhysicsCheckpoint {
+            // Legacy pre-physics checkpoints stored arcade-speed meters. Prefer the recorded structured
+            // workout timeline (`powerTrace.last?.workoutTime`) when available so slower Soft-ERG rides
+            // whose wall-clock elapsed exceeds workout duration still resume at their unfinished segment.
+            let legacyTimeline = cp.powerTrace?.last?.workoutTime ?? cp.workoutElapsedSeconds
+            if legacyTimeline < cp.workout.totalDuration,
+               let info = cp.workout.interval(at: legacyTimeline),
+               info.index < course.segments.count {
+                let seg = course.segments[info.index]
+                let frac = max(0.0, min(1.0, info.offset / max(1.0, info.interval.duration)))
+                rideDistanceMeters = seg.startDistance + frac * seg.length
+            } else {
+                rideDistanceMeters = course.sampleForRide(atElapsed: legacyTimeline).distance
+            }
+        } else {
+            rideDistanceMeters = cp.rideDistanceMeters
+        }
         elevationGainedMeters = cp.elevationGainedMeters
-        softErgFinishElapsed = (cp.rideDistanceMeters >= course.workoutEndDistance)
+        softErgFinishElapsed = (rideDistanceMeters >= course.workoutEndDistance)
             ? min(cp.workoutElapsedSeconds, cp.workout.totalDuration)
             : nil
         liveRoadSpeedMS = 0.0
+        softErgCoastStartSpeedMS = nil
         isPlaying = false
         isWaitingToStart = true
         isAutoPaused = false
@@ -1334,6 +1448,9 @@ public final class RideEngine: ObservableObject {
         // Re-persist immediately in case auto-saving a live ride above cleared the checkpoint file on disk.
         activityRecorder.writeRecoveryCheckpoint(cp, sync: true)
         updateDerivedState()
+        if isLegacyPrePhysicsCheckpoint {
+            activityRecorder.rebaseAltitude(to: currentElevationMeters)
+        }
         syncAudioCueBaseline()
         softErgController.resetForSegment(targetWatts: targetWatts)
         syncSoftErgPublishedState()
@@ -1364,6 +1481,8 @@ public final class RideEngine: ObservableObject {
         isAutoPaused = false
         zeroPedalDuration = 0
         coastFactor = 0.0
+        liveRoadSpeedMS = 0.0
+        softErgCoastStartSpeedMS = nil
         if trainerMode == .simulator {
             currentWatts = 0
             cadenceRPM = 0
@@ -1393,6 +1512,8 @@ public final class RideEngine: ObservableObject {
             zeroPedalDuration = 0
             if !isPlaying {
                 coastFactor = 0.0
+                liveRoadSpeedMS = 0.0
+                softErgCoastStartSpeedMS = nil
                 if trainerMode == .simulator {
                     currentWatts = 0
                     cadenceRPM = 0
@@ -1489,6 +1610,94 @@ public final class RideEngine: ObservableObject {
         }
     }
 
+    private func scheduleCourseRebuildIfNeeded(immediate: Bool) {
+        let targetProfile = CoursePhysicsProfile(ftp: ftp, riderWeightKg: riderWeightKg, drivetrain: drivetrainPreset)
+        if targetProfile == lastBuiltCourseProfile {
+            courseRebuildWorkItem?.cancel()
+            courseRebuildWorkItem = nil
+            return
+        }
+        courseRebuildWorkItem?.cancel()
+        courseRebuildWorkItem = nil
+        if immediate || courseRebuildDebounceSeconds <= 0 {
+            rebuildCoursePreservingProgress()
+            return
+        }
+        let workItem = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.courseRebuildWorkItem = nil
+                self.rebuildCoursePreservingProgress()
+            }
+        }
+        courseRebuildWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + courseRebuildDebounceSeconds, execute: workItem)
+    }
+
+    /// Immediately executes any pending debounced course rebuild (used by tests or before exporting/switching).
+    public func flushPendingCourseRebuildIfNeeded() {
+        courseRebuildWorkItem?.cancel()
+        courseRebuildWorkItem = nil
+        rebuildCoursePreservingProgress()
+    }
+
+    private func rebuildCoursePreservingProgress() {
+        let targetProfile = CoursePhysicsProfile(ftp: ftp, riderWeightKg: riderWeightKg, drivetrain: drivetrainPreset)
+        guard targetProfile != lastBuiltCourseProfile else { return }
+        lastBuiltCourseProfile = targetProfile
+
+        let oldCourse = course
+        let previousFinishElapsed = softErgFinishElapsed
+        let oldSegmentProgress: (id: Int, fraction: Double)? = {
+            guard ergControlMode == .softERG,
+                  rideDistanceMeters < oldCourse.workoutEndDistance,
+                  let seg = oldCourse.segment(atDistance: rideDistanceMeters) else {
+                return nil
+            }
+            let frac = max(0.0, min(1.0, (rideDistanceMeters - seg.startDistance) / seg.length))
+            return (seg.id, frac)
+        }()
+        let oldExtendedOvershoot: Double? = (ergControlMode == .softERG && oldCourse.workoutEndDistance > 1.0 && rideDistanceMeters >= oldCourse.workoutEndDistance)
+            ? max(0.0, rideDistanceMeters - oldCourse.workoutEndDistance)
+            : nil
+
+        course = CourseGenerator.generate(
+            from: currentWorkout,
+            ftp: ftp,
+            riderWeightKg: riderWeightKg,
+            drivetrain: drivetrainPreset
+        )
+        courseVersion += 1
+
+        if ergControlMode == .softERG {
+            if let overshoot = oldExtendedOvershoot {
+                rideDistanceMeters = course.workoutEndDistance + overshoot
+                softErgFinishElapsed = previousFinishElapsed ?? min(elapsed, currentWorkout.totalDuration)
+            } else if let segProgress = oldSegmentProgress, segProgress.id < course.segments.count {
+                let newSeg = course.segments[segProgress.id]
+                rideDistanceMeters = newSeg.startDistance + segProgress.fraction * newSeg.length
+                softErgFinishElapsed = nil
+            } else {
+                let mapped = course.sampleForRide(atElapsed: timelineProgressTime)
+                rideDistanceMeters = mapped.distance
+                softErgFinishElapsed = (rideDistanceMeters >= course.workoutEndDistance)
+                    ? (previousFinishElapsed ?? min(elapsed, currentWorkout.totalDuration))
+                    : nil
+            }
+            if isEffectivelyPaused {
+                liveRoadSpeedMS = 0.0
+            }
+        } else {
+            let mapped = course.sampleForRide(atElapsed: elapsed)
+            rideDistanceMeters = mapped.distance
+            liveRoadSpeedMS = isEffectivelyPaused ? 0.0 : mapped.speed * coastFactor
+        }
+
+        updateDerivedState()
+        // Rebase recorder altitude baseline so rebuilding geometry mid-ride never logs fictitious FIT ascent.
+        activityRecorder.rebaseAltitude(to: currentElevationMeters)
+    }
+
     public func snapSimulatedTelemetryToTarget(cadenceOverride: Double? = nil, wattsOverride: Double? = nil) {
         let watts: Double
         if let wattsOverride {
@@ -1500,68 +1709,55 @@ public final class RideEngine: ObservableObject {
         }
         let rel = watts / max(1, ftp)
         currentWatts = watts
-        cadenceRPM = (cadenceOverride ?? (82.0 + max(0, min(26, (rel - 0.45) * 24.0)))).rounded()
         heartRateBPM = Int((102.0 + max(0, min(86, (rel - 0.35) * 86.0))).rounded())
+
+        let sample = ergControlMode == .softERG
+            ? course.sampleForRide(atDistance: rideDistanceMeters)
+            : course.sampleForRide(atElapsed: elapsed)
+        let speedMS: Double
         if ergControlMode == .softERG {
-            let s = course.sampleForRide(atDistance: rideDistanceMeters)
-            liveRoadSpeedMS = Self.computeSoftErgSpeedMS(
-                nominalSpeed: s.speed,
-                grade: s.grade,
+            speedMS = Self.computeSoftErgSpeedMS(
+                nominalSpeed: sample.speed,
+                grade: sample.grade,
                 actualWatts: currentWatts,
                 targetWatts: targetWatts,
                 riderWeightKg: riderWeightKg
             )
-            updateDerivedState()
+            liveRoadSpeedMS = speedMS
+        } else {
+            speedMS = sample.speed
         }
+
+        if let cadenceOverride {
+            cadenceRPM = cadenceOverride.rounded()
+        } else {
+            let preferredCadence = Double(currentTargetCadence ?? Int(softErgPreferredCadence.rounded()))
+            let gear = drivetrainPreset.selectGear(forSpeedMS: speedMS, preferredCadenceRPM: preferredCadence)
+            cadenceRPM = max(30.0, min(130.0, drivetrainPreset.cadenceRPM(speedMS: speedMS, gear: gear))).rounded()
+        }
+        updateDerivedState()
     }
 
-    /// Grade-dependent speed multiplier from rider weight relative to the 75 kg reference rider (+8.5 kg bike).
-    /// Returns exactly `1.0` at `defaultRiderWeightKg` (75 kg) and on flat roads; lighter riders climb faster,
-    /// while heavier riders climb slightly slower and roll marginally faster on descents.
-    public static func weightSpeedMultiplier(
-        grade: Double,
-        riderWeightKg: Double = defaultRiderWeightKg
-    ) -> Double {
-        let clampedWeight = max(minRiderWeightKg, min(maxRiderWeightKg, riderWeightKg))
-        let referenceMass = defaultRiderWeightKg + 8.5
-        let actualMass = clampedWeight + 8.5
-        if abs(actualMass - referenceMass) < 0.001 { return 1.0 }
-        if grade > 0 {
-            let climbFactor = min(1.0, grade / 0.06)
-            let exponent = 0.78 * climbFactor
-            return max(0.65, min(1.45, pow(referenceMass / actualMass, exponent)))
-        } else if grade < 0 {
-            let descentFactor = min(1.0, abs(grade) / 0.04)
-            let exponent = 0.16 * descentFactor
-            return max(0.90, min(1.12, pow(actualMass / referenceMass, exponent)))
-        }
-        return 1.0
-    }
-
-    /// Computes realistic grade-aware bicycle speed (m/s) in Soft-ERG mode when actual watts deviate from nominal target watts.
-    /// - Steep climbs: gravity dominates (speed scales ~linearly with power, exponent ~0.85) and rider weight matters strongly.
-    /// - Flats: aero drag dominates (speed scales closer to cube-root, exponent ~0.45).
-    /// - Descents: gravity assists rolling even while soft-pedaling (exponent ~0.26).
+    /// Computes steady-state bicycle speed (m/s) from real cycling physics (rider + bike mass, power, grade, still-air
+    /// aerodynamic drag, and tire rolling resistance). Active pedaling stays at or above the 3.0 mph floor.
     public static func computeSoftErgSpeedMS(
-        nominalSpeed: Double,
+        nominalSpeed: Double = 0.0,
         grade: Double,
         actualWatts: Double,
-        targetWatts: Double,
+        targetWatts: Double = 0.0,
         riderWeightKg: Double = defaultRiderWeightKg
     ) -> Double {
-        let ratio = max(0.20, min(2.35, actualWatts / max(30.0, targetWatts)))
-        let exponent: Double
-        if grade >= 0.06 {
-            exponent = 0.85
-        } else if grade >= 0.0 {
-            let t = grade / 0.06
-            exponent = 0.45 + t * (0.85 - 0.45)
-        } else {
-            let t = max(0.0, min(1.0, abs(grade) / 0.03))
-            exponent = 0.45 - t * (0.45 - 0.26)
+        _ = nominalSpeed
+        _ = targetWatts
+        let steady = CyclingPhysics.steadyStateSpeedMS(
+            watts: actualWatts,
+            grade: grade,
+            riderWeightKg: riderWeightKg
+        )
+        if actualWatts > 0 {
+            return max(CyclingPhysics.minimumSpeedMS, steady)
         }
-        let weightScale = weightSpeedMultiplier(grade: grade, riderWeightKg: riderWeightKg)
-        return max(2.2, min(26.0, nominalSpeed * pow(ratio, exponent) * weightScale))
+        return steady
     }
 
     public func makeRenderSnapshot(frameDelta: Double) -> RideRenderSnapshot {
@@ -1688,17 +1884,23 @@ public final class RideEngine: ObservableObject {
             let isPedaling = (cadenceRPM >= 5.0 || currentWatts >= 15.0)
             if isPedaling {
                 zeroPedalDuration = 0
+                softErgCoastStartSpeedMS = nil
                 if isAutoPaused {
                     isAutoPaused = false
                 }
                 coastFactor = min(1.0, coastFactor + dt * 2.4)
             } else {
+                if softErgCoastStartSpeedMS == nil {
+                    softErgCoastStartSpeedMS = liveRoadSpeedMS
+                }
                 zeroPedalDuration += dt
                 coastFactor = max(0.0, 1.0 - (zeroPedalDuration / Self.autoPauseDelaySeconds))
                 if zeroPedalDuration >= Self.autoPauseDelaySeconds {
                     let enteredAutoPause = !isAutoPaused
                     isAutoPaused = true
                     coastFactor = 0.0
+                    liveRoadSpeedMS = 0.0
+                    softErgCoastStartSpeedMS = nil
                     updateDerivedState()
                     recordActivityTick(now: now, dt: dt, isActive: false)
                     if enteredAutoPause {
@@ -1709,6 +1911,7 @@ public final class RideEngine: ObservableObject {
             }
         } else {
             zeroPedalDuration = 0
+            softErgCoastStartSpeedMS = nil
             isAutoPaused = false
             coastFactor = min(1.0, coastFactor + dt * 3.0)
         }
@@ -1720,18 +1923,27 @@ public final class RideEngine: ObservableObject {
             let prevSample = course.sampleForRide(atDistance: rideDistanceMeters)
             elapsed += dt * speedMultiplier * coastFactor
 
-            // Compute realistic grade-aware bicycle speed from live output power vs nominal target power
-            let desiredSpeed = Self.computeSoftErgSpeedMS(
-                nominalSpeed: prevSample.speed,
+            // Integrate live bicycle speed with real physics (power, weight, grade, aero drag, Crr & inertia)
+            let isActivelyPedaling = (trainerMode == .simulator)
+                ? (isPlaying && !isAutoPaused && coastFactor > 0.05)
+                : (cadenceRPM >= 5.0 || currentWatts >= 15.0)
+            let effectiveWatts = isActivelyPedaling ? currentWatts : 0.0
+            let prevSpeed = liveRoadSpeedMS
+            var nextSpeed = CyclingPhysics.stepSpeedMS(
+                currentSpeedMS: prevSpeed,
+                watts: effectiveWatts,
                 grade: prevSample.grade,
-                actualWatts: currentWatts,
-                targetWatts: targetWatts,
-                riderWeightKg: riderWeightKg
-            ) * coastFactor
-            let speedBlend = 1.0 - exp(-dt * 2.4)
-            liveRoadSpeedMS += (desiredSpeed - liveRoadSpeedMS) * speedBlend
+                riderWeightKg: riderWeightKg,
+                dt: dt * speedMultiplier,
+                maintainActiveSpeedFloor: isActivelyPedaling
+            )
+            // When coasting to auto-pause on Bluetooth, smoothly brake toward 0 so speed never snaps to zero.
+            if !isActivelyPedaling, let coastStart = softErgCoastStartSpeedMS {
+                nextSpeed = min(nextSpeed, coastStart * coastFactor)
+            }
+            liveRoadSpeedMS = nextSpeed
 
-            rideDistanceMeters += liveRoadSpeedMS * speedMultiplier * dt
+            rideDistanceMeters += 0.5 * (prevSpeed + liveRoadSpeedMS) * speedMultiplier * dt
             if rideDistanceMeters >= course.workoutEndDistance {
                 if softErgFinishElapsed == nil {
                     softErgFinishElapsed = elapsed
@@ -2033,6 +2245,7 @@ public final class RideEngine: ObservableObject {
             }
         }
 
+        let effectiveSpeedMS = isEffectivelyPaused ? 0.0 : (currentSpeedKmh / 3.6)
         currentGrade = sample.grade
         currentElevationMeters = sample.physicalElevation
         targetWatts = computeCurrentTargetWatts()
@@ -2056,14 +2269,19 @@ public final class RideEngine: ObservableObject {
             currentTargetCadence = seg.interval.targetCadence
             let remMeters = max(0.0, seg.endDistance - rideDistanceMeters)
             segmentRemainingMeters = remMeters
-            let speedForETA = max(2.0, liveRoadSpeedMS > 0.5 ? liveRoadSpeedMS : sample.speed)
+            let speedForETA = max(CyclingPhysics.minimumSpeedMS, liveRoadSpeedMS > 0.5 ? liveRoadSpeedMS : sample.speed)
             intervalRemaining = remMeters / speedForETA
             timelineProgressTime = seg.equivalentTimelineTime(atDistance: rideDistanceMeters)
 
             if seg.id + 1 < currentWorkout.intervals.count {
                 let next = currentWorkout.intervals[seg.id + 1]
                 let nextW = max(30, Int((next.startPowerFraction * ftp * intensityBias).rounded()))
-                let nextGrade = CourseGenerator.grade(forFTPFraction: next.startPowerFraction) * 100
+                let nextGrade = CourseGenerator.constrainedGrade(
+                    forFTPFraction: next.startPowerFraction,
+                    ftp: ftp,
+                    riderWeightKg: riderWeightKg,
+                    drivetrain: drivetrainPreset
+                ) * 100
                 let sign = nextGrade >= 0 ? "+" : ""
                 nextIntervalSummary = "\(next.name) · \(nextW)W · \(sign)\(String(format: "%.1f", nextGrade))%"
             } else {
@@ -2086,12 +2304,42 @@ public final class RideEngine: ObservableObject {
             if info.index + 1 < currentWorkout.intervals.count {
                 let next = currentWorkout.intervals[info.index + 1]
                 let nextW = max(30, Int((next.startPowerFraction * ftp * intensityBias).rounded()))
-                let nextGrade = CourseGenerator.grade(forFTPFraction: next.startPowerFraction) * 100
+                let nextGrade = CourseGenerator.constrainedGrade(
+                    forFTPFraction: next.startPowerFraction,
+                    ftp: ftp,
+                    riderWeightKg: riderWeightKg,
+                    drivetrain: drivetrainPreset
+                ) * 100
                 let sign = nextGrade >= 0 ? "+" : ""
                 nextIntervalSummary = "\(next.name) · \(nextW)W · \(sign)\(String(format: "%.1f", nextGrade))%"
             } else {
                 nextIntervalSummary = continueAfterWorkout ? "Finish · Continue at Final ERG" : "Finish Line"
             }
+        }
+
+        let preferredCad = Double(currentTargetCadence ?? Int(softErgPreferredCadence.rounded()))
+        simulatedTrainer.drivetrainPreset = drivetrainPreset
+        simulatedTrainer.roadSpeedMS = effectiveSpeedMS
+        simulatedTrainer.preferredCadenceRPM = preferredCad
+        let gearReferenceSpeed = effectiveSpeedMS > 0.1 ? effectiveSpeedMS : sample.speed
+        if trainerMode == .simulator {
+            // Publish the simulator's selected gear directly (avoiding ±1 RPM wobble re-inference flicker).
+            simulatedTrainer.syncGear(forSpeedMS: gearReferenceSpeed, preferredCadenceRPM: preferredCad)
+            currentGear = simulatedTrainer.selectedGear
+        } else if !isEffectivelyPaused && effectiveSpeedMS > 0.1 && cadenceRPM >= 5.0 {
+            currentGear = drivetrainPreset.matchingGear(
+                forSpeedMS: effectiveSpeedMS,
+                actualCadenceRPM: cadenceRPM,
+                currentGear: currentGear,
+                hysteresisRatioFraction: 0.03
+            )
+        } else {
+            currentGear = drivetrainPreset.selectGear(
+                forSpeedMS: gearReferenceSpeed,
+                preferredCadenceRPM: preferredCad,
+                currentGear: currentGear,
+                hysteresisRPM: 6.0
+            )
         }
     }
 }

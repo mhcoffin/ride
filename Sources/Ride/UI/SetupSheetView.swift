@@ -312,6 +312,29 @@ public struct SetupSheetView: View {
 
                         Divider()
 
+                        // Drivetrain Preset (Road vs Climbing)
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Drivetrain")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Picker("Drivetrain", selection: $engine.drivetrainPreset) {
+                                    ForEach(DrivetrainPreset.allCases) { preset in
+                                        Text(preset.title).tag(preset)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .frame(width: 170)
+                            }
+                            Text("\(engine.drivetrainPreset.shortSpec) — \(engine.drivetrainPreset.detailDescription)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Divider()
+
                         // Display Units
                         HStack {
                             Text("Display Units")

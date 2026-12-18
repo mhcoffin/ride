@@ -638,7 +638,7 @@ public enum NatureMeshBuilder {
                             let cs = course.sample(atDistance: compD)
                             let compRight = terrainLateralDir(sampleRight: cs.right, lat: compLat)
                             let cpt = hydrology.evaluate(sample: cs, side: side, lateralDist: compLat, lateralDir: compRight)
-                            if !cpt.isUnderwater && cpt.wetness <= 0.44 && cpt.relH <= 26.0 {
+                            if !cpt.isUnderwater && cpt.wetness <= 0.44 && cpt.relH <= 26.0 && cpt.gullyConcavity <= 0.72 {
                                 let cptUp = hydrology.evaluate(sample: cs, side: side, lateralDist: compLat + 2.0, lateralDir: terrainLateralDir(sampleRight: cs.right, lat: compLat + 2.0))
                                 let compSlope = abs(cptUp.position.y - cpt.position.y) / 2.0
                                 if compSlope <= 0.62 {

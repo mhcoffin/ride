@@ -630,9 +630,10 @@ public struct PowerAndMetricsHUD: View {
 
             Spacer()
 
-            // Right: Cadence (with optional target), HR, Speed, Climb, Elapsed
-            HStack(spacing: 16) {
+            // Right: Cadence (with optional target), Gear, HR, Speed, Climb, Elapsed
+            HStack(spacing: 12) {
                 cadenceTile
+                metricTile(label: "GEAR", value: engine.currentGear.label, unit: "")
                 metricTile(label: "HEART RATE", value: engine.heartRateBPM.map { "\($0)" } ?? "--", unit: "BPM")
                 Divider().frame(height: 30).overlay(.white.opacity(0.18))
                 metricTile(
@@ -647,7 +648,7 @@ public struct PowerAndMetricsHUD: View {
                 )
                 metricTile(label: "ELAPSED", value: formatTime(engine.elapsed), unit: "/ \(formatTime(engine.currentWorkout.totalDuration))")
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 13)
             .padding(.vertical, 12)
             .background(.black.opacity(0.54), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
@@ -712,14 +713,22 @@ public struct PowerAndMetricsHUD: View {
                 .font(.system(size: 9, weight: .bold, design: .rounded))
                 .tracking(1.0)
                 .foregroundStyle(.white.opacity(0.6))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
             HStack(alignment: .firstTextBaseline, spacing: 3) {
                 Text(value)
-                    .font(.system(size: 20, weight: .heavy, design: .monospaced))
+                    .font(.system(size: 19, weight: .heavy, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(tint)
-                Text(unit)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.6))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                if !unit.isEmpty {
+                    Text(unit)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.6))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
             }
         }
     }

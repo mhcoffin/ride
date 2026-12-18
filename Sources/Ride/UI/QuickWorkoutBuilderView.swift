@@ -93,7 +93,12 @@ public struct QuickWorkoutBuilderView: View {
             // Live Course & Power Preview
             switch parseResult {
             case .success(let previewWorkout):
-                let previewCourse = CourseGenerator.generate(from: previewWorkout)
+                let previewCourse = CourseGenerator.generate(
+                    from: previewWorkout,
+                    ftp: engine.ftp,
+                    riderWeightKg: engine.riderWeightKg,
+                    drivetrain: engine.drivetrainPreset
+                )
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Label("Live Course Preview", systemImage: "mountain.2.fill")

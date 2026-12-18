@@ -766,6 +766,7 @@ public final class RiverValleyTerrain: @unchecked Sendable {
             totalDistance: baseCourse.totalDistance,
             workoutEndDistance: baseCourse.workoutEndDistance,
             maxSampleTime: baseCourse.maxSampleTime,
+            horizonRunoffTime: baseCourse.horizonRunoffTime,
             totalElevationGain: baseCourse.totalElevationGain,
             minElevation: baseCourse.minElevation,
             maxElevation: baseCourse.maxElevation
@@ -800,6 +801,7 @@ public final class RiverValleyTerrain: @unchecked Sendable {
             totalDistance: baseCourse.totalDistance,
             workoutEndDistance: baseCourse.workoutEndDistance,
             maxSampleTime: baseCourse.maxSampleTime,
+            horizonRunoffTime: baseCourse.horizonRunoffTime,
             totalElevationGain: baseCourse.totalElevationGain,
             minElevation: baseCourse.minElevation,
             maxElevation: baseCourse.maxElevation
