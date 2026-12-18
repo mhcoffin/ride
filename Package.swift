@@ -14,7 +14,8 @@ let package = Package(
             name: "Ride",
             path: "Sources/Ride",
             resources: [
-                .copy("Resources/Textures")
+                .copy("Resources/Textures"),
+                .copy("Resources/Strava")
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v5)

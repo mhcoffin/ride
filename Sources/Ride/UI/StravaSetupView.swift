@@ -1,6 +1,8 @@
 import AppKit
 import SwiftUI
 
+private final class StravaBrandingBundleToken {}
+
 /// Strava OAuth2 connection setup + recent recorded `.fit` ride history with 1-click upload/retry.
 public struct StravaSetupView: View {
     @ObservedObject var engine: RideEngine
@@ -8,7 +10,54 @@ public struct StravaSetupView: View {
     @ObservedObject var strava: StravaUploader
     var embeddedInScrollView: Bool = false
 
-    private static let stravaOrange = Color(red: 252.0 / 255.0, green: 76.0 / 255.0, blue: 2.0 / 255.0)
+    private static let stravaOrange = Color(red: 252.0 / 255.0, green: 82.0 / 255.0, blue: 0.0 / 255.0)
+    private static let connectWithStravaImage: NSImage? = loadConnectWithStravaButtonImage()
+
+    /// Safely resolves the official Strava Connect button artwork across `Ride.app`,
+    /// `.build/release/Ride`, and `swift test` without trapping via SwiftPM's `Bundle.module`.
+    internal static func loadConnectWithStravaButtonImage() -> NSImage? {
+        let fileName = "btn_strava_connect_with_orange_x2.png"
+        let fm = FileManager.default
+        var candidates: [URL] = []
+
+        func appendCandidates(for bundle: Bundle) {
+            if let resURL = bundle.resourceURL {
+                candidates.append(resURL.appendingPathComponent("Strava/\(fileName)"))
+                if let nested = Bundle(url: resURL.appendingPathComponent("Ride_Ride.bundle", isDirectory: true))?.resourceURL {
+                    candidates.append(nested.appendingPathComponent("Strava/\(fileName)"))
+                }
+            }
+            if let sibling = Bundle(url: bundle.bundleURL.appendingPathComponent("Ride_Ride.bundle", isDirectory: true))?.resourceURL {
+                candidates.append(sibling.appendingPathComponent("Strava/\(fileName)"))
+            }
+            let parentDir = bundle.bundleURL.deletingLastPathComponent()
+            if let parentBundle = Bundle(url: parentDir.appendingPathComponent("Ride_Ride.bundle", isDirectory: true))?.resourceURL {
+                candidates.append(parentBundle.appendingPathComponent("Strava/\(fileName)"))
+            }
+            candidates.append(parentDir.appendingPathComponent("Strava/\(fileName)"))
+        }
+
+        appendCandidates(for: Bundle.main)
+        appendCandidates(for: Bundle(for: StravaBrandingBundleToken.self))
+
+        if let exeDir = Bundle.main.executableURL?.deletingLastPathComponent() {
+            if let exeBundle = Bundle(url: exeDir.appendingPathComponent("Ride_Ride.bundle", isDirectory: true))?.resourceURL {
+                candidates.append(exeBundle.appendingPathComponent("Strava/\(fileName)"))
+            }
+            candidates.append(exeDir.appendingPathComponent("Strava/\(fileName)"))
+        }
+
+        for bundle in Bundle.allBundles {
+            appendCandidates(for: bundle)
+        }
+
+        for url in candidates where fm.fileExists(atPath: url.path) {
+            if let image = NSImage(contentsOf: url) {
+                return image
+            }
+        }
+        return nil
+    }
 
     @State private var uploadingRecordID: UUID?
     @State private var rowErrorMessage: String?
@@ -51,36 +100,46 @@ public struct StravaSetupView: View {
                 // Card 1: Strava Connection
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Label("Strava Connection (Syncs to TrainerRoad)", systemImage: "arrow.up.circle.fill")
+                        Label("Strava Connection", systemImage: "arrow.up.circle.fill")
                             .font(.headline)
                         Spacer()
                         authBadge
                     }
 
-                    Text("Ride records standard .fit files and uploads them directly to Strava. With Strava linked in TrainerRoad Activity Sync, uploaded rides flow into your TrainerRoad calendar automatically.")
+                    Text("Ride records standard .fit files and uploads them directly to Strava. To update your TrainerRoad calendar automatically, link Strava in TrainerRoad's Activity Sync settings.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
                     if !strava.isConnected {
                         VStack(alignment: .leading, spacing: 12) {
-                            HStack(spacing: 12) {
+                            HStack(spacing: 14) {
                                 Button {
                                     strava.startBrokerAuthorization()
                                 } label: {
-                                    HStack(spacing: 8) {
-                                        Image(systemName: "arrow.up.right.circle.fill")
-                                            .font(.system(size: 14, weight: .semibold))
-                                        Text("Connect with Strava")
-                                            .font(.system(size: 13, weight: .semibold))
+                                    if let stravaButtonImage = Self.connectWithStravaImage {
+                                        Image(nsImage: stravaButtonImage)
+                                            .resizable()
+                                            .interpolation(.high)
+                                            .aspectRatio(contentMode: .fit)
+                                            .frame(height: 48)
+                                            .opacity(strava.isBrokerConfigured && !isAuthInProgress ? 1.0 : 0.45)
+                                            .contentShape(Rectangle())
+                                    } else {
+                                        HStack(spacing: 8) {
+                                            Image(systemName: "arrow.up.right.circle.fill")
+                                                .font(.system(size: 14, weight: .semibold))
+                                            Text("Connect with Strava")
+                                                .font(.system(size: 13, weight: .semibold))
+                                        }
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 8)
+                                        .background(
+                                            Self.stravaOrange.opacity(strava.isBrokerConfigured && !isAuthInProgress ? 1.0 : 0.45),
+                                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        )
+                                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                     }
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 8)
-                                    .background(
-                                        Self.stravaOrange.opacity(strava.isBrokerConfigured && !isAuthInProgress ? 1.0 : 0.45),
-                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    )
-                                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(!strava.isBrokerConfigured || isAuthInProgress)
@@ -307,10 +366,11 @@ public struct StravaSetupView: View {
                 Button {
                     NSWorkspace.shared.open(stravaURL)
                 } label: {
-                    Label("Strava ↗", systemImage: "checkmark.circle.fill")
+                    Label("View on Strava", systemImage: "arrow.up.right.square")
+                        .bold()
+                        .foregroundStyle(Self.stravaOrange)
                 }
                 .controlSize(.small)
-                .tint(.green)
             } else if uploadingRecordID == record.id {
                 ProgressView()
                     .controlSize(.small)

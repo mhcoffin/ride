@@ -1615,6 +1615,16 @@ final class ActivityAndStravaTests: XCTestCase {
         XCTAssertEqual(directUploadHeaders, ["Bearer token-account-a", "Bearer token-account-c"])
     }
 
+    func testOfficialStravaConnectButtonAssetLoadsWithExpectedRetinaDimensions() throws {
+        let image = try XCTUnwrap(
+            StravaSetupView.loadConnectWithStravaButtonImage(),
+            "Official Connect with Strava button asset must load from bundled resources"
+        )
+        let cgImage = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        XCTAssertEqual(cgImage.width, 474)
+        XCTAssertEqual(cgImage.height, 96)
+    }
+
     private static func decodeJSONStringMap(from request: URLRequest) -> [String: String]? {
         let data: Data
         if let body = request.httpBody {

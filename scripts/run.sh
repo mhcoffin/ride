@@ -89,7 +89,7 @@ mkdir -p "$MACOS_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/Ride"
 chmod +x "$MACOS_DIR/Ride"
 
-rm -rf "$CONTENTS_DIR/Resources/Assets" "$CONTENTS_DIR/Resources/Textures" "$CONTENTS_DIR/Resources/AppIcon.icns" "$CONTENTS_DIR/Resources/Ride_Ride.bundle" "$APP_DIR/Ride_Ride.bundle"
+rm -rf "$CONTENTS_DIR/Resources/Assets" "$CONTENTS_DIR/Resources/Textures" "$CONTENTS_DIR/Resources/Strava" "$CONTENTS_DIR/Resources/AppIcon.icns" "$CONTENTS_DIR/Resources/Ride_Ride.bundle" "$APP_DIR/Ride_Ride.bundle"
 if [[ -d "$ROOT_DIR/Assets" ]]; then
     mkdir -p "$CONTENTS_DIR/Resources/Assets"
     cp -R "$ROOT_DIR/Assets/." "$CONTENTS_DIR/Resources/Assets/"
@@ -99,6 +99,10 @@ fi
 if [[ -d "$ROOT_DIR/Sources/Ride/Resources/Textures" ]]; then
     mkdir -p "$CONTENTS_DIR/Resources/Textures"
     cp -R "$ROOT_DIR/Sources/Ride/Resources/Textures/." "$CONTENTS_DIR/Resources/Textures/"
+fi
+if [[ -d "$ROOT_DIR/Sources/Ride/Resources/Strava" ]]; then
+    mkdir -p "$CONTENTS_DIR/Resources/Strava"
+    cp -R "$ROOT_DIR/Sources/Ride/Resources/Strava/." "$CONTENTS_DIR/Resources/Strava/"
 fi
 
 ICON_PLIST_ENTRY=""
