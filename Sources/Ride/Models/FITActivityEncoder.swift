@@ -366,7 +366,6 @@ public enum FITActivityEncoder {
 
     public static func encode(
         activity: RecordedActivity,
-        perceivedExertion: Int? = nil,
         softwareVersionMajorMinor: UInt16 = 10,
         timeZone: TimeZone = .current
     ) -> Data {
@@ -562,9 +561,6 @@ public enum FITActivityEncoder {
         }
 
         // 7. session (mesg 18)
-        // FIT workout_rpe stores tenths of a CR10 point. Omit the field on unrated rides.
-        let workoutRPE = perceivedExertion.flatMap { (1...10).contains($0) ? UInt8($0 * 10) : nil }
-        let rpeFields = workoutRPE == nil ? [] : [FieldDef(number: 193, size: 1, baseType: .uint8)]
         writeDefinition(
             to: &body,
             local: .session,
@@ -596,7 +592,7 @@ public enum FITActivityEncoder {
                 FieldDef(number: 48, size: 4, baseType: .uint32),    // total_work (J)
                 FieldDef(number: 124, size: 4, baseType: .uint32),   // enhanced_avg_speed
                 FieldDef(number: 125, size: 4, baseType: .uint32)    // enhanced_max_speed
-            ] + rpeFields
+            ]
         )
 
         let summary = activity.summary
@@ -627,7 +623,6 @@ public enum FITActivityEncoder {
         appendUInt32(&body, UInt32(max(0, min(Double(UInt32.max - 1), summary.totalWorkJoules.rounded()))))
         appendUInt32(&body, encodeEnhancedSpeed(summary.avgSpeedMS))
         appendUInt32(&body, encodeEnhancedSpeed(summary.maxSpeedMS))
-        if let workoutRPE { appendUInt8(&body, workoutRPE) }
 
         // 8. activity (mesg 34)
         writeDefinition(

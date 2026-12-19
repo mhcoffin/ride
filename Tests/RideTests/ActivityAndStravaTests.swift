@@ -186,24 +186,9 @@ final class ActivityAndStravaTests: XCTestCase {
     }
 
     func testFITBinaryHeaderCRCsAndMessageDecoding() throws {
-        try checkTwoLapFIT(FITActivityEncoder.encode(activity: makeTwoLapActivity(), timeZone: pacific))
-    }
+        let pacific = TimeZone(secondsFromGMT: -8 * 3600)!
+        let fitData = FITActivityEncoder.encode(activity: makeTwoLapActivity(), timeZone: pacific)
 
-    private var pacific: TimeZone { TimeZone(secondsFromGMT: -8 * 3600)! }
-
-    func testOptionalFITSessionRPE() throws {
-        let activity = makeTwoLapActivity()
-        for rating in 1...10 {
-            let data = FITActivityEncoder.encode(activity: activity, perceivedExertion: rating, timeZone: pacific)
-            try checkTwoLapFIT(data, expectedRPE: UInt8(rating * 10))
-        }
-        let unrated = FITActivityEncoder.encode(activity: activity)
-        for invalid in [Int.min, 0, 11, Int.max] {
-            XCTAssertEqual(FITActivityEncoder.encode(activity: activity, perceivedExertion: invalid), unrated)
-        }
-    }
-
-    private func checkTwoLapFIT(_ fitData: Data, expectedRPE: UInt8? = nil) throws {
         // 1. Validate 14-byte FIT header
         XCTAssertGreaterThan(fitData.count, 16)
         XCTAssertEqual(fitData[0], 14)
@@ -230,7 +215,7 @@ final class ActivityAndStravaTests: XCTestCase {
         var sessionSubSport: UInt8?
         var sessionNumLaps: UInt16?
         var sessionThresholdPower: UInt16?
-        var sessionRPE: UInt8?
+        var sessionHasField193 = false
         var lapTriggers: [UInt8] = []
         var recordTimestamps: [UInt32] = []
         var recordHasGPSField = false
@@ -294,12 +279,7 @@ final class ActivityAndStravaTests: XCTestCase {
                             XCTAssertEqual(f.baseType, 0x84, "threshold_power must be uint16")
                             sessionThresholdPower = readUInt16LE(payload, offset: f.offset)
                         }
-                        if f.num == 193 {
-                            XCTAssertNil(sessionRPE, "Only one workout_rpe per session")
-                            XCTAssertEqual(f.size, 1)
-                            XCTAssertEqual(f.baseType, 0x02, "workout_rpe must be uint8")
-                            sessionRPE = payload[f.offset]
-                        }
+                        if f.num == 193 { sessionHasField193 = true }
                     }
                 case 34: // activity
                     for f in def.fields {
@@ -327,7 +307,7 @@ final class ActivityAndStravaTests: XCTestCase {
         XCTAssertFalse(recordHasGPSField, "Indoor cycling FIT must not emit synthetic GPS coordinates")
         XCTAssertEqual(sessionNumLaps, 2)
         XCTAssertEqual(sessionThresholdPower, 260, "FTP must be written to FIT session field 45 (threshold_power)")
-        XCTAssertEqual(sessionRPE, expectedRPE)
+        XCTAssertFalse(sessionHasField193, "Session must not emit field 193 (workout_rpe)")
         XCTAssertEqual(lapTriggers, [1, 7], "Non-final lap trigger must be 1 (time) and final lap trigger 7 (session_end)")
 
         for i in 1..<recordTimestamps.count {
@@ -432,8 +412,8 @@ final class ActivityAndStravaTests: XCTestCase {
             XCTAssertGreaterThan(fitTimestamps[i], fitTimestamps[i - 1])
         }
 
-        let saved = try recorder.saveActivity(midSnap, title: "Morning Threshold", perceivedExertion: 7)
-        let expected = FITActivityEncoder.encode(activity: midSnap, perceivedExertion: 7)
+        let saved = try recorder.saveActivity(midSnap, title: "Morning Threshold")
+        let expected = FITActivityEncoder.encode(activity: midSnap)
         XCTAssertEqual(try Data(contentsOf: recorder.fitFileURL(for: saved)), expected)
         XCTAssertEqual(try Data(contentsOf: cloudActivitiesDir.appendingPathComponent(saved.fitFileName)), expected)
 
