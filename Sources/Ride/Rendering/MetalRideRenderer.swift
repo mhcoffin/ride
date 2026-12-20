@@ -1939,8 +1939,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         }
     }
 
-    /// Panoramic aerial chase camera for the Sky Islands world: frames the 4m winged sky-bicycle cleanly,
-    /// anticipates turns gently, and tilts subtly downward at high panoramic altitudes to showcase the island sea below.
+    /// Panoramic aerial chase camera for the Sky Islands world: frames the broad 10m Gossamer human-powered airplane
+    /// cleanly, anticipates turns gently, and tilts smoothly downward at panoramic altitudes over the grand islands below.
     static func computeSkyChaseCamera(
         riderPosition: SIMD3<Float>,
         riderForward: SIMD3<Float>,
@@ -1951,13 +1951,13 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     ) -> (camPos: SIMD3<Float>, lookTarget: SIMD3<Float>, forward: SIMD3<Float>, gazeHorizFwd: SIMD3<Float>, camYaw: Float) {
         let rawHorizFwd = SIMD3<Float>(riderForward.x, 0, riderForward.z)
         let horizFwd = simd_length_squared(rawHorizFwd) > 1e-6 ? simd_normalize(rawHorizFwd) : SIMD3<Float>(0, 0, -1)
-        let panT = max(0.0, min(1.0, (altitudeAboveClouds - 24.0) / 56.0))
-        let backDist: Float = 7.9 + panT * 1.4
-        let heightOff: Float = 3.15 + panT * 0.85
-        let leadLat = bankAngle * 3.8
-        let camPos = riderPosition - horizFwd * backDist + riderRight * (-bankAngle * 1.4) + SIMD3<Float>(0, heightOff, 0)
-        let lookDropY: Float = 1.65 - panT * 7.8
-        let lookTarget = riderPosition + horizFwd * 38.0 + riderRight * leadLat + SIMD3<Float>(0, lookDropY, 0)
+        let panT = max(0.0, min(1.0, (altitudeAboveClouds - 32.0) / 88.0))
+        let backDist: Float = 10.6 + panT * 2.2
+        let heightOff: Float = 4.35 + panT * 1.25
+        let leadLat = bankAngle * 5.2
+        let camPos = riderPosition - horizFwd * backDist + riderRight * (-bankAngle * 2.0) + SIMD3<Float>(0, heightOff, 0)
+        let lookDropY: Float = 1.35 - panT * 11.5
+        let lookTarget = riderPosition + horizFwd * 52.0 + riderRight * leadLat + SIMD3<Float>(0, lookDropY, 0)
         let forward = simd_normalize(lookTarget - camPos)
         return (camPos, lookTarget, forward, horizFwd, lookYaw * 0.45)
     }
@@ -2156,7 +2156,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         let jetFOVBoost = isSkyIslands ? max(0.0, min(11.0, (skyJetMult - 1.0) * 12.5)) : 0.0
         let fovDeg: Float = (isSkyIslands ? 64.0 : 62.0) + speedBoost * 9.0 + jetFOVBoost
         let unjitteredProj = Self.perspectiveRightHandedReversedZ(
-            fovYRadians: fovDeg * .pi / 180.0, aspect: aspect, nearZ: 0.4, farZ: 1150.0
+            fovYRadians: fovDeg * .pi / 180.0, aspect: aspect, nearZ: 0.4, farZ: isSkyIslands ? 1650.0 : 1150.0
         )
         let view = lookAtRightHanded(eye: camPos, target: lookTarget, up: SIMD3<Float>(0, 1, 0))
         let proj: simd_float4x4
@@ -2237,20 +2237,28 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             wildlifeGaitParams: .zero
         )
 
-        // Build articulated cyclist + bicycle geometry (with translucent glider wings in Sky Islands!)
+        // Build articulated cyclist + bicycle geometry (or full Gossamer human-powered airplane in Sky Islands!)
         let skyWingFlex: Float = isSkyIslands
             ? max(-0.8, min(1.0, snapshot.skyFlight.verticalSpeedMS * 0.08 + abs(skyBank) * 0.45 + (skyJetMult - 1.0) * 0.25))
             : 0.0
+        let liveCadence = Float(snapshot.isPaused ? 0.0 : snapshot.cadenceRPM)
         RiderMeshBuilder.build(
             pose: pose,
             appearance: snapshot.riderAppearance,
             gliderWings: isSkyIslands,
             wingFlex: skyWingFlex,
+            cadenceRPM: liveCadence,
             into: &riderScratchVerts
         )
         var riderWingsBufForFrame: MTLBuffer? = nil
         if isSkyIslands {
-            RiderMeshBuilder.buildGliderWingSails(wingFlex: skyWingFlex, into: &riderWingsScratchVerts)
+            RiderMeshBuilder.buildGliderWingSails(
+                wingFlex: skyWingFlex,
+                crankAngle: pose.crankAngle,
+                cadenceRPM: liveCadence,
+                isPaused: snapshot.isPaused,
+                into: &riderWingsScratchVerts
+            )
             if !riderWingsScratchVerts.isEmpty, let wingBuf = ensureRiderWingsRingBuffers(vertexCount: riderWingsScratchVerts.count) {
                 riderWingsScratchVerts.withUnsafeBytes { raw in
                     if let src = raw.baseAddress {
@@ -2280,7 +2288,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 let yawAng = snapshot.skyFlight.steerInput * 0.14
                 let yawedH = simd_normalize(skyHorizFwd * cos(yawAng) + skyHorizRight * sin(yawAng))
                 fwd = simd_normalize(yawedH * cos(skyPitch) + worldUp * sin(skyPitch))
-                lean = skyBank + pose.cadenceLean * 0.45
+                lean = skyBank + pose.cadenceLean * 0.08
             } else {
                 fwd = riderSample.tangent
                 lean = pose.totalBikeLean
@@ -2678,8 +2686,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 encoder: encoder,
                 vertexBuffer: skyIslandVertexBuffer,
                 chunks: skyIslandChunks,
-                minDist: riderDist - 140 - glanceBackExtra,
-                maxDist: riderDist + 1100
+                minDist: riderDist - 220 - glanceBackExtra,
+                maxDist: riderDist + 1450
             )
         }
 
@@ -2698,8 +2706,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             indexBuffer: buffers.terrainIndexBuffer,
             ringDistances: buffers.terrainRingDistances,
             indicesPerRingStrip: buffers.terrainIndicesPerRingStrip,
-            minDist: riderDist - 110 - glanceBackExtra,
-            maxDist: riderDist + 1240
+            minDist: riderDist - (isSkyIslands ? 160 : 110) - glanceBackExtra,
+            maxDist: riderDist + (isSkyIslands ? 1500 : 1240)
         )
         drawWaterChunksWindow(
             encoder: encoder,
@@ -2724,12 +2732,13 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         encoder.setFragmentTexture(activeShadowTex, index: 0)
         bindWorldPBRTextures(to: encoder)
 
+        let skyBackExtra: Float = isSkyIslands ? 95.0 : 0.0
         drawNatureSlot(
             encoder: encoder, slot: .conifer,
             fallbackMesh: coniferMeshBuffer, fallbackCount: coniferMeshCount,
             instanceBuffer: nil, distances: [],
             variantMeshes: coniferVariantMeshes, variantInstances: buffers.coniferVariantBuffers,
-            minDist: riderDist - 35 - glanceBackExtra, maxDist: riderDist + 700,
+            minDist: riderDist - 35 - skyBackExtra - glanceBackExtra, maxDist: riderDist + (isSkyIslands ? 1350 : 700),
             isShadowPass: false,
             restorePipeline: scenePipelines.nature,
             pbrScenePipeline: scenePipelines.pbrNature
@@ -2739,7 +2748,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             fallbackMesh: broadleafMeshBuffer, fallbackCount: broadleafMeshCount,
             instanceBuffer: nil, distances: [],
             variantMeshes: broadleafVariantMeshes, variantInstances: buffers.broadleafVariantBuffers,
-            minDist: riderDist - 35 - glanceBackExtra, maxDist: riderDist + (isSkyIslands ? 1050 : 700),
+            minDist: riderDist - 35 - skyBackExtra - glanceBackExtra, maxDist: riderDist + (isSkyIslands ? 1350 : 700),
             isShadowPass: false,
             restorePipeline: scenePipelines.nature,
             pbrScenePipeline: scenePipelines.pbrNature
@@ -2749,7 +2758,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             fallbackMesh: birchMeshBuffer, fallbackCount: birchMeshCount,
             instanceBuffer: nil, distances: [],
             variantMeshes: birchVariantMeshes, variantInstances: buffers.birchVariantBuffers,
-            minDist: riderDist - 35 - glanceBackExtra, maxDist: riderDist + 685,
+            minDist: riderDist - 35 - skyBackExtra - glanceBackExtra, maxDist: riderDist + (isSkyIslands ? 1350 : 685),
             isShadowPass: false,
             restorePipeline: scenePipelines.nature,
             pbrScenePipeline: scenePipelines.pbrNature
@@ -2758,19 +2767,23 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             encoder: encoder, slot: .boulder,
             fallbackMesh: boulderMeshBuffer, fallbackCount: boulderMeshCount,
             instanceBuffer: buffers.boulderInstBuffer, distances: buffers.boulderDistances,
-            minDist: riderDist - 30 - glanceBackExtra, maxDist: riderDist + 480,
+            minDist: riderDist - 30 - skyBackExtra - glanceBackExtra, maxDist: riderDist + (isSkyIslands ? 760 : 480),
             isShadowPass: false,
             restorePipeline: scenePipelines.nature,
-            pbrScenePipeline: scenePipelines.pbrNature
+            pbrScenePipeline: scenePipelines.pbrNature,
+            skyPBRFade: isSkyIslands ? (560, 735) : nil,
+            baseUniforms: uniforms
         )
         drawNatureSlot(
             encoder: encoder, slot: .shrub,
             fallbackMesh: shrubMeshBuffer, fallbackCount: shrubMeshCount,
             instanceBuffer: buffers.shrubInstBuffer, distances: buffers.shrubDistances,
-            minDist: riderDist - 24 - glanceBackExtra * 0.65, maxDist: riderDist + 360,
+            minDist: riderDist - 24 - skyBackExtra - glanceBackExtra * 0.65, maxDist: riderDist + (isSkyIslands ? 700 : 360),
             isShadowPass: false,
             restorePipeline: scenePipelines.nature,
-            pbrScenePipeline: scenePipelines.pbrNature
+            pbrScenePipeline: scenePipelines.pbrNature,
+            skyPBRFade: isSkyIslands ? (500, 675) : nil,
+            baseUniforms: uniforms
         )
         drawInstancedWindow(
             encoder: encoder,
@@ -2778,17 +2791,19 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             meshVertexCount: groundCoverMeshCount,
             instanceBuffer: buffers.groundCoverInstBuffer,
             distances: buffers.groundCoverDistances,
-            minDist: riderDist - 18 - glanceBackExtra * 0.45,
-            maxDist: riderDist + 270
+            minDist: riderDist - 18 - skyBackExtra * 0.8 - glanceBackExtra * 0.45,
+            maxDist: riderDist + (isSkyIslands ? 440 : 270)
         )
         drawNatureSlot(
             encoder: encoder, slot: .fern,
             fallbackMesh: fernMeshBuffer, fallbackCount: fernMeshCount,
             instanceBuffer: buffers.fernInstBuffer, distances: buffers.fernDistances,
-            minDist: riderDist - 20 - glanceBackExtra * 0.45, maxDist: riderDist + 245,
+            minDist: riderDist - 20 - skyBackExtra * 0.8 - glanceBackExtra * 0.45, maxDist: riderDist + (isSkyIslands ? 440 : 245),
             isShadowPass: false,
             restorePipeline: scenePipelines.nature,
-            pbrScenePipeline: scenePipelines.pbrNature
+            pbrScenePipeline: scenePipelines.pbrNature,
+            skyPBRFade: isSkyIslands ? (285, 420) : nil,
+            baseUniforms: uniforms
         )
         drawInstancedWindow(
             encoder: encoder,
@@ -2796,8 +2811,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             meshVertexCount: grassMeshCount,
             instanceBuffer: buffers.grassInstBuffer,
             distances: buffers.grassDistances,
-            minDist: riderDist - 14 - glanceBackExtra * 0.35,
-            maxDist: riderDist + 178
+            minDist: riderDist - 14 - skyBackExtra * 0.7 - glanceBackExtra * 0.35,
+            maxDist: riderDist + (isSkyIslands ? 360 : 178)
         )
         drawInstancedWindow(
             encoder: encoder,
@@ -2805,8 +2820,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             meshVertexCount: lupineMeshCount,
             instanceBuffer: buffers.lupineInstBuffer,
             distances: buffers.lupineDistances,
-            minDist: riderDist - 18 - glanceBackExtra * 0.45,
-            maxDist: riderDist + 258
+            minDist: riderDist - 18 - skyBackExtra * 0.8 - glanceBackExtra * 0.45,
+            maxDist: riderDist + (isSkyIslands ? 430 : 258)
         )
         drawInstancedWindow(
             encoder: encoder,
@@ -2814,8 +2829,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             meshVertexCount: wildflowerMeshCount,
             instanceBuffer: buffers.wildflowerInstBuffer,
             distances: buffers.wildflowerDistances,
-            minDist: riderDist - 18 - glanceBackExtra * 0.45,
-            maxDist: riderDist + 258
+            minDist: riderDist - 18 - skyBackExtra * 0.8 - glanceBackExtra * 0.45,
+            maxDist: riderDist + (isSkyIslands ? 430 : 258)
         )
 
         // 2c. Animated Wildlife, Birds, Dinosaurs & Pterodactyls Pass (with automatic USDZ / glTF PBR slot overrides!)
@@ -2898,8 +2913,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 encoder: encoder,
                 vertexBuffer: skyEffectsVertexBuffer,
                 chunks: skyEffectsChunks,
-                minDist: riderDist - 140 - glanceBackExtra,
-                maxDist: riderDist + 920
+                minDist: riderDist - 220 - glanceBackExtra,
+                maxDist: riderDist + 1350
             )
             if riderBufForFrame != nil, let wingBuf = riderWingsBufForFrame, !riderWingsScratchVerts.isEmpty {
                 encoder.setRenderPipelineState(scenePipelines.skyWings)
@@ -3505,10 +3520,17 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         maxDist: Float,
         isShadowPass: Bool,
         restorePipeline: MTLRenderPipelineState,
-        pbrScenePipeline: MTLRenderPipelineState? = nil
+        pbrScenePipeline: MTLRenderPipelineState? = nil,
+        skyPBRFade: (Float, Float)? = nil,
+        baseUniforms: RideUniforms? = nil
     ) {
         if let pbrModel = pbrAssets[slot] {
             let activePBRNaturePipeline = pbrScenePipeline ?? scenePipelines4x.pbrNature
+            let overrideFade = (!isShadowPass && skyPBRFade != nil && baseUniforms != nil)
+            if overrideFade, let fade = skyPBRFade, var u = baseUniforms {
+                u.wildlifeGaitParams = SIMD4<Float>(fade.0, fade.1, 0, 0)
+                encoder.setVertexBytes(&u, length: MemoryLayout<RideUniforms>.stride, index: 1)
+            }
             if let instBuf = instanceBuffer {
                 let range = distanceWindowRange(distances: distances, minDist: minDist, maxDist: maxDist)
                 if range.count > 0 {
@@ -3547,6 +3569,9 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 if drewAny {
                     encoder.setRenderPipelineState(restorePipeline)
                 }
+            }
+            if overrideFade, var u = baseUniforms {
+                encoder.setVertexBytes(&u, length: MemoryLayout<RideUniforms>.stride, index: 1)
             }
             return
         }

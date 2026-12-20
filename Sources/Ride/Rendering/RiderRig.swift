@@ -264,13 +264,28 @@ public enum RiderMeshBuilder {
     /// Overall heroic scale factor so rider details read clearly from the chase camera.
     private static let riderScale: Float = 1.16
 
+    /// Full world-space wingspan (meters) of the Sky Islands Gossamer human-powered airplane.
+    /// Shared with `SkyIslandsField` (5-10x island diameter scaling) and `SkyFlightController` (wingtip shear margin).
+    public static let gossamerWingspanMeters: Float = 10.0
+
     public static func build(
         pose: RiderPoseState,
         appearance: RiderAppearanceSettings = .default,
         gliderWings: Bool = false,
         wingFlex: Float = 0.0,
+        cadenceRPM: Float = 85.0,
         into out: inout [RideVertex]
     ) {
+        if gliderWings {
+            buildGossamerAirplane(
+                pose: pose,
+                appearance: appearance,
+                wingFlex: wingFlex,
+                cadenceRPM: cadenceRPM,
+                into: &out
+            )
+            return
+        }
         out.removeAll(keepingCapacity: true)
         let appearance = appearance.clamped()
 
@@ -867,10 +882,6 @@ public enum RiderMeshBuilder {
             )
         }
 
-        if gliderWings {
-            appendGliderWingFrame(wingFlex: wingFlex, frameCol: frameCol, metalCol: metalCol, into: &out)
-        }
-
         // Apply uniform heroic scale around ground contact (0, 0, 0)
         if riderScale != 1.0 {
             for i in 0..<out.count {
@@ -879,100 +890,581 @@ public enum RiderMeshBuilder {
         }
     }
 
-    /// Evaluates a point on the swept, cambered gull-wing glider airfoil in unscaled bike-local space.
+    // MARK: - Gossamer Human-Powered Airplane (Sky Islands)
+
+    /// Unscaled local pusher-propeller hub position (behind the high parasol wing trailing edge & reclining pilot).
+    private static let gossamerPropHub = SIMD3<Float>(0, 1.12, 0.78)
+    /// Unscaled pusher-propeller blade radius (scaled diameter ~1.25 m).
+    private static let gossamerPropRadius: Float = 0.54
+
+    /// Evaluates a point on the broad, high-aspect-ratio cambered Gossamer wing in unscaled local space.
     /// - Parameters:
     ///   - side: `-1` left wing, `+1` right wing.
-    ///   - u: Span fraction `0` (root strut) ... `1` (swept upturned wingtip).
+    ///   - u: Span fraction `0` (centerline spar) ... `1` (upturned wingtip).
     ///   - v: Chord fraction `0` (leading edge) ... `1` (trailing edge).
-    private static func gliderWingPoint(side: Float, u: Float, v: Float, wingFlex: Float) -> SIMD3<Float> {
+    private static func gossamerWingPoint(side: Float, u: Float, v: Float, wingFlex: Float) -> SIMD3<Float> {
         let clampedFlex = max(-1.0, min(1.0, wingFlex))
-        let rootX: Float = 0.24
-        let tipX: Float = 1.72
-        let xMag = rootX + (tipX - rootX) * u
+        let tipX: Float = (gossamerWingspanMeters * 0.5) / riderScale // 10.0m world span => ±4.3103m unscaled
+        let xMag = tipX * u
 
-        // Graceful swept gull-wing dihedral + subtle upturned winglet curl at tips + elastic thermal/turn flex
-        let gullLift = sin(u * .pi * 0.55) * 0.24 + pow(u, 3.0) * 0.14
-        let flexLift = pow(u, 1.8) * clampedFlex * 0.14
-        let camber = sin(v * .pi) * 0.048 * (1.0 - u * 0.45)
-        let y = 0.85 + gullLift + flexLift + camber
+        // Graceful high-aspect Gossamer polyhedral dihedral + gentle wingtip flare + elastic thermal/bank flex
+        let dihedral = 0.14 * u + 0.42 * pow(u, 1.85) + pow(u, 4.5) * 0.16
+        let flexLift = pow(u, 1.9) * clampedFlex * 0.30
+        // Classic Lissaman low-Reynolds-number human-powered aircraft cambered airfoil section
+        let camber = sin(v * .pi) * 0.082 * (1.0 - 0.38 * u) + sin(v * .pi * 2.0) * 0.014 * (1.0 - 0.5 * u)
+        let y = 1.48 + dihedral + flexLift + camber
 
-        // Swept-back tapered aerodynamic planform (root chord 0.78m -> tip chord 0.30m)
-        let leadZ = -0.22 + pow(u, 1.32) * 0.38
-        let chord = 0.78 * (1.0 - u * 0.62)
+        // Broad root chord (1.12m unscaled => 1.30m world) tapering gracefully toward elliptical tips (0.48m unscaled)
+        let leadZ = -0.58 + u * 0.16 + pow(u, 2.2) * 0.18
+        let chord = 1.12 * (1.0 - 0.57 * pow(u, 1.18))
         let z = leadZ + v * chord
         return SIMD3<Float>(side * xMag, y, z)
     }
 
-    /// Appends opaque carbon wing spars, mounting struts, ribs, and rear V-tail stabilizer booms to the bicycle frame.
-    private static func appendGliderWingFrame(
+    /// Builds a complete Gossamer human-powered aircraft with a reclining pedaling pilot, minimalist carbon-tube
+    /// fuselage & flying wires, broad 10 m parasol wing structure, tail empennage, and pedal-driven pusher propeller.
+    private static func buildGossamerAirplane(
+        pose: RiderPoseState,
+        appearance: RiderAppearanceSettings,
         wingFlex: Float,
-        frameCol: SIMD4<Float>,
-        metalCol: SIMD4<Float>,
+        cadenceRPM: Float,
         into out: inout [RideVertex]
     ) {
-        let seatHub = SIMD3<Float>(0, 0.80, 0.25)
-        let lowerMount = SIMD3<Float>(0, 0.62, 0.36)
-        let rearDropL = SIMD3<Float>(-0.068, 0.35, 0.51)
-        let rearDropR = SIMD3<Float>( 0.068, 0.35, 0.51)
-        let tailRoot = SIMD3<Float>(0, 0.68, 0.66)
+        out.removeAll(keepingCapacity: true)
+        let appearance = appearance.clamped()
 
-        // Rear tail boom twin carbon stays from dropouts & seatpost bridge
-        addTube(from: rearDropL, to: tailRoot, rStart: 0.009, rEnd: 0.009, sides: 7, color: frameCol, mat: matGloss, into: &out)
-        addTube(from: rearDropR, to: tailRoot, rStart: 0.009, rEnd: 0.009, sides: 7, color: frameCol, mat: matGloss, into: &out)
-        addTube(from: seatHub, to: tailRoot, rStart: 0.011, rEnd: 0.010, sides: 7, color: frameCol, mat: matGloss, into: &out)
+        let carbonCol   = SIMD4<Float>(0.20, 0.23, 0.28, 1.0)
+        let carbonLight = SIMD4<Float>(0.38, 0.42, 0.48, 1.0)
+        let alloyCol    = SIMD4<Float>(0.80, 0.82, 0.86, 1.0)
+        let darkAlloy   = SIMD4<Float>(0.34, 0.37, 0.42, 1.0)
+        let seatMeshCol = SIMD4<Float>(0.15, 0.16, 0.19, 1.0)
+        let propWoodCol = SIMD4<Float>(0.84, 0.77, 0.64, 1.0) // pale birch/carbon gossamer propeller blades
 
-        let spanSegs = 8
+        let bibCol      = appearance.bibColor.simd4
+        let bibLum      = bibCol.x * 0.2126 + bibCol.y * 0.7152 + bibCol.z * 0.0722
+        let bibCuffCol: SIMD4<Float> = bibLum < 0.22
+            ? SIMD4<Float>(min(1.0, bibCol.x + 0.025), min(1.0, bibCol.y + 0.03), min(1.0, bibCol.z + 0.04), 1.0)
+            : SIMD4<Float>(bibCol.x * 0.80, bibCol.y * 0.80, bibCol.z * 0.82, 1.0)
+        let zoneBaseCol = SIMD4<Float>(0.95, 0.95, 0.95, 1.0)
+        let jerseyCol   = appearance.useCustomJerseyColor ? appearance.jerseyColor.simd4 : zoneBaseCol
+        let jerseyTrim  = SIMD4<Float>(0.18, 0.20, 0.24, 1.0)
+        let skinCol     = appearance.skinColor.simd4
+        let sockCol     = appearance.sockColor.simd4
+        let shoeCol     = appearance.shoeColor.simd4
+        let shoeSoleCol = SIMD4<Float>(0.15, 0.16, 0.18, 1.0)
+        let gloveCol    = SIMD4<Float>(0.16, 0.17, 0.20, 1.0)
+        let helmetCol   = SIMD4<Float>(0.93, 0.94, 0.96, 1.0)
+        let helmetCradle = SIMD4<Float>(0.16, 0.17, 0.20, 1.0)
+        let hairCol     = appearance.hairColor.simd4
+        let visorCol    = SIMD4<Float>(0.12, 0.16, 0.22, 1.0)
+
+        let thetaR = pose.crankAngle
+        let thetaL = pose.crankAngle + .pi
+        let activePedalMask: Float = max(0.0, min(1.0, cadenceRPM / 18.0)) * (1.0 - pose.unclipAmount * 0.85)
+        let idleBreatheY = sin(pose.idleTime * 1.45) * 0.0055 * (1.0 - activePedalMask * 0.6)
+
+        // ============================================================
+        // 1. MINIMALIST GOSSAMER CARBON FUSELAGE, KEEL & TAIL BOOM
+        // ============================================================
+        let noseTip      = SIMD3<Float>(0, 0.50, -1.56)
+        let bb           = SIMD3<Float>(0, 0.50, -0.84) // forward recumbent bottom bracket
+        let keelUnder    = SIMD3<Float>(0, 0.32, -0.08)
+        let keelRear     = SIMD3<Float>(0, 0.36, 0.44)  // strictly behind reclining seatback & headrest!
+        let boomDip      = SIMD3<Float>(0, 0.44, 0.86)  // dips cleanly below pusher propeller arc
+        let tailRoot     = SIMD3<Float>(0, 0.72, 2.38)
+        let wingRootLead = gossamerWingPoint(side: 1, u: 0.0, v: 0.0, wingFlex: wingFlex)
+        let wingRootMain = gossamerWingPoint(side: 1, u: 0.0, v: 0.28, wingFlex: wingFlex)
+        let wingRootRear = gossamerWingPoint(side: 1, u: 0.0, v: 1.0, wingFlex: wingFlex)
+        let pylonTop     = SIMD3<Float>(0, wingRootRear.y + 0.02, 0.44) // directly behind headrest (z=0.37)
+        let kingpostTop  = wingRootMain + SIMD3<Float>(0, 0.44, -0.02)
+        let propHub      = Self.gossamerPropHub
+        let propMount    = SIMD3<Float>(0, 1.12, 0.44)
+
+        // Primary longitudinal keel & slender tail boom
+        addTube(from: noseTip, to: bb, rStart: 0.011, rEnd: 0.020, sides: 8, color: carbonCol, mat: matGloss, into: &out)
+        addTube(from: bb, to: keelUnder, rStart: 0.021, rEnd: 0.022, sides: 10, color: carbonCol, mat: matGloss, into: &out)
+        addTube(from: keelUnder, to: keelRear, rStart: 0.022, rEnd: 0.021, sides: 10, color: carbonCol, mat: matGloss, into: &out)
+        addTube(from: keelRear, to: boomDip, rStart: 0.019, rEnd: 0.017, sides: 8, color: carbonCol, mat: matGloss, into: &out)
+        addTube(from: boomDip, to: tailRoot, rStart: 0.017, rEnd: 0.012, sides: 8, color: carbonLight, mat: matGloss, into: &out)
+
+        // Vertical wing-pylon mast rising strictly behind the reclined seat & headrest up to the overhead wing spine!
+        addTube(from: keelRear, to: pylonTop, rStart: 0.020, rEnd: 0.018, sides: 10, color: carbonCol, mat: matGloss, into: &out)
+        addTube(from: pylonTop, to: wingRootMain, rStart: 0.017, rEnd: 0.016, sides: 9, color: carbonCol, mat: matGloss, into: &out)
+        addTube(from: pylonTop, to: wingRootRear, rStart: 0.014, rEnd: 0.010, sides: 8, color: carbonLight, mat: matGloss, into: &out)
+        addTube(from: wingRootMain, to: kingpostTop, rStart: 0.013, rEnd: 0.008, sides: 8, color: alloyCol, mat: matMetal, into: &out)
+
+        // Swept forward Gossamer nose canopy bow curving well clear above the reclining pilot up to the wing leading edge
+        let bowMid1 = SIMD3<Float>(0, 0.96, -1.24)
+        let bowMid2 = SIMD3<Float>(0, 1.34, -0.94)
+        addTube(from: noseTip, to: bowMid1, rStart: 0.010, rEnd: 0.011, sides: 8, color: carbonLight, mat: matGloss, into: &out)
+        addTube(from: bowMid1, to: bowMid2, rStart: 0.011, rEnd: 0.011, sides: 8, color: carbonLight, mat: matGloss, into: &out)
+        addTube(from: bowMid2, to: wingRootLead, rStart: 0.011, rEnd: 0.012, sides: 8, color: carbonLight, mat: matGloss, into: &out)
+
+        // Contoured recumbent mesh bucket seat & twin side cockpit rails + flight control sticks
+        let gripL = SIMD3<Float>(-0.29, 0.56 + pose.steerAngle * 0.04, -0.14 - pose.steerAngle * 0.05)
+        let gripR = SIMD3<Float>( 0.29, 0.56 - pose.steerAngle * 0.04, -0.14 + pose.steerAngle * 0.05)
         for side: Float in [-1, 1] {
-            let rootLead = gliderWingPoint(side: side, u: 0.0, v: 0.0, wingFlex: wingFlex)
-            let rootMid  = gliderWingPoint(side: side, u: 0.0, v: 0.45, wingFlex: wingFlex)
-            let rootTrail = gliderWingPoint(side: side, u: 0.0, v: 1.0, wingFlex: wingFlex)
-            let strutMid = gliderWingPoint(side: side, u: 0.24, v: 0.22, wingFlex: wingFlex)
+            let railNose  = SIMD3<Float>(side * 0.24, 0.48, -1.16)
+            let railFront = SIMD3<Float>(side * 0.26, 0.44, -0.78)
+            let railMid   = SIMD3<Float>(side * 0.27, 0.42, -0.08)
+            let railRear  = SIMD3<Float>(side * 0.20, 0.84, 0.40)
+            addTube(from: noseTip + SIMD3<Float>(side * 0.04, 0, 0), to: railNose, rStart: 0.008, rEnd: 0.009, sides: 6, color: carbonCol, mat: matGloss, into: &out)
+            addTube(from: railNose, to: railFront, rStart: 0.009, rEnd: 0.010, sides: 6, color: carbonCol, mat: matGloss, into: &out)
+            addTube(from: railFront, to: railMid, rStart: 0.010, rEnd: 0.011, sides: 6, color: carbonCol, mat: matGloss, into: &out)
+            addTube(from: railMid, to: railRear, rStart: 0.011, rEnd: 0.010, sides: 6, color: carbonCol, mat: matGloss, into: &out)
+            addTube(from: railRear, to: SIMD3<Float>(0, 0.88, 0.42), rStart: 0.010, rEnd: 0.009, sides: 6, color: carbonCol, mat: matGloss, into: &out)
 
-            // Twin carbon wing-root struts & diagonal tension brace anchored cleanly behind the rider's legs
-            addTube(from: seatHub, to: rootMid, rStart: 0.013, rEnd: 0.012, sides: 8, color: frameCol, mat: matGloss, into: &out)
-            addTube(from: lowerMount, to: strutMid, rStart: 0.010, rEnd: 0.009, sides: 7, color: metalCol, mat: matMetal, into: &out)
-            addTube(from: rootLead, to: rootTrail, rStart: 0.011, rEnd: 0.009, sides: 7, color: frameCol, mat: matGloss, into: &out)
+            // Side-stick flight control lever rising cleanly from cockpit rail to pilot's hand
+            let stickBase = SIMD3<Float>(side * 0.27, 0.42, -0.14)
+            let stickTop = side < 0 ? gripL : gripR
+            addTube(from: stickBase, to: stickTop, rStart: 0.008, rEnd: 0.011, sides: 6, color: darkAlloy, mat: matMetal, into: &out)
+        }
+        // Recumbent ergonomic seat pan & reclined backrest cushion
+        addEllipsoid(
+            center: SIMD3<Float>(0, 0.37, -0.10),
+            radii: SIMD3<Float>(0.19, 0.032, 0.20),
+            forward: SIMD3<Float>(0, 0.12, -0.99),
+            up: SIMD3<Float>(0, 0.99, 0.12),
+            rings: 5, segs: 12,
+            color: seatMeshCol, mat: matMatte, into: &out
+        )
+        addEllipsoid(
+            center: SIMD3<Float>(0, 0.62, 0.18),
+            radii: SIMD3<Float>(0.18, 0.028, 0.28),
+            forward: SIMD3<Float>(0, 0.72, 0.69),
+            up: SIMD3<Float>(0, 0.69, -0.72),
+            rings: 5, segs: 12,
+            color: seatMeshCol, mat: matMatte, into: &out
+        )
+        // Minimalist padded headrest behind pilot's nape
+        addEllipsoid(
+            center: SIMD3<Float>(0, 0.90, 0.37),
+            radii: SIMD3<Float>(0.085, 0.048, 0.036),
+            forward: SIMD3<Float>(0, 0, -1),
+            up: SIMD3<Float>(0, 1, 0),
+            rings: 4, segs: 10,
+            color: seatMeshCol, mat: matMatte, into: &out
+        )
 
-            // Swept carbon leading-edge spar & mid-chord spar
-            for i in 0..<spanSegs {
-                let u0 = Float(i) / Float(spanSegs)
-                let u1 = Float(i + 1) / Float(spanSegs)
-                let l0 = gliderWingPoint(side: side, u: u0, v: 0.0, wingFlex: wingFlex)
-                let l1 = gliderWingPoint(side: side, u: u1, v: 0.0, wingFlex: wingFlex)
-                let rLead0: Float = 0.014 * (1.0 - u0 * 0.48)
-                let rLead1: Float = 0.014 * (1.0 - u1 * 0.48)
-                addTube(from: l0, to: l1, rStart: rLead0, rEnd: rLead1, sides: 8, color: frameCol, mat: matGloss, into: &out)
+        // ============================================================
+        // 2. RECUMBENT CRANKSET, PEDAL DRIVE TRANSMISSION & PUSHER PROPELLER
+        // ============================================================
+        addTube(from: bb - SIMD3<Float>(0.048, 0, 0), to: bb + SIMD3<Float>(0.048, 0, 0), rStart: 0.022, rEnd: 0.022, sides: 10, color: carbonCol, mat: matGloss, into: &out)
+        addTube(from: bb + SIMD3<Float>(0.050, 0, 0), to: bb + SIMD3<Float>(0.058, 0, 0), rStart: 0.088, rEnd: 0.088, sides: 16, color: alloyCol, mat: matMetal, into: &out)
 
-                let m0 = gliderWingPoint(side: side, u: u0, v: 0.38, wingFlex: wingFlex)
-                let m1 = gliderWingPoint(side: side, u: u1, v: 0.38, wingFlex: wingFlex)
-                addTube(from: m0, to: m1, rStart: rLead0 * 0.58, rEnd: rLead1 * 0.58, sides: 6, color: metalCol, mat: matMetal, into: &out)
+        // Slender metallic drive chain/belt running from recumbent chainring -> rear transfer pulley -> pusher prop hub!
+        let xferHub = SIMD3<Float>(0.052, 0.42, 0.44)
+        addTube(from: bb + SIMD3<Float>(0.054, 0.068, 0), to: xferHub + SIMD3<Float>(0, 0.032, 0), rStart: 0.004, rEnd: 0.004, sides: 6, color: alloyCol, mat: matMetal, into: &out)
+        addTube(from: bb + SIMD3<Float>(0.054, -0.068, 0), to: xferHub + SIMD3<Float>(0, -0.032, 0), rStart: 0.004, rEnd: 0.004, sides: 6, color: alloyCol, mat: matMetal, into: &out)
+        addTube(from: xferHub - SIMD3<Float>(0.010, 0, 0), to: xferHub + SIMD3<Float>(0.012, 0, 0), rStart: 0.036, rEnd: 0.036, sides: 12, color: alloyCol, mat: matMetal, into: &out)
+        // Vertical drive belt/shaft rising cleanly up the rear pylon to the pusher propeller gearbox
+        addTube(from: xferHub, to: propMount + SIMD3<Float>(0.032, 0, 0), rStart: 0.005, rEnd: 0.005, sides: 6, color: alloyCol, mat: matMetal, into: &out)
+        addTube(from: propMount, to: propHub, rStart: 0.018, rEnd: 0.015, sides: 10, color: carbonCol, mat: matGloss, into: &out)
+        // Forward diagonal brace stabilizing the propeller nacelle strictly forward of the z=0.78 propeller sweep plane!
+        addTube(from: SIMD3<Float>(0, 0.66, 0.44), to: propHub - SIMD3<Float>(0, 0.02, 0.14), rStart: 0.008, rEnd: 0.007, sides: 6, color: carbonLight, mat: matGloss, into: &out)
+        // Streamlined metallic propeller spinner cone
+        addEllipsoid(
+            center: propHub + SIMD3<Float>(0, 0, 0.028),
+            radii: SIMD3<Float>(0.036, 0.036, 0.068),
+            forward: SIMD3<Float>(0, 0, 1),
+            up: SIMD3<Float>(0, 1, 0),
+            rings: 5, segs: 12,
+            color: alloyCol, mat: matMetal, into: &out
+        )
+
+        // Two ultra-slender, subtly twisted gossamer propeller blades coupled at exact 3:1 integer ratio to pedal crankAngle!
+        // Integer multiplier guarantees C-infinity continuity across crankAngle 2*pi wraparound.
+        let propAngle = pose.crankAngle * 3.0
+        for bladeIdx in 0..<2 {
+            let ang = propAngle + Float(bladeIdx) * .pi
+            let radDir = SIMD3<Float>(cos(ang), sin(ang), 0)
+            let tanDir = SIMD3<Float>(-sin(ang), cos(ang), 0)
+            let bRoot = propHub + radDir * 0.035 + SIMD3<Float>(0, 0, 0.015)
+            let bMid  = propHub + radDir * (Self.gossamerPropRadius * 0.56) + tanDir * 0.016 + SIMD3<Float>(0, 0, 0.020)
+            let bTip  = propHub + radDir * Self.gossamerPropRadius + tanDir * 0.008 + SIMD3<Float>(0, 0, 0.012)
+            // Subtle tapered airfoil blades with sleek dark carbon tip band
+            addTube(from: bRoot, to: bMid, rStart: 0.013, rEnd: 0.021, sides: 6, color: propWoodCol, mat: matGloss, into: &out)
+            addTube(from: bMid, to: bTip, rStart: 0.021, rEnd: 0.006, sides: 6, color: carbonLight, mat: matGloss, into: &out)
+        }
+
+        // Recumbent cranks & pedals
+        let crankLen: Float = 0.165
+        let crankArmX: Float = 0.080
+        let pedalX: Float = 0.125
+        let pedalR = bb + SIMD3<Float>( pedalX, crankLen * cos(thetaR), -crankLen * sin(thetaR))
+        let pedalL = bb + SIMD3<Float>(-pedalX, crankLen * cos(thetaL), -crankLen * sin(thetaL))
+        for (side, theta, pedalPos) in [(Float(1), thetaR, pedalR), (Float(-1), thetaL, pedalL)] {
+            let crankRoot = bb + SIMD3<Float>(side * crankArmX, 0, 0)
+            let crankTip  = bb + SIMD3<Float>(side * crankArmX, crankLen * cos(theta), -crankLen * sin(theta))
+            addTube(from: crankRoot, to: crankTip, rStart: 0.013, rEnd: 0.010, sides: 8, color: alloyCol, mat: matMetal, into: &out)
+            addTube(from: crankTip, to: pedalPos + SIMD3<Float>(side * 0.018, 0, 0), rStart: 0.009, rEnd: 0.009, sides: 6, color: seatMeshCol, mat: matMatte, into: &out)
+        }
+
+        // ============================================================
+        // 3. BROAD 10m GOSSAMER PARASOL WING STRUCTURE & EMPENNAGE
+        // ============================================================
+        let wingSpanSegs = 14
+        for side: Float in [-1, 1] {
+            // Continuous leading-edge D-box spar, main carbon spar, and gossamer trailing wire
+            for i in 0..<wingSpanSegs {
+                let u0 = Float(i) / Float(wingSpanSegs)
+                let u1 = Float(i + 1) / Float(wingSpanSegs)
+                let l0 = gossamerWingPoint(side: side, u: u0, v: 0.0, wingFlex: wingFlex)
+                let l1 = gossamerWingPoint(side: side, u: u1, v: 0.0, wingFlex: wingFlex)
+                let rLead0: Float = 0.017 * (1.0 - u0 * 0.56)
+                let rLead1: Float = 0.017 * (1.0 - u1 * 0.56)
+                addTube(from: l0, to: l1, rStart: rLead0, rEnd: rLead1, sides: 8, color: carbonCol, mat: matGloss, into: &out)
+
+                let m0 = gossamerWingPoint(side: side, u: u0, v: 0.28, wingFlex: wingFlex)
+                let m1 = gossamerWingPoint(side: side, u: u1, v: 0.28, wingFlex: wingFlex)
+                addTube(from: m0, to: m1, rStart: rLead0 * 0.82, rEnd: rLead1 * 0.82, sides: 7, color: alloyCol, mat: matMetal, into: &out)
+
+                let t0 = gossamerWingPoint(side: side, u: u0, v: 1.0, wingFlex: wingFlex)
+                let t1 = gossamerWingPoint(side: side, u: u1, v: 1.0, wingFlex: wingFlex)
+                addTube(from: t0, to: t1, rStart: 0.0045, rEnd: 0.0040, sides: 5, color: carbonLight, mat: matMetal, into: &out)
             }
 
-            // 4 delicate curved airfoil ribs per wing
-            for rIdx in 1...4 {
-                let u = Float(rIdx) * 0.22
-                let p0 = gliderWingPoint(side: side, u: u, v: 0.0, wingFlex: wingFlex)
-                let p1 = gliderWingPoint(side: side, u: u, v: 0.45, wingFlex: wingFlex)
-                let p2 = gliderWingPoint(side: side, u: u, v: 1.0, wingFlex: wingFlex)
-                addTube(from: p0, to: p1, rStart: 0.007, rEnd: 0.006, sides: 6, color: frameCol, mat: matGloss, into: &out)
-                addTube(from: p1, to: p2, rStart: 0.006, rEnd: 0.004, sides: 6, color: frameCol, mat: matGloss, into: &out)
+            // 8 delicate cambered airfoil ribs per wing (16 across the full 10m span!)
+            for rIdx in 1...8 {
+                let u = Float(rIdx) / 8.5
+                let p0 = gossamerWingPoint(side: side, u: u, v: 0.0, wingFlex: wingFlex)
+                let p1 = gossamerWingPoint(side: side, u: u, v: 0.34, wingFlex: wingFlex)
+                let p2 = gossamerWingPoint(side: side, u: u, v: 0.68, wingFlex: wingFlex)
+                let p3 = gossamerWingPoint(side: side, u: u, v: 1.0, wingFlex: wingFlex)
+                addTube(from: p0, to: p1, rStart: 0.0065, rEnd: 0.0055, sides: 5, color: carbonLight, mat: matGloss, into: &out)
+                addTube(from: p1, to: p2, rStart: 0.0055, rEnd: 0.0045, sides: 5, color: carbonLight, mat: matGloss, into: &out)
+                addTube(from: p2, to: p3, rStart: 0.0045, rEnd: 0.0035, sides: 5, color: carbonLight, mat: matGloss, into: &out)
             }
 
-            // Sleek swept V-tail stabilizer leading spar
-            let tailTip = SIMD3<Float>(side * 0.44, 0.88 + wingFlex * 0.03, 0.96)
-            addTube(from: tailRoot, to: tailTip, rStart: 0.009, rEnd: 0.005, sides: 6, color: frameCol, mat: matGloss, into: &out)
+            // Classic Gossamer flying wires & kingpost rigging stays bracing the high-aspect wing
+            let wireInner = gossamerWingPoint(side: side, u: 0.42, v: 0.28, wingFlex: wingFlex)
+            let wireOuter = gossamerWingPoint(side: side, u: 0.72, v: 0.28, wingFlex: wingFlex)
+            let wireUpper = gossamerWingPoint(side: side, u: 0.50, v: 0.28, wingFlex: wingFlex)
+            addTube(from: keelUnder, to: wireInner, rStart: 0.0042, rEnd: 0.0036, sides: 5, color: alloyCol, mat: matMetal, into: &out)
+            addTube(from: keelUnder, to: wireOuter, rStart: 0.0034, rEnd: 0.0030, sides: 5, color: alloyCol, mat: matMetal, into: &out)
+            addTube(from: kingpostTop, to: wireUpper, rStart: 0.0034, rEnd: 0.0030, sides: 5, color: alloyCol, mat: matMetal, into: &out)
+
+            // Broad gossamer horizontal stabilizer spars at the tail boom end
+            let stabLead = SIMD3<Float>(side * 0.92, 0.74 + wingFlex * 0.03, 2.24)
+            let stabTrail = SIMD3<Float>(side * 0.78, 0.73 + wingFlex * 0.03, 2.54)
+            addTube(from: tailRoot + SIMD3<Float>(0, 0, -0.22), to: stabLead, rStart: 0.0085, rEnd: 0.005, sides: 6, color: carbonCol, mat: matGloss, into: &out)
+            addTube(from: tailRoot + SIMD3<Float>(0, 0, 0.16), to: stabTrail, rStart: 0.0055, rEnd: 0.0038, sides: 5, color: carbonLight, mat: matGloss, into: &out)
+            addTube(from: stabLead, to: stabTrail, rStart: 0.0045, rEnd: 0.0038, sides: 5, color: carbonLight, mat: matGloss, into: &out)
+        }
+        // Center wing rib + graceful vertical tail fin spar
+        let finTopLead = SIMD3<Float>(0, 1.46, 2.34)
+        let finTopRear = SIMD3<Float>(0, 1.40, 2.58)
+        let finBaseLead = tailRoot + SIMD3<Float>(0, 0, -0.26)
+        let finBaseRear = tailRoot + SIMD3<Float>(0, 0, 0.18)
+        addTube(from: wingRootLead, to: wingRootRear, rStart: 0.011, rEnd: 0.008, sides: 7, color: carbonCol, mat: matGloss, into: &out)
+        addTube(from: finBaseLead, to: finTopLead, rStart: 0.009, rEnd: 0.006, sides: 6, color: carbonCol, mat: matGloss, into: &out)
+        addTube(from: finTopLead, to: finTopRear, rStart: 0.006, rEnd: 0.0045, sides: 5, color: carbonLight, mat: matGloss, into: &out)
+        addTube(from: finTopRear, to: finBaseRear, rStart: 0.0045, rEnd: 0.0055, sides: 5, color: carbonLight, mat: matGloss, into: &out)
+
+        // ============================================================
+        // 4. RECLINING ARTICULATED HUMAN PILOT (Recumbent Pedaling!)
+        // ============================================================
+        let hipSwayX = sin(thetaR) * 0.006 * activePedalMask
+        let hipDropY = -cos(thetaR) * 0.008 * activePedalMask
+        let torsoTwist = -sin(thetaR) * 0.014 * activePedalMask
+
+        // Reclined ~46 deg back in the recumbent sling seat (back resting toward +Z, chest facing up-and-forward -Z/+Y)
+        let pelvisCenter    = SIMD3<Float>(hipSwayX, 0.44, -0.10)
+        let shouldersCenter = SIMD3<Float>(0, 0.80 + idleBreatheY, 0.28)
+
+        let spineVec = shouldersCenter - pelvisCenter
+        let spineLen = max(0.2, simd_length(spineVec))
+        let spineDir = spineVec / spineLen
+        let baseRight = SIMD3<Float>(1, 0, 0)
+        let baseBack = simd_normalize(simd_cross(baseRight, spineDir)) // points down-and-back out of reclining pilot's back!
+        let cTw = cos(torsoTwist), sTw = sin(torsoTwist)
+        let torsoRight = simd_normalize(baseRight * cTw + baseBack * sTw)
+        let torsoBack  = simd_normalize(simd_cross(torsoRight, spineDir))
+
+        // Neck rises from reclined collar and tilts forward so the pilot gazes comfortably ahead over the nose!
+        let neckBase = pelvisCenter + spineDir * (spineLen * 1.02) + torsoBack * 0.010
+        let headCenter = neckBase + SIMD3<Float>(0, 0.145, -0.028)
+
+        addSculptedAnatomicalTorso(
+            pelvis: pelvisCenter,
+            spineDir: spineDir,
+            baseRight: baseRight,
+            baseBack: baseBack,
+            torsoTwist: torsoTwist,
+            spineLen: spineLen,
+            standAmount: 0.0,
+            hipDropY: hipDropY,
+            bibCol: bibCol,
+            jerseyCol: jerseyCol,
+            jerseyTrim: jerseyTrim,
+            into: &out
+        )
+
+        let neckStart = neckBase - spineDir * 0.020
+        let neckEnd = headCenter - SIMD3<Float>(0, 0.022, 0.006)
+        addLoftedLimb(
+            stations: [
+                (pos: neckStart, rx: 0.056, ry: 0.058, color: skinCol, mat: matSkin),
+                (pos: simd_mix(neckStart, neckEnd, SIMD3<Float>(repeating: 0.50)), rx: 0.050, ry: 0.053, color: skinCol, mat: matSkin),
+                (pos: neckEnd, rx: 0.052, ry: 0.056, color: skinCol, mat: matSkin)
+            ],
+            refUp: SIMD3<Float>(0, 0, 1),
+            sides: 12,
+            capStart: false,
+            capEnd: true,
+            into: &out
+        )
+
+        let headYaw = max(-0.85, min(0.85, pose.lookYaw * 0.95 + pose.steerAngle * 0.45))
+        let headFwd = simd_normalize(SIMD3<Float>(sin(headYaw), -0.04, -cos(headYaw)))
+        let headUp  = simd_normalize(SIMD3<Float>(0, 1, 0) - headFwd * simd_dot(SIMD3<Float>(0, 1, 0), headFwd))
+        let headRight = simd_normalize(simd_cross(headFwd, headUp))
+
+        addEllipsoid(
+            center: headCenter,
+            radii: SIMD3<Float>(0.080, 0.095, 0.092),
+            forward: headFwd,
+            up: headUp,
+            rings: 6, segs: 14,
+            color: skinCol, mat: matSkin, into: &out
+        )
+        for side: Float in [-1, 1] {
+            addEllipsoid(
+                center: headCenter + headRight * (side * 0.078) - headUp * 0.008 - headFwd * 0.008,
+                radii: SIMD3<Float>(0.013, 0.026, 0.018),
+                forward: headFwd,
+                up: headUp,
+                rings: 4, segs: 8,
+                color: skinCol, mat: matSkin, into: &out
+            )
+        }
+        addEllipsoid(
+            center: headCenter - headFwd * 0.024 + headUp * 0.010,
+            radii: SIMD3<Float>(0.079, 0.082, 0.082),
+            forward: headFwd,
+            up: headUp,
+            rings: 5, segs: 12,
+            color: hairCol, mat: matMatte, into: &out
+        )
+        addSculptedAeroHelmet(
+            headCenter: headCenter,
+            headFwd: headFwd,
+            headUp: headUp,
+            headRight: headRight,
+            helmetCol: helmetCol,
+            helmetCradle: helmetCradle,
+            jerseyCol: zoneBaseCol,
+            visorCol: visorCol,
+            into: &out
+        )
+
+        // Recumbent pedaling legs extending forward toward the nose crankset (knees pump upward +Y!)
+        let thighLen: Float = 0.475
+        let shinLen: Float  = 0.465
+        for (side, theta, pedalPos) in [(Float(1), thetaR, pedalR), (Float(-1), thetaL, pedalL)] {
+            let hipJoint = pelvisCenter + SIMD3<Float>(side * 0.096, 0.012 + side * hipDropY, -0.055)
+            // Recumbent ankle flexion: foot upright on forward pedal, toes pointing up-and-slightly-forward
+            let ankleTilt: Float = 0.24 + 0.16 * sin(theta)
+            let footFwd = simd_normalize(SIMD3<Float>(0, cos(ankleTilt), -sin(ankleTilt))) // heel -> toe
+            let footUp  = simd_normalize(SIMD3<Float>(0, sin(ankleTilt),  cos(ankleTilt))) // sole -> instep (facing back)
+            let shoeCenter = pedalPos + footUp * 0.036 + footFwd * 0.015
+            let ankleJoint = pedalPos + footUp * 0.078 - footFwd * 0.045
+
+            let kneeJoint = solveTwoBoneIK(
+                root: hipJoint,
+                target: ankleJoint,
+                len1: thighLen,
+                len2: shinLen,
+                poleDir: SIMD3<Float>(side * 0.08, 1.0, -0.22)
+            )
+
+            let thighMid  = simd_mix(hipJoint, kneeJoint, SIMD3<Float>(repeating: 0.36))
+            let bibEnd    = simd_mix(hipJoint, kneeJoint, SIMD3<Float>(repeating: 0.65))
+            let cuffEnd   = simd_mix(hipJoint, kneeJoint, SIMD3<Float>(repeating: 0.71))
+            let lowerQuad = simd_mix(hipJoint, kneeJoint, SIMD3<Float>(repeating: 0.86))
+            let calfTop   = simd_mix(kneeJoint, ankleJoint, SIMD3<Float>(repeating: 0.14))
+            let calfPeak  = simd_mix(kneeJoint, ankleJoint, SIMD3<Float>(repeating: 0.34))
+            let calfTaper = simd_mix(kneeJoint, ankleJoint, SIMD3<Float>(repeating: 0.56))
+            let sockTop   = simd_mix(kneeJoint, ankleJoint, SIMD3<Float>(repeating: 0.69))
+
+            addLoftedLimb(
+                stations: [
+                    (pos: hipJoint + SIMD3<Float>(0, 0.012, 0.018), rx: 0.089, ry: 0.095, color: bibCol, mat: matBib),
+                    (pos: thighMid, rx: 0.080, ry: 0.086, color: bibCol, mat: matBib),
+                    (pos: bibEnd, rx: 0.070, ry: 0.074, color: bibCol, mat: matBib),
+                    (pos: cuffEnd, rx: 0.068, ry: 0.072, color: bibCuffCol, mat: matBib)
+                ],
+                refUp: SIMD3<Float>(0, 1, 0),
+                sides: 16,
+                capStart: true,
+                capEnd: false,
+                into: &out
+            )
+            addLoftedLimb(
+                stations: [
+                    (pos: cuffEnd, rx: 0.066, ry: 0.069, color: skinCol, mat: matSkin),
+                    (pos: lowerQuad, rx: 0.058, ry: 0.060, color: skinCol, mat: matSkin),
+                    (pos: kneeJoint, rx: 0.050, ry: 0.055, color: skinCol, mat: matSkin),
+                    (pos: calfTop, rx: 0.051, ry: 0.054, color: skinCol, mat: matSkin),
+                    (pos: calfPeak + SIMD3<Float>(0, -0.008, 0.004), rx: 0.058, ry: 0.063, color: skinCol, mat: matSkin),
+                    (pos: calfTaper, rx: 0.043, ry: 0.046, color: skinCol, mat: matSkin),
+                    (pos: sockTop, rx: 0.035, ry: 0.038, color: skinCol, mat: matSkin)
+                ],
+                refUp: SIMD3<Float>(0, 1, 0),
+                sides: 16,
+                capStart: false,
+                capEnd: false,
+                into: &out
+            )
+            addLoftedLimb(
+                stations: [
+                    (pos: sockTop, rx: 0.038, ry: 0.041, color: sockCol, mat: matMatte),
+                    (pos: simd_mix(sockTop, ankleJoint, SIMD3<Float>(repeating: 0.55)), rx: 0.036, ry: 0.039, color: sockCol, mat: matMatte),
+                    (pos: ankleJoint, rx: 0.034, ry: 0.037, color: sockCol, mat: matMatte)
+                ],
+                refUp: SIMD3<Float>(0, 1, 0),
+                sides: 14,
+                capStart: false,
+                capEnd: true,
+                into: &out
+            )
+            addEllipsoid(
+                center: shoeCenter,
+                radii: SIMD3<Float>(0.043, 0.035, 0.118),
+                forward: footFwd,
+                up: footUp,
+                rings: 6, segs: 12,
+                color: shoeCol, mat: matGloss, extraY: 2.0, into: &out
+            )
+            addEllipsoid(
+                center: shoeCenter - footUp * 0.023,
+                radii: SIMD3<Float>(0.044, 0.015, 0.120),
+                forward: footFwd,
+                up: footUp,
+                rings: 4, segs: 10,
+                color: shoeSoleCol, mat: matMatte, into: &out
+            )
+        }
+
+        // Reclining pilot arms gripping the twin gossamer side-control sticks
+        let upperArmLen: Float = 0.345
+        let forearmLen: Float  = 0.335
+        for (side, gripPos) in [(Float(-1), gripL), (Float(1), gripR)] {
+            let shoulderRoot = pelvisCenter
+                + spineDir * (spineLen * 0.82)
+                + torsoRight * (side * 0.105)
+                + torsoBack * 0.016
+            let shoulderJoint = pelvisCenter
+                + spineDir * (spineLen * 0.80)
+                + torsoRight * (side * 0.162)
+                + torsoBack * 0.008
+            let wristTarget = gripPos + SIMD3<Float>(0, 0.010, 0.024)
+
+            let elbowJoint = solveTwoBoneIK(
+                root: shoulderJoint,
+                target: wristTarget,
+                len1: upperArmLen,
+                len2: forearmLen,
+                poleDir: SIMD3<Float>(side * 0.45, -0.78, 0.42)
+            )
+            let upperArmDir = simd_normalize(elbowJoint - shoulderJoint)
+            let bezP0 = shoulderRoot
+            let bezP1 = pelvisCenter
+                + spineDir * (spineLen * 0.83)
+                + torsoRight * (side * 0.174)
+                + torsoBack * 0.014
+            let bezP2 = shoulderJoint + upperArmDir * (upperArmLen * 0.34)
+            func quadBez(_ u: Float) -> SIMD3<Float> {
+                let mu = 1.0 - u
+                return bezP0 * (mu * mu) + bezP1 * (2.0 * mu * u) + bezP2 * (u * u)
+            }
+
+            let sleeveMid  = simd_mix(shoulderJoint, elbowJoint, SIMD3<Float>(repeating: 0.50))
+            let sleeveEnd  = simd_mix(shoulderJoint, elbowJoint, SIMD3<Float>(repeating: 0.67))
+            let cuffEnd    = simd_mix(shoulderJoint, elbowJoint, SIMD3<Float>(repeating: 0.73))
+            let upperArmLo = simd_mix(shoulderJoint, elbowJoint, SIMD3<Float>(repeating: 0.88))
+            let foreHi     = simd_mix(elbowJoint, wristTarget, SIMD3<Float>(repeating: 0.26))
+            let foreMid    = simd_mix(elbowJoint, wristTarget, SIMD3<Float>(repeating: 0.64))
+
+            addLoftedLimb(
+                stations: [
+                    (pos: quadBez(0.00), rx: 0.068, ry: 0.072, color: jerseyCol, mat: matJersey),
+                    (pos: quadBez(0.32), rx: 0.064, ry: 0.069, color: jerseyCol, mat: matJersey),
+                    (pos: quadBez(0.62), rx: 0.059, ry: 0.063, color: jerseyCol, mat: matJersey),
+                    (pos: quadBez(0.88), rx: 0.053, ry: 0.056, color: jerseyCol, mat: matJersey),
+                    (pos: sleeveMid,     rx: 0.047, ry: 0.050, color: jerseyCol, mat: matJersey),
+                    (pos: sleeveEnd,     rx: 0.044, ry: 0.046, color: jerseyCol, mat: matJersey)
+                ],
+                refUp: SIMD3<Float>(0, 1, 0),
+                sides: 16,
+                capStart: false,
+                capEnd: false,
+                jerseySleeveSide: side,
+                into: &out
+            )
+            addLoftedLimb(
+                stations: [
+                    (pos: sleeveEnd, rx: 0.0445, ry: 0.0465, color: jerseyTrim, mat: matMatte),
+                    (pos: cuffEnd,   rx: 0.0435, ry: 0.0455, color: jerseyTrim, mat: matMatte)
+                ],
+                refUp: SIMD3<Float>(0, 1, 0),
+                sides: 14,
+                capStart: false,
+                capEnd: false,
+                into: &out
+            )
+            addLoftedLimb(
+                stations: [
+                    (pos: cuffEnd, rx: 0.042, ry: 0.044, color: skinCol, mat: matSkin),
+                    (pos: upperArmLo, rx: 0.039, ry: 0.041, color: skinCol, mat: matSkin),
+                    (pos: elbowJoint, rx: 0.037, ry: 0.039, color: skinCol, mat: matSkin),
+                    (pos: foreHi, rx: 0.039, ry: 0.041, color: skinCol, mat: matSkin),
+                    (pos: foreMid, rx: 0.033, ry: 0.035, color: skinCol, mat: matSkin),
+                    (pos: wristTarget, rx: 0.026, ry: 0.028, color: skinCol, mat: matSkin)
+                ],
+                refUp: SIMD3<Float>(0, 1, 0),
+                sides: 12,
+                capStart: false,
+                capEnd: true,
+                into: &out
+            )
+            addEllipsoid(
+                center: gripPos + SIMD3<Float>(0, 0.008, -0.005),
+                radii: SIMD3<Float>(0.035, 0.031, 0.047),
+                forward: SIMD3<Float>(0, 0.1, -0.99),
+                up: SIMD3<Float>(0, 0.99, 0.1),
+                rings: 4, segs: 8,
+                color: gloveCol, mat: matMatte, into: &out
+            )
+        }
+
+        // Apply uniform heroic scale around origin
+        if riderScale != 1.0 {
+            for i in 0..<out.count {
+                out[i].position *= riderScale
+            }
         }
     }
 
-    /// Builds the translucent backlit glider wing & V-tail sails (drawn in `skyEffects` pass with `effectKind = 4.0`).
-    public static func buildGliderWingSails(wingFlex: Float = 0.0, into out: inout [RideVertex]) {
+    /// Builds the translucent backlit Gossamer Mylar wing, tail empennage, sheer nose fairing,
+    /// and subtle pedal-driven spinning pusher-propeller motion-blur disc (`effectKind = 4.0` sails, `5.0` prop blur).
+    public static func buildGliderWingSails(
+        wingFlex: Float = 0.0,
+        crankAngle: Float = 0.0,
+        cadenceRPM: Float = 85.0,
+        isPaused: Bool = false,
+        into out: inout [RideVertex]
+    ) {
         out.removeAll(keepingCapacity: true)
-        let sailCol = SIMD4<Float>(0.98, 0.94, 0.84, 1.0)
-        let wingExtra = SIMD4<Float>(4.0, 0.0, 0.0, 1.0)
-        let spanSegs = 12
-        let chordSegs = 4
+        let sailCol = SIMD4<Float>(0.99, 0.96, 0.89, 1.0) // luminous pearl-cream gossamer Mylar film
+        let wingExtra = SIMD4<Float>(4.0, 0.0, 0.0, 1.0)  // extra.y = 0 => full wing sail with ribs
+        let tailExtra = SIMD4<Float>(4.0, 0.35, 0.0, 1.0) // extra.y = 0.35 => lighter empennage film
+        let canopyExtra = SIMD4<Float>(4.0, 1.0, 0.0, 1.0) // extra.y = 1.0 => ultra-sheer cockpit Mylar windscreen
+        let spanSegs = 20
+        let chordSegs = 6
 
         for side: Float in [-1, 1] {
+            // 1. Broad 10m Gossamer Mylar main wing membrane
             for i in 0..<spanSegs {
                 let u0 = Float(i) / Float(spanSegs)
                 let u1 = Float(i + 1) / Float(spanSegs)
@@ -980,10 +1472,10 @@ public enum RiderMeshBuilder {
                     let v0 = Float(j) / Float(chordSegs)
                     let v1 = Float(j + 1) / Float(chordSegs)
 
-                    let p00 = gliderWingPoint(side: side, u: u0, v: v0, wingFlex: wingFlex) * riderScale
-                    let p10 = gliderWingPoint(side: side, u: u1, v: v0, wingFlex: wingFlex) * riderScale
-                    let p01 = gliderWingPoint(side: side, u: u0, v: v1, wingFlex: wingFlex) * riderScale
-                    let p11 = gliderWingPoint(side: side, u: u1, v: v1, wingFlex: wingFlex) * riderScale
+                    let p00 = gossamerWingPoint(side: side, u: u0, v: v0, wingFlex: wingFlex) * riderScale
+                    let p10 = gossamerWingPoint(side: side, u: u1, v: v0, wingFlex: wingFlex) * riderScale
+                    let p01 = gossamerWingPoint(side: side, u: u0, v: v1, wingFlex: wingFlex) * riderScale
+                    let p11 = gossamerWingPoint(side: side, u: u1, v: v1, wingFlex: wingFlex) * riderScale
 
                     var n = simd_cross(p01 - p00, p10 - p00)
                     if n.y < 0 { n = -n }
@@ -999,22 +1491,78 @@ public enum RiderMeshBuilder {
                 }
             }
 
-            // V-tail translucent stabilizer membrane
-            let t00 = SIMD3<Float>(0, 0.68, 0.66) * riderScale
-            let t01 = SIMD3<Float>(0, 0.68, 0.88) * riderScale
-            let t10 = SIMD3<Float>(side * 0.44, 0.88 + wingFlex * 0.03, 0.96) * riderScale
-            let t11 = SIMD3<Float>(side * 0.36, 0.84 + wingFlex * 0.03, 1.08) * riderScale
-            var tn = simd_cross(t01 - t00, t10 - t00)
-            if tn.y < 0 { tn = -tn }
-            let tnLen = simd_length(tn)
-            tn = tnLen > 1e-6 ? (tn / tnLen) : SIMD3<Float>(0, 1, 0)
+            // 2. Horizontal tail elevator gossamer membrane
+            let tailRoot = SIMD3<Float>(0, 0.72, 2.38)
+            let h00 = (tailRoot + SIMD3<Float>(0, 0, -0.22)) * riderScale
+            let h01 = (tailRoot + SIMD3<Float>(0, 0,  0.16)) * riderScale
+            let h10 = SIMD3<Float>(side * 0.92, 0.74 + wingFlex * 0.03, 2.24) * riderScale
+            let h11 = SIMD3<Float>(side * 0.78, 0.73 + wingFlex * 0.03, 2.54) * riderScale
+            var hn = simd_cross(h01 - h00, h10 - h00)
+            if hn.y < 0 { hn = -hn }
+            let hnLen = simd_length(hn)
+            hn = hnLen > 1e-6 ? (hn / hnLen) : SIMD3<Float>(0, 1, 0)
+            out.append(RideVertex(position: h00, normal: hn, color: sailCol, uv: SIMD2(0, 0), extra: tailExtra))
+            out.append(RideVertex(position: h01, normal: hn, color: sailCol, uv: SIMD2(0, 1), extra: tailExtra))
+            out.append(RideVertex(position: h10, normal: hn, color: sailCol, uv: SIMD2(1, 0), extra: tailExtra))
+            out.append(RideVertex(position: h10, normal: hn, color: sailCol, uv: SIMD2(1, 0), extra: tailExtra))
+            out.append(RideVertex(position: h01, normal: hn, color: sailCol, uv: SIMD2(0, 1), extra: tailExtra))
+            out.append(RideVertex(position: h11, normal: hn, color: sailCol, uv: SIMD2(1, 1), extra: tailExtra))
 
-            out.append(RideVertex(position: t00, normal: tn, color: sailCol, uv: SIMD2(0, 0), extra: wingExtra))
-            out.append(RideVertex(position: t01, normal: tn, color: sailCol, uv: SIMD2(0, 1), extra: wingExtra))
-            out.append(RideVertex(position: t10, normal: tn, color: sailCol, uv: SIMD2(1, 0), extra: wingExtra))
-            out.append(RideVertex(position: t10, normal: tn, color: sailCol, uv: SIMD2(1, 0), extra: wingExtra))
-            out.append(RideVertex(position: t01, normal: tn, color: sailCol, uv: SIMD2(0, 1), extra: wingExtra))
-            out.append(RideVertex(position: t11, normal: tn, color: sailCol, uv: SIMD2(1, 1), extra: wingExtra))
+            // 3. Whisper-sheer gossamer Mylar nose & side cockpit fairing (clears pedaling shoes & keeps pilot clear from behind!)
+            let nose = SIMD3<Float>(0, 0.50, -1.56) * riderScale
+            let bow1 = SIMD3<Float>(0, 0.96, -1.24) * riderScale
+            let bow2 = SIMD3<Float>(0, 1.34, -0.94) * riderScale
+            let rNose  = SIMD3<Float>(side * 0.24, 0.48, -1.16) * riderScale
+            let rFront = SIMD3<Float>(side * 0.26, 0.44, -0.78) * riderScale
+            let rMid   = SIMD3<Float>(side * 0.27, 0.42, -0.08) * riderScale
+            let nSide  = simd_normalize(SIMD3<Float>(side, 0.35, -0.35))
+            out.append(RideVertex(position: nose,   normal: nSide, color: sailCol, uv: SIMD2(0.0, 0.0), extra: canopyExtra))
+            out.append(RideVertex(position: bow1,   normal: nSide, color: sailCol, uv: SIMD2(0.4, 0.0), extra: canopyExtra))
+            out.append(RideVertex(position: rNose,  normal: nSide, color: sailCol, uv: SIMD2(0.3, 1.0), extra: canopyExtra))
+            out.append(RideVertex(position: bow1,   normal: nSide, color: sailCol, uv: SIMD2(0.4, 0.0), extra: canopyExtra))
+            out.append(RideVertex(position: rFront, normal: nSide, color: sailCol, uv: SIMD2(0.6, 1.0), extra: canopyExtra))
+            out.append(RideVertex(position: rNose,  normal: nSide, color: sailCol, uv: SIMD2(0.3, 1.0), extra: canopyExtra))
+            out.append(RideVertex(position: bow1,   normal: nSide, color: sailCol, uv: SIMD2(0.4, 0.0), extra: canopyExtra))
+            out.append(RideVertex(position: bow2,   normal: nSide, color: sailCol, uv: SIMD2(1.0, 0.2), extra: canopyExtra))
+            out.append(RideVertex(position: rFront, normal: nSide, color: sailCol, uv: SIMD2(0.6, 1.0), extra: canopyExtra))
+            out.append(RideVertex(position: bow2,   normal: nSide, color: sailCol, uv: SIMD2(1.0, 0.2), extra: canopyExtra))
+            out.append(RideVertex(position: rMid,   normal: nSide, color: sailCol, uv: SIMD2(1.0, 1.0), extra: canopyExtra))
+            out.append(RideVertex(position: rFront, normal: nSide, color: sailCol, uv: SIMD2(0.6, 1.0), extra: canopyExtra))
+        }
+
+        // 4. Vertical tail rudder gossamer membrane
+        let tailRoot = SIMD3<Float>(0, 0.72, 2.38)
+        let f00 = (tailRoot + SIMD3<Float>(0, 0, -0.26)) * riderScale
+        let f01 = (tailRoot + SIMD3<Float>(0, 0,  0.18)) * riderScale
+        let f10 = SIMD3<Float>(0, 1.46, 2.34) * riderScale
+        let f11 = SIMD3<Float>(0, 1.40, 2.58) * riderScale
+        let fn = SIMD3<Float>(1, 0, 0)
+        out.append(RideVertex(position: f00, normal: fn, color: sailCol, uv: SIMD2(0, 0), extra: tailExtra))
+        out.append(RideVertex(position: f01, normal: fn, color: sailCol, uv: SIMD2(0, 1), extra: tailExtra))
+        out.append(RideVertex(position: f10, normal: fn, color: sailCol, uv: SIMD2(1, 0), extra: tailExtra))
+        out.append(RideVertex(position: f10, normal: fn, color: sailCol, uv: SIMD2(1, 0), extra: tailExtra))
+        out.append(RideVertex(position: f01, normal: fn, color: sailCol, uv: SIMD2(0, 1), extra: tailExtra))
+        out.append(RideVertex(position: f11, normal: fn, color: sailCol, uv: SIMD2(1, 1), extra: tailExtra))
+
+        // 5. Subtle pedal-driven spinning pusher-propeller motion-blur halo disc (`effectKind = 5.0`)
+        let spinStrength: Float = isPaused ? 0.0 : max(0.0, min(1.0, (cadenceRPM - 6.0) / 62.0))
+        if spinStrength > 0.01 {
+            let propCenter = (Self.gossamerPropHub + SIMD3<Float>(0, 0, 0.016)) * riderScale
+            let propR = Self.gossamerPropRadius * riderScale
+            let propAngle = crankAngle * 3.0
+            let propExtra = SIMD4<Float>(5.0, spinStrength, propAngle, 1.0)
+            let propCol = SIMD4<Float>(0.98, 0.95, 0.88, 1.0)
+            let pNorm = SIMD3<Float>(0, 0, 1)
+            let discSegs = 28
+            for i in 0..<discSegs {
+                let a0 = Float(i) / Float(discSegs) * (.pi * 2.0)
+                let a1 = Float(i + 1) / Float(discSegs) * (.pi * 2.0)
+                let p0 = propCenter + SIMD3<Float>(cos(a0) * propR, sin(a0) * propR, 0)
+                let p1 = propCenter + SIMD3<Float>(cos(a1) * propR, sin(a1) * propR, 0)
+                out.append(RideVertex(position: propCenter, normal: pNorm, color: propCol, uv: SIMD2(0.5, 0.5), extra: propExtra))
+                out.append(RideVertex(position: p0,         normal: pNorm, color: propCol, uv: SIMD2(0.5 + 0.5 * cos(a0), 0.5 + 0.5 * sin(a0)), extra: propExtra))
+                out.append(RideVertex(position: p1,         normal: pNorm, color: propCol, uv: SIMD2(0.5 + 0.5 * cos(a1), 0.5 + 0.5 * sin(a1)), extra: propExtra))
+            }
         }
     }
 

@@ -56,7 +56,7 @@ final class SkyIslandsTests: XCTestCase {
         let lowSample = course.sample(atTime: 60)
         let highSample = course.sample(atTime: 220)
         // Sample ridge crests across the playable lateral corridor (outside carved cloud gaps)
-        let lateralProbes: [Float] = stride(from: -75.0, through: 75.0, by: 15.0).map { Float($0) }
+        let lateralProbes: [Float] = stride(from: -140.0, through: 140.0, by: 20.0).map { Float($0) }
         let lowRidgeLift = lateralProbes.map { field.cloudSurfaceHeight(sample: lowSample, lateral: $0) - lowSample.position.y }.max() ?? 0
         let highRidgeLift = lateralProbes.map { field.cloudSurfaceHeight(sample: highSample, lateral: $0) - highSample.position.y }.max() ?? 0
         XCTAssertGreaterThan(highRidgeLift, lowRidgeLift + 8.0,
@@ -65,8 +65,8 @@ final class SkyIslandsTests: XCTestCase {
         // Verify carved cloud gap is meaningfully lower than flanking ridges on the high-power mountain
         let gapLat = field.primaryCloudGapLateral(atDistance: Float(highSample.distance))
         let inGapY = field.cloudSurfaceHeight(sample: highSample, lateral: gapLat)
-        let flankLeftY = field.cloudSurfaceHeight(sample: highSample, lateral: gapLat - 38.0)
-        let flankRightY = field.cloudSurfaceHeight(sample: highSample, lateral: gapLat + 38.0)
+        let flankLeftY = field.cloudSurfaceHeight(sample: highSample, lateral: gapLat - 62.0)
+        let flankRightY = field.cloudSurfaceHeight(sample: highSample, lateral: gapLat + 62.0)
         XCTAssertLessThan(inGapY, max(flankLeftY, flankRightY) - 6.0,
                           "Cloud mountains should feature navigable carved cloud gaps")
     }
@@ -220,27 +220,27 @@ final class SkyIslandsTests: XCTestCase {
             courseDistance: Float(targetDist),
             lateralOffset: 0.0,
             worldPosition: SIMD3<Float>(sample.position.x, islandTopY, sample.position.z),
-            topRadius: 14.0,
-            depth: 20.0,
-            heroTreeScale: 1.75,
-            canopyHeight: 26.0,
+            topRadius: 34.0,
+            depth: 34.0,
+            heroTreeScale: 2.2,
+            canopyHeight: 42.0,
             hasWaterfall: true,
             waterfallAngle: 0,
-            waterfallWidth: 4.0,
-            waterfallDrop: 24.0,
+            waterfallWidth: 7.0,
+            waterfallDrop: 36.0,
             isOuterVista: false,
             seed: 1234
         )
         let field = SkyIslandsField(course: course, seed: 7, islands: [blockingIsland], thermals: [], jetStreams: [])
 
         var ctrl = SkyFlightController()
-        ctrl.reset(toCourseDistance: targetDist - 40.0, field: field)
+        ctrl.reset(toCourseDistance: targetDist - 85.0, field: field)
 
         var peakShear: Float = 0
         var minClearanceMargin: Float = .greatestFiniteMagnitude
 
-        // Fly straight head-on toward the island center and verify shear forces smoothly deflect around it!
-        for _ in 0..<180 {
+        // Fly straight head-on toward the grand island center and verify shear forces smoothly deflect the 10m wingspan around it!
+        for _ in 0..<320 {
             ctrl.step(dt: 0.05, baseForwardSpeedMS: 11.0, steerInput: 0.0, isPaused: false, field: field)
             peakShear = max(peakShear, ctrl.shearIntensity)
 
@@ -255,37 +255,37 @@ final class SkyIslandsTests: XCTestCase {
             if hullR > 0.1 {
                 let dXZ = hypot(pos.x - blockingIsland.worldPosition.x, pos.z - blockingIsland.worldPosition.z)
                 minClearanceMargin = min(minClearanceMargin, dXZ - hullR)
-                XCTAssertGreaterThanOrEqual(dXZ, hullR + 2.0,
-                                            "Aerodynamic shear must prevent the winged bike from touching or clipping a sky island")
+                XCTAssertGreaterThanOrEqual(dXZ, hullR + 5.0,
+                                            "Aerodynamic shear must protect the full 10m Gossamer wingspan from touching a sky island")
             }
         }
 
         XCTAssertGreaterThan(peakShear, 0.4, "Approaching an island should engage aerodynamic shear deflection")
-        XCTAssertGreaterThan(abs(ctrl.lateralOffset), 12.0, "Rider should slide laterally around the blocking sky island")
-        XCTAssertGreaterThanOrEqual(minClearanceMargin, 2.0)
+        XCTAssertGreaterThan(abs(ctrl.lateralOffset), 35.0, "Pilot should slide laterally around the blocking sky island")
+        XCTAssertGreaterThanOrEqual(minClearanceMargin, 5.0)
 
-        // Edge-corridor test: island near +86m while holding right toward +98m must force inward escape (never pin inside hull!)
-        let edgeSample = course.sample(atDistance: 200.0)
+        // Edge-corridor test: grand island near +155m while holding right toward +185m must force inward escape (never pin inside hull!)
+        let edgeSample = course.sample(atDistance: 260.0)
         let edgeRight = SkyIslandsField.horizontalRight(from: edgeSample)
         let edgeCloudY = SkyIslandsField(course: course, seed: 9, islands: [], thermals: [], jetStreams: [])
-            .cloudSurfaceHeight(sample: edgeSample, lateral: 86.0)
+            .cloudSurfaceHeight(sample: edgeSample, lateral: 155.0)
         let edgeIsland = SkyIsland(
             id: 1,
-            courseDistance: 200.0,
-            lateralOffset: 86.0,
+            courseDistance: 260.0,
+            lateralOffset: 155.0,
             worldPosition: SIMD3<Float>(
-                edgeSample.position.x + edgeRight.x * 86.0,
+                edgeSample.position.x + edgeRight.x * 155.0,
                 max(edgeSample.position.y + 14.0, edgeCloudY + 12.0),
-                edgeSample.position.z + edgeRight.z * 86.0
+                edgeSample.position.z + edgeRight.z * 155.0
             ),
-            topRadius: 15.0,
-            depth: 20.0,
-            heroTreeScale: 1.85,
-            canopyHeight: 28.0,
+            topRadius: 34.0,
+            depth: 34.0,
+            heroTreeScale: 2.2,
+            canopyHeight: 42.0,
             hasWaterfall: false,
             waterfallAngle: 0,
-            waterfallWidth: 3.0,
-            waterfallDrop: 20.0,
+            waterfallWidth: 6.0,
+            waterfallDrop: 32.0,
             isOuterVista: false,
             seed: 999
         )
@@ -293,7 +293,7 @@ final class SkyIslandsTests: XCTestCase {
         var edgeCtrl = SkyFlightController()
         edgeCtrl.reset(toCourseDistance: 40.0, field: edgeField)
         var maxLatStep: Float = 0
-        for _ in 0..<420 {
+        for _ in 0..<540 {
             let prevLat = edgeCtrl.lateralOffset
             edgeCtrl.step(dt: 0.05, baseForwardSpeedMS: 10.5, steerInput: 1.0, isPaused: false, field: edgeField)
             maxLatStep = max(maxLatStep, abs(edgeCtrl.lateralOffset - prevLat))
@@ -304,10 +304,10 @@ final class SkyIslandsTests: XCTestCase {
             let hullR = edgeIsland.hullRadius(atLocalY: pos.y - edgeIsland.worldPosition.y)
             if hullR > 0.1 {
                 let dXZ = hypot(pos.x - edgeIsland.worldPosition.x, pos.z - edgeIsland.worldPosition.z)
-                XCTAssertGreaterThanOrEqual(dXZ, hullR + 2.4, "Corridor-edge island must deflect rider inward without penetration")
+                XCTAssertGreaterThanOrEqual(dXZ, hullR + 5.2, "Corridor-edge island must deflect pilot inward without penetration")
             }
         }
-        XCTAssertLessThan(maxLatStep, 3.5, "Lookahead shear peel must avoid instantaneous cross-island lateral teleports")
+        XCTAssertLessThan(maxLatStep, 4.0, "Lookahead shear peel must avoid instantaneous cross-island lateral teleports")
     }
 
     func testIslandMeshNormalsFaceUpwardAndVerticesStayInsideHullEnvelope() {
@@ -316,14 +316,34 @@ final class SkyIslandsTests: XCTestCase {
         let archetypes = NatureMeshBuilder.buildArchetypes()
         XCTAssertEqual(built.field.islands.count, built.islandChunks.count)
 
+        // Verify island scale is 5x-10x the Gossamer airplane wingspan!
+        let wingspan = RiderMeshBuilder.gossamerWingspanMeters
+        let playableIslands = built.field.islands.filter { !$0.isOuterVista }
+        XCTAssertFalse(playableIslands.isEmpty)
+        for isl in playableIslands {
+            let diameter = isl.topRadius * 2.0
+            XCTAssertGreaterThanOrEqual(diameter, wingspan * 5.0 - 0.01,
+                                        "Playable island \(isl.id) diameter should be at least 5x wingspan")
+            XCTAssertLessThanOrEqual(diameter, wingspan * 10.0 + 0.01,
+                                     "Playable island \(isl.id) diameter should be at most 10x wingspan")
+        }
+
+        // Verify shimmering island pond/brook water features (effectKind == 6) are emitted
+        let islandWaterVertCount = built.effectsVertices.filter { Int(round($0.extra.x)) == 6 }.count
+        XCTAssertGreaterThan(islandWaterVertCount, 100, "Islands should include pond & meandering stream water features")
+
         var grassTopVertexCount = 0
         for (island, chunk) in zip(built.field.islands, built.islandChunks) {
             let start = chunk.vertexStart
             let end = start + chunk.vertexCount
+            var minTopY: Float = .greatestFiniteMagnitude
+            var maxTopY: Float = -.greatestFiniteMagnitude
             for idx in start..<end {
                 let v = built.islandVertices[idx]
                 if v.extra.w < 0.5 {
                     grassTopVertexCount += 1
+                    minTopY = min(minTopY, v.position.y)
+                    maxTopY = max(maxTopY, v.position.y)
                     XCTAssertGreaterThan(v.normal.y, 0.25,
                                          "Every grassy island-top vertex normal must face upward (+Y)")
                 }
@@ -335,11 +355,14 @@ final class SkyIslandsTests: XCTestCase {
                     "Island \(island.id) mesh vertex at localY=\(localY) (dXZ=\(dXZ)) exceeded hullRadius=\(hullR)"
                 )
             }
+            if !island.isOuterVista {
+                XCTAssertGreaterThan(maxTopY - minTopY, 2.0,
+                                     "Playable island \(island.id) ground should be smoothly contoured with hills & water basins")
+            }
         }
-        XCTAssertGreaterThan(grassTopVertexCount, 1000)
+        XCTAssertGreaterThan(grassTopVertexCount, 5000)
 
-        // Verify every transformed broadleaf tree (all variants) & shrub vertex on playable islands stays inside the hull!
-        let playableIslands = built.field.islands.filter { !$0.isOuterVista }
+        // Verify every transformed tree (broadleaf, birch, conifer), shrub & boulder vertex on playable islands stays inside the hull!
         func findOwningIsland(for inst: NatureInstance) -> SkyIsland? {
             let pos = SIMD3<Float>(inst.positionAndScale.x, inst.positionAndScale.y, inst.positionAndScale.z)
             return playableIslands.min { a, b in
@@ -349,48 +372,273 @@ final class SkyIslandsTests: XCTestCase {
             }
         }
 
-        let maxBroadleafVerts = archetypes.broadleafVariants.flatMap { $0 }
-        var checkedTreeInstances = 0
-        for inst in built.data.broadleafInstances {
-            guard let isl = findOwningIsland(for: inst) else { continue }
-            checkedTreeInstances += 1
-            let ip = SIMD3<Float>(inst.positionAndScale.x, inst.positionAndScale.y, inst.positionAndScale.z)
-            let sc = inst.positionAndScale.w
-            let c = cos(inst.params.x), s = sin(inst.params.x)
-            for v in maxBroadleafVerts {
-                let p = v.position * sc
-                let wp = ip + SIMD3<Float>(p.x * c - p.z * s, p.y, p.x * s + p.z * c)
-                let localY = wp.y - isl.worldPosition.y
-                let dXZ = hypot(wp.x - isl.worldPosition.x, wp.z - isl.worldPosition.z)
-                let hullR = isl.hullRadius(atLocalY: localY)
-                XCTAssertLessThanOrEqual(
-                    dXZ, hullR + 0.25,
-                    "Island \(isl.id) broadleaf vertex at localY=\(localY) (dXZ=\(dXZ)) exceeded hullRadius=\(hullR)"
-                )
+        func verifyInstances(_ instances: [NatureInstance], verts: [RideVertex], label: String, minCount: Int) {
+            var checked = 0
+            for inst in instances {
+                guard let isl = findOwningIsland(for: inst) else { continue }
+                checked += 1
+                let ip = SIMD3<Float>(inst.positionAndScale.x, inst.positionAndScale.y, inst.positionAndScale.z)
+                let sc = inst.positionAndScale.w
+                let c = cos(inst.params.x), s = sin(inst.params.x)
+                for v in verts {
+                    let p = v.position * sc
+                    let wp = ip + SIMD3<Float>(p.x * c - p.z * s, p.y, p.x * s + p.z * c)
+                    let localY = wp.y - isl.worldPosition.y
+                    let dXZ = hypot(wp.x - isl.worldPosition.x, wp.z - isl.worldPosition.z)
+                    let hullR = isl.hullRadius(atLocalY: localY)
+                    XCTAssertLessThanOrEqual(
+                        dXZ, hullR + 0.25,
+                        "Island \(isl.id) \(label) vertex at localY=\(localY) (dXZ=\(dXZ)) exceeded hullRadius=\(hullR)"
+                    )
+                }
             }
+            XCTAssertGreaterThanOrEqual(checked, minCount, "Expected rich \(label) flora across playable islands")
         }
-        XCTAssertGreaterThan(checkedTreeInstances, 15)
 
-        var checkedShrubInstances = 0
-        for inst in built.data.shrubInstances {
-            guard let isl = findOwningIsland(for: inst) else { continue }
-            checkedShrubInstances += 1
-            let ip = SIMD3<Float>(inst.positionAndScale.x, inst.positionAndScale.y, inst.positionAndScale.z)
-            let sc = inst.positionAndScale.w
-            let c = cos(inst.params.x), s = sin(inst.params.x)
-            for v in archetypes.shrubVertices {
-                let p = v.position * sc
-                let wp = ip + SIMD3<Float>(p.x * c - p.z * s, p.y, p.x * s + p.z * c)
-                let localY = wp.y - isl.worldPosition.y
-                let dXZ = hypot(wp.x - isl.worldPosition.x, wp.z - isl.worldPosition.z)
-                let hullR = isl.hullRadius(atLocalY: localY)
+        verifyInstances(built.data.broadleafInstances, verts: archetypes.broadleafVariants.flatMap { $0 }, label: "broadleaf", minCount: 20)
+        verifyInstances(built.data.birchInstances, verts: archetypes.birchVariants.flatMap { $0 }, label: "birch", minCount: 5)
+        verifyInstances(built.data.coniferInstances, verts: archetypes.coniferVariants.flatMap { $0 }, label: "conifer", minCount: 5)
+        verifyInstances(built.data.shrubInstances, verts: archetypes.shrubVertices, label: "shrub", minCount: 50)
+        verifyInstances(built.data.boulderInstances, verts: archetypes.boulderVertices, label: "boulder", minCount: 20)
+        XCTAssertGreaterThan(built.data.fernInstances.count, 30)
+        XCTAssertGreaterThan(built.data.grassInstances.count, 80)
+        XCTAssertGreaterThan(built.data.wildflowerInstances.count, 40)
+    }
+
+    func testIslandWaterFeaturesDryFloraAndEmittedTerrainAlignment() {
+        let course = CourseGenerator.generate(from: .arcadeShowcase)
+        let built = SkyIslandsMeshBuilder.build(for: course)
+        let playableIslands = built.field.islands.filter { !$0.isOuterVista }
+        XCTAssertFalse(playableIslands.isEmpty)
+
+        // Helper: barycentric sample of emitted island grassy-top triangles at world XZ
+        func sampleEmittedTopY(chunk: SkyMeshChunk, worldXZ: SIMD2<Float>) -> Float? {
+            let start = chunk.vertexStart
+            let end = start + chunk.vertexCount
+            var i = start
+            while i + 2 < end {
+                let va = built.islandVertices[i]
+                let vb = built.islandVertices[i + 1]
+                let vc = built.islandVertices[i + 2]
+                i += 3
+                guard va.extra.w < 0.5 && vb.extra.w < 0.5 && vc.extra.w < 0.5 else { continue }
+                let a = va.position, b = vb.position, c = vc.position
+                let v0x = b.x - a.x, v0z = b.z - a.z
+                let v1x = c.x - a.x, v1z = c.z - a.z
+                let v2x = worldXZ.x - a.x, v2z = worldXZ.y - a.z
+                let denom = v0x * v1z - v1x * v0z
+                guard abs(denom) > 1e-6 else { continue }
+                let inv = 1.0 / denom
+                let u = (v2x * v1z - v1x * v2z) * inv
+                let v = (v0x * v2z - v2x * v0z) * inv
+                if u >= -0.002 && v >= -0.002 && (u + v) <= 1.002 {
+                    return a.y + (b.y - a.y) * u + (c.y - a.y) * v
+                }
+            }
+            return nil
+        }
+
+        var checkedBrooks = 0
+        for (island, chunk) in zip(built.field.islands, built.islandChunks) where !island.isOuterVista {
+            // 1. Verify maxHullRadius strictly bounds hullRadius across the entire vertical span
+            for stepY in stride(from: -island.depth - 2.0, through: island.canopyHeight + 4.0, by: 1.5) {
+                XCTAssertLessThanOrEqual(island.hullRadius(atLocalY: stepY), island.maxHullRadius + 0.001,
+                                         "maxHullRadius must strictly bound hullRadius at all localY on island \(island.id)")
+            }
+
+            // 2. Pond center must report substantial positive water depth, and shoreline banks must cradle water without floating!
+            let pond = island.pondSpec
+            let centerSample = island.topSurfaceSample(localX: pond.center.x, localZ: pond.center.y)
+            XCTAssertGreaterThan(centerSample.waterDepth, 0.5,
+                                 "Island \(island.id) pond center must have positive waterDepth")
+            let s1 = Float(island.seed & 0x3FF) * 0.023
+            let s2 = Float((island.seed >> 10) & 0x3FF) * 0.029
+            for k in 0..<12 {
+                let a = Float(k) / 12.0 * (.pi * 2.0)
+                let lobe = 1.0 + sin(a * 2.0 + s1) * 0.14 + cos(a * 3.0 - s2) * 0.09
+                let shoreR = pond.radius * lobe * 1.06
+                let sx = pond.center.x + cos(a) * shoreR
+                let sz = pond.center.y + sin(a) * shoreR
+                let shoreSample = island.topSurfaceSample(localX: sx, localZ: sz)
+                // Outside the brook outlet, the pond shore embankment must sit at or above pond.waterY!
+                if shoreSample.waterDepth < 0.05 {
+                    XCTAssertGreaterThanOrEqual(shoreSample.y, pond.waterY - 0.12,
+                                                "Island \(island.id) pond shoreline must not float above meadow")
+                }
+            }
+
+            // 3. Emitted terrain mesh triangles along the brook centerline must stay below the brook water surface,
+            //    and the brook outlet must connect seamlessly inside the actual lobed pond shoreline!
+            if island.hasWaterfall {
+                checkedBrooks += 1
+                let uStart = island.brookOutletU()
+                let outletSample = island.brookSample(atU: uStart)
+                let outletDelta = outletSample.centerXZ - pond.center
+                let outletAng = atan2(outletDelta.y, outletDelta.x)
+                let pondEdgeR = island.pondBoundaryRadius(atAngle: outletAng) * 1.02
                 XCTAssertLessThanOrEqual(
-                    dXZ, hullR + 0.25,
-                    "Island \(isl.id) shrub vertex at localY=\(localY) (dXZ=\(dXZ)) exceeded hullRadius=\(hullR)"
+                    simd_length(outletDelta), pondEdgeR,
+                    "Island \(island.id) brook outlet must connect inside the lobed pond water boundary (zero dry gap)"
                 )
+
+                for step in 1..<8 {
+                    let frac = Float(step) / 8.0
+                    let u = uStart + (0.94 - uStart) * frac
+                    let bs = island.brookSample(atU: u)
+                    let worldXZ = SIMD2<Float>(island.worldPosition.x + bs.centerXZ.x,
+                                               island.worldPosition.z + bs.centerXZ.y)
+                    if let emittedY = sampleEmittedTopY(chunk: chunk, worldXZ: worldXZ) {
+                        let waterWorldY = island.worldPosition.y + bs.waterY
+                        XCTAssertLessThanOrEqual(
+                            emittedY, waterWorldY + 0.02,
+                            "Island \(island.id) emitted terrain bridged above brook centerline at u=\(u) (terrain=\(emittedY), water=\(waterWorldY))"
+                        )
+                    }
+                }
             }
         }
-        XCTAssertGreaterThan(checkedShrubInstances, 20)
+        XCTAssertGreaterThan(checkedBrooks, 5)
+
+        // 4. Verify zero plants or boulders spawn underwater AND every plant root stays anchored to the emitted triangle!
+        let playablePairs = zip(built.field.islands, built.islandChunks).filter { !$0.0.isOuterVista }
+        func checkDryAndGrounded(_ instances: [NatureInstance], label: String) {
+            for inst in instances {
+                let pos = SIMD3<Float>(inst.positionAndScale.x, inst.positionAndScale.y, inst.positionAndScale.z)
+                guard let pair = playablePairs.min(by: {
+                    simd_distance_squared(pos, $0.0.worldPosition) < simd_distance_squared(pos, $1.0.worldPosition)
+                }), simd_distance(pos, pair.0.worldPosition) < pair.0.topRadius * 1.4 else { continue }
+                let isl = pair.0
+                let s = isl.topSurfaceSample(localX: pos.x - isl.worldPosition.x, localZ: pos.z - isl.worldPosition.z)
+                XCTAssertLessThan(s.waterDepth, 0.08,
+                                  "\(label) on island \(isl.id) must not be planted underwater (depth=\(s.waterDepth))")
+                if let emittedY = sampleEmittedTopY(chunk: pair.1, worldXZ: SIMD2<Float>(pos.x, pos.z)) {
+                    XCTAssertLessThanOrEqual(
+                        pos.y, emittedY + 0.05,
+                        "\(label) on island \(isl.id) floated above emitted terrain triangle (instY=\(pos.y), triY=\(emittedY))"
+                    )
+                    // Also verify emitted terrain height is strictly above pond water wherever covered by the pond polygon
+                    let dp = SIMD2<Float>((pos.x - isl.worldPosition.x) - isl.pondSpec.center.x,
+                                          (pos.z - isl.worldPosition.z) - isl.pondSpec.center.y)
+                    if hypot(dp.x, dp.y) <= isl.pondBoundaryRadius(atAngle: atan2(dp.y, dp.x)) * 1.02 {
+                        XCTAssertGreaterThan(
+                            emittedY, isl.worldPosition.y + isl.pondSpec.waterY,
+                            "\(label) on island \(isl.id) planted on emitted terrain below pond water surface"
+                        )
+                    }
+                }
+            }
+        }
+        checkDryAndGrounded(built.data.broadleafInstances, label: "broadleaf")
+        checkDryAndGrounded(built.data.birchInstances, label: "birch")
+        checkDryAndGrounded(built.data.coniferInstances, label: "conifer")
+        checkDryAndGrounded(built.data.shrubInstances, label: "shrub")
+        checkDryAndGrounded(built.data.boulderInstances, label: "boulder")
+        checkDryAndGrounded(built.data.fernInstances, label: "fern")
+        checkDryAndGrounded(built.data.wildflowerInstances, label: "wildflower")
+    }
+
+    func testBuiltInCourseEdgeTeleportsBankedWingtipsAndResetCoupling() {
+        // 1. Exact built-in seek & tangent-entry smooth-shear regressions (Mount Goode, Palisade, Summit)
+        let seekRegressions: [(name: String, dist: Double, steer: Float)] = [
+            ("Goode",    9_309.037109375,  1.0),
+            ("Goode",   10_457.498046875, -1.0),
+            ("Palisade", 11_148.283203125, 1.0),
+            ("Summit",   4_756.6005859375, -1.0)
+        ]
+        for reg in seekRegressions {
+            guard let workout = Workout.sampleLibrary.first(where: { $0.name.localizedCaseInsensitiveContains(reg.name) }) else {
+                continue
+            }
+            let course = CourseGenerator.generate(from: workout)
+            let field = SkyIslandsField.generate(for: course)
+            var ctrl = SkyFlightController()
+            ctrl.reset(toCourseDistance: reg.dist, field: field)
+            var maxStep: Float = 0
+            for _ in 0..<260 {
+                let prev = ctrl.lateralOffset
+                ctrl.step(dt: 0.05, baseForwardSpeedMS: 11.0, steerInput: reg.steer, isPaused: false, field: field)
+                maxStep = max(maxStep, abs(ctrl.lateralOffset - prev))
+            }
+            XCTAssertLessThan(maxStep, 4.0,
+                              "\(workout.name) seek at \(reg.dist)m steer=\(reg.steer) must peel smoothly without lateral teleports")
+        }
+
+        // 2. Deterministic coupled cloud+island reset fixture (verified precondition: cloud lift raises spawnY after first exit!)
+        do {
+            let course = CourseGenerator.generate(from: .arcadeShowcase)
+            let dist: Double = 1740.0
+            let sample = course.sample(atDistance: dist)
+            let hr = SkyIslandsField.horizontalRight(from: sample)
+            let emptyField = SkyIslandsField(course: course, seed: 1000, islands: [], thermals: [], jetStreams: [])
+            let cloudY = emptyField.renderedCloudSurfaceHeight(
+                atDistance: Float(dist), lateral: 0,
+                worldXZ: SIMD2<Float>(sample.position.x, sample.position.z)
+            )
+            let initialSpawnY = max(sample.position.y + 14.0, cloudY + 12.0)
+            let coupledIsland = SkyIsland(
+                id: 700,
+                courseDistance: Float(dist),
+                lateralOffset: 0.0,
+                worldPosition: SIMD3<Float>(sample.position.x, cloudY + 34.0, sample.position.z),
+                topRadius: 34.0,
+                depth: 30.0,
+                heroTreeScale: 2.2,
+                canopyHeight: 42.0,
+                hasWaterfall: false,
+                waterfallAngle: 0,
+                waterfallWidth: 6.0,
+                waterfallDrop: 30.0,
+                isOuterVista: false,
+                seed: 700
+            )
+            let field = SkyIslandsField(course: course, seed: 1000, islands: [coupledIsland], thermals: [], jetStreams: [])
+            var ctrl = SkyFlightController()
+            ctrl.reset(toCourseDistance: dist, field: field)
+            XCTAssertGreaterThan(ctrl.lastWorldY, initialSpawnY + 0.5,
+                                 "Coupled fixture precondition: lateral exit onto rising cloud wall must lift spawnY and trigger coupled re-check")
+            let wx = sample.position.x + hr.x * ctrl.lateralOffset
+            let wz = sample.position.z + hr.z * ctrl.lateralOffset
+            let finalCloudY = field.renderedCloudSurfaceHeight(atDistance: Float(dist), lateral: ctrl.lateralOffset, worldXZ: SIMD2(wx, wz))
+            XCTAssertGreaterThanOrEqual(ctrl.lastWorldY, finalCloudY + SkyIslandsField.minCloudClearanceMeters - 0.05)
+            let localY = ctrl.lastWorldY - coupledIsland.worldPosition.y
+            let hullR = coupledIsland.maxHullRadius(inLocalYRange: localY - 1.5, localY + 5.2)
+            if hullR > 0.1 {
+                let dXZ = hypot(wx - coupledIsland.worldPosition.x, wz - coupledIsland.worldPosition.z)
+                XCTAssertGreaterThanOrEqual(dXZ, hullR + 5.2,
+                                            "Coupled reset must satisfy both cloud clearance and full 10m wingspan island margin")
+            }
+        }
+
+        // 3. Full-length sweep across ALL built-in workouts holding full left (-1) and full right (+1)!
+        //    Verifies zero lateral teleports AND strict banked-wingtip clearance from start to finish.
+        for workout in Workout.sampleLibrary {
+            let course = CourseGenerator.generate(from: workout)
+            let field = SkyIslandsField.generate(for: course)
+            let totalSteps = Int(ceil(course.totalDistance / (11.0 * 0.05)))
+            for steer: Float in [-1.0, 1.0] {
+                var ctrl = SkyFlightController()
+                ctrl.reset(toCourseDistance: 30.0, field: field)
+                for _ in 0..<totalSteps {
+                    let prevLat = ctrl.lateralOffset
+                    ctrl.step(dt: 0.05, baseForwardSpeedMS: 11.0, steerInput: steer, isPaused: false, field: field)
+                    XCTAssertLessThan(abs(ctrl.lateralOffset - prevLat), 4.0,
+                                      "Teleport detected on \(workout.name) steer=\(steer) at dist=\(ctrl.visualDistance)")
+                    let sNow = course.sampleForRide(atDistance: ctrl.visualDistance)
+                    let hr = SkyIslandsField.horizontalRight(from: sNow)
+                    let wx = sNow.position.x + hr.x * ctrl.lateralOffset
+                    let wz = sNow.position.z + hr.z * ctrl.lateralOffset
+                    for isl in field.islands where abs(isl.courseDistance - Float(sNow.distance)) < isl.topRadius * 1.8 + 40.0 {
+                        let localY = ctrl.lastWorldY - isl.worldPosition.y
+                        let hullR = isl.maxHullRadius(inLocalYRange: localY - 1.5, localY + 5.2)
+                        if hullR > 0.1 {
+                            let dXZ = hypot(wx - isl.worldPosition.x, wz - isl.worldPosition.z)
+                            XCTAssertGreaterThanOrEqual(dXZ, hullR + 5.0,
+                                                        "Wingtip clearance violated on \(workout.name) island \(isl.id) at dist=\(ctrl.visualDistance)")
+                        }
+                    }
+                }
+            }
+        }
     }
 
     @MainActor
@@ -433,13 +681,13 @@ final class SkyIslandsTests: XCTestCase {
                     )
                 }
                 // Also verify strict island non-penetration against all real generated islands on this built-in workout
-                for isl in built.field.islands where abs(isl.courseDistance - Float(sNow.distance)) < isl.topRadius * 1.8 + 30.0 {
+                for isl in built.field.islands where abs(isl.courseDistance - Float(sNow.distance)) < isl.topRadius * 1.8 + 50.0 {
                     let hullR = isl.hullRadius(atLocalY: state.worldY - isl.worldPosition.y)
                     if hullR > 0.1 {
                         let dXZ = hypot(wx - isl.worldPosition.x, wz - isl.worldPosition.z)
                         XCTAssertGreaterThanOrEqual(
-                            dXZ, hullR + 2.2,
-                            "Rider clipped real island \(isl.id) on \(workout.name) at t=\(engine.elapsed) (lat=\(state.lateralOffset))"
+                            dXZ, hullR + 5.0,
+                            "Gossamer airplane clipped real island \(isl.id) on \(workout.name) at t=\(engine.elapsed) (lat=\(state.lateralOffset))"
                         )
                     }
                 }
@@ -450,7 +698,7 @@ final class SkyIslandsTests: XCTestCase {
         checkWorkoutClearance(workoutName: "Baird", seekSec: 1070.0, steer: 1.0)
         checkWorkoutClearance(workoutName: "Summit", seekSec: 500.0, steer: -1.0)
 
-        // Generated-workout corridor-edge smoothness check (Pettit Pass ~1384.85s holding left past island 339)
+        // Generated-workout corridor-edge smoothness check (Pettit Pass holding left along edge)
         if let pettit = Workout.sampleLibrary.first(where: { $0.name.localizedCaseInsensitiveContains("Pettit") }) {
             let (engine, cleanup) = makeIsolatedEngine(workout: pettit)
             defer { cleanup() }
@@ -463,7 +711,7 @@ final class SkyIslandsTests: XCTestCase {
                 engine.advanceClock(dt: 0.05)
                 maxStep = max(maxStep, abs(engine.skyFlightState.lateralOffset - prevLat))
             }
-            XCTAssertLessThan(maxStep, 3.5, "Pettit Pass corridor-edge shear must peel smoothly without lateral teleports")
+            XCTAssertLessThan(maxStep, 4.0, "Pettit Pass corridor-edge shear must peel smoothly without lateral teleports")
         }
 
         // Verify seeking/resetting onto previously colliding timestamps spawns strictly outside island hulls (even while paused!)
@@ -482,11 +730,11 @@ final class SkyIslandsTests: XCTestCase {
             let hr = SkyIslandsField.horizontalRight(from: sNow)
             let wx = sNow.position.x + hr.x * state.lateralOffset
             let wz = sNow.position.z + hr.z * state.lateralOffset
-            for isl in field.islands where abs(isl.courseDistance - Float(sNow.distance)) < isl.topRadius * 1.8 + 30.0 {
+            for isl in field.islands where abs(isl.courseDistance - Float(sNow.distance)) < isl.topRadius * 1.8 + 50.0 {
                 let hullR = isl.hullRadius(atLocalY: state.worldY - isl.worldPosition.y)
                 if hullR > 0.1 {
                     let dXZ = hypot(wx - isl.worldPosition.x, wz - isl.worldPosition.z)
-                    XCTAssertGreaterThanOrEqual(dXZ, hullR + 2.4,
+                    XCTAssertGreaterThanOrEqual(dXZ, hullR + 5.2,
                                                 "Seeking to \(sec)s in \(workout.name) must not spawn inside island \(isl.id)")
                 }
             }
@@ -568,21 +816,33 @@ final class SkyIslandsTests: XCTestCase {
 
     @MainActor
     func testWingedSkyBicycleAndSkyIslandsSnapshotRenderCleanly() throws {
-        // 1. Verify winged sky-bicycle geometry & translucent wing sails
+        // 1. Verify full Gossamer human-powered airplane geometry (10m wingspan, reclining pilot & pedal-driven propeller)
         let pose = RiderAnimator.snapPose(
             cadenceRPM: 88, speedMS: 10.5, curvature: 0.0, powerFraction: 0.85,
             crankAngle: 0.8, isPaused: false, visualTime: 4.0
         )
-        var baseVerts: [RideVertex] = []
-        var wingedVerts: [RideVertex] = []
-        var wingSails: [RideVertex] = []
-        RiderMeshBuilder.build(pose: pose, gliderWings: false, into: &baseVerts)
-        RiderMeshBuilder.build(pose: pose, gliderWings: true, wingFlex: 0.35, into: &wingedVerts)
-        RiderMeshBuilder.buildGliderWingSails(wingFlex: 0.35, into: &wingSails)
+        var planeVerts: [RideVertex] = []
+        var planeSails: [RideVertex] = []
+        var pausedSails: [RideVertex] = []
+        RiderMeshBuilder.build(pose: pose, gliderWings: true, wingFlex: 0.35, cadenceRPM: 88, into: &planeVerts)
+        RiderMeshBuilder.buildGliderWingSails(wingFlex: 0.35, crankAngle: pose.crankAngle, cadenceRPM: 88, isPaused: false, into: &planeSails)
+        RiderMeshBuilder.buildGliderWingSails(wingFlex: 0.35, crankAngle: pose.crankAngle, cadenceRPM: 0, isPaused: true, into: &pausedSails)
 
-        XCTAssertGreaterThan(wingedVerts.count, baseVerts.count + 500, "Glider wing carbon frame should add frame geometry")
-        XCTAssertGreaterThan(wingSails.count, 100, "Translucent glider wing & V-tail sails should emit triangles")
-        XCTAssertEqual(wingSails.count % 3, 0)
+        let minX = planeSails.map(\.position.x).min() ?? 0
+        let maxX = planeSails.map(\.position.x).max() ?? 0
+        XCTAssertEqual(maxX - minX, RiderMeshBuilder.gossamerWingspanMeters, accuracy: 0.15,
+                       "Gossamer airplane wingspan must span ~10m broadly across the pilot")
+        XCTAssertGreaterThan(planeVerts.count, 3000, "Gossamer airframe + reclining pilot should emit full articulated geometry")
+        XCTAssertEqual(planeSails.count % 3, 0)
+        // Verify subtle pedal-driven propeller blur disc (`effectKind == 5`) appears while pedaling & vanishes when paused
+        let propBlurActiveVerts = planeSails.filter { Int(round($0.extra.x)) == 5 }
+        let propBlurPausedVerts = pausedSails.filter { Int(round($0.extra.x)) == 5 }
+        XCTAssertGreaterThan(propBlurActiveVerts.count, 30, "Active pedaling should drive the subtle propeller motion disc")
+        XCTAssertTrue(propBlurPausedVerts.isEmpty, "Paused state should hide propeller motion blur disc")
+        if let firstProp = propBlurActiveVerts.first {
+            XCTAssertEqual(firstProp.extra.z, pose.crankAngle * 3.0, accuracy: 0.001,
+                           "Propeller rotation angle must stay locked to pedal crankAngle at 3:1 integer ratio")
+        }
 
         // 2. Verify Metal shader compilation and HDR snapshot render of Sky Islands (both low & panoramic high views)
         guard let renderer = MetalRideRenderer(engine: nil, loadCustomAssets: false) else {

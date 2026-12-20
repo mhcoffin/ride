@@ -32,12 +32,207 @@ public struct SkyIsland: Identifiable, Sendable {
     public let isOuterVista: Bool
     public let seed: UInt64
 
-    /// Conservative broadleaf archetype bounds at scale 1.0 (derived from `NatureMeshBuilder.buildBroadleafTreeMesh`).
-    public static let broadleafUnitHeight: Float = 13.6
+    /// Conservative tree archetype bounds at scale 1.0 covering broadleaf, birch, and conifer variants.
+    public static let broadleafUnitHeight: Float = 14.8
     public static let broadleafUnitCrownRadius: Float = 6.2
-    public static let maxCompanionScaleRatio: Float = 0.56
-    public static let maxCompanionRadialFrac: Float = 0.48
-    public static let maxHeroOffsetFrac: Float = 0.14
+    public static let maxCompanionScaleRatio: Float = 0.70
+    public static let maxCompanionRadialFrac: Float = 0.64
+    public static let maxHeroOffsetFrac: Float = 0.24
+
+    /// Deterministic radial outline noise shared by island plateau contours, cliff rock, waterfalls & flora.
+    public static func radialNoise(angle: Float, ringFrac: Float, seed: UInt64) -> Float {
+        let s1 = Float(seed & 0x3FF) * 0.013
+        let s2 = Float((seed >> 10) & 0x3FF) * 0.017
+        let s3 = Float((seed >> 20) & 0x3FF) * 0.019
+        let lobe1 = sin(angle * 3.0 + s1 + ringFrac * 1.4) * 0.13
+        let lobe2 = cos(angle * 5.0 - s2 + ringFrac * 2.2) * 0.075
+        let lobe3 = sin(angle * 7.0 + s3 - ringFrac * 3.1) * 0.038
+        return 1.0 + lobe1 + lobe2 + lobe3
+    }
+
+    /// Deterministic highland pond center (island-local XZ), radius (meters) & water elevation feeding the island's brook/waterfall.
+    public var pondSpec: (center: SIMD2<Float>, radius: Float, waterY: Float) {
+        let s0 = Float((seed >> 5) & 0xFF) / 255.0
+        let s1 = Float((seed >> 13) & 0xFF) / 255.0
+        let s2 = Float((seed >> 21) & 0xFF) / 255.0
+        // Offset the spring pond opposite the waterfall lip so a meandering stream winds gracefully across the meadow!
+        let baseAng: Float = hasWaterfall
+            ? (waterfallAngle + .pi + (s0 - 0.5) * 0.85)
+            : (s0 * .pi * 2.0)
+        let offsetFrac: Float = hasWaterfall ? (0.16 + s1 * 0.14) : (0.06 + s1 * 0.14)
+        let c = SIMD2<Float>(cos(baseAng) * topRadius * offsetFrac, sin(baseAng) * topRadius * offsetFrac)
+        let r = topRadius * (0.20 + s2 * 0.08)
+        let baseDome = max(0.0, 1.0 - offsetFrac * offsetFrac) * min(6.2, topRadius * 0.15)
+        let waterY = max(0.55, baseDome - 0.50)
+        return (c, r, waterY)
+    }
+
+    /// Shared meandering brook path geometry from the highland spring pond to the waterfall rim spillway.
+    /// Used identically by terrain carving (`topSurfaceSample`) and water mesh generation (`SkyIslandsMeshBuilder`).
+    public func brookPathSpec() -> (origin: SIMD2<Float>, dir: SIMD2<Float>, perp: SIMD2<Float>, length: Float, pondWaterY: Float, s2: Float, meanderSign: Float) {
+        let pond = pondSpec
+        let dir = SIMD2<Float>(cos(waterfallAngle), sin(waterfallAngle))
+        let lipRim = topRadius * Self.radialNoise(angle: waterfallAngle, ringFrac: 0.0, seed: seed) * 1.03
+        let lipPt = dir * lipRim
+        let seg = lipPt - pond.center
+        let segLen = max(2.0, simd_length(seg))
+        let segDir = seg / segLen
+        let segPerp = SIMD2<Float>(-segDir.y, segDir.x)
+        let s2 = Float((seed >> 10) & 0x3FF) * 0.029
+        let meanderSign: Float = ((seed & 1) == 0) ? 1.0 : -1.0
+        return (pond.center, segDir, segPerp, segLen, pond.waterY, s2, meanderSign)
+    }
+
+    /// Deterministic lobed shoreline radius of the highland spring pond at angle `ang` (radians) around `pondSpec.center`.
+    /// Shared by terrain carving, pond water disc generation, and the meandering brook outlet start `brookOutletU`.
+    public func pondBoundaryRadius(atAngle ang: Float) -> Float {
+        let s1 = Float(seed & 0x3FF) * 0.023
+        let s2 = Float((seed >> 10) & 0x3FF) * 0.029
+        let lobe = 1.0 + sin(ang * 2.0 + s1) * 0.14 + cos(ang * 3.0 - s2) * 0.09
+        return max(2.2, pondSpec.radius * lobe)
+    }
+
+    /// Normalized brook coordinate `u` where the meandering brook leaves the actual lobed pond shoreline.
+    public func brookOutletU() -> Float {
+        let spec = brookPathSpec()
+        let outletAng = atan2(spec.dir.y, spec.dir.x)
+        let lobedR = pondBoundaryRadius(atAngle: outletAng)
+        return max(0.05, min(0.62, (lobedR * 0.94) / max(2.0, spec.length)))
+    }
+
+    /// Evaluates the shared brook centerline point, surface water elevation, and half-width at normalized `u in [0...1]`.
+    public func brookSample(atU uRaw: Float) -> (centerXZ: SIMD2<Float>, waterY: Float, halfWidth: Float, perp: SIMD2<Float>) {
+        let u = max(0.0, min(1.0, uRaw))
+        let spec = brookPathSpec()
+        let uStart = brookOutletU()
+        let tDown = max(0.0, min(1.0, (u - uStart) / max(0.1, 1.0 - uStart)))
+        let meanderAmp = topRadius * 0.085 * sin(tDown * .pi)
+        let meander = sin(tDown * .pi * 2.0 + spec.s2 * 0.5) * meanderAmp * spec.meanderSign
+        let centerXZ = spec.origin + spec.dir * (u * spec.length) + spec.perp * meander
+        // Stay level with the spring pond across the outlet (`u <= uStart`), then slope smoothly down to the waterfall lip!
+        let waterY = spec.pondWaterY * (1.0 - tDown * tDown) + (-0.28) * (tDown * tDown)
+        let halfWidth = max(2.8, waterfallWidth * (0.46 + 0.12 * tDown))
+        return (centerXZ, waterY, halfWidth, spec.perp)
+    }
+
+    /// Conservative analytical upper bound of the smoothly contoured top ground elevation above `worldPosition.y`.
+    public var maxTopSurfaceHeight: Float {
+        min(6.2, topRadius * 0.15) + min(3.2, topRadius * 0.085) + min(1.3, topRadius * 0.036) + 0.65
+    }
+
+    /// Strict conservative maximum horizontal hull radius across all vertical levels `localY` of this island.
+    public var maxHullRadius: Float {
+        let rockPeak = topRadius * 1.48 // strictly >= 1.05 * 1.40 = 1.47 cliff overhang bulge
+        let heroPeak = topRadius * Self.maxHeroOffsetFrac + heroTreeScale * Self.broadleafUnitCrownRadius
+        let compPeak = topRadius * Self.maxCompanionRadialFrac + heroTreeScale * Self.maxCompanionScaleRatio * Self.broadleafUnitCrownRadius
+        return max(rockPeak, max(heroPeak, compPeak)) + 0.15
+    }
+
+    private var hullTopLimit: Float { canopyHeight + 5.0 }
+    private var hullBotLimit: Float { -depth - 4.5 }
+
+    /// Evaluates the conservative maximum hull radius across a vertical interval `[minLocalY, maxLocalY]`
+    /// (e.g., spanning a banked 10m Gossamer airplane's fuselage & raised wingtips).
+    public func maxHullRadius(inLocalYRange minLocalY: Float, _ maxLocalY: Float) -> Float {
+        let lo = min(minLocalY, maxLocalY)
+        let hi = max(minLocalY, maxLocalY)
+        if hi < hullBotLimit || lo > hullTopLimit { return 0 }
+        var best = max(hullRadius(atLocalY: lo), hullRadius(atLocalY: hi))
+        let mid = 0.5 * (lo + hi)
+        best = max(best, hullRadius(atLocalY: mid))
+        // Always check critical cliff/rim inflection heights if they lie inside [lo, hi]
+        let rimLipY: Float = 0.0
+        let mossBulgeY: Float = -0.07 * depth
+        if rimLipY >= lo && rimLipY <= hi {
+            best = max(best, hullRadius(atLocalY: rimLipY))
+        }
+        if mossBulgeY >= lo && mossBulgeY <= hi {
+            best = max(best, hullRadius(atLocalY: mossBulgeY))
+        }
+        return best
+    }
+
+    /// Evaluates the smoothly contoured grassy plateau height, bank moisture `[0...1]`, and water depth (`>0` inside pond/stream)
+    /// at island-local `(localX, localZ)`. Shared 1:1 between terrain mesh, water mesh, waterfall lip, and flora placement!
+    public func topSurfaceSample(localX: Float, localZ: Float) -> (y: Float, moisture: Float, waterDepth: Float) {
+        let r = hypot(localX, localZ)
+        let ang = atan2(localZ, localX)
+        let rimScale = max(0.70, Self.radialNoise(angle: ang, ringFrac: 0.0, seed: seed))
+        let rNorm = min(1.06, r / max(1.0, topRadius * rimScale))
+
+        let s1 = Float(seed & 0x3FF) * 0.023
+        let s2 = Float((seed >> 10) & 0x3FF) * 0.029
+        let s3 = Float((seed >> 20) & 0x3FF) * 0.031
+
+        // 1. Pond & brook proximity masks computed first so surrounding hills calm smoothly into water banks (zero floating water!)
+        let pond = pondSpec
+        let dp = SIMD2<Float>(localX - pond.center.x, localZ - pond.center.y)
+        let pondAng = atan2(dp.y, dp.x)
+        let pondR = pondBoundaryRadius(atAngle: pondAng)
+        let dPond = hypot(dp.x, dp.y)
+        let pondBedMask = 1.0 - smoothstepFloat(pondR * 0.72, pondR * 0.96, dPond)
+        let pondEmbankMask = 1.0 - smoothstepFloat(pondR * 1.16, pondR * 1.78, dPond)
+        let pondWaterMask = 1.0 - smoothstepFloat(pondR * 0.92, pondR * 1.06, dPond)
+
+        var chBedMask: Float = 0.0
+        var chEmbankMask: Float = 0.0
+        var chWaterMask: Float = 0.0
+        var chWaterY: Float = pond.waterY
+        if hasWaterfall {
+            let spec = brookPathSpec()
+            let rel = SIMD2<Float>(localX, localZ) - spec.origin
+            let u = simd_dot(rel, spec.dir) / spec.length
+            if u >= -0.06 && u <= 1.08 {
+                let uClamped = max(0.0, min(1.0, u))
+                let bs = brookSample(atU: uClamped)
+                let across = abs(simd_dot(SIMD2<Float>(localX, localZ) - bs.centerXZ, bs.perp))
+                let endEnv = smoothstepFloat(-0.04, 0.08, u) * (1.0 - smoothstepFloat(1.03, 1.08, u))
+                chBedMask = (1.0 - smoothstepFloat(bs.halfWidth * 0.62, bs.halfWidth * 0.96, across)) * endEnv
+                chEmbankMask = (1.0 - smoothstepFloat(bs.halfWidth * 1.16, bs.halfWidth * 2.30, across)) * endEnv
+                chWaterMask = (1.0 - smoothstepFloat(bs.halfWidth * 0.88, bs.halfWidth * 1.08, across)) * endEnv
+                chWaterY = bs.waterY
+            }
+        }
+
+        // 2. Gently domed highland meadow plateau with smooth terraced rolling hills (faded cleanly near water banks)
+        let waterCalm = max(pondEmbankMask, chEmbankMask)
+        let domeAmp = min(6.2, topRadius * 0.15)
+        let dome = max(0.0, 1.0 - rNorm * rNorm) * domeAmp
+        let hillEnv = (1.0 - smoothstepFloat(0.58, 1.00, rNorm)) * (1.0 - waterCalm * 0.92)
+        let freq1 = 2.6 / max(12.0, topRadius)
+        let freq2 = 5.4 / max(12.0, topRadius)
+        let hill1 = sin(localX * freq1 + s1) * cos(localZ * freq1 - s2) * min(3.2, topRadius * 0.085)
+        let hill2 = sin((localX * 0.74 + localZ * 0.67) * freq2 + s3) * min(1.3, topRadius * 0.036)
+        let terraceWave = sin(rNorm * .pi * 2.5 + s1 * 0.4) * 0.30 * hillEnv
+        var y = dome + (hill1 + hill2) * hillEnv + terraceWave
+
+        // Frame pond & brook shorelines cleanly above their water surfaces so water NEVER floats above the meadow!
+        let pondBankFloor = pond.waterY + 0.34
+        y = y * (1.0 - pondEmbankMask) + max(y, pondBankFloor) * pondEmbankMask
+        if chEmbankMask > 0.001 {
+            let brookBankFloor = chWaterY + 0.32
+            y = y * (1.0 - chEmbankMask) + max(y, brookBankFloor) * chEmbankMask
+        }
+
+        // Carve smooth deep pond basin & meandering brook trough cleanly below their water levels
+        let pondBedTarget = pond.waterY - (0.55 + 0.85 * (1.0 - smoothstepFloat(0.0, pondR * 0.82, dPond)))
+        y = y * (1.0 - pondBedMask) + min(y, pondBedTarget) * pondBedMask
+        if chBedMask > 0.001 {
+            let brookBedTarget = chWaterY - 1.10
+            y = y * (1.0 - chBedMask) + min(y, brookBedTarget) * chBedMask
+        }
+
+        // Gentle overhang roll-off right at the outer dry turf lip (skip inside brook spillway so channel banks stay crisp)
+        let rimRoll = smoothstepFloat(0.92, 1.05, rNorm) * (1.0 - chEmbankMask * 0.85)
+        y -= rimRoll * min(1.1, topRadius * 0.032)
+
+        let moisture = min(1.0, max(pondEmbankMask * 0.92, chEmbankMask * 0.90))
+        let pondDepth = max(0.0, pond.waterY - y) * pondWaterMask
+        let brookDepth = hasWaterfall ? (max(0.0, chWaterY - y) * chWaterMask) : 0.0
+        let waterDepth = max(pondDepth, brookDepth)
+
+        return (y, moisture, waterDepth)
+    }
 
     /// Shared tapered craggy cliff profile used by both `SkyIslandsMeshBuilder` and `hullRadius(atLocalY:)`.
     public static let cliffProfile: [(df: Float, rScale: Float, moss: Float)] = [
@@ -66,30 +261,30 @@ public struct SkyIsland: Identifiable, Sendable {
         return 0.0
     }
 
-    /// Exact aerodynamic hull radius enclosing 100% of the island's rendered grass rim, cliff rock, hanging spires,
-    /// shrubs, and transformed hero + companion tree crowns/branches. Smoothly tapers to 0 at vertical bounds.
+    /// Exact aerodynamic hull radius enclosing 100% of the island's rendered grass terrain, cliff rock, hanging spires,
+    /// boulders, shrubs, and transformed hero + companion tree groves. Smoothly tapers to 0 at vertical bounds without steps.
     public func hullRadius(atLocalY localY: Float) -> Float {
-        let topLimit = canopyHeight + 3.5
-        let botLimit = -depth - 1.5
+        let topLimit = hullTopLimit
+        let botLimit = hullBotLimit
         if localY > topLimit || localY < botLimit {
             return 0
         }
         if localY >= 0 {
-            let domePeak = min(2.8, topRadius * 0.19)
-            // 1. Overhanging lush turf dome + perimeter shrubs (tapers smoothly above shrub height)
-            let domeTop = domePeak + 4.2
-            let domeR = topRadius * 1.44 * (1.0 - smoothstepFloat(domePeak * 0.4, domeTop, localY))
+            let domePeak = maxTopSurfaceHeight
+            // 1. Overhanging contoured lush meadow + perimeter boulders & shrubs (matches 1.47R cliff lip at y=0 for C0 continuity!)
+            let domeTop = domePeak + 5.2
+            let domeR = topRadius * 1.47 * (1.0 - smoothstepFloat(domePeak * 0.45, domeTop, localY))
 
-            // 2. Hero broadleaf crown & woody branch envelope (stays full width through canopy, tapers cleanly at apex)
+            // 2. Hero crowning tree grove envelope (stays full width through canopy, tapers cleanly at apex)
             let heroFullR = topRadius * Self.maxHeroOffsetFrac + heroTreeScale * Self.broadleafUnitCrownRadius
             let heroR = heroFullR * (1.0 - smoothstepFloat(canopyHeight - 1.0, topLimit, localY))
 
-            // 3. Companion broadleaf crown envelope (present on medium & large islands, R > 10.5m)
+            // 3. Companion broadleaf / birch / conifer grove envelope across the rolling plateau
             let compTop = domePeak + heroTreeScale * Self.maxCompanionScaleRatio * Self.broadleafUnitHeight
             let compFullR = topRadius * Self.maxCompanionRadialFrac
                 + heroTreeScale * Self.maxCompanionScaleRatio * Self.broadleafUnitCrownRadius
             let compR = (topRadius > 10.5)
-                ? compFullR * (1.0 - smoothstepFloat(compTop - 1.0, compTop + 2.5, localY))
+                ? compFullR * (1.0 - smoothstepFloat(compTop - 1.0, compTop + 2.8, localY))
                 : 0.0
 
             return max(domeR, max(heroR, compR))
@@ -98,11 +293,13 @@ public struct SkyIsland: Identifiable, Sendable {
             // Account for ±0.032*D vertical ledge jitter by evaluating the wider upper neighbor df-0.05
             let rawScale = max(Self.interpolatedCliffScale(atDepthFrac: max(0.0, df - 0.05)),
                                Self.interpolatedCliffScale(atDepthFrac: df))
-            // 1.42 strictly encloses radialNoise (<=1.27) * facet (<=1.075) = 1.365 plus tip offset
-            let rockBodyR = topRadius * rawScale * 1.42 + (df > 0.80 ? topRadius * 0.12 : 0.0)
+            // Smooth continuous tip-offset margin (zero step discontinuity at df=0.80!)
+            let tipOffset = smoothstepFloat(0.70, 0.90, df) * (topRadius * 0.12)
+            // 1.40 strictly encloses radialNoise (<=1.243) * facet (<=1.075) = 1.336 plus smooth tip offset
+            let rockBodyR = topRadius * rawScale * 1.40 + tipOffset
             // Enclose hanging rocky root-spires tucked beneath the upper cliff (radFrac <= 0.52, spireR <= 0.11, df <= 0.56)
             let spireFloor = (topRadius * 0.68 + 0.5) * (1.0 - smoothstepFloat(0.56, 0.72, df))
-            let botTaper = smoothstepFloat(botLimit, -depth + 0.4, localY)
+            let botTaper = smoothstepFloat(botLimit, -depth + 0.5, localY)
             return max(rockBodyR, spireFloor) * botTaper
         }
     }
@@ -196,15 +393,15 @@ public struct SkyJetStream: Identifiable, Sendable {
 
 /// Complete deterministic Sky Islands field generated from a workout's `Course`.
 public struct SkyIslandsField: Sendable {
-    public static let maxSteerLateralMeters: Float = 98.0
-    public static let minCloudClearanceMeters: Float = 3.2
-    public static let maxAltitudeAboveCloudMeters: Float = 104.0
+    public static let maxSteerLateralMeters: Float = 185.0
+    public static let minCloudClearanceMeters: Float = 3.8
+    public static let maxAltitudeAboveCloudMeters: Float = 155.0
     /// Shared longitudinal ring spacing (meters) between the rendered cloudscape mesh and flight clearance query.
-    public static let cloudRingStep: Float = 7.5
+    public static let cloudRingStep: Float = 9.0
     /// Shared lateral ring offsets (meters) between the rendered cloudscape mesh and flight clearance query.
     public static let cloudLatOffsets: [Float] = [
-        -420, -320, -240, -180, -135, -100, -76, -56, -40, -30, -20, -10, 0,
-         10, 20, 30, 40, 56, 76, 100, 135, 180, 240, 320, 420
+        -760, -580, -440, -330, -245, -185, -145, -110, -82, -58, -38, -20, 0,
+          20,   38,   58,   82,  110,  145,  185,  245,  330, 440, 580, 760
     ]
 
     public let course: Course
@@ -225,16 +422,16 @@ public struct SkyIslandsField: Sendable {
         return lenSq > 1e-6 ? (raw / sqrt(lenSq)) : SIMD3<Float>(0, 0, -1)
     }
 
-    /// Evaluates the primary lateral cloud gap center (meters) along the course so riders can steer through passes.
+    /// Evaluates the primary lateral cloud gap center (meters) along the course so pilots can steer through passes.
     public func primaryCloudGapLateral(atDistance s: Float) -> Float {
         let phase = Float(seed & 0xFFFF) * 0.0003
-        return sin(s * 0.0052 + phase) * 56.0 + cos(s * 0.0021 - phase * 1.7) * 26.0
+        return sin(s * 0.0036 + phase) * 92.0 + cos(s * 0.0016 - phase * 1.7) * 42.0
     }
 
     /// Evaluates the secondary cloud gap center (meters) smoothly out of phase with the primary gap (C-infinity continuous).
     public func secondaryCloudGapLateral(atDistance s: Float) -> Float {
         let phase = Float((seed >> 16) & 0xFFFF) * 0.0003
-        return sin(s * 0.0044 + phase + 2.45) * 62.0 + cos(s * 0.0027 - phase * 1.3) * 24.0
+        return sin(s * 0.0031 + phase + 2.45) * 98.0 + cos(s * 0.0020 - phase * 1.3) * 38.0
     }
 
     /// Evaluates workout-driven sculpted cloudscape surface elevation (world Y meters) at `(distance, lateral)`.
@@ -250,15 +447,15 @@ public struct SkyIslandsField: Sendable {
         let s = Float(sample.distance)
         // Smooth effort factor derived from CourseGenerator's distance-smoothed mountainScale (0.55..2.20)
         let smoothEffort = max(0.0, min(1.5, (sample.mountainScale - 0.68) * 0.92))
-        let effortLift = smoothEffort * 21.0
-        let ridgeWave = 0.55 + 0.45 * sin(s * 0.0085 + 0.7) * cos(s * 0.0039 - 0.4)
-        let baseDeck = sample.position.y - 5.0 + effortLift * (0.58 + 0.42 * ridgeWave)
+        let effortLift = smoothEffort * 24.0
+        let ridgeWave = 0.55 + 0.45 * sin(s * 0.0072 + 0.7) * cos(s * 0.0033 - 0.4)
+        let baseDeck = sample.position.y - 6.0 + effortLift * (0.58 + 0.42 * ridgeWave)
 
         // Billowing multi-scale cumulus lobes across (s, x)
-        let b1 = sin(s * 0.017 + x * 0.023 + 0.6) * cos(x * 0.019 - s * 0.011)
-        let b2 = sin(s * 0.041 - x * 0.037 + 2.1) * 0.50
-        let b3 = cos(s * 0.078 + x * 0.064 - 1.3) * 0.24
-        let billowHeight = (b1 * 6.5 + b2 * 3.8 + b3 * 1.9) * (0.65 + 0.55 * smoothEffort)
+        let b1 = sin(s * 0.013 + x * 0.016 + 0.6) * cos(x * 0.014 - s * 0.009)
+        let b2 = sin(s * 0.031 - x * 0.026 + 2.1) * 0.50
+        let b3 = cos(s * 0.058 + x * 0.048 - 1.3) * 0.24
+        let billowHeight = (b1 * 7.5 + b2 * 4.2 + b3 * 2.1) * (0.65 + 0.55 * smoothEffort)
 
         // Sculpted flanking cumulus massifs outside the central corridor + navigable gaps inside the corridor
         let gap1 = primaryCloudGapLateral(atDistance: s)
@@ -266,13 +463,13 @@ public struct SkyIslandsField: Sendable {
         let dGap1 = abs(x - gap1)
         let dGap2 = abs(x - gap2)
         // Smooth U-shaped cloud canyon carved cleanly through cloud mountains
-        let gapCarve1 = exp(-pow(dGap1 / 24.0, 2.0)) * (8.5 + effortLift * 0.62)
-        let gapCarve2 = exp(-pow(dGap2 / 19.0, 2.0)) * (5.5 + effortLift * 0.40)
+        let gapCarve1 = exp(-pow(dGap1 / 38.0, 2.0)) * (10.5 + effortLift * 0.64)
+        let gapCarve2 = exp(-pow(dGap2 / 30.0, 2.0)) * (7.0 + effortLift * 0.42)
         let gapCarve = max(gapCarve1, gapCarve2)
 
         // Flanking cloud ridges swell taller beside the gaps and along outer horizons for dramatic framing
-        let corridorWall = smoothstepFloat(32.0, 125.0, abs(x)) * (9.0 + effortLift * 0.70)
-        let farBillow = smoothstepFloat(110.0, 280.0, abs(x)) * (14.0 + 12.0 * abs(sin(s * 0.006 + x * 0.009)))
+        let corridorWall = smoothstepFloat(70.0, 225.0, abs(x)) * (11.0 + effortLift * 0.72)
+        let farBillow = smoothstepFloat(210.0, 520.0, abs(x)) * (18.0 + 14.0 * abs(sin(s * 0.0045 + x * 0.0065)))
 
         return baseDeck + billowHeight + corridorWall + farBillow - gapCarve
     }
@@ -377,33 +574,41 @@ public struct SkyIslandsField: Sendable {
         var thermals: [SkyThermalZone] = []
         var jetStreams: [SkyJetStream] = []
 
-        // 1. Floating Sky Islands (staggered hero, mid-corridor, high panoramic & outer vista islands)
+        // 1. Floating Sky Islands — grand scale: 5x-10x the 10m Gossamer wingspan (50m-100m diameter!)
+        let wingspan = RiderMeshBuilder.gossamerWingspanMeters
+        func maxTopDome(radius r: Float) -> Float {
+            min(6.2, r * 0.15) + min(3.2, r * 0.085) + min(1.3, r * 0.036) + 0.65
+        }
         var nextIslandID = 0
-        var s: Float = 55.0
+        var s: Float = 88.0
         var sideFlip: Float = 1.0
-        while s < maxDist - 40.0 {
+        while s < maxDist - 60.0 {
             let sample = course.sample(atDistance: Double(s))
             let hRight = horizontalRight(from: sample)
             let gapCenter = tempField.primaryCloudGapLateral(atDistance: s)
 
-            // 1A. Primary corridor hero island (close enough to drift past and feel aerodynamic shear!)
+            // 1A. Primary corridor hero island (5.6x - 9.0x wingspan diameter => topRadius 28..45m)
             let heroSide: Float = (rng.nextUnit() < 0.65) ? sideFlip : -sideFlip
             sideFlip = -sideFlip
-            var heroLat = heroSide * rng.nextRange(20.0, 68.0)
+            var heroLat = heroSide * rng.nextRange(44.0, 118.0)
             // Avoid blocking dead center of the primary cloud gap so gaps remain inviting flight paths
-            if abs(heroLat - gapCenter) < 16.0 {
-                heroLat += (heroLat >= gapCenter ? 18.0 : -18.0)
+            if abs(heroLat - gapCenter) < 34.0 {
+                heroLat += (heroLat >= gapCenter ? 36.0 : -36.0)
             }
-            heroLat = max(-76.0, min(76.0, heroLat))
+            heroLat = max(-124.0, min(124.0, heroLat))
             let heroCloudY = tempField.cloudSurfaceHeight(sample: sample, lateral: heroLat)
-            let heroRadius = rng.nextRange(10.0, 17.5)
-            let heroDepth = heroRadius * rng.nextRange(1.25, 1.65)
-            let heroTreeScale = max(0.85, min(2.25, heroRadius * rng.nextRange(0.115, 0.140)))
-            let heroCanopyH = min(2.8, heroRadius * 0.19) + heroTreeScale * SkyIsland.broadleafUnitHeight
-            let heroAltAboveCloud = rng.nextRange(18.0, 44.0) + heroDepth * 0.45
+            let heroRadius = rng.nextRange(wingspan * 2.8, wingspan * 4.5) // 56m - 90m diameter!
+            let heroDepth = heroRadius * rng.nextRange(0.78, 1.04)
+            let heroTreeScale = max(1.65, min(2.75, heroRadius * rng.nextRange(0.056, 0.072)))
+            let heroCanopyH = maxTopDome(radius: heroRadius) + heroTreeScale * SkyIsland.broadleafUnitHeight
+            // Stagger hero heights so low-to-mid islands showcase their contoured meadows, ponds, streams & groves from eye level!
+            let isLowMeadow = (nextIslandID % 2 == 0)
+            let heroAltAboveCloud = isLowMeadow
+                ? rng.nextRange(8.0, 18.0) + heroDepth * 0.36
+                : rng.nextRange(20.0, 40.0) + heroDepth * 0.48
             let heroTopPos = sample.position + hRight * heroLat + SIMD3<Float>(0, (heroCloudY - sample.position.y) + heroAltAboveCloud, 0)
-            let heroHasFall = rng.nextUnit() < 0.78
-            // Orient waterfall toward the rider's viewing corridor so cascading mist curtains shine in view!
+            let heroHasFall = rng.nextUnit() < 0.82
+            // Orient waterfall toward the pilot's viewing corridor so cascading mist curtains shine in view!
             let fallFacingAngle: Float = heroLat >= 0 ? Float.pi + rng.nextRange(-0.55, 0.55) : rng.nextRange(-0.55, 0.55)
 
             let hero = SkyIsland(
@@ -417,31 +622,33 @@ public struct SkyIslandsField: Sendable {
                 canopyHeight: heroCanopyH,
                 hasWaterfall: heroHasFall,
                 waterfallAngle: fallFacingAngle,
-                waterfallWidth: heroRadius * rng.nextRange(0.24, 0.42),
-                waterfallDrop: max(22.0, heroAltAboveCloud + 8.0),
+                waterfallWidth: heroRadius * rng.nextRange(0.18, 0.28),
+                waterfallDrop: max(28.0, min(92.0, heroAltAboveCloud + 10.0)),
                 isOuterVista: false,
                 seed: rng.next()
             )
-            if isIslandClear(hero, of: islands, padding: 14.0) {
+            if isIslandClear(hero, of: islands, padding: 34.0) {
                 islands.append(hero)
                 nextIslandID += 1
             }
 
-            // 1B. Companion floating islet or high panoramic sanctuary on the opposite flank
+            // 1B. Companion grand island or high panoramic sky-sanctuary on the opposite flank (5.0x - 9.6x wingspan)
             if rng.nextUnit() < 0.85 {
-                let compS = min(maxDist - 30.0, s + rng.nextRange(18.0, 42.0))
+                let compS = min(maxDist - 50.0, s + rng.nextRange(52.0, 105.0))
                 let compSample = course.sample(atDistance: Double(compS))
                 let compRight = horizontalRight(from: compSample)
                 let isHighSanctuary = rng.nextUnit() < 0.48
-                let compLat = -heroSide * rng.nextRange(22.0, isHighSanctuary ? 78.0 : 72.0)
+                let compLat = -heroSide * rng.nextRange(48.0, isHighSanctuary ? 128.0 : 120.0)
                 let compCloudY = tempField.cloudSurfaceHeight(sample: compSample, lateral: compLat)
-                let compRadius = isHighSanctuary ? rng.nextRange(11.0, 19.0) : rng.nextRange(7.5, 13.0)
-                let compDepth = compRadius * rng.nextRange(1.20, 1.55)
-                let compTreeScale = max(0.85, min(2.25, compRadius * rng.nextRange(0.115, 0.140)))
-                let compCanopyH = min(2.8, compRadius * 0.19) + compTreeScale * SkyIsland.broadleafUnitHeight
+                let compRadius = isHighSanctuary
+                    ? rng.nextRange(wingspan * 3.0, wingspan * 4.8) // 60m - 96m diameter
+                    : rng.nextRange(wingspan * 2.5, wingspan * 3.6) // 50m - 72m diameter
+                let compDepth = compRadius * rng.nextRange(0.85, 1.12)
+                let compTreeScale = max(1.55, min(2.75, compRadius * rng.nextRange(0.056, 0.072)))
+                let compCanopyH = maxTopDome(radius: compRadius) + compTreeScale * SkyIsland.broadleafUnitHeight
                 let compAlt = isHighSanctuary
-                    ? rng.nextRange(52.0, 88.0)
-                    : rng.nextRange(14.0, 34.0) + compDepth * 0.42
+                    ? rng.nextRange(72.0, 122.0)
+                    : rng.nextRange(16.0, 38.0) + compDepth * 0.54
                 let compTopPos = compSample.position + compRight * compLat + SIMD3<Float>(0, (compCloudY - compSample.position.y) + compAlt, 0)
                 let compFallAngle: Float = compLat >= 0 ? Float.pi + rng.nextRange(-0.6, 0.6) : rng.nextRange(-0.6, 0.6)
 
@@ -454,91 +661,91 @@ public struct SkyIslandsField: Sendable {
                     depth: compDepth,
                     heroTreeScale: compTreeScale,
                     canopyHeight: compCanopyH,
-                    hasWaterfall: rng.nextUnit() < 0.62,
+                    hasWaterfall: rng.nextUnit() < 0.68,
                     waterfallAngle: compFallAngle,
-                    waterfallWidth: compRadius * rng.nextRange(0.22, 0.36),
-                    waterfallDrop: max(20.0, min(68.0, compAlt * 0.92)),
+                    waterfallWidth: compRadius * rng.nextRange(0.16, 0.26),
+                    waterfallDrop: max(26.0, min(98.0, compAlt * 0.90)),
                     isOuterVista: false,
                     seed: rng.next()
                 )
-                if isIslandClear(comp, of: islands, padding: 14.0) {
+                if isIslandClear(comp, of: islands, padding: 34.0) {
                     islands.append(comp)
                     nextIslandID += 1
                 }
             }
 
-            // 1C. Outer grand panoramic island framing the deep golden-hour horizon
-            if rng.nextUnit() < 0.75 {
+            // 1C. Outer grand panoramic horizon island framing the golden cloud sea (7.6x - 12.4x wingspan)
+            if rng.nextUnit() < 0.80 {
                 let outerSide: Float = rng.nextUnit() < 0.5 ? -1.0 : 1.0
-                let outerLat = outerSide * rng.nextRange(148.0, 245.0)
+                let outerLat = outerSide * rng.nextRange(285.0, 470.0)
                 let outerCloudY = tempField.cloudSurfaceHeight(sample: sample, lateral: outerLat)
-                let outerRadius = rng.nextRange(16.0, 28.0)
-                let outerDepth = outerRadius * rng.nextRange(1.30, 1.75)
-                let outerTreeScale = max(0.85, min(2.45, outerRadius * rng.nextRange(0.115, 0.140)))
-                let outerCanopyH = min(2.8, outerRadius * 0.19) + outerTreeScale * SkyIsland.broadleafUnitHeight
-                let outerAlt = rng.nextRange(30.0, 108.0)
+                let outerRadius = rng.nextRange(wingspan * 3.8, wingspan * 6.2) // 76m - 124m diameter
+                let outerDepth = outerRadius * rng.nextRange(0.90, 1.22)
+                let outerTreeScale = max(1.85, min(2.95, outerRadius * rng.nextRange(0.052, 0.068)))
+                let outerCanopyH = maxTopDome(radius: outerRadius) + outerTreeScale * SkyIsland.broadleafUnitHeight
+                let outerAlt = rng.nextRange(42.0, 142.0)
                 let outerTopPos = sample.position + hRight * outerLat + SIMD3<Float>(0, (outerCloudY - sample.position.y) + outerAlt, 0)
                 let outerFallAngle: Float = outerLat >= 0 ? Float.pi + rng.nextRange(-0.4, 0.4) : rng.nextRange(-0.4, 0.4)
 
                 let outer = SkyIsland(
                     id: nextIslandID,
-                    courseDistance: s + rng.nextRange(-15.0, 20.0),
+                    courseDistance: s + rng.nextRange(-25.0, 35.0),
                     lateralOffset: outerLat,
                     worldPosition: outerTopPos,
                     topRadius: outerRadius,
                     depth: outerDepth,
                     heroTreeScale: outerTreeScale,
                     canopyHeight: outerCanopyH,
-                    hasWaterfall: rng.nextUnit() < 0.55,
+                    hasWaterfall: rng.nextUnit() < 0.58,
                     waterfallAngle: outerFallAngle,
-                    waterfallWidth: outerRadius * rng.nextRange(0.24, 0.38),
-                    waterfallDrop: max(26.0, min(78.0, outerAlt * 0.85)),
+                    waterfallWidth: outerRadius * rng.nextRange(0.18, 0.28),
+                    waterfallDrop: max(36.0, min(115.0, outerAlt * 0.85)),
                     isOuterVista: true,
                     seed: rng.next()
                 )
-                if isIslandClear(outer, of: islands, padding: 18.0) {
+                if isIslandClear(outer, of: islands, padding: 42.0) {
                     islands.append(outer)
                     nextIslandID += 1
                 }
             }
 
-            s += rng.nextRange(68.0, 96.0)
+            s += rng.nextRange(155.0, 220.0)
         }
         islands.sort { $0.courseDistance < $1.courseDistance }
 
-        // 2. Updraft & Downdraft Thermal Columns (placed clear of island cores, alternating invitingly!)
+        // 2. Updraft & Downdraft Thermal Columns (placed clear of grand islands, reaching panoramic heights!)
         var nextThermalID = 0
-        var ts: Float = 85.0
+        var ts: Float = 95.0
         var placeUpdraft = true
-        while ts < maxDist - 60.0 {
+        while ts < maxDist - 70.0 {
             let sample = course.sample(atDistance: Double(ts))
             let hRight = horizontalRight(from: sample)
             let kind: SkyThermalKind = placeUpdraft ? .updraft : .downdraft
             placeUpdraft.toggle()
 
-            // Try up to 6 candidate lateral offsets to keep the thermal column cleanly separated from islands
+            // Try up to 8 candidate lateral offsets to keep the thermal column cleanly separated from massive islands
             var chosenLat: Float? = nil
-            for attempt in 0..<6 {
+            for attempt in 0..<8 {
                 let candidateLat: Float
                 if attempt == 0 {
-                    candidateLat = rng.nextRange(-66.0, 66.0)
+                    candidateLat = rng.nextRange(-115.0, 115.0)
                 } else {
                     let sign: Float = (attempt % 2 == 0) ? 1.0 : -1.0
-                    candidateLat = sign * rng.nextRange(12.0, 78.0)
+                    candidateLat = sign * rng.nextRange(18.0, 145.0)
                 }
                 let baseCloudY = tempField.cloudSurfaceHeight(sample: sample, lateral: candidateLat)
                 let basePos = sample.position + hRight * candidateLat + SIMD3<Float>(0, baseCloudY - sample.position.y, 0)
-                let radius: Float = rng.nextRange(14.0, 18.5)
+                let radius: Float = rng.nextRange(20.0, 27.0)
                 let clearOfIslands = !islands.contains { isl in
-                    guard abs(isl.courseDistance - ts) < isl.topRadius + radius + 14.0 else { return false }
+                    guard abs(isl.courseDistance - ts) < isl.topRadius * 1.4 + radius + 16.0 else { return false }
                     let dx = isl.worldPosition.x - basePos.x
                     let dz = isl.worldPosition.z - basePos.z
-                    return hypot(dx, dz) < isl.topRadius + radius * 0.72 + 4.0
+                    return hypot(dx, dz) < isl.topRadius * 1.32 + radius * 0.78 + 6.0
                 }
                 if clearOfIslands {
                     chosenLat = candidateLat
-                    let topY = baseCloudY + (kind == .updraft ? rng.nextRange(86.0, 106.0) : rng.nextRange(98.0, 114.0))
-                    let peakRate: Float = kind == .updraft ? rng.nextRange(7.8, 10.4) : -rng.nextRange(6.8, 9.2)
+                    let topY = baseCloudY + (kind == .updraft ? rng.nextRange(126.0, 154.0) : rng.nextRange(138.0, 162.0))
+                    let peakRate: Float = kind == .updraft ? rng.nextRange(9.4, 12.6) : -rng.nextRange(8.2, 10.8)
                     thermals.append(SkyThermalZone(
                         id: nextThermalID,
                         kind: kind,
@@ -555,33 +762,33 @@ public struct SkyIslandsField: Sendable {
                 }
             }
             _ = chosenLat
-            ts += rng.nextRange(96.0, 134.0)
+            ts += rng.nextRange(125.0, 170.0)
         }
         thermals.sort { $0.courseDistance < $1.courseDistance }
 
         // 3. Sweeping Jet Streams (long curving horizontal wind lanes at varied mid & panoramic altitudes)
         var nextJetID = 0
-        var js: Float = 115.0
+        var js: Float = 125.0
         var jetSide: Float = -1.0
-        while js < maxDist - 170.0 {
-            let length = rng.nextRange(170.0, 275.0)
-            let baseLat = jetSide * rng.nextRange(14.0, 62.0)
+        while js < maxDist - 190.0 {
+            let length = rng.nextRange(220.0, 355.0)
+            let baseLat = jetSide * rng.nextRange(24.0, 112.0)
             jetSide = -jetSide
             let isHighJet = (nextJetID % 3 == 1)
-            let altAboveCourse: Float = isHighJet ? rng.nextRange(46.0, 74.0) : rng.nextRange(15.0, 32.0)
+            let altAboveCourse: Float = isHighJet ? rng.nextRange(68.0, 110.0) : rng.nextRange(18.0, 42.0)
             jetStreams.append(SkyJetStream(
                 id: nextJetID,
                 startDistance: js,
                 endDistance: min(maxDist - 25.0, js + length),
                 baseLateral: baseLat,
-                lateralSwayAmp: rng.nextRange(10.0, 22.0),
+                lateralSwayAmp: rng.nextRange(16.0, 34.0),
                 lateralSwayPhase: rng.nextRange(0.0, .pi * 2.0),
                 altitudeAboveCourse: altAboveCourse,
-                tubeRadius: rng.nextRange(12.0, 15.5),
-                speedBoost: rng.nextRange(0.68, 0.88)
+                tubeRadius: rng.nextRange(16.0, 21.0),
+                speedBoost: rng.nextRange(0.70, 0.90)
             ))
             nextJetID += 1
-            js += length + rng.nextRange(70.0, 125.0)
+            js += length + rng.nextRange(85.0, 145.0)
         }
 
         return SkyIslandsField(
@@ -594,16 +801,17 @@ public struct SkyIslandsField: Sendable {
     }
 
     private static func isIslandClear(_ candidate: SkyIsland, of existing: [SkyIsland], padding: Float) -> Bool {
+        let wingspanGap = RiderMeshBuilder.gossamerWingspanMeters + 2.4 // >= 2x hardWingMargin clear channel
         for other in existing {
-            if abs(other.courseDistance - candidate.courseDistance) > candidate.topRadius + other.topRadius + padding + 10.0 {
+            let maxSpan = (candidate.topRadius + other.topRadius) * 1.48 + wingspanGap + padding
+            if abs(other.courseDistance - candidate.courseDistance) > maxSpan + 12.0 {
                 continue
             }
             let dXZ = hypot(candidate.worldPosition.x - other.worldPosition.x, candidate.worldPosition.z - other.worldPosition.z)
-            let minR = candidate.topRadius + other.topRadius + padding
-            if dXZ < minR {
-                // Allow vertical stacking only if cleanly separated vertically
+            if dXZ < maxSpan {
+                // Allow vertical stacking only if cleanly separated vertically (including aircraft vertical clearance)
                 let vertGap = abs(candidate.worldPosition.y - other.worldPosition.y)
-                if vertGap < max(candidate.depth + other.canopyHeight, other.depth + candidate.canopyHeight) + 12.0 {
+                if vertGap < max(candidate.depth + other.canopyHeight, other.depth + candidate.canopyHeight) + 18.0 {
                     return false
                 }
             }
@@ -749,13 +957,23 @@ public struct SkyFlightController: Sendable {
             ) + 12.0
         )
 
-        // Ensure seeking/switching worlds never spawns the winged bike inside a floating island's rock or canopy
-        let hardWingMargin: Float = 2.8
-        for _ in 0..<2 {
+        // Ensure seeking/switching worlds never spawns the 10m Gossamer airplane inside any floating island or below clouds!
+        // Evaluates the aircraft's full occupied vertical range [-1.5, +5.2]m and iterates cloud+island constraints together.
+        let hardWingMargin: Float = RiderMeshBuilder.gossamerWingspanMeters * 0.5 + 0.8 // 5.8m protects full 10m wingspan
+        let feasibilityBuffer: Float = 8.0
+        for _ in 0..<4 {
+            var changed = false
+            let curXZ = SIMD2<Float>(sample.position.x + hRight.x * spawnLat, sample.position.z + hRight.z * spawnLat)
+            let curCloudY = field.renderedCloudSurfaceHeight(atDistance: wrappedS, lateral: spawnLat, worldXZ: curXZ)
+            if spawnY < curCloudY + SkyIslandsField.minCloudClearanceMeters {
+                spawnY = curCloudY + SkyIslandsField.minCloudClearanceMeters
+                changed = true
+            }
             for island in field.islands {
-                if island.courseDistance < wrappedS - island.topRadius * 1.8 - 40.0 { continue }
-                if island.courseDistance > wrappedS + island.topRadius * 1.8 + 40.0 { break }
-                let hullR = island.hullRadius(atLocalY: spawnY - island.worldPosition.y)
+                if island.courseDistance < wrappedS - island.topRadius * 1.8 - 65.0 { continue }
+                if island.courseDistance > wrappedS + island.topRadius * 1.8 + 65.0 { break }
+                let localY = spawnY - island.worldPosition.y
+                let hullR = island.maxHullRadius(inLocalYRange: localY - 1.5, localY + 5.2)
                 guard hullR > 0.1 else { continue }
                 let hardR = hullR + hardWingMargin
                 let relX = sample.position.x - island.worldPosition.x
@@ -767,11 +985,11 @@ public struct SkyFlightController: Sendable {
                 guard perpSq + dLat * dLat < hardR * hardR else { continue }
 
                 let halfSpan = sqrt(max(0.0, hardR * hardR - perpSq))
-                let exitLeft = latCenter - halfSpan - 0.5
-                let exitRight = latCenter + halfSpan + 0.5
-                let maxHardR = island.topRadius * 1.44 + hardWingMargin
-                let leftOK = (min(latCenter, island.lateralOffset) - max(hardR, maxHardR) - 0.5) >= -maxLatBound && exitLeft >= -maxLatBound
-                let rightOK = (max(latCenter, island.lateralOffset) + max(hardR, maxHardR) + 0.5) <= maxLatBound && exitRight <= maxLatBound
+                let exitLeft = latCenter - halfSpan - 0.6
+                let exitRight = latCenter + halfSpan + 0.6
+                let maxHardR = island.maxHullRadius + hardWingMargin
+                let leftOK = (min(latCenter, island.lateralOffset) - max(hardR, maxHardR) - feasibilityBuffer) >= -maxLatBound && exitLeft >= -maxLatBound
+                let rightOK = (max(latCenter, island.lateralOffset) + max(hardR, maxHardR) + feasibilityBuffer) <= maxLatBound && exitRight <= maxLatBound
                 if leftOK && rightOK {
                     spawnLat = abs(exitLeft - spawnLat) <= abs(exitRight - spawnLat) ? exitLeft : exitRight
                 } else if leftOK {
@@ -779,13 +997,30 @@ public struct SkyFlightController: Sendable {
                 } else if rightOK {
                     spawnLat = exitRight
                 } else {
-                    spawnY = max(spawnY, island.worldPosition.y + island.canopyHeight + 4.0)
+                    spawnY = max(spawnY, island.worldPosition.y + island.canopyHeight + 5.5)
                 }
+                changed = true
             }
+            if !changed { break }
         }
         let spawnXZ = SIMD2<Float>(sample.position.x + hRight.x * spawnLat, sample.position.z + hRight.z * spawnLat)
         let finalCloudY = field.renderedCloudSurfaceHeight(atDistance: wrappedS, lateral: spawnLat, worldXZ: spawnXZ)
-        spawnY = max(spawnY, finalCloudY + SkyIslandsField.minCloudClearanceMeters)
+        if spawnY < finalCloudY + SkyIslandsField.minCloudClearanceMeters {
+            spawnY = finalCloudY + SkyIslandsField.minCloudClearanceMeters
+            // Bounded vertical fallback if raising for cloud clearance entered a wider island lip
+            for island in field.islands {
+                if island.courseDistance < wrappedS - island.topRadius * 1.8 - 65.0 { continue }
+                if island.courseDistance > wrappedS + island.topRadius * 1.8 + 65.0 { break }
+                let localY = spawnY - island.worldPosition.y
+                let hullR = island.maxHullRadius(inLocalYRange: localY - 1.5, localY + 5.2)
+                guard hullR > 0.1 else { continue }
+                let hardR = hullR + hardWingMargin
+                let dXZ = hypot(spawnXZ.x - island.worldPosition.x, spawnXZ.y - island.worldPosition.z)
+                if dXZ < hardR {
+                    spawnY = max(spawnY, island.worldPosition.y + island.canopyHeight + 5.5)
+                }
+            }
+        }
         lateralOffset = max(-maxLatBound, min(maxLatBound, spawnLat))
         altitudeOffsetFromCourse = spawnY - sample.position.y
         lastWorldY = spawnY
@@ -914,18 +1149,18 @@ public struct SkyFlightController: Sendable {
         let nextSample = field.course.sample(atDistance: Double(nextWrappedS))
         let nextRight = SkyIslandsField.horizontalRight(from: nextSample)
 
-        // 2. Lateral steering with crisp aerodynamic authority & gentle corridor edge cushion
-        let maxLatSpeed: Float = 17.5 + max(0, (jetStreamMultiplier - 1.0) * 6.0)
+        // 2. Lateral steering with sweeping Gossamer aerodynamic authority & gentle corridor edge cushion
+        let maxLatSpeed: Float = 24.0 + max(0, (jetStreamMultiplier - 1.0) * 8.0)
         let targetSteerVel = max(-1.0, min(1.0, steerInput)) * maxLatSpeed
-        let steerAccelRate: Float = abs(steerInput) > 0.05 ? 4.2 : 3.0
+        let steerAccelRate: Float = abs(steerInput) > 0.05 ? 3.8 : 2.8
         lateralVelocity += (targetSteerVel - lateralVelocity) * (1.0 - exp(-clampedDt * steerAccelRate))
 
         let maxLatBound = SkyIslandsField.maxSteerLateralMeters
-        let edgeMargin: Float = maxLatBound - 12.0
+        let edgeMargin: Float = maxLatBound - 18.0
         if abs(lateralOffset) > edgeMargin {
-            let excess = (abs(lateralOffset) - edgeMargin) / 12.0
+            let excess = (abs(lateralOffset) - edgeMargin) / 18.0
             let inwardSign: Float = lateralOffset > 0 ? -1.0 : 1.0
-            lateralVelocity += inwardSign * excess * 26.0 * clampedDt
+            lateralVelocity += inwardSign * excess * 30.0 * clampedDt
         }
 
         lateralOffset += lateralVelocity * clampedDt
@@ -960,66 +1195,72 @@ public struct SkyFlightController: Sendable {
             if verticalVelocity > 0 { verticalVelocity *= 0.5 }
         }
 
-        // 4. Analytical Aerodynamic Shear Forces around Sky Islands with lookahead & full-diameter feasibility!
-        //    Checking full-diameter corridor feasibility (`latCenter ± hardR`) early prevents mid-passage side flips/teleports.
+        // 4. Analytical Aerodynamic Shear Forces around grand Sky Islands with lookahead & full-diameter feasibility!
+        //    Protects the full 10m Gossamer wingspan (`hardWingMargin = 5.6m`) across its banked vertical span [-1.5, +5.2]m.
         var shearPeak: Float = 0.0
         var shearSigned: Float = 0.0
-        let boundaryThickness: Float = 10.5
-        let hardWingMargin: Float = 2.6
+        let boundaryThickness: Float = 24.0
+        let hardWingMargin: Float = RiderMeshBuilder.gossamerWingspanMeters * 0.5 + 0.6 // 5.6m > 5.0m half-wingspan!
+        let feasibilityBuffer: Float = 8.0
 
-        for pass in 0..<2 {
+        func resolveIslandShearPass(pass: Int) {
             for island in field.islands {
-                if island.courseDistance < nextWrappedS - island.topRadius * 1.8 - 65.0 { continue }
-                if island.courseDistance > nextWrappedS + island.topRadius * 1.8 + 85.0 { break }
+                if island.courseDistance < nextWrappedS - island.topRadius * 1.8 - 110.0 { continue }
+                if island.courseDistance > nextWrappedS + island.topRadius * 1.8 + 195.0 { break }
 
                 let localY = nextWorldY - island.worldPosition.y
-                let hullR = island.hullRadius(atLocalY: localY)
-                guard hullR > 0.1 else { continue }
+                let hullR = island.maxHullRadius(inLocalYRange: localY - 1.5, localY + 5.2)
+                // Anticipatory vertical window accounting for climb/sink velocity + cloud mountain rise so a
+                // climbing aircraft near a corridor edge starts peeling inward well before grazing the underside!
+                let predLo = min(localY, localY + min(0, verticalVelocity) * 4.5) - 22.0
+                let predHi = max(localY, localY + max(0, verticalVelocity) * 4.5) + 34.0
+                let approachHullR = island.maxHullRadius(inLocalYRange: predLo, predHi)
+                guard approachHullR > 0.1 else { continue }
 
-                let outerR = hullR + boundaryThickness
-                let hardR = hullR + hardWingMargin
-
-                // Solve exact horizontal distance along lateral line p(lat) = nextSample.position + nextRight * lat
                 let relX = nextSample.position.x - island.worldPosition.x
                 let relZ = nextSample.position.z - island.worldPosition.z
                 let latCenter = -(relX * nextRight.x + relZ * nextRight.z)
                 let perpSq = max(0.0, (relX * relX + relZ * relZ) - latCenter * latCenter)
 
-                // Check conservative full-island feasibility using static max radius & canonical island offset
-                // so feasibility NEVER flips mid-passage due to curve rotation or altitude climb!
-                let maxHardR = island.topRadius * 1.44 + hardWingMargin
-                let fullLeftFeasible = (min(latCenter, island.lateralOffset) - max(hardR, maxHardR) - 0.5) >= -maxLatBound
-                let fullRightFeasible = (max(latCenter, island.lateralOffset) + max(hardR, maxHardR) + 0.5) <= maxLatBound
+                // Conservative full-island feasibility using `island.maxHullRadius` (covering 1.47x cliff overhang!)
+                // plus an 8m curve-projection buffer so feasibility NEVER flips mid-passage on curved courses!
+                let maxHardR = island.maxHullRadius + hardWingMargin
+                let fullLeftFeasible = (min(latCenter, island.lateralOffset) - maxHardR - feasibilityBuffer) >= -maxLatBound
+                let fullRightFeasible = (max(latCenter, island.lateralOffset) + maxHardR + feasibilityBuffer) <= maxLatBound
                 let edgeInwardOnly = (fullLeftFeasible != fullRightFeasible)
 
-                // Extend longitudinal lookahead strictly for edge-pinned islands AHEAD of the rider (~48m bow wave)
-                let isAheadOfRider = island.courseDistance >= nextWrappedS - hardR
-                let bowLookahead: Float = (edgeInwardOnly && isAheadOfRider) ? 48.0 : 0.0
-                let effectiveOuterR = max(outerR, maxHardR + boundaryThickness) + bowLookahead
+                // Extend longitudinal lookahead strictly for edge-pinned islands AHEAD of the pilot
+                let isAheadOfRider = island.courseDistance >= nextWrappedS - maxHardR
+                let bowLookahead: Float = (edgeInwardOnly && isAheadOfRider) ? max(85.0, maxHardR * 1.75) : 0.0
+                let effectiveOuterR = max(hullR + boundaryThickness, maxHardR + boundaryThickness) + bowLookahead
                 guard perpSq < effectiveOuterR * effectiveOuterR else { continue }
 
                 if edgeInwardOnly && isAheadOfRider && pass == 0 {
                     // Only one side fits past this island's full width: smoothly peel toward the feasible inward side
-                    // well before arrival so the rider glides around smoothly without any sudden lateral snap!
+                    // well before arrival (even while still climbing toward the underside!) so there is never a snap!
                     let inwardDir: Float = fullLeftFeasible ? -1.0 : 1.0
-                    let safeMarginR = max(hardR, maxHardR) + 1.4
+                    let safeMarginR = maxHardR + 2.4
                     let targetSafeLat = fullLeftFeasible
                         ? (min(latCenter, island.lateralOffset) - safeMarginR)
                         : (max(latCenter, island.lateralOffset) + safeMarginR)
                     let onBlockedSide = (inwardDir < 0) ? (lateralOffset > targetSafeLat) : (lateralOffset < targetSafeLat)
                     let longitudinalDist = sqrt(perpSq)
-                    let aheadFactor = 1.0 - smoothstepFloat(safeMarginR, safeMarginR + bowLookahead + 10.0, longitudinalDist)
+                    let aheadFactor = 1.0 - smoothstepFloat(safeMarginR, safeMarginR + bowLookahead + 16.0, longitudinalDist)
                     if onBlockedSide && aheadFactor > 0.01 {
                         let needDelta = abs(targetSafeLat - lateralOffset)
-                        let urgency = min(1.0, aheadFactor * (0.55 + needDelta / 16.0))
+                        let urgency = min(1.0, aheadFactor * (0.60 + needDelta / 22.0))
                         shearPeak = max(shearPeak, urgency)
                         shearSigned = inwardDir * urgency
-                        let desiredVel = inwardDir * min(28.0, 12.0 + needDelta * 1.25)
-                        lateralVelocity += (desiredVel - lateralVelocity) * (1.0 - exp(-clampedDt * (5.5 + 9.0 * aheadFactor)))
-                        let stepMove = max(-1.8, min(1.8, lateralVelocity * clampedDt * 0.65))
+                        let desiredVel = inwardDir * min(38.0, 16.0 + needDelta * 1.35)
+                        lateralVelocity += (desiredVel - lateralVelocity) * (1.0 - exp(-clampedDt * (6.0 + 10.0 * aheadFactor)))
+                        let stepMove = max(-2.4, min(2.4, lateralVelocity * clampedDt * 0.78))
                         lateralOffset = max(-maxLatBound, min(maxLatBound, lateralOffset + stepMove))
                     }
                 }
+
+                guard hullR > 0.1 else { continue }
+                let outerR = hullR + boundaryThickness
+                let hardR = hullR + hardWingMargin
 
                 let curDLat = lateralOffset - latCenter
                 let curDistXZ = sqrt(perpSq + curDLat * curDLat)
@@ -1028,8 +1269,10 @@ public struct SkyFlightController: Sendable {
                 let hardHalfSpan = (perpSq < hardR * hardR) ? sqrt(max(0.0, hardR * hardR - perpSq)) : 0.0
                 let exitLeft = latCenter - hardHalfSpan - 0.25
                 let exitRight = latCenter + hardHalfSpan + 0.25
-                let leftFeasible = fullLeftFeasible && (exitLeft >= -maxLatBound)
-                let rightFeasible = fullRightFeasible && (exitRight <= maxLatBound)
+                let localLeftOK = exitLeft >= -maxLatBound
+                let localRightOK = exitRight <= maxLatBound
+                let leftFeasible = fullLeftFeasible && localLeftOK
+                let rightFeasible = fullRightFeasible && localRightOK
 
                 let radialLat: Float
                 if leftFeasible && !rightFeasible {
@@ -1052,17 +1295,17 @@ public struct SkyFlightController: Sendable {
                 }
 
                 if pass == 0 {
-                    let shearAccel = (22.0 + safeBaseSpeed * 1.6) * smoothT
+                    let shearAccel = (36.0 + safeBaseSpeed * 2.4) * smoothT
                     lateralVelocity += radialLat * shearAccel * clampedDt
-                    lateralOffset += radialLat * shearAccel * clampedDt * 0.55
+                    lateralOffset += radialLat * shearAccel * clampedDt * 0.65
                     lateralOffset = max(-maxLatBound, min(maxLatBound, lateralOffset))
                 }
 
-                // Exact analytical non-penetration safety floor
+                // Exact analytical non-penetration safety floor (never teleports across an island when a nearby local exit fits!)
                 let postDLat = lateralOffset - latCenter
                 let postDistSq = perpSq + postDLat * postDLat
                 if postDistSq < hardR * hardR {
-                    let targetLat: Float
+                    var targetLat: Float
                     if radialLat < 0 && leftFeasible {
                         targetLat = exitLeft
                     } else if radialLat > 0 && rightFeasible {
@@ -1071,9 +1314,22 @@ public struct SkyFlightController: Sendable {
                         targetLat = exitLeft
                     } else if rightFeasible {
                         targetLat = exitRight
+                    } else if localLeftOK || localRightOK {
+                        if localLeftOK && localRightOK {
+                            targetLat = abs(exitLeft - lateralOffset) <= abs(exitRight - lateralOffset) ? exitLeft : exitRight
+                        } else {
+                            targetLat = localLeftOK ? exitLeft : exitRight
+                        }
                     } else {
-                        nextWorldY = max(nextWorldY, island.worldPosition.y + island.canopyHeight + 3.8)
+                        nextWorldY = max(nextWorldY, island.worldPosition.y + island.canopyHeight + 5.5)
                         targetLat = lateralOffset
+                    }
+                    // If the chosen full-width exit would require jumping across the island (> 3.5m) while the opposite
+                    // local exit at this tapered cross-section is right next to us and inside ±maxLatBound, take the smooth local exit!
+                    let oppositeExit = (targetLat == exitLeft) ? exitRight : exitLeft
+                    let oppositeLocalOK = (targetLat == exitLeft) ? localRightOK : localLeftOK
+                    if oppositeLocalOK && abs(targetLat - lateralOffset) > 3.5 && abs(oppositeExit - lateralOffset) < abs(targetLat - lateralOffset) * 0.5 {
+                        targetLat = oppositeExit
                     }
                     lateralOffset = max(-maxLatBound, min(maxLatBound, targetLat))
                     let pushDir: Float = targetLat >= latCenter ? 1.0 : -1.0
@@ -1086,14 +1342,27 @@ public struct SkyFlightController: Sendable {
             }
         }
 
-        // Re-clamp vertical clearance against exact rendered cloud mesh triangles at final post-shear world XZ
-        let finalXZ = SIMD2<Float>(
+        resolveIslandShearPass(pass: 0)
+        resolveIslandShearPass(pass: 1)
+
+        // Re-clamp vertical clearance against exact rendered cloud mesh triangles at final post-shear world XZ;
+        // if raising for clouds expands a tapered cliff hull above us, run a bounded coupled re-check!
+        var finalXZ = SIMD2<Float>(
             nextSample.position.x + nextRight.x * lateralOffset,
             nextSample.position.z + nextRight.z * lateralOffset
         )
-        let finalCloudY = field.renderedCloudSurfaceHeight(atDistance: nextWrappedS, lateral: lateralOffset, worldXZ: finalXZ)
+        var finalCloudY = field.renderedCloudSurfaceHeight(atDistance: nextWrappedS, lateral: lateralOffset, worldXZ: finalXZ)
         if nextWorldY < finalCloudY + SkyIslandsField.minCloudClearanceMeters {
             nextWorldY = finalCloudY + SkyIslandsField.minCloudClearanceMeters
+            resolveIslandShearPass(pass: 1)
+            finalXZ = SIMD2<Float>(
+                nextSample.position.x + nextRight.x * lateralOffset,
+                nextSample.position.z + nextRight.z * lateralOffset
+            )
+            finalCloudY = field.renderedCloudSurfaceHeight(atDistance: nextWrappedS, lateral: lateralOffset, worldXZ: finalXZ)
+            if nextWorldY < finalCloudY + SkyIslandsField.minCloudClearanceMeters {
+                nextWorldY = finalCloudY + SkyIslandsField.minCloudClearanceMeters
+            }
         }
         altitudeOffsetFromCourse = nextWorldY - nextSample.position.y
         lastWorldY = nextWorldY

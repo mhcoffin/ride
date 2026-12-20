@@ -32,21 +32,26 @@ public enum SkyIslandsMeshBuilder {
         var effectsVerts: [RideVertex] = []
         var effectsChunks: [SkyMeshChunk] = []
 
+        var conifers: [NatureInstance] = []
         var broadleaves: [NatureInstance] = []
+        var birches: [NatureInstance] = []
+        var ferns: [NatureInstance] = []
         var shrubs: [NatureInstance] = []
         var grass: [NatureInstance] = []
+        var lupines: [NatureInstance] = []
         var wildflowers: [NatureInstance] = []
+        var groundCover: [NatureInstance] = []
         var boulders: [NatureInstance] = []
 
-        // 1. Floating Sky Islands (craggy underside + lush grass dome + trees/shrubs/wildflowers + plunging waterfalls)
+        // 1. Floating Sky Islands (smoothly contoured hills + ponds/streams + rich flora groves + plunging waterfalls)
         for island in field.islands {
             let islStart = islandVerts.count
-            appendSkyIslandGeometry(island, into: &islandVerts)
+            let topGrid = appendSkyIslandGeometry(island, into: &islandVerts)
             let islCount = islandVerts.count - islStart
             if islCount > 0 {
                 islandChunks.append(SkyMeshChunk(
-                    minDist: island.courseDistance - island.topRadius - 8.0,
-                    maxDist: island.courseDistance + island.topRadius + 8.0,
+                    minDist: island.courseDistance - island.topRadius * 1.4 - 12.0,
+                    maxDist: island.courseDistance + island.topRadius * 1.4 + 12.0,
                     vertexStart: islStart,
                     vertexCount: islCount
                 ))
@@ -54,25 +59,35 @@ public enum SkyIslandsMeshBuilder {
 
             populateIslandFlora(
                 island,
+                topGrid: topGrid,
+                conifers: &conifers,
                 broadleaves: &broadleaves,
+                birches: &birches,
+                ferns: &ferns,
                 shrubs: &shrubs,
                 grass: &grass,
+                lupines: &lupines,
                 wildflowers: &wildflowers,
+                groundCover: &groundCover,
                 boulders: &boulders
             )
 
+            // Shimmering island spring pond, meandering brook & plunging waterfall mist curtain
+            let fxStart = effectsVerts.count
+            if !island.isOuterVista || island.hasWaterfall {
+                appendIslandWaterFeatures(island, into: &effectsVerts)
+            }
             if island.hasWaterfall {
-                let wfStart = effectsVerts.count
                 appendIslandWaterfall(island, into: &effectsVerts)
-                let wfCount = effectsVerts.count - wfStart
-                if wfCount > 0 {
-                    effectsChunks.append(SkyMeshChunk(
-                        minDist: island.courseDistance - island.topRadius - 12.0,
-                        maxDist: island.courseDistance + island.topRadius + 12.0,
-                        vertexStart: wfStart,
-                        vertexCount: wfCount
-                    ))
-                }
+            }
+            let fxCount = effectsVerts.count - fxStart
+            if fxCount > 0 {
+                effectsChunks.append(SkyMeshChunk(
+                    minDist: island.courseDistance - island.topRadius * 1.4 - 18.0,
+                    maxDist: island.courseDistance + island.topRadius * 1.4 + 18.0,
+                    vertexStart: fxStart,
+                    vertexCount: fxCount
+                ))
             }
         }
 
@@ -83,8 +98,8 @@ public enum SkyIslandsMeshBuilder {
             let count = effectsVerts.count - start
             if count > 0 {
                 effectsChunks.append(SkyMeshChunk(
-                    minDist: thermal.courseDistance - thermal.radius - 10.0,
-                    maxDist: thermal.courseDistance + thermal.radius + 10.0,
+                    minDist: thermal.courseDistance - thermal.radius - 14.0,
+                    maxDist: thermal.courseDistance + thermal.radius + 14.0,
                     vertexStart: start,
                     vertexCount: count
                 ))
@@ -98,8 +113,8 @@ public enum SkyIslandsMeshBuilder {
             let count = effectsVerts.count - start
             if count > 0 {
                 effectsChunks.append(SkyMeshChunk(
-                    minDist: jet.startDistance - 15.0,
-                    maxDist: jet.endDistance + 15.0,
+                    minDist: jet.startDistance - 18.0,
+                    maxDist: jet.endDistance + 18.0,
                     vertexStart: start,
                     vertexCount: count
                 ))
@@ -107,10 +122,15 @@ public enum SkyIslandsMeshBuilder {
         }
 
         // Sort instances by course distance for O(log N) distance-windowed instanced drawing
+        conifers.sort { $0.params.w < $1.params.w }
         broadleaves.sort { $0.params.w < $1.params.w }
+        birches.sort { $0.params.w < $1.params.w }
+        ferns.sort { $0.params.w < $1.params.w }
         shrubs.sort { $0.params.w < $1.params.w }
         grass.sort { $0.params.w < $1.params.w }
+        lupines.sort { $0.params.w < $1.params.w }
         wildflowers.sort { $0.params.w < $1.params.w }
+        groundCover.sort { $0.params.w < $1.params.w }
         boulders.sort { $0.params.w < $1.params.w }
 
         // Soaring golden-hour birds circling around the floating sky islands
@@ -121,15 +141,15 @@ public enum SkyIslandsMeshBuilder {
             terrainMesh: cloudMesh,
             roadMesh: .empty,
             waterMesh: .empty,
-            coniferInstances: [],
+            coniferInstances: conifers,
             broadleafInstances: broadleaves,
-            birchInstances: [],
-            fernInstances: [],
+            birchInstances: birches,
+            fernInstances: ferns,
             grassInstances: grass,
-            lupineInstances: [],
+            lupineInstances: lupines,
             wildflowerInstances: wildflowers,
             shrubInstances: shrubs,
-            groundCoverInstances: [],
+            groundCoverInstances: groundCover,
             boulderInstances: boulders,
             wildlife: wildlife
         )
@@ -254,97 +274,194 @@ public enum SkyIslandsMeshBuilder {
         )
     }
 
-    // MARK: - Floating Sky Island 3D Geometry (Grass Dome + Overhanging Moss Rim + Craggy Inverted Spire)
+    // MARK: - Floating Sky Island 3D Geometry (Smoothly Contoured Highland Meadow + Overhanging Moss Rim + Craggy Spire)
 
-    private static func islandRadialNoise(angle: Float, ringFrac: Float, seed: UInt64) -> Float {
-        let s1 = Float(seed & 0x3FF) * 0.013
-        let s2 = Float((seed >> 10) & 0x3FF) * 0.017
-        let s3 = Float((seed >> 20) & 0x3FF) * 0.019
-        let lobe1 = sin(angle * 3.0 + s1 + ringFrac * 1.4) * 0.14
-        let lobe2 = cos(angle * 5.0 - s2 + ringFrac * 2.2) * 0.085
-        let lobe3 = sin(angle * 7.0 + s3 - ringFrac * 3.1) * 0.045
-        return 1.0 + lobe1 + lobe2 + lobe3
+    /// Fast O(1) barycentric lookup over the exact emitted polar plateau triangles so flora roots never float!
+    private struct IslandTopSurfaceGrid {
+        let center: SIMD3<Float>
+        let topRings: [Float]
+        let segs: Int
+        let ringPositions: [[SIMD3<Float>]]
+        let topRadius: Float
+        let seed: UInt64
+
+        func sampleEmittedLocalY(localX: Float, localZ: Float, fallbackY: Float) -> Float {
+            let worldXZ = SIMD2<Float>(center.x + localX, center.z + localZ)
+            var ang = atan2(localZ, localX)
+            if ang < 0 { ang += .pi * 2.0 }
+            let rimN = max(0.65, SkyIsland.radialNoise(angle: ang, ringFrac: 0.0, seed: seed))
+            let rFrac = hypot(localX, localZ) / max(1.0, topRadius * rimN)
+
+            // Locate enclosing radial ring pair & angular sector
+            var riCenter = 0
+            for ri in 0..<(topRings.count - 1) {
+                if rFrac <= topRings[ri + 1] {
+                    riCenter = ri
+                    break
+                }
+                riCenter = ri
+            }
+            let sCenter = Int(floor(ang / (.pi * 2.0) * Float(segs))) % segs
+
+            @inline(__always)
+            func triY(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>) -> Float? {
+                let v0x = b.x - a.x, v0z = b.z - a.z
+                let v1x = c.x - a.x, v1z = c.z - a.z
+                let v2x = worldXZ.x - a.x, v2z = worldXZ.y - a.z
+                let denom = v0x * v1z - v1x * v0z
+                guard abs(denom) > 1e-6 else { return nil }
+                let inv = 1.0 / denom
+                let u = (v2x * v1z - v1x * v2z) * inv
+                let v = (v0x * v2z - v2x * v0z) * inv
+                if u >= -0.005 && v >= -0.005 && (u + v) <= 1.005 {
+                    return (a.y + (b.y - a.y) * u + (c.y - a.y) * v) - center.y
+                }
+                return nil
+            }
+
+            let riMin = max(0, riCenter - 1)
+            let riMax = min(topRings.count - 2, riCenter + 1)
+            for ri in riMin...riMax {
+                for ds in -1...1 {
+                    let s = (sCenter + ds + segs) % segs
+                    let sNext = (s + 1) % segs
+                    let p00 = ringPositions[ri][s]
+                    let p10 = ringPositions[ri][sNext]
+                    let p01 = ringPositions[ri + 1][s]
+                    let p11 = ringPositions[ri + 1][sNext]
+                    if ri == 0 {
+                        if let y = triY(p00, p11, p01) { return y }
+                    } else {
+                        if let y = triY(p00, p01, p10) { return y }
+                        if let y = triY(p10, p01, p11) { return y }
+                    }
+                }
+            }
+            return fallbackY
+        }
     }
 
-    private static func appendSkyIslandGeometry(_ island: SkyIsland, into out: inout [RideVertex]) {
-        let segs = 28
+    private static func appendSkyIslandGeometry(_ island: SkyIsland, into out: inout [RideVertex]) -> IslandTopSurfaceGrid {
+        let segs = island.isOuterVista ? 28 : 56
         let center = island.worldPosition
         let R = island.topRadius
         let D = island.depth
         let seed = island.seed
 
-        // Helper for local grassy top surface height at (rFrac, angle)
-        func topY(rFrac: Float, angle: Float) -> Float {
-            let dome = (1.0 - rFrac * rFrac) * min(2.8, R * 0.19)
-            let undul = sin(angle * 2.0 + Float(seed & 0xFF) * 0.05) * 0.42 * rFrac * (1.0 - rFrac * 0.45)
-            // Carve a slight mossy channel lip toward the waterfall spout
-            var fallDip: Float = 0
-            if island.hasWaterfall {
-                let dAng = atan2(sin(angle - island.waterfallAngle), cos(angle - island.waterfallAngle))
-                let lipWidth = max(0.24, island.waterfallWidth / max(2.0, R))
-                let inLip = max(0.0, 1.0 - abs(dAng) / lipWidth)
-                fallDip = inLip * inLip * rFrac * 0.78
-            }
-            return dome + undul - fallDip
+        // 1. High-resolution smoothly contoured grassy plateau with hills, spring pond basin & meandering brook!
+        let topRings: [Float] = island.isOuterVista
+            ? [0.0, 0.25, 0.50, 0.72, 0.90, 1.04]
+            : [0.0, 0.08, 0.16, 0.24, 0.32, 0.40, 0.48, 0.56, 0.64, 0.72, 0.80, 0.88, 0.96, 1.04]
+        let eps = max(0.35, R * 0.014)
+
+        struct TopGridVertex {
+            let pos: SIMD3<Float>
+            let norm: SIMD3<Float>
+            let color: SIMD4<Float>
+            let extra: SIMD4<Float>
+            let uv: SIMD2<Float>
         }
 
-        // 1. Lush domed grassy meadow plateau (3 concentric rings + overhanging mossy rim!)
-        let topRings: [Float] = [0.0, 0.38, 0.74, 1.04]
-        var ringVerts: [[SIMD3<Float>]] = []
+        func makeTopVertex(rf: Float, ang: Float) -> TopGridVertex {
+            let rad = R * rf * (rf < 1e-4 ? 0.0 : SkyIsland.radialNoise(angle: ang, ringFrac: 0.0, seed: seed))
+            let lx = cos(ang) * rad
+            let lz = sin(ang) * rad
+            let samp = island.topSurfaceSample(localX: lx, localZ: lz)
+
+            // Smooth analytical central-difference surface normal (strictly upward-facing!)
+            let hx0 = island.topSurfaceSample(localX: lx - eps, localZ: lz).y
+            let hx1 = island.topSurfaceSample(localX: lx + eps, localZ: lz).y
+            let hz0 = island.topSurfaceSample(localX: lx, localZ: lz - eps).y
+            let hz1 = island.topSurfaceSample(localX: lx, localZ: lz + eps).y
+            var n = simd_normalize(SIMD3<Float>((hx0 - hx1) / (2.0 * eps), 1.0, (hz0 - hz1) / (2.0 * eps)))
+            if n.y < 0.35 {
+                n = simd_normalize(SIMD3<Float>(n.x, max(0.45, abs(n.y)), n.z))
+            }
+
+            let hNorm = max(0.0, min(1.0, samp.y / max(1.0, island.maxTopSurfaceHeight)))
+            let moist = samp.moisture
+            let bedMask = max(0.0, min(1.0, samp.waterDepth * 1.4))
+            // Blend sunlit golden-olive hillcrests -> lush emerald meadow -> rich mossy bank -> damp pebble riverbed
+            var col = SIMD4<Float>(
+                0.22 + 0.14 * hNorm - 0.06 * moist,
+                0.44 + 0.10 * hNorm + 0.04 * moist,
+                0.13 + 0.03 * hNorm + 0.03 * moist,
+                1.0
+            )
+            let bedCol = SIMD4<Float>(0.18, 0.22, 0.17, 1.0)
+            col = col * (1.0 - bedMask) + bedCol * bedMask
+            let edgeFrac = max(0.0, min(1.0, (rf - 0.55) / 0.49))
+            let extraTop = SIMD4<Float>(RideMaterialID.bridge.rawValue, max(moist, bedMask), edgeFrac, 0.0)
+            return TopGridVertex(
+                pos: center + SIMD3<Float>(lx, samp.y, lz),
+                norm: n,
+                color: col,
+                extra: extraTop,
+                uv: SIMD2<Float>(lx / max(1.0, R), lz / max(1.0, R))
+            )
+        }
+
+        let centerVert = makeTopVertex(rf: 0.0, ang: 0.0)
+        var ringVerts: [[TopGridVertex]] = []
+        ringVerts.reserveCapacity(topRings.count)
         for (ri, rf) in topRings.enumerated() {
-            var ring: [SIMD3<Float>] = []
-            for s in 0..<segs {
-                let ang = (Float(s) / Float(segs)) * .pi * 2.0
-                let rad = R * rf * (ri == 0 ? 0.0 : islandRadialNoise(angle: ang, ringFrac: 0.0, seed: seed))
-                let yOff = topY(rFrac: rf, angle: ang)
-                ring.append(center + SIMD3<Float>(cos(ang) * rad, yOff, sin(ang) * rad))
+            var ring: [TopGridVertex] = []
+            ring.reserveCapacity(segs)
+            if ri == 0 {
+                for _ in 0..<segs { ring.append(centerVert) }
+            } else {
+                for s in 0..<segs {
+                    let ang = (Float(s) / Float(segs)) * .pi * 2.0
+                    ring.append(makeTopVertex(rf: rf, ang: ang))
+                }
             }
             ringVerts.append(ring)
         }
 
-        // Emit lush grass top triangles (`matID = 7.0`, `extra.w = 0.0` = grass top)
+        // Emit smooth-shaded contoured grassy plateau triangles (`matID = 7.0`, `extra.w = 0.0`)
         for ri in 0..<(topRings.count - 1) {
             for s in 0..<segs {
                 let sNext = (s + 1) % segs
-                let p00 = ringVerts[ri][s]
-                let p10 = ringVerts[ri][sNext]
-                let p01 = ringVerts[ri + 1][s]
-                let p11 = ringVerts[ri + 1][sNext]
+                let v00 = ringVerts[ri][s]
+                let v10 = ringVerts[ri][sNext]
+                let v01 = ringVerts[ri + 1][s]
+                let v11 = ringVerts[ri + 1][sNext]
 
-                let grassTint0 = SIMD4<Float>(0.24, 0.46, 0.14, 1.0)
-                let grassTint1 = SIMD4<Float>(0.32, 0.52, 0.16, 1.0)
-                let edgeTint = SIMD4<Float>(0.20, 0.42, 0.13, 1.0)
-                let cInner = (ri == 0) ? grassTint1 : grassTint0
-                let cOuter = (ri == topRings.count - 2) ? edgeTint : grassTint0
-
-                let extraTop = SIMD4<Float>(RideMaterialID.bridge.rawValue, 1.0, Float(ri) / 3.0, 0.0)
                 if ri == 0 {
-                    var n = triNormal(p00, p11, p01, fallback: SIMD3<Float>(0, 1, 0))
-                    if n.y < 0 { n = -n }
-                    appendTri(p00, p11, p01, n: n, c0: cInner, c1: cOuter, c2: cOuter, uv0: SIMD2(0, 0), uv1: SIMD2(1, 0.38), uv2: SIMD2(0.5, 0.38), extra: extraTop, into: &out)
+                    out.append(RideVertex(position: v00.pos, normal: v00.norm, color: v00.color, uv: v00.uv, extra: v00.extra))
+                    out.append(RideVertex(position: v11.pos, normal: v11.norm, color: v11.color, uv: v11.uv, extra: v11.extra))
+                    out.append(RideVertex(position: v01.pos, normal: v01.norm, color: v01.color, uv: v01.uv, extra: v01.extra))
                 } else {
-                    appendQuad(p00, p10, p01, p11, c00: cInner, c10: cInner, c01: cOuter, c11: cOuter, extra: extraTop, dist: island.courseDistance, orientUpward: true, into: &out)
+                    out.append(RideVertex(position: v00.pos, normal: v00.norm, color: v00.color, uv: v00.uv, extra: v00.extra))
+                    out.append(RideVertex(position: v01.pos, normal: v01.norm, color: v01.color, uv: v01.uv, extra: v01.extra))
+                    out.append(RideVertex(position: v10.pos, normal: v10.norm, color: v10.color, uv: v10.uv, extra: v10.extra))
+
+                    out.append(RideVertex(position: v10.pos, normal: v10.norm, color: v10.color, uv: v10.uv, extra: v10.extra))
+                    out.append(RideVertex(position: v01.pos, normal: v01.norm, color: v01.color, uv: v01.uv, extra: v01.extra))
+                    out.append(RideVertex(position: v11.pos, normal: v11.norm, color: v11.color, uv: v11.uv, extra: v11.extra))
                 }
             }
         }
 
-        // 2. Craggy inverted-cone floating cliff underside using shared SkyIsland.cliffProfile!
+        // 2. Craggy inverted-cone floating cliff underside with smooth averaged vertex normals!
         let cliffProfile = SkyIsland.cliffProfile
+        let cliffRingCount = cliffProfile.count
 
         var cliffRings: [[SIMD3<Float>]] = []
+        cliffRings.reserveCapacity(cliffRingCount)
         for (ci, prof) in cliffProfile.enumerated() {
             var ring: [SIMD3<Float>] = []
+            ring.reserveCapacity(segs)
             for s in 0..<segs {
                 let ang = (Float(s) / Float(segs)) * .pi * 2.0
                 if ci == 0 {
-                    ring.append(ringVerts.last![s])
-                } else if ci == cliffProfile.count - 1 {
+                    ring.append(ringVerts.last![s].pos)
+                } else if ci == cliffRingCount - 1 {
                     let tipOffX = sin(Float(seed & 0xFF) * 0.21) * R * 0.08
                     let tipOffZ = cos(Float((seed >> 8) & 0xFF) * 0.19) * R * 0.08
                     ring.append(center + SIMD3<Float>(tipOffX, -D, tipOffZ))
                 } else {
-                    let cragNoise = islandRadialNoise(angle: ang, ringFrac: prof.df * 1.65, seed: seed ^ 0xA5A5)
-                    // Sharp angular rock fracture notches along the underside
+                    let cragNoise = SkyIsland.radialNoise(angle: ang, ringFrac: prof.df * 1.65, seed: seed ^ 0xA5A5)
                     let facet = 1.0 + sin(ang * 9.0 + prof.df * 8.0 + Float(seed & 0x7F)) * 0.075
                     let rad = R * prof.rScale * cragNoise * facet
                     let ledgeJitter = sin(ang * 4.0 + prof.df * 5.0 + Float(seed & 0x3F)) * D * 0.032
@@ -355,38 +472,76 @@ public enum SkyIslandsMeshBuilder {
             cliffRings.append(ring)
         }
 
-        for ci in 0..<(cliffProfile.count - 1) {
+        // Compute smooth outward-facing vertex normals across the craggy cliff grid (eliminates blocky rim faceting!)
+        var cliffNorms: [[SIMD3<Float>]] = []
+        cliffNorms.reserveCapacity(cliffRingCount)
+        for ci in 0..<cliffRingCount {
+            var nRing: [SIMD3<Float>] = []
+            nRing.reserveCapacity(segs)
+            let cPrev = max(0, ci - 1)
+            let cNext = min(cliffRingCount - 1, ci + 1)
+            for s in 0..<segs {
+                if ci == cliffRingCount - 1 {
+                    nRing.append(SIMD3<Float>(0, -1, 0))
+                    continue
+                }
+                let sPrev = (s + segs - 1) % segs
+                let sNext = (s + 1) % segs
+                let dAng = cliffRings[ci][sNext] - cliffRings[ci][sPrev]
+                let dDown = cliffRings[cNext][s] - cliffRings[cPrev][s]
+                var n = simd_cross(dDown, dAng)
+                let p = cliffRings[ci][s]
+                let radialOut = SIMD3<Float>(p.x - center.x, -0.22 * R, p.z - center.z)
+                let lenSq = simd_length_squared(n)
+                if lenSq > 1e-8 {
+                    n /= sqrt(lenSq)
+                    if simd_dot(n, radialOut) < 0 { n = -n }
+                } else {
+                    n = simd_normalize(radialOut)
+                }
+                nRing.append(n)
+            }
+            cliffNorms.append(nRing)
+        }
+
+        for ci in 0..<(cliffRingCount - 1) {
             let moss0 = cliffProfile[ci].moss
             let moss1 = cliffProfile[ci + 1].moss
             let df0 = cliffProfile[ci].df
             let df1 = cliffProfile[ci + 1].df
+            let c0 = SIMD4<Float>(0.24 - df0 * 0.08, 0.25 - df0 * 0.09, 0.18 - df0 * 0.05, 1.0)
+            let c1 = SIMD4<Float>(0.24 - df1 * 0.08, 0.25 - df1 * 0.09, 0.18 - df1 * 0.05, 1.0)
+            let ex0 = SIMD4<Float>(RideMaterialID.bridge.rawValue, moss0, df0, 1.0)
+            let ex1 = SIMD4<Float>(RideMaterialID.bridge.rawValue, moss1, df1, 1.0)
+
             for s in 0..<segs {
                 let sNext = (s + 1) % segs
-                let p00 = cliffRings[ci][s]
-                let p10 = cliffRings[ci][sNext]
-                let p01 = cliffRings[ci + 1][s]
-                let p11 = cliffRings[ci + 1][sNext]
+                let p00 = cliffRings[ci][s],     n00 = cliffNorms[ci][s]
+                let p10 = cliffRings[ci][sNext], n10 = cliffNorms[ci][sNext]
+                let p01 = cliffRings[ci + 1][s],     n01 = cliffNorms[ci + 1][s]
+                let p11 = cliffRings[ci + 1][sNext], n11 = cliffNorms[ci + 1][sNext]
+                let u0 = Float(s) / Float(segs)
+                let u1 = Float(s + 1) / Float(segs)
 
-                // Earthy-mossy upper skirt blending down into dark weathered craggy basalt/granite underside
-                let c0 = SIMD4<Float>(0.24 - df0 * 0.08, 0.25 - df0 * 0.09, 0.18 - df0 * 0.05, 1.0)
-                let c1 = SIMD4<Float>(0.24 - df1 * 0.08, 0.25 - df1 * 0.09, 0.18 - df1 * 0.05, 1.0)
-                let extraCliff = SIMD4<Float>(RideMaterialID.bridge.rawValue, moss0 * 0.5 + moss1 * 0.5, df0, 1.0)
-
-                if ci == cliffProfile.count - 2 {
-                    var n = triNormal(p00, p01, p10, fallback: SIMD3<Float>(0, -1, 0))
-                    let mid = (p00 + p01 + p10) * (1.0 / 3.0)
-                    let outDir = SIMD3<Float>(mid.x - center.x, -0.35, mid.z - center.z)
-                    if simd_dot(n, outDir) < 0 { n = -n }
-                    appendTri(p00, p01, p10, n: n, c0: c0, c1: c1, c2: c0, uv0: SIMD2(Float(s) / Float(segs), df0), uv1: SIMD2(Float(s) / Float(segs), 1.0), uv2: SIMD2(Float(s + 1) / Float(segs), df0), extra: extraCliff, into: &out)
+                if ci == cliffRingCount - 2 {
+                    out.append(RideVertex(position: p00, normal: n00, color: c0, uv: SIMD2(u0, df0), extra: ex0))
+                    out.append(RideVertex(position: p01, normal: n01, color: c1, uv: SIMD2(u0, 1.0), extra: ex1))
+                    out.append(RideVertex(position: p10, normal: n10, color: c0, uv: SIMD2(u1, df0), extra: ex0))
                 } else {
-                    appendQuad(p00, p01, p10, p11, c00: c0, c10: c1, c01: c0, c11: c1, extra: extraCliff, dist: island.courseDistance, outwardFrom: center, into: &out)
+                    out.append(RideVertex(position: p00, normal: n00, color: c0, uv: SIMD2(u0, df0), extra: ex0))
+                    out.append(RideVertex(position: p01, normal: n01, color: c1, uv: SIMD2(u0, df1), extra: ex1))
+                    out.append(RideVertex(position: p10, normal: n10, color: c0, uv: SIMD2(u1, df0), extra: ex0))
+
+                    out.append(RideVertex(position: p10, normal: n10, color: c0, uv: SIMD2(u1, df0), extra: ex0))
+                    out.append(RideVertex(position: p01, normal: n01, color: c1, uv: SIMD2(u0, df1), extra: ex1))
+                    out.append(RideVertex(position: p11, normal: n11, color: c1, uv: SIMD2(u1, df1), extra: ex1))
                 }
             }
         }
 
         // 3. Secondary hanging rocky root-spires tucked naturally beneath the tapered cliff envelope
         var rng = SkyMeshRNG(seed: seed ^ 0x55AA_33CC)
-        let spireCount = island.isOuterVista ? 2 : 4
+        let spireCount = island.isOuterVista ? 2 : 5
         for _ in 0..<spireCount {
             let ang = rng.nextRange(0, .pi * 2.0)
             let radFrac = rng.nextRange(0.28, 0.52)
@@ -395,7 +550,7 @@ public enum SkyIslandsMeshBuilder {
             let spireLen = D * rng.nextRange(0.18, 0.30)
             let spireR = R * rng.nextRange(0.06, 0.11)
             let spireBase = center + SIMD3<Float>(cos(ang) * baseRad, spireTopY, sin(ang) * baseRad)
-            let spireTip = spireBase + SIMD3<Float>(rng.nextRange(-0.35, 0.35), -spireLen, rng.nextRange(-0.35, 0.35))
+            let spireTip = spireBase + SIMD3<Float>(rng.nextRange(-0.55, 0.55), -spireLen, rng.nextRange(-0.55, 0.55))
 
             let sides = 5
             let extraSpire = SIMD4<Float>(RideMaterialID.bridge.rawValue, 0.04, 0.72, 1.0)
@@ -411,93 +566,261 @@ public enum SkyIslandsMeshBuilder {
                 appendTri(b0, spireTip, b1, n: n, c0: rockCol, c1: rockCol * 0.85, c2: rockCol, uv0: SIMD2(0, 0), uv1: SIMD2(0.5, 1), uv2: SIMD2(1, 0), extra: extraSpire, into: &out)
             }
         }
+        return IslandTopSurfaceGrid(
+            center: center,
+            topRings: topRings,
+            segs: segs,
+            ringPositions: ringVerts.map { $0.map(\.pos) },
+            topRadius: R,
+            seed: seed
+        )
     }
 
-    // MARK: - Island Flora (Majestic Spreading Hero Tree + Companion Trees, Shrubs, Grass & Wildflowers)
+    // MARK: - Lush Multi-Layered Island Flora (Tree Groves, Birches, Conifers, Shrubs, Ferns, Boulders & Wildflower Meadows)
 
     private static func populateIslandFlora(
         _ island: SkyIsland,
+        topGrid: IslandTopSurfaceGrid,
+        conifers: inout [NatureInstance],
         broadleaves: inout [NatureInstance],
+        birches: inout [NatureInstance],
+        ferns: inout [NatureInstance],
         shrubs: inout [NatureInstance],
         grass: inout [NatureInstance],
+        lupines: inout [NatureInstance],
         wildflowers: inout [NatureInstance],
+        groundCover: inout [NatureInstance],
         boulders: inout [NatureInstance]
     ) {
         var rng = SkyMeshRNG(seed: island.seed ^ 0x91E1_0DA5)
         let center = island.worldPosition
         let R = island.topRadius
-        let domePeak = min(2.8, R * 0.19)
+        let pond = island.pondSpec
 
-        // Hero spreading canopy tree crowning the plateau (uses shared island.heroTreeScale for exact hull parity!)
-        let heroOffsetR = R * rng.nextRange(0.0, SkyIsland.maxHeroOffsetFrac)
-        let heroOffsetAng = rng.nextRange(0, .pi * 2.0)
+        // Helper: check that the emitted terrain height `meshY` is strictly above both pond and brook water polygons!
+        func isDryOnEmittedMesh(lx: Float, lz: Float, meshY: Float) -> Bool {
+            let dp = SIMD2<Float>(lx - pond.center.x, lz - pond.center.y)
+            let dPond = hypot(dp.x, dp.y)
+            let pondEdgeR = island.pondBoundaryRadius(atAngle: atan2(dp.y, dp.x)) * 1.04
+            if dPond <= pondEdgeR && meshY <= pond.waterY + 0.08 {
+                return false
+            }
+            if island.hasWaterfall {
+                let spec = island.brookPathSpec()
+                let u = simd_dot(SIMD2<Float>(lx, lz) - spec.origin, spec.dir) / spec.length
+                if u >= island.brookOutletU() - 0.04 && u <= 1.04 {
+                    let bs = island.brookSample(atU: max(0.0, min(1.0, u)))
+                    let across = abs(simd_dot(SIMD2<Float>(lx, lz) - bs.centerXZ, bs.perp))
+                    if across <= bs.halfWidth * 1.08 && meshY <= bs.waterY + 0.08 {
+                        return false
+                    }
+                }
+            }
+            return true
+        }
+
+        // Helper: find a dry contoured meadow point within [minFrac, maxFrac] * R anchored to exact emitted triangle Y!
+        func sampleDryPoint(minFrac: Float, maxFrac: Float, attempts: Int = 10) -> (lx: Float, lz: Float, y: Float, moisture: Float)? {
+            for _ in 0..<attempts {
+                let ang = rng.nextRange(0, .pi * 2.0)
+                let frac = sqrt(rng.nextRange(minFrac * minFrac, maxFrac * maxFrac))
+                let rimN = min(1.0, SkyIsland.radialNoise(angle: ang, ringFrac: 0.0, seed: island.seed))
+                let rad = R * frac * rimN
+                let lx = cos(ang) * rad
+                let lz = sin(ang) * rad
+                let s = island.topSurfaceSample(localX: lx, localZ: lz)
+                if s.waterDepth < 0.04 {
+                    let meshY = topGrid.sampleEmittedLocalY(localX: lx, localZ: lz, fallbackY: s.y)
+                    if isDryOnEmittedMesh(lx: lx, lz: lz, meshY: meshY) {
+                        return (lx, lz, meshY, s.moisture)
+                    }
+                }
+            }
+            return nil
+        }
+
+        // 1. Crowning hero broadleaf tree on a high sunlit knoll (uses shared island.heroTreeScale for exact hull parity!)
         let heroScale = island.heroTreeScale
-        let heroPos = center + SIMD3<Float>(
-            cos(heroOffsetAng) * heroOffsetR,
-            domePeak * (1.0 - (heroOffsetR / max(1, R)) * (heroOffsetR / max(1, R))) - 0.18,
-            sin(heroOffsetAng) * heroOffsetR
-        )
-        broadleaves.append(NatureInstance(
-            position: heroPos,
-            scale: heroScale,
-            yaw: rng.nextRange(0, .pi * 2.0),
-            hueShift: rng.nextRange(-0.15, 0.35), // warm golden-sunlit lush green canopy
-            swayPhase: rng.nextRange(0, .pi * 2.0),
-            courseDistance: island.courseDistance
-        ))
+        if let heroPt = sampleDryPoint(minFrac: 0.04, maxFrac: SkyIsland.maxHeroOffsetFrac, attempts: 12) {
+            broadleaves.append(NatureInstance(
+                position: center + SIMD3<Float>(heroPt.lx, heroPt.y - 0.22, heroPt.lz),
+                scale: heroScale,
+                yaw: rng.nextRange(0, .pi * 2.0),
+                hueShift: rng.nextRange(-0.14, 0.32),
+                swayPhase: rng.nextRange(0, .pi * 2.0),
+                courseDistance: island.courseDistance
+            ))
+        }
 
-        // Companion smaller trees on medium & grand islands (kept within hull envelope bounds)
-        let companionCount = R > 15.0 ? 2 : (R > 10.5 ? 1 : 0)
-        for _ in 0..<companionCount {
-            let ang = rng.nextRange(0, .pi * 2.0)
-            if island.hasWaterfall && abs(atan2(sin(ang - island.waterfallAngle), cos(ang - island.waterfallAngle))) < 0.45 {
+        // 2. Rich companion tree groves (broadleaves, silver birches & alpine conifers) across the rolling highland meadow
+        let groveCount = island.isOuterVista ? max(4, Int(R * 0.12)) : max(10, min(20, Int(R * 0.42)))
+        for _ in 0..<groveCount {
+            guard let pt = sampleDryPoint(minFrac: 0.20, maxFrac: SkyIsland.maxCompanionRadialFrac, attempts: 10) else {
                 continue
             }
-            let rFrac = rng.nextRange(0.32, SkyIsland.maxCompanionRadialFrac)
-            let rad = R * rFrac
-            let yOff = (1.0 - rFrac * rFrac) * domePeak - 0.15
-            let pos = center + SIMD3<Float>(cos(ang) * rad, yOff, sin(ang) * rad)
-            broadleaves.append(NatureInstance(
-                position: pos,
-                scale: heroScale * rng.nextRange(0.38, SkyIsland.maxCompanionScaleRatio),
-                yaw: rng.nextRange(0, .pi * 2.0),
-                hueShift: rng.nextRange(-0.25, 0.40),
-                swayPhase: rng.nextRange(0, .pi * 2.0),
-                courseDistance: island.courseDistance
-            ))
+            let pos = center + SIMD3<Float>(pt.lx, pt.y - 0.22, pt.lz)
+            let treeSc = heroScale * rng.nextRange(0.38, SkyIsland.maxCompanionScaleRatio)
+            let kindRoll = rng.nextUnit()
+            if kindRoll < 0.54 {
+                broadleaves.append(NatureInstance(
+                    position: pos,
+                    scale: treeSc,
+                    yaw: rng.nextRange(0, .pi * 2.0),
+                    hueShift: rng.nextRange(-0.22, 0.38),
+                    swayPhase: rng.nextRange(0, .pi * 2.0),
+                    courseDistance: island.courseDistance
+                ))
+            } else if kindRoll < 0.82 {
+                birches.append(NatureInstance(
+                    position: pos,
+                    scale: treeSc,
+                    yaw: rng.nextRange(0, .pi * 2.0),
+                    hueShift: rng.nextRange(-0.18, 0.35),
+                    swayPhase: rng.nextRange(0, .pi * 2.0),
+                    courseDistance: island.courseDistance
+                ))
+            } else {
+                conifers.append(NatureInstance(
+                    position: pos,
+                    scale: treeSc * 0.92,
+                    yaw: rng.nextRange(0, .pi * 2.0),
+                    hueShift: rng.nextRange(-0.15, 0.20),
+                    swayPhase: rng.nextRange(0, .pi * 2.0),
+                    courseDistance: island.courseDistance
+                ))
+            }
         }
 
-        // Lush bushes & mossy shrubs framing the tree roots and overhanging turf edge (within hull envelope)
-        let shrubCount = island.isOuterVista ? 3 : max(4, Int(R * 0.55))
-        for _ in 0..<shrubCount {
-            let ang = rng.nextRange(0, .pi * 2.0)
-            let rFrac = rng.nextRange(0.20, 0.72)
-            let rad = R * rFrac
-            let yOff = (1.0 - rFrac * rFrac) * domePeak - 0.12
-            let pos = center + SIMD3<Float>(cos(ang) * rad, yOff, sin(ang) * rad)
+        // 3. Woodland shrubs framing tree groves, pond edges, stream banks & turf rim (strictly within hull!)
+        let shrubCount = island.isOuterVista ? 6 : max(22, min(46, Int(R * 0.95)))
+        for si in 0..<shrubCount {
+            let pt: (lx: Float, lz: Float, y: Float, moisture: Float)?
+            if si < shrubCount / 3 && !island.isOuterVista {
+                // Hug the lush shoreline of the highland spring pond
+                let a = rng.nextRange(0, .pi * 2.0)
+                let dist = pond.radius * rng.nextRange(1.08, 1.48)
+                let lx = pond.center.x + cos(a) * dist
+                let lz = pond.center.y + sin(a) * dist
+                if hypot(lx, lz) < R * 0.84 {
+                    let s = island.topSurfaceSample(localX: lx, localZ: lz)
+                    let meshY = topGrid.sampleEmittedLocalY(localX: lx, localZ: lz, fallbackY: s.y)
+                    if s.waterDepth < 0.04 && isDryOnEmittedMesh(lx: lx, lz: lz, meshY: meshY) {
+                        pt = (lx, lz, meshY, s.moisture)
+                    } else {
+                        pt = sampleDryPoint(minFrac: 0.16, maxFrac: 0.82)
+                    }
+                } else {
+                    pt = sampleDryPoint(minFrac: 0.16, maxFrac: 0.82)
+                }
+            } else {
+                pt = sampleDryPoint(minFrac: 0.14, maxFrac: 0.84)
+            }
+            guard let p = pt else { continue }
             shrubs.append(NatureInstance(
-                position: pos,
-                scale: rng.nextRange(0.65, 1.15),
+                position: center + SIMD3<Float>(p.lx, p.y - 0.14, p.lz),
+                scale: rng.nextRange(0.70, 1.28),
                 yaw: rng.nextRange(0, .pi * 2.0),
-                hueShift: rng.nextRange(-0.2, 0.35),
+                hueShift: rng.nextRange(-0.22, 0.36),
                 swayPhase: rng.nextRange(0, .pi * 2.0),
                 courseDistance: island.courseDistance
             ))
         }
 
-        // Skip micro grass/wildflowers on far outer vista islands to preserve GPU fillrate
+        // Skip micro meadow detail on far outer vista islands to preserve GPU fillrate
         guard !island.isOuterVista else { return }
 
-        let grassCount = max(6, Int(R * 0.9))
+        // 4. Mossy boulders ringing the pond shore, framing the waterfall lip, and dotting meadow ridges
+        let boulderCount = max(6, min(14, Int(R * 0.28)))
+        for bi in 0..<boulderCount {
+            var lx: Float = 0
+            var lz: Float = 0
+            if bi < 2 && island.hasWaterfall {
+                // Anchor weathered mossy boulders right beside the waterfall rim spillway!
+                let sideSign: Float = (bi == 0) ? -1.0 : 1.0
+                let ang = island.waterfallAngle + sideSign * max(0.14, island.waterfallWidth * 0.65 / max(5.0, R))
+                let rimN = SkyIsland.radialNoise(angle: ang, ringFrac: 0.0, seed: island.seed)
+                let rad = R * rimN * rng.nextRange(0.84, 0.94)
+                lx = cos(ang) * rad
+                lz = sin(ang) * rad
+            } else if bi < boulderCount / 2 + 2 {
+                // Pond-shore stepping stones & mossy granite rocks strictly on dry shoreline rim
+                let a = rng.nextRange(0, .pi * 2.0)
+                let dist = pond.radius * rng.nextRange(1.06, 1.38)
+                lx = pond.center.x + cos(a) * dist
+                lz = pond.center.y + sin(a) * dist
+                if hypot(lx, lz) > R * 0.86 { continue }
+            } else if let dry = sampleDryPoint(minFrac: 0.18, maxFrac: 0.84) {
+                lx = dry.lx; lz = dry.lz
+            } else {
+                continue
+            }
+            let surf = island.topSurfaceSample(localX: lx, localZ: lz)
+            let meshY = topGrid.sampleEmittedLocalY(localX: lx, localZ: lz, fallbackY: surf.y)
+            guard surf.waterDepth < 0.04 && isDryOnEmittedMesh(lx: lx, lz: lz, meshY: meshY) else { continue }
+            boulders.append(NatureInstance(
+                position: center + SIMD3<Float>(lx, meshY - 0.30, lz),
+                scale: rng.nextRange(0.55, 1.32),
+                yaw: rng.nextRange(0, .pi * 2.0),
+                hueShift: rng.nextRange(-0.22, 0.24),
+                swayPhase: 0,
+                courseDistance: island.courseDistance
+            ))
+        }
+
+        // 5. Lush woodland ferns along damp pond/brook banks and beneath tree shade
+        let fernCount = max(10, min(24, Int(R * 0.50)))
+        for fi in 0..<fernCount {
+            let pt: (lx: Float, lz: Float, y: Float, moisture: Float)?
+            if fi < fernCount / 2 {
+                let a = rng.nextRange(0, .pi * 2.0)
+                let dist = pond.radius * rng.nextRange(1.02, 1.50)
+                let lx = pond.center.x + cos(a) * dist
+                let lz = pond.center.y + sin(a) * dist
+                if hypot(lx, lz) < R * 0.86 {
+                    let s = island.topSurfaceSample(localX: lx, localZ: lz)
+                    let meshY = topGrid.sampleEmittedLocalY(localX: lx, localZ: lz, fallbackY: s.y)
+                    if s.waterDepth < 0.04 && isDryOnEmittedMesh(lx: lx, lz: lz, meshY: meshY) {
+                        pt = (lx, lz, meshY, s.moisture)
+                    } else {
+                        pt = sampleDryPoint(minFrac: 0.12, maxFrac: 0.84)
+                    }
+                } else {
+                    pt = sampleDryPoint(minFrac: 0.12, maxFrac: 0.84)
+                }
+            } else {
+                pt = sampleDryPoint(minFrac: 0.12, maxFrac: 0.84)
+            }
+            guard let p = pt else { continue }
+            ferns.append(NatureInstance(
+                position: center + SIMD3<Float>(p.lx, p.y - 0.08, p.lz),
+                scale: rng.nextRange(0.85, 1.55),
+                yaw: rng.nextRange(0, .pi * 2.0),
+                hueShift: rng.nextRange(-0.18, 0.30),
+                swayPhase: rng.nextRange(0, .pi * 2.0),
+                courseDistance: island.courseDistance
+            ))
+        }
+
+        // 6. Creeping meadow ground-cover cushions, swaying grass tufts, wildflowers & lupine spires
+        let coverCount = max(8, min(18, Int(R * 0.38)))
+        for _ in 0..<coverCount {
+            guard let p = sampleDryPoint(minFrac: 0.14, maxFrac: 0.88) else { continue }
+            groundCover.append(NatureInstance(
+                position: center + SIMD3<Float>(p.lx, p.y - 0.06, p.lz),
+                scale: rng.nextRange(0.95, 1.65),
+                yaw: rng.nextRange(0, .pi * 2.0),
+                hueShift: rng.nextRange(-0.20, 0.35),
+                swayPhase: rng.nextRange(0, .pi * 2.0),
+                courseDistance: island.courseDistance
+            ))
+        }
+
+        let grassCount = max(24, min(52, Int(R * 1.15)))
         for _ in 0..<grassCount {
-            let ang = rng.nextRange(0, .pi * 2.0)
-            let rFrac = sqrt(rng.nextUnit()) * 0.88
-            let rad = R * rFrac
-            let yOff = (1.0 - rFrac * rFrac) * domePeak - 0.08
-            let pos = center + SIMD3<Float>(cos(ang) * rad, yOff, sin(ang) * rad)
+            guard let p = sampleDryPoint(minFrac: 0.08, maxFrac: 0.90) else { continue }
             grass.append(NatureInstance(
-                position: pos,
-                scale: rng.nextRange(0.85, 1.45),
+                position: center + SIMD3<Float>(p.lx, p.y - 0.08, p.lz),
+                scale: rng.nextRange(1.0, 1.65),
                 yaw: rng.nextRange(0, .pi * 2.0),
                 hueShift: rng.nextRange(-0.15, 0.45),
                 swayPhase: rng.nextRange(0, .pi * 2.0),
@@ -505,16 +828,12 @@ public enum SkyIslandsMeshBuilder {
             ))
         }
 
-        let flowerCount = max(3, Int(R * 0.38))
+        let flowerCount = max(12, min(26, Int(R * 0.58)))
         for _ in 0..<flowerCount {
-            let ang = rng.nextRange(0, .pi * 2.0)
-            let rFrac = rng.nextRange(0.25, 0.85)
-            let rad = R * rFrac
-            let yOff = (1.0 - rFrac * rFrac) * domePeak - 0.05
-            let pos = center + SIMD3<Float>(cos(ang) * rad, yOff, sin(ang) * rad)
+            guard let p = sampleDryPoint(minFrac: 0.14, maxFrac: 0.88) else { continue }
             wildflowers.append(NatureInstance(
-                position: pos,
-                scale: rng.nextRange(0.85, 1.35),
+                position: center + SIMD3<Float>(p.lx, p.y - 0.05, p.lz),
+                scale: rng.nextRange(0.95, 1.55),
                 yaw: rng.nextRange(0, .pi * 2.0),
                 hueShift: rng.nextRange(-0.35, 0.25),
                 swayPhase: rng.nextRange(0, .pi * 2.0),
@@ -522,23 +841,76 @@ public enum SkyIslandsMeshBuilder {
             ))
         }
 
-        // A couple of mossy boulders near the waterfall lip or tree roots
-        let boulderCount = island.hasWaterfall ? 2 : 1
-        for bi in 0..<boulderCount {
-            let ang = (bi == 0 && island.hasWaterfall)
-                ? (island.waterfallAngle + rng.nextRange(-0.32, 0.32))
-                : rng.nextRange(0, .pi * 2.0)
-            let rFrac = rng.nextRange(0.58, 0.84)
-            let rad = R * rFrac
-            let yOff = (1.0 - rFrac * rFrac) * domePeak - 0.25
-            boulders.append(NatureInstance(
-                position: center + SIMD3<Float>(cos(ang) * rad, yOff, sin(ang) * rad),
-                scale: rng.nextRange(0.45, 0.95),
+        let lupineCount = max(6, min(14, Int(R * 0.32)))
+        for _ in 0..<lupineCount {
+            guard let p = sampleDryPoint(minFrac: 0.18, maxFrac: 0.85) else { continue }
+            lupines.append(NatureInstance(
+                position: center + SIMD3<Float>(p.lx, p.y - 0.05, p.lz),
+                scale: rng.nextRange(0.95, 1.50),
                 yaw: rng.nextRange(0, .pi * 2.0),
-                hueShift: rng.nextRange(-0.2, 0.2),
-                swayPhase: 0,
+                hueShift: rng.nextRange(-0.25, 0.25),
+                swayPhase: rng.nextRange(0, .pi * 2.0),
                 courseDistance: island.courseDistance
             ))
+        }
+    }
+
+    // MARK: - Island Highland Spring Pond & Meandering Brook Water Features (Translucent Pass, effectKind = 6)
+
+    private static func appendIslandWaterFeatures(_ island: SkyIsland, into out: inout [RideVertex]) {
+        let center = island.worldPosition
+        let pond = island.pondSpec
+        let seed = island.seed
+        let phase = Float(seed & 0xFF) * 0.11
+        let waterCol = SIMD4<Float>(0.36, 0.78, 0.84, 1.0)
+        let upN = SIMD3<Float>(0, 1, 0)
+
+        // 1. Shimmering highland spring pond surface (`extra.x = 6.0`, `extra.y = 0.0` = tranquil pond)
+        let pondSegs = island.isOuterVista ? 14 : 24
+        let pondCenter3 = center + SIMD3<Float>(pond.center.x, pond.waterY, pond.center.y)
+        let pondExtra = SIMD4<Float>(6.0, 0.0, phase, pond.radius)
+        for i in 0..<pondSegs {
+            let a0 = Float(i) / Float(pondSegs) * (.pi * 2.0)
+            let a1 = Float(i + 1) / Float(pondSegs) * (.pi * 2.0)
+            let r0 = island.pondBoundaryRadius(atAngle: a0) * 1.02
+            let r1 = island.pondBoundaryRadius(atAngle: a1) * 1.02
+            let p0 = center + SIMD3<Float>(pond.center.x + cos(a0) * r0, pond.waterY, pond.center.y + sin(a0) * r0)
+            let p1 = center + SIMD3<Float>(pond.center.x + cos(a1) * r1, pond.waterY, pond.center.y + sin(a1) * r1)
+            out.append(RideVertex(position: pondCenter3, normal: upN, color: waterCol, uv: SIMD2(0.0, Float(i) / Float(pondSegs)), extra: pondExtra))
+            out.append(RideVertex(position: p0,          normal: upN, color: waterCol, uv: SIMD2(1.0, Float(i) / Float(pondSegs)), extra: pondExtra))
+            out.append(RideVertex(position: p1,          normal: upN, color: waterCol, uv: SIMD2(1.0, Float(i + 1) / Float(pondSegs)), extra: pondExtra))
+        }
+
+        // 2. Meandering brook ribbon flowing smoothly from actual lobed pond outlet -> waterfall rim lip!
+        guard island.hasWaterfall else { return }
+        let spec = island.brookPathSpec()
+        let uStart = island.brookOutletU()
+        let steps = island.isOuterVista ? 8 : 16
+        let streamExtra = SIMD4<Float>(6.0, 1.0, phase, spec.length * (1.0 - uStart))
+        var prevL = SIMD3<Float>.zero
+        var prevR = SIMD3<Float>.zero
+        var prevV: Float = 0
+
+        for i in 0...steps {
+            let vFrac = Float(i) / Float(steps)
+            let u = uStart + (1.0 - uStart) * vFrac
+            let bs = island.brookSample(atU: u)
+            let pL2 = bs.centerXZ - bs.perp * bs.halfWidth
+            let pR2 = bs.centerXZ + bs.perp * bs.halfWidth
+            let pL = center + SIMD3<Float>(pL2.x, bs.waterY, pL2.y)
+            let pR = center + SIMD3<Float>(pR2.x, bs.waterY, pR2.y)
+
+            if i > 0 {
+                out.append(RideVertex(position: prevL, normal: upN, color: waterCol, uv: SIMD2(0.0, prevV), extra: streamExtra))
+                out.append(RideVertex(position: pL,    normal: upN, color: waterCol, uv: SIMD2(0.0, vFrac), extra: streamExtra))
+                out.append(RideVertex(position: prevR, normal: upN, color: waterCol, uv: SIMD2(1.0, prevV), extra: streamExtra))
+                out.append(RideVertex(position: prevR, normal: upN, color: waterCol, uv: SIMD2(1.0, prevV), extra: streamExtra))
+                out.append(RideVertex(position: pL,    normal: upN, color: waterCol, uv: SIMD2(0.0, vFrac), extra: streamExtra))
+                out.append(RideVertex(position: pR,    normal: upN, color: waterCol, uv: SIMD2(1.0, vFrac), extra: streamExtra))
+            }
+            prevL = pL
+            prevR = pR
+            prevV = vFrac
         }
     }
 
@@ -548,13 +920,13 @@ public enum SkyIslandsMeshBuilder {
         let ang = island.waterfallAngle
         let dir = SIMD3<Float>(cos(ang), 0, sin(ang))
         let tangent = SIMD3<Float>(-sin(ang), 0, cos(ang))
-        let rimNoise = islandRadialNoise(angle: ang, ringFrac: 0.0, seed: island.seed)
-        let rimDist = island.topRadius * rimNoise * 0.96
-        let lipCenter = island.worldPosition + dir * rimDist + SIMD3<Float>(0, -0.35, 0)
+        let rimNoise = SkyIsland.radialNoise(angle: ang, ringFrac: 0.0, seed: island.seed)
+        let rimDist = island.topRadius * rimNoise * 1.03
+        let lipCenter = island.worldPosition + dir * rimDist + SIMD3<Float>(0, -0.28, 0)
 
-        let halfW = max(1.1, island.waterfallWidth * 0.5)
-        let drop = max(18.0, island.waterfallDrop)
-        let steps = 14
+        let halfW = max(1.8, island.waterfallWidth * 0.56)
+        let drop = max(24.0, island.waterfallDrop)
+        let steps = 16
 
         // Build curved plunging curtain with gentle parabolic outward arc + slight mist flare toward bottom
         var leftPts: [SIMD3<Float>] = []
@@ -563,10 +935,10 @@ public enum SkyIslandsMeshBuilder {
 
         for i in 0...steps {
             let t = Float(i) / Float(steps)
-            // Start slightly inland on the plateau so stream feeds seamlessly over the grassy lip!
-            let horizOut: Float = (i == 0) ? -1.4 : (sqrt(t) * 2.8)
-            let yDrop: Float = (i == 0) ? 0.15 : (-pow(t, 1.18) * drop)
-            let widthFlare: Float = 1.0 + t * 0.62
+            // Start slightly inland on the plateau so the meandering brook feeds seamlessly over the mossy lip!
+            let horizOut: Float = (i == 0) ? -1.8 : (sqrt(t) * 4.2)
+            let yDrop: Float = (i == 0) ? 0.05 : (-pow(t, 1.18) * drop)
+            let widthFlare: Float = 1.0 + t * 0.68
             let mid = lipCenter + dir * horizOut + SIMD3<Float>(0, yDrop, 0)
             leftPts.append(mid - tangent * (halfW * widthFlare))
             rightPts.append(mid + tangent * (halfW * widthFlare))
