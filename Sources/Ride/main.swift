@@ -250,6 +250,7 @@ enum SnapshotRunner {
         case "forest", "forestvalley", "forest_valley": .forestValley
         case "alpine", "alpinehigh", "alpine_high": .alpineHigh
         case "river", "rivervalley", "river_valley": .riverValley
+        case "sky", "skyislands", "sky_islands": .skyIslands
         default: .alpineHigh
         }
 
@@ -257,9 +258,9 @@ enum SnapshotRunner {
         defer { preview.cleanup() }
 
         let workout = Workout.arcadeShowcase
-        let course = CourseGenerator.generate(from: workout)
-        let sample = course.sample(atTime: elapsed)
         let engine = preview.makeEngine(workout: workout)
+        let course = engine.course
+        let sample = course.sample(atTime: elapsed)
         engine.visualStyle = style
         engine.wildlifeDensities = .uniform(0.85)
         engine.sectionMarkerStyle = .roadSign
@@ -290,7 +291,8 @@ enum SnapshotRunner {
                 wildlifeDensities: engine.wildlifeDensities,
                 sectionMarkerStyle: .roadSign,
                 ergControlMode: .strictERG,
-                intensityBias: engine.intensityBias
+                intensityBias: engine.intensityBias,
+                skyFlight: engine.skyFlightState
             )
             guard let metalImage = renderer.renderSnapshot(course: course, snapshot: snap, width: width, height: height) else { continue }
             let fileURL = dirURL.appendingPathComponent(String(format: "shot_%@_%03d_f%02d.png", styleName, Int(elapsed), f))

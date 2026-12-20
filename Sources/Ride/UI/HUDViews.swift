@@ -295,6 +295,127 @@ public struct FrozenOverlayView: View {
     }
 }
 
+/// Compact aerial flight variometer & wind-cue pill displayed in the Sky Islands world.
+public struct SkyFlightVariometerHUD: View {
+    @ObservedObject var engine: RideEngine
+
+    public init(engine: RideEngine) {
+        self.engine = engine
+    }
+
+    public var body: some View {
+        let flight = engine.skyFlightState
+        let altMeters = max(0, Int(flight.altitudeAboveClouds.rounded()))
+        let vertRate = flight.verticalSpeedMS
+        let isRising = flight.activeThermal == .updraft || vertRate > 0.55
+        let isSinking = flight.activeThermal == .downdraft || vertRate < -0.55
+        let inJet = flight.jetStreamMultiplier > 1.06
+        let inShear = flight.shearIntensity > 0.14
+        let isPanoramic = flight.altitudeAboveClouds >= 42.0
+
+        HStack(spacing: 12) {
+            // Altitude above clouds
+            HStack(spacing: 5) {
+                Image(systemName: isPanoramic ? "sparkles" : "cloud.sun.fill")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(isPanoramic ? Color(red: 1.0, green: 0.84, blue: 0.42) : .white.opacity(0.82))
+                Text("+\(altMeters)m")
+                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(.white)
+            }
+
+            Divider().frame(height: 12).overlay(.white.opacity(0.22))
+
+            // Vertical variometer (Updraft amber / Downdraft sapphire / Level glide)
+            HStack(spacing: 4) {
+                if isRising {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(Color(red: 1.0, green: 0.78, blue: 0.30))
+                    Text(String(format: "+%.1f m/s", max(0.1, vertRate)))
+                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(Color(red: 1.0, green: 0.86, blue: 0.52))
+                } else if isSinking {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(Color(red: 0.48, green: 0.72, blue: 1.0))
+                    Text(String(format: "%.1f m/s", min(-0.1, vertRate)))
+                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(Color(red: 0.68, green: 0.84, blue: 1.0))
+                } else {
+                    Image(systemName: "minus.circle")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.55))
+                    Text("GLIDE")
+                        .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                        .tracking(0.6)
+                        .foregroundStyle(.white.opacity(0.68))
+                }
+            }
+
+            if inJet {
+                Divider().frame(height: 12).overlay(.white.opacity(0.22))
+                HStack(spacing: 4) {
+                    Image(systemName: "wind")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(Color(red: 0.56, green: 0.94, blue: 1.0))
+                    Text(String(format: "JET ×%.1f", flight.jetStreamMultiplier))
+                        .font(.system(size: 11.5, weight: .heavy, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(Color(red: 0.74, green: 0.97, blue: 1.0))
+                }
+            }
+
+            if inShear {
+                Divider().frame(height: 12).overlay(.white.opacity(0.22))
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(Color(red: 0.64, green: 0.94, blue: 0.62))
+                    Text("SHEAR")
+                        .font(.system(size: 10.5, weight: .heavy, design: .rounded))
+                        .tracking(0.5)
+                        .foregroundStyle(Color(red: 0.78, green: 0.98, blue: 0.74))
+                }
+            }
+
+            Divider().frame(height: 12).overlay(.white.opacity(0.22))
+
+            // Compact live steering indicator (← / → or Zwift Click − / +)
+            HStack(spacing: 4) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 10, weight: .black))
+                    .foregroundStyle(flight.steerInput < -0.1 ? Color(red: 1.0, green: 0.78, blue: 0.34) : .white.opacity(0.35))
+                Text("STEER")
+                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                    .tracking(0.6)
+                    .foregroundStyle(.white.opacity(0.56))
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .black))
+                    .foregroundStyle(flight.steerInput > 0.1 ? Color(red: 1.0, green: 0.78, blue: 0.34) : .white.opacity(0.35))
+            }
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 6)
+        .background(.black.opacity(0.46), in: Capsule())
+        .overlay(
+            Capsule().strokeBorder(
+                inJet
+                    ? Color(red: 0.56, green: 0.94, blue: 1.0).opacity(0.45)
+                    : (isRising
+                        ? Color(red: 1.0, green: 0.78, blue: 0.30).opacity(0.45)
+                        : Color.white.opacity(0.16)),
+                lineWidth: 1
+            )
+        )
+        .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
+        .allowsHitTesting(false)
+    }
+}
+
 public struct IntervalBannerHUD: View {
     @ObservedObject var engine: RideEngine
 

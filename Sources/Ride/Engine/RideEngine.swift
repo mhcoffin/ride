@@ -171,7 +171,17 @@ public final class RideEngine: ObservableObject {
             pushERGTarget()
         }
     }
-    @Published public var visualStyle: VisualStyle = .alpineHigh
+    @Published public var visualStyle: VisualStyle = .alpineHigh {
+        didSet {
+            guard oldValue != visualStyle else { return }
+            if visualStyle == .skyIslands {
+                let field = ensureSkyIslandsField()
+                skyFlightController.reset(toCourseDistance: currentDistanceMeters, field: field)
+                skyFlightState = skyFlightController.makeRenderState(steerInput: skySteerInput)
+            }
+            updateLookYawFromButtons()
+        }
+    }
     @Published public var playbackSpeed: Double = 1.0 {   // 1x, 4x, 12x for desk preview (locked to 1x in Bluetooth)
         didSet {
             if trainerMode == .bluetooth && playbackSpeed != 1.0 {
@@ -330,6 +340,12 @@ public final class RideEngine: ObservableObject {
     /// Target rider head & camera glance yaw (- = look left, + = look right, 0 = straight ahead).
     /// Keyboard and Zwift Click holds are independent, so either can be released first.
     @Published public private(set) var lookYawTarget: Float = 0.0
+    /// Live lateral steering input in Sky Islands mode (`-1` left, `0` straight, `+1` right).
+    @Published public private(set) var skySteerInput: Float = 0.0
+    /// Live Sky Islands flight telemetry published for the subtle HUD variometer & wind pill.
+    @Published public private(set) var skyFlightState: SkyFlightRenderState = .default
+    private var skyIslandsFieldCache: (version: Int, field: SkyIslandsField)?
+    private var skyFlightController = SkyFlightController()
     /// Persistent mapping from Zwift Click V2 buttons to rider operations.
     @Published public var clickButtonMapping: ClickButtonMapping = .default {
         didSet {
@@ -477,6 +493,13 @@ public final class RideEngine: ObservableObject {
                 title: "World",
                 detail: visualStyle.title
             )
+        case .worldSkyIslands:
+            visualStyle = .skyIslands
+            showClickActionFeedback(
+                iconName: visualStyle.iconName,
+                title: "World",
+                detail: visualStyle.title
+            )
         case .cycleGraphicsQuality:
             cycleGraphicsQualityPreset()
             showClickActionFeedback(
@@ -529,6 +552,9 @@ public final class RideEngine: ObservableObject {
         if lookYawTarget != 0.0 {
             lookYawTarget = 0.0
         }
+        if skySteerInput != 0.0 {
+            skySteerInput = 0.0
+        }
     }
 
     private func updateLookYawFromButtons() {
@@ -540,15 +566,46 @@ public final class RideEngine: ObservableObject {
         }
         let left = lookLeftHeld || clickLookLeft
         let right = lookRightHeld || clickLookRight
-        let next: Float
-        if left == right {
-            next = 0.0
+        if visualStyle == .skyIslands {
+            let nextSteer: Float = (left == right) ? 0.0 : (left ? -1.0 : 1.0)
+            if skySteerInput != nextSteer {
+                skySteerInput = nextSteer
+            }
+            if lookYawTarget != 0.0 {
+                lookYawTarget = 0.0
+            }
         } else {
-            next = left ? -Self.maxLookYawRadians : Self.maxLookYawRadians
+            if skySteerInput != 0.0 {
+                skySteerInput = 0.0
+            }
+            let next: Float
+            if left == right {
+                next = 0.0
+            } else {
+                next = left ? -Self.maxLookYawRadians : Self.maxLookYawRadians
+            }
+            if lookYawTarget != next {
+                lookYawTarget = next
+            }
         }
-        if lookYawTarget != next {
-            lookYawTarget = next
+    }
+
+    /// Lazily returns the deterministic Sky Islands flight field matching the active `courseVersion`.
+    @discardableResult
+    public func ensureSkyIslandsField() -> SkyIslandsField {
+        if let cached = skyIslandsFieldCache, cached.version == courseVersion {
+            return cached.field
         }
+        let generated = SkyIslandsField.generate(for: course)
+        skyIslandsFieldCache = (courseVersion, generated)
+        return generated
+    }
+
+    private func resetSkyFlightIfActive(toDistance distance: Double) {
+        guard visualStyle == .skyIslands else { return }
+        let field = ensureSkyIslandsField()
+        skyFlightController.reset(toCourseDistance: distance, field: field)
+        skyFlightState = skyFlightController.makeRenderState(steerInput: skySteerInput)
     }
     /// True when a newly loaded workout is paused at the start line waiting for the rider to pedal (or press Space).
     @Published public private(set) var isWaitingToStart: Bool = false
@@ -1282,6 +1339,7 @@ public final class RideEngine: ObservableObject {
         }
         lastTickDate = Date()
         updateDerivedState()
+        resetSkyFlightIfActive(toDistance: 0)
         syncAudioCueBaseline()
         softErgController.resetForSegment(targetWatts: targetWatts)
         syncSoftErgPublishedState()
@@ -1448,6 +1506,7 @@ public final class RideEngine: ObservableObject {
         // Re-persist immediately in case auto-saving a live ride above cleared the checkpoint file on disk.
         activityRecorder.writeRecoveryCheckpoint(cp, sync: true)
         updateDerivedState()
+        resetSkyFlightIfActive(toDistance: rideDistanceMeters)
         if isLegacyPrePhysicsCheckpoint {
             activityRecorder.rebaseAltitude(to: currentElevationMeters)
         }
@@ -1540,6 +1599,7 @@ public final class RideEngine: ObservableObject {
         lastTickDate = Date()
         recomputeElevationGain(upTo: min(elapsed, currentWorkout.totalDuration))
         updateDerivedState()
+        resetSkyFlightIfActive(toDistance: rideDistanceMeters)
         syncAudioCueBaseline()
         softErgController.resetForSegment(targetWatts: targetWatts)
         syncSoftErgPublishedState()
@@ -1694,6 +1754,7 @@ public final class RideEngine: ObservableObject {
         }
 
         updateDerivedState()
+        resetSkyFlightIfActive(toDistance: rideDistanceMeters)
         // Rebase recorder altitude baseline so rebuilding geometry mid-ride never logs fictitious FIT ascent.
         activityRecorder.rebaseAltitude(to: currentElevationMeters)
     }
@@ -1794,6 +1855,23 @@ public final class RideEngine: ObservableObject {
         }
 
         let effectiveCadence = effectivelyPaused ? 0.0 : cadenceRPM
+        let snapshotSkyFlight: SkyFlightRenderState
+        if visualStyle == .skyIslands {
+            let field = ensureSkyIslandsField()
+            var preview = skyFlightController
+            if !effectivelyPaused && dtSinceTick > 0 {
+                preview.step(
+                    dt: Float(dtSinceTick * speedMultiplier),
+                    baseForwardSpeedMS: Float(effectiveSpeedMS),
+                    steerInput: skySteerInput,
+                    isPaused: false,
+                    field: field
+                )
+            }
+            snapshotSkyFlight = preview.makeRenderState(steerInput: skySteerInput)
+        } else {
+            snapshotSkyFlight = .default
+        }
         return RideRenderSnapshot(
             elapsed: liveElapsed,
             distance: liveDistance,
@@ -1816,7 +1894,8 @@ public final class RideEngine: ObservableObject {
             customJerseyEnabled: customJersey.isEnabled && customJerseySourceCGImage != nil,
             riderAppearance: riderAppearance,
             renderPerformance: renderPerformance,
-            unitSystem: unitSystem
+            unitSystem: unitSystem,
+            skyFlight: snapshotSkyFlight
         )
     }
 
@@ -1917,6 +1996,7 @@ public final class RideEngine: ObservableObject {
         }
 
         let wasExtended = isExtendedRide
+        let prevDistanceMeters = currentDistanceMeters
         let speedMultiplier = effectivePlaybackSpeed
 
         if ergControlMode == .softERG {
@@ -1997,6 +2077,31 @@ public final class RideEngine: ObservableObject {
         }
 
         updateDerivedState()
+        if visualStyle == .skyIslands {
+            let field = ensureSkyIslandsField()
+            let scaledDt = Float(dt * speedMultiplier)
+            let distDelta = max(0.0, currentDistanceMeters - prevDistanceMeters)
+            let didAdvanceThisTick = distDelta > 1e-4
+            let baseFlightSpeedMS: Float
+            if !isEffectivelyPaused {
+                baseFlightSpeedMS = Float(currentSpeedKmh / 3.6)
+            } else if didAdvanceThisTick && scaledDt > 1e-5 {
+                // Final workout tick when `!continueAfterWorkout` paused playback right at the finish line:
+                // still advance flight across that final segment so visualDistance reaches the exact finish!
+                baseFlightSpeedMS = Float(distDelta / Double(scaledDt))
+            } else {
+                baseFlightSpeedMS = 0.0
+            }
+            skyFlightController.step(
+                dt: scaledDt,
+                baseForwardSpeedMS: baseFlightSpeedMS,
+                steerInput: skySteerInput,
+                isPaused: isEffectivelyPaused && !didAdvanceThisTick,
+                field: field,
+                anchorCourseDistance: currentDistanceMeters
+            )
+            skyFlightState = skyFlightController.makeRenderState(steerInput: skySteerInput)
+        }
         evaluateIntervalAudioCues(wasExtended: wasExtended, dt: dt, speedMultiplier: speedMultiplier)
         let isActivelyRecording: Bool
         if trainerMode == .bluetooth {

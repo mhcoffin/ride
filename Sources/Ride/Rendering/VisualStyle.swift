@@ -8,6 +8,7 @@ public enum VisualStyle: Int, CaseIterable, Identifiable, Codable, Sendable {
     case forestValley = 0
     case alpineHigh = 1
     case riverValley = 2
+    case skyIslands = 3
 
     public var id: Int { rawValue }
 
@@ -16,6 +17,7 @@ public enum VisualStyle: Int, CaseIterable, Identifiable, Codable, Sendable {
         case .forestValley: return "Forest Valley"
         case .alpineHigh: return "Alpine High"
         case .riverValley: return "River Valley"
+        case .skyIslands: return "Sky Islands"
         }
     }
 
@@ -24,6 +26,7 @@ public enum VisualStyle: Int, CaseIterable, Identifiable, Codable, Sendable {
         case .forestValley: return "Detailed sunlit woodland, natural trees & swaying meadows"
         case .alpineHigh: return "High-alpine pass, granite peaks, meadows, lakes & stone bridges"
         case .riverValley: return "Broad mountain valley with merging streams, waterfalls & hillside trail"
+        case .skyIslands: return "Golden-hour cloud sea with floating sky islands, thermals & jet streams"
         }
     }
 
@@ -32,6 +35,7 @@ public enum VisualStyle: Int, CaseIterable, Identifiable, Codable, Sendable {
         case .forestValley: return "tree.fill"
         case .alpineHigh: return "snowflake"
         case .riverValley: return "water.waves"
+        case .skyIslands: return "cloud.sun.fill"
         }
     }
 
@@ -44,6 +48,7 @@ public enum VisualStyle: Int, CaseIterable, Identifiable, Codable, Sendable {
         case .forestValley: return Color(red: 0.24, green: 0.66, blue: 0.34)
         case .alpineHigh: return Color(red: 0.28, green: 0.56, blue: 0.88)
         case .riverValley: return Color(red: 0.16, green: 0.62, blue: 0.68)
+        case .skyIslands: return Color(red: 0.90, green: 0.58, blue: 0.24)
         }
     }
 }
@@ -269,6 +274,8 @@ public struct RideRenderSnapshot: Sendable {
     public var renderPerformance: RenderPerformanceSettings = .high
     /// Active measurement unit system for 3D roadside distance signs in Soft-ERG mode.
     public var unitSystem: MeasurementUnitSystem = .metric
+    /// Sky Islands flight telemetry (used only when `style == .skyIslands`).
+    public var skyFlight: SkyFlightRenderState = .default
 
     public var powerFraction: Double {
         targetWatts / max(1, ftp)

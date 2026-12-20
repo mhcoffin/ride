@@ -76,6 +76,10 @@ public struct ContentView: View {
                 if !engine.showMinimalHUD {
                     IntervalBannerHUD(engine: engine)
                         .transition(.opacity.combined(with: .move(edge: .top)))
+                    if engine.visualStyle == .skyIslands {
+                        SkyFlightVariometerHUD(engine: engine)
+                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    }
                 }
 
                 if let feedback = engine.clickActionFeedback {
@@ -541,6 +545,10 @@ private struct KeyboardShortcutCatcher: View {
                 guard !isSheetPresented, !engine.isFrozen else { return }
                 engine.visualStyle = .riverValley
             }.keyboardShortcut("3", modifiers: [])
+            Button("") {
+                guard !isSheetPresented, !engine.isFrozen else { return }
+                engine.visualStyle = .skyIslands
+            }.keyboardShortcut("4", modifiers: [])
             Button("") {
                 guard !isSheetPresented, !engine.isFrozen else { return }
                 engine.showMinimalHUD.toggle()

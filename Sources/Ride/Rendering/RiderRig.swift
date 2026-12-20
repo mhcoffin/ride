@@ -267,6 +267,8 @@ public enum RiderMeshBuilder {
     public static func build(
         pose: RiderPoseState,
         appearance: RiderAppearanceSettings = .default,
+        gliderWings: Bool = false,
+        wingFlex: Float = 0.0,
         into out: inout [RideVertex]
     ) {
         out.removeAll(keepingCapacity: true)
@@ -865,11 +867,154 @@ public enum RiderMeshBuilder {
             )
         }
 
+        if gliderWings {
+            appendGliderWingFrame(wingFlex: wingFlex, frameCol: frameCol, metalCol: metalCol, into: &out)
+        }
+
         // Apply uniform heroic scale around ground contact (0, 0, 0)
         if riderScale != 1.0 {
             for i in 0..<out.count {
                 out[i].position *= riderScale
             }
+        }
+    }
+
+    /// Evaluates a point on the swept, cambered gull-wing glider airfoil in unscaled bike-local space.
+    /// - Parameters:
+    ///   - side: `-1` left wing, `+1` right wing.
+    ///   - u: Span fraction `0` (root strut) ... `1` (swept upturned wingtip).
+    ///   - v: Chord fraction `0` (leading edge) ... `1` (trailing edge).
+    private static func gliderWingPoint(side: Float, u: Float, v: Float, wingFlex: Float) -> SIMD3<Float> {
+        let clampedFlex = max(-1.0, min(1.0, wingFlex))
+        let rootX: Float = 0.24
+        let tipX: Float = 1.72
+        let xMag = rootX + (tipX - rootX) * u
+
+        // Graceful swept gull-wing dihedral + subtle upturned winglet curl at tips + elastic thermal/turn flex
+        let gullLift = sin(u * .pi * 0.55) * 0.24 + pow(u, 3.0) * 0.14
+        let flexLift = pow(u, 1.8) * clampedFlex * 0.14
+        let camber = sin(v * .pi) * 0.048 * (1.0 - u * 0.45)
+        let y = 0.85 + gullLift + flexLift + camber
+
+        // Swept-back tapered aerodynamic planform (root chord 0.78m -> tip chord 0.30m)
+        let leadZ = -0.22 + pow(u, 1.32) * 0.38
+        let chord = 0.78 * (1.0 - u * 0.62)
+        let z = leadZ + v * chord
+        return SIMD3<Float>(side * xMag, y, z)
+    }
+
+    /// Appends opaque carbon wing spars, mounting struts, ribs, and rear V-tail stabilizer booms to the bicycle frame.
+    private static func appendGliderWingFrame(
+        wingFlex: Float,
+        frameCol: SIMD4<Float>,
+        metalCol: SIMD4<Float>,
+        into out: inout [RideVertex]
+    ) {
+        let seatHub = SIMD3<Float>(0, 0.80, 0.25)
+        let lowerMount = SIMD3<Float>(0, 0.62, 0.36)
+        let rearDropL = SIMD3<Float>(-0.068, 0.35, 0.51)
+        let rearDropR = SIMD3<Float>( 0.068, 0.35, 0.51)
+        let tailRoot = SIMD3<Float>(0, 0.68, 0.66)
+
+        // Rear tail boom twin carbon stays from dropouts & seatpost bridge
+        addTube(from: rearDropL, to: tailRoot, rStart: 0.009, rEnd: 0.009, sides: 7, color: frameCol, mat: matGloss, into: &out)
+        addTube(from: rearDropR, to: tailRoot, rStart: 0.009, rEnd: 0.009, sides: 7, color: frameCol, mat: matGloss, into: &out)
+        addTube(from: seatHub, to: tailRoot, rStart: 0.011, rEnd: 0.010, sides: 7, color: frameCol, mat: matGloss, into: &out)
+
+        let spanSegs = 8
+        for side: Float in [-1, 1] {
+            let rootLead = gliderWingPoint(side: side, u: 0.0, v: 0.0, wingFlex: wingFlex)
+            let rootMid  = gliderWingPoint(side: side, u: 0.0, v: 0.45, wingFlex: wingFlex)
+            let rootTrail = gliderWingPoint(side: side, u: 0.0, v: 1.0, wingFlex: wingFlex)
+            let strutMid = gliderWingPoint(side: side, u: 0.24, v: 0.22, wingFlex: wingFlex)
+
+            // Twin carbon wing-root struts & diagonal tension brace anchored cleanly behind the rider's legs
+            addTube(from: seatHub, to: rootMid, rStart: 0.013, rEnd: 0.012, sides: 8, color: frameCol, mat: matGloss, into: &out)
+            addTube(from: lowerMount, to: strutMid, rStart: 0.010, rEnd: 0.009, sides: 7, color: metalCol, mat: matMetal, into: &out)
+            addTube(from: rootLead, to: rootTrail, rStart: 0.011, rEnd: 0.009, sides: 7, color: frameCol, mat: matGloss, into: &out)
+
+            // Swept carbon leading-edge spar & mid-chord spar
+            for i in 0..<spanSegs {
+                let u0 = Float(i) / Float(spanSegs)
+                let u1 = Float(i + 1) / Float(spanSegs)
+                let l0 = gliderWingPoint(side: side, u: u0, v: 0.0, wingFlex: wingFlex)
+                let l1 = gliderWingPoint(side: side, u: u1, v: 0.0, wingFlex: wingFlex)
+                let rLead0: Float = 0.014 * (1.0 - u0 * 0.48)
+                let rLead1: Float = 0.014 * (1.0 - u1 * 0.48)
+                addTube(from: l0, to: l1, rStart: rLead0, rEnd: rLead1, sides: 8, color: frameCol, mat: matGloss, into: &out)
+
+                let m0 = gliderWingPoint(side: side, u: u0, v: 0.38, wingFlex: wingFlex)
+                let m1 = gliderWingPoint(side: side, u: u1, v: 0.38, wingFlex: wingFlex)
+                addTube(from: m0, to: m1, rStart: rLead0 * 0.58, rEnd: rLead1 * 0.58, sides: 6, color: metalCol, mat: matMetal, into: &out)
+            }
+
+            // 4 delicate curved airfoil ribs per wing
+            for rIdx in 1...4 {
+                let u = Float(rIdx) * 0.22
+                let p0 = gliderWingPoint(side: side, u: u, v: 0.0, wingFlex: wingFlex)
+                let p1 = gliderWingPoint(side: side, u: u, v: 0.45, wingFlex: wingFlex)
+                let p2 = gliderWingPoint(side: side, u: u, v: 1.0, wingFlex: wingFlex)
+                addTube(from: p0, to: p1, rStart: 0.007, rEnd: 0.006, sides: 6, color: frameCol, mat: matGloss, into: &out)
+                addTube(from: p1, to: p2, rStart: 0.006, rEnd: 0.004, sides: 6, color: frameCol, mat: matGloss, into: &out)
+            }
+
+            // Sleek swept V-tail stabilizer leading spar
+            let tailTip = SIMD3<Float>(side * 0.44, 0.88 + wingFlex * 0.03, 0.96)
+            addTube(from: tailRoot, to: tailTip, rStart: 0.009, rEnd: 0.005, sides: 6, color: frameCol, mat: matGloss, into: &out)
+        }
+    }
+
+    /// Builds the translucent backlit glider wing & V-tail sails (drawn in `skyEffects` pass with `effectKind = 4.0`).
+    public static func buildGliderWingSails(wingFlex: Float = 0.0, into out: inout [RideVertex]) {
+        out.removeAll(keepingCapacity: true)
+        let sailCol = SIMD4<Float>(0.98, 0.94, 0.84, 1.0)
+        let wingExtra = SIMD4<Float>(4.0, 0.0, 0.0, 1.0)
+        let spanSegs = 12
+        let chordSegs = 4
+
+        for side: Float in [-1, 1] {
+            for i in 0..<spanSegs {
+                let u0 = Float(i) / Float(spanSegs)
+                let u1 = Float(i + 1) / Float(spanSegs)
+                for j in 0..<chordSegs {
+                    let v0 = Float(j) / Float(chordSegs)
+                    let v1 = Float(j + 1) / Float(chordSegs)
+
+                    let p00 = gliderWingPoint(side: side, u: u0, v: v0, wingFlex: wingFlex) * riderScale
+                    let p10 = gliderWingPoint(side: side, u: u1, v: v0, wingFlex: wingFlex) * riderScale
+                    let p01 = gliderWingPoint(side: side, u: u0, v: v1, wingFlex: wingFlex) * riderScale
+                    let p11 = gliderWingPoint(side: side, u: u1, v: v1, wingFlex: wingFlex) * riderScale
+
+                    var n = simd_cross(p01 - p00, p10 - p00)
+                    if n.y < 0 { n = -n }
+                    let nLen = simd_length(n)
+                    n = nLen > 1e-6 ? (n / nLen) : SIMD3<Float>(0, 1, 0)
+
+                    out.append(RideVertex(position: p00, normal: n, color: sailCol, uv: SIMD2(u0, v0), extra: wingExtra))
+                    out.append(RideVertex(position: p01, normal: n, color: sailCol, uv: SIMD2(u0, v1), extra: wingExtra))
+                    out.append(RideVertex(position: p10, normal: n, color: sailCol, uv: SIMD2(u1, v0), extra: wingExtra))
+                    out.append(RideVertex(position: p10, normal: n, color: sailCol, uv: SIMD2(u1, v0), extra: wingExtra))
+                    out.append(RideVertex(position: p01, normal: n, color: sailCol, uv: SIMD2(u0, v1), extra: wingExtra))
+                    out.append(RideVertex(position: p11, normal: n, color: sailCol, uv: SIMD2(u1, v1), extra: wingExtra))
+                }
+            }
+
+            // V-tail translucent stabilizer membrane
+            let t00 = SIMD3<Float>(0, 0.68, 0.66) * riderScale
+            let t01 = SIMD3<Float>(0, 0.68, 0.88) * riderScale
+            let t10 = SIMD3<Float>(side * 0.44, 0.88 + wingFlex * 0.03, 0.96) * riderScale
+            let t11 = SIMD3<Float>(side * 0.36, 0.84 + wingFlex * 0.03, 1.08) * riderScale
+            var tn = simd_cross(t01 - t00, t10 - t00)
+            if tn.y < 0 { tn = -tn }
+            let tnLen = simd_length(tn)
+            tn = tnLen > 1e-6 ? (tn / tnLen) : SIMD3<Float>(0, 1, 0)
+
+            out.append(RideVertex(position: t00, normal: tn, color: sailCol, uv: SIMD2(0, 0), extra: wingExtra))
+            out.append(RideVertex(position: t01, normal: tn, color: sailCol, uv: SIMD2(0, 1), extra: wingExtra))
+            out.append(RideVertex(position: t10, normal: tn, color: sailCol, uv: SIMD2(1, 0), extra: wingExtra))
+            out.append(RideVertex(position: t10, normal: tn, color: sailCol, uv: SIMD2(1, 0), extra: wingExtra))
+            out.append(RideVertex(position: t01, normal: tn, color: sailCol, uv: SIMD2(0, 1), extra: wingExtra))
+            out.append(RideVertex(position: t11, normal: tn, color: sailCol, uv: SIMD2(1, 1), extra: wingExtra))
         }
     }
 

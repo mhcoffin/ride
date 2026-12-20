@@ -154,6 +154,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         let pbrStatic: MTLRenderPipelineState
         let pbrNature: MTLRenderPipelineState
         let pbrWildlife: MTLRenderPipelineState
+        let skyEffects: MTLRenderPipelineState
+        let skyWings: MTLRenderPipelineState
     }
 
     private let device: MTLDevice
@@ -180,6 +182,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private let bloomUpsamplePipeline: MTLRenderPipelineState
     private let tonemapPipeline: MTLRenderPipelineState
     private let skyDepthState: MTLDepthStencilState
+    private let skyEffectsDepthState: MTLDepthStencilState
     private let worldDepthState: MTLDepthStencilState
     private let shadowDepthState: MTLDepthStencilState
     private var shadowMapTexture: MTLTexture
@@ -344,6 +347,10 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private var riderBufferCapacity: Int = 0
     private var riderRingIndex: Int = 0
     private var riderScratchVerts: [RideVertex] = []
+    private var riderWingsBuffers: [MTLBuffer] = []
+    private var riderWingsCapacity: Int = 0
+    private var riderWingsRingIndex: Int = 0
+    private var riderWingsScratchVerts: [RideVertex] = []
 
     // Shared reusable nature archetype meshes (Forest Valley & Alpine High — with multi-silhouette tree variants!)
     private var coniferMeshBuffer: MTLBuffer?
@@ -377,9 +384,11 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private let forestFlockSimulator = WildlifeFlockSimulator()
     private let alpineFlockSimulator = WildlifeFlockSimulator()
     private let riverFlockSimulator = WildlifeFlockSimulator()
+    private let skyIslandsFlockSimulator = WildlifeFlockSimulator()
     private let forestGroundSimulator = WildlifeGroundAnimalSimulator()
     private let alpineGroundSimulator = WildlifeGroundAnimalSimulator()
     private let riverGroundSimulator = WildlifeGroundAnimalSimulator()
+    private let skyIslandsGroundSimulator = WildlifeGroundAnimalSimulator()
     private var dynamicFlockRings: [WildlifeSpecies: (buffers: [MTLBuffer], capacity: Int, ringIndex: Int)] = [:]
     private var dynamicFlockScratch: [WildlifeInstance] = []
     private var dynamicRigBoneRings: [WildlifeSpecies: (buffers: [MTLBuffer], capacity: Int, ringIndex: Int)] = [:]
@@ -476,10 +485,15 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         var uploadedCourseVersion: Int = -1
     }
 
-    // Forest Valley (Style 0), Alpine High (Style 1), and River Valley (Style 2) per-course smooth terrain & instance buffers
+    // Forest Valley (Style 0), Alpine High (Style 1), River Valley (Style 2), and Sky Islands (Style 3)
     private var forestValleyBuffers = NatureWorldBuffers()
     private var alpineHighBuffers = NatureWorldBuffers()
     private var riverValleyBuffers = NatureWorldBuffers()
+    private var skyIslandsBuffers = NatureWorldBuffers()
+    private var skyIslandVertexBuffer: MTLBuffer?
+    private var skyIslandChunks: [SkyMeshChunk] = []
+    private var skyEffectsVertexBuffer: MTLBuffer?
+    private var skyEffectsChunks: [SkyMeshChunk] = []
 
     private weak var engine: RideEngine?
     private var lastFrameDate: Date = Date()
@@ -612,7 +626,9 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                   let shadowPBRStaticVert = library.makeFunction(name: "shadowPBRStaticVertex"),
                   let shadowPBRNatureVert = library.makeFunction(name: "shadowPBRNatureVertex"),
                   let shadowPBRWildlifeVert = library.makeFunction(name: "shadowPBRWildlifeVertex"),
-                  let shadowPBRMaskFrag = library.makeFunction(name: "shadowPBRAssetMaskFragment") else {
+                  let shadowPBRMaskFrag = library.makeFunction(name: "shadowPBRAssetMaskFragment"),
+                  let skyEffectsVert = library.makeFunction(name: "skyEffectsVertex"),
+                  let skyEffectsFrag = library.makeFunction(name: "skyEffectsFragment") else {
                 return nil
             }
 
@@ -734,6 +750,30 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                     return try device.makeRenderPipelineState(descriptor: d)
                 }
 
+                let skyFxDesc = MTLRenderPipelineDescriptor()
+                skyFxDesc.vertexFunction = skyEffectsVert
+                skyFxDesc.fragmentFunction = skyEffectsFrag
+                skyFxDesc.vertexDescriptor = vDesc
+                skyFxDesc.colorAttachments[0].pixelFormat = hdrPixelFormat
+                skyFxDesc.colorAttachments[0].isBlendingEnabled = true
+                skyFxDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+                skyFxDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+                skyFxDesc.colorAttachments[0].rgbBlendOperation = .add
+                // Preserve destination HDR alpha (TAA rider mask 0.0 vs 1.0) untouched!
+                skyFxDesc.colorAttachments[0].sourceAlphaBlendFactor = .zero
+                skyFxDesc.colorAttachments[0].destinationAlphaBlendFactor = .one
+                skyFxDesc.colorAttachments[0].alphaBlendOperation = .add
+                skyFxDesc.colorAttachments[1].pixelFormat = waterMaskFormat
+                skyFxDesc.depthAttachmentPixelFormat = depthFormat
+                skyFxDesc.rasterSampleCount = rasterSampleCount
+                let skyEffects = try device.makeRenderPipelineState(descriptor: skyFxDesc)
+
+                // Dedicated glider-wing pipeline: attenuates HDR destination alpha by (1 - wingAlpha) so TAA
+                // reprojects translucent wing sails using rider motion instead of background cloud motion!
+                skyFxDesc.colorAttachments[0].sourceAlphaBlendFactor = .zero
+                skyFxDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+                let skyWings = try device.makeRenderPipelineState(descriptor: skyFxDesc)
+
                 return ScenePipelineSet(
                     sampleCount: rasterSampleCount,
                     sky: sky,
@@ -743,7 +783,9 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                     sectionSign: sectionSign,
                     pbrStatic: try makePBRScenePipeline(vert: pbrStaticVert, alphaToCoverage: false),
                     pbrNature: try makePBRScenePipeline(vert: pbrNatureVert, alphaToCoverage: true),
-                    pbrWildlife: try makePBRScenePipeline(vert: pbrWildlifeVert, alphaToCoverage: false)
+                    pbrWildlife: try makePBRScenePipeline(vert: pbrWildlifeVert, alphaToCoverage: false),
+                    skyEffects: skyEffects,
+                    skyWings: skyWings
                 )
             }
 
@@ -902,6 +944,13 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             skyDepthDesc.isDepthWriteEnabled = false
             guard let skyDS = device.makeDepthStencilState(descriptor: skyDepthDesc) else { return nil }
             self.skyDepthState = skyDS
+
+            // Translucent sky waterfalls, thermal spirals, jet streams & glider wing sails: read Reversed-Z depth, never overwrite!
+            let skyFxDepthDesc = MTLDepthStencilDescriptor()
+            skyFxDepthDesc.depthCompareFunction = .greaterEqual
+            skyFxDepthDesc.isDepthWriteEnabled = false
+            guard let skyFxDS = device.makeDepthStencilState(descriptor: skyFxDepthDesc) else { return nil }
+            self.skyEffectsDepthState = skyFxDS
 
             // Reversed-Z depth state for main camera passes (near = 1.0, far = 0.0 -> far superior float32 depth precision at long range)
             let worldDepthDesc = MTLDepthStencilDescriptor()
@@ -1227,6 +1276,36 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         riverValleyBuffers = buffers
         riverFlockSimulator.reset()
         riverGroundSimulator.reset()
+    }
+
+    private func uploadSkyIslandsCourse(_ course: Course, version: Int, snapshotKey: String? = nil) {
+        let built = SkyIslandsMeshBuilder.build(for: course)
+        var buffers = makeNatureWorldBuffers(from: built.data, version: version)
+        buffers.snapshotCourseKey = snapshotKey
+        skyIslandsBuffers = buffers
+        if !built.islandVertices.isEmpty {
+            skyIslandVertexBuffer = device.makeBuffer(
+                bytes: built.islandVertices,
+                length: built.islandVertices.count * MemoryLayout<RideVertex>.stride,
+                options: .storageModeShared
+            )
+        } else {
+            skyIslandVertexBuffer = nil
+        }
+        skyIslandChunks = built.islandChunks
+
+        if !built.effectsVertices.isEmpty {
+            skyEffectsVertexBuffer = device.makeBuffer(
+                bytes: built.effectsVertices,
+                length: built.effectsVertices.count * MemoryLayout<RideVertex>.stride,
+                options: .storageModeShared
+            )
+        } else {
+            skyEffectsVertexBuffer = nil
+        }
+        skyEffectsChunks = built.effectsChunks
+        skyIslandsFlockSimulator.reset()
+        skyIslandsGroundSimulator.reset()
     }
 
     private static func snapshotCourseKey(for course: Course) -> String {
@@ -1634,10 +1713,13 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         if engine.visualStyle == .riverValley && riverValleyBuffers.uploadedCourseVersion != engine.courseVersion {
             uploadRiverValleyCourse(engine.course, version: engine.courseVersion)
         }
+        if engine.visualStyle == .skyIslands && skyIslandsBuffers.uploadedCourseVersion != engine.courseVersion {
+            uploadSkyIslandsCourse(engine.course, version: engine.courseVersion)
+        }
         let activeCourse = engine.visualStyle == .riverValley
             ? (riverValleyBuffers.adaptedCourse ?? engine.course)
             : engine.course
-        if engine.sectionMarkerStyle == .roadSign {
+        if engine.sectionMarkerStyle == .roadSign && engine.visualStyle != .skyIslands {
             ensureSectionSigns(
                 course: activeCourse,
                 version: engine.courseVersion,
@@ -1714,10 +1796,13 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         if snapshot.style == .riverValley && (riverValleyBuffers.uploadedCourseVersion != -999 || riverValleyBuffers.snapshotCourseKey != snapKey) {
             uploadRiverValleyCourse(course, version: -999, snapshotKey: snapKey)
         }
+        if snapshot.style == .skyIslands && (skyIslandsBuffers.uploadedCourseVersion != -999 || skyIslandsBuffers.snapshotCourseKey != snapKey) {
+            uploadSkyIslandsCourse(course, version: -999, snapshotKey: snapKey)
+        }
         let activeCourse = snapshot.style == .riverValley
             ? (riverValleyBuffers.adaptedCourse ?? course)
             : course
-        if snapshot.sectionMarkerStyle == .roadSign {
+        if snapshot.sectionMarkerStyle == .roadSign && snapshot.style != .skyIslands {
             ensureSectionSigns(
                 course: activeCourse,
                 version: -999,
@@ -1818,6 +1903,65 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         return buf
     }
 
+    private func ensureRiderWingsRingBuffers(vertexCount: Int) -> MTLBuffer? {
+        guard vertexCount > 0 else { return nil }
+        let needed = max(vertexCount, 256)
+        if riderWingsBuffers.count < 3 || needed > riderWingsCapacity {
+            let allocCount = Int(Double(needed) * 1.25)
+            let byteLen = allocCount * MemoryLayout<RideVertex>.stride
+            var bufs: [MTLBuffer] = []
+            for _ in 0..<3 {
+                guard let b = device.makeBuffer(length: byteLen, options: .storageModeShared) else { return nil }
+                bufs.append(b)
+            }
+            riderWingsBuffers = bufs
+            riderWingsCapacity = allocCount
+        }
+        let buf = riderWingsBuffers[riderWingsRingIndex % riderWingsBuffers.count]
+        riderWingsRingIndex = (riderWingsRingIndex + 1) % riderWingsBuffers.count
+        return buf
+    }
+
+    private func drawSkyMeshChunks(
+        encoder: MTLRenderCommandEncoder,
+        vertexBuffer: MTLBuffer?,
+        chunks: [SkyMeshChunk],
+        minDist: Float,
+        maxDist: Float
+    ) {
+        guard let vb = vertexBuffer, !chunks.isEmpty else { return }
+        encoder.setVertexBuffer(vb, offset: 0, index: 0)
+        for chunk in chunks {
+            if chunk.maxDist < minDist || chunk.minDist > maxDist { continue }
+            if chunk.vertexCount > 0 {
+                encoder.drawPrimitives(type: .triangle, vertexStart: chunk.vertexStart, vertexCount: chunk.vertexCount)
+            }
+        }
+    }
+
+    /// Panoramic aerial chase camera for the Sky Islands world: frames the 4m winged sky-bicycle cleanly,
+    /// anticipates turns gently, and tilts subtly downward at high panoramic altitudes to showcase the island sea below.
+    static func computeSkyChaseCamera(
+        riderPosition: SIMD3<Float>,
+        riderForward: SIMD3<Float>,
+        riderRight: SIMD3<Float>,
+        altitudeAboveClouds: Float,
+        bankAngle: Float,
+        lookYaw: Float
+    ) -> (camPos: SIMD3<Float>, lookTarget: SIMD3<Float>, forward: SIMD3<Float>, gazeHorizFwd: SIMD3<Float>, camYaw: Float) {
+        let rawHorizFwd = SIMD3<Float>(riderForward.x, 0, riderForward.z)
+        let horizFwd = simd_length_squared(rawHorizFwd) > 1e-6 ? simd_normalize(rawHorizFwd) : SIMD3<Float>(0, 0, -1)
+        let panT = max(0.0, min(1.0, (altitudeAboveClouds - 24.0) / 56.0))
+        let backDist: Float = 7.9 + panT * 1.4
+        let heightOff: Float = 3.15 + panT * 0.85
+        let leadLat = bankAngle * 3.8
+        let camPos = riderPosition - horizFwd * backDist + riderRight * (-bankAngle * 1.4) + SIMD3<Float>(0, heightOff, 0)
+        let lookDropY: Float = 1.65 - panT * 7.8
+        let lookTarget = riderPosition + horizFwd * 38.0 + riderRight * leadLat + SIMD3<Float>(0, lookDropY, 0)
+        let forward = simd_normalize(lookTarget - camPos)
+        return (camPos, lookTarget, forward, horizFwd, lookYaw * 0.45)
+    }
+
     /// Pure chase-camera framing helper with smooth horizontal glance-left/right orbit around the rider.
     /// Positive `lookYaw` turns the gaze right (+right) while orbiting the camera slightly left-rear so the rider
     /// stays nicely framed in profile looking out over the scenery.
@@ -1895,14 +2039,59 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         guard let activeShadowTex = ensureShadowMapTexture(size: quality.shadowMapSize),
               let targets = ensureHDRTargets(width: targetWidth, height: targetHeight, sampleCount: scenePipelines.sampleCount),
               targets.bloomMips.count == 4 else { return false }
-        let riderSample = snapshot.ergControlMode == .softERG
-            ? course.sampleForRide(atDistance: snapshot.distance)
-            : course.sampleForRide(atElapsed: snapshot.elapsed)
+        let isSkyIslands = (snapshot.style == .skyIslands)
+        let riderSample: CourseSample
+        if isSkyIslands {
+            let skyDist = snapshot.skyFlight.isInitialized
+                ? snapshot.skyFlight.visualDistance
+                : (snapshot.ergControlMode == .softERG
+                    ? snapshot.distance
+                    : course.sampleForRide(atElapsed: snapshot.elapsed).distance)
+            riderSample = course.sampleForRide(atDistance: skyDist)
+        } else {
+            riderSample = snapshot.ergControlMode == .softERG
+                ? course.sampleForRide(atDistance: snapshot.distance)
+                : course.sampleForRide(atElapsed: snapshot.elapsed)
+        }
         let lookSample = course.sample(atDistance: riderSample.distance + 34.0)
         let dBehind = max(0.0, riderSample.distance - 10.0)
         let dAhead = min(course.totalDistance, riderSample.distance + 10.0)
         let curveBehind = course.sample(atDistance: dBehind)
         let curveAhead = course.sample(atDistance: dAhead)
+
+        // Compute actual 3D rider world position & flight attitude (in Sky Islands, offset laterally & vertically above clouds!)
+        let skyHorizRight = SkyIslandsField.horizontalRight(from: riderSample)
+        let skyHorizFwd = SkyIslandsField.horizontalForward(from: riderSample)
+        let riderWorldPosition: SIMD3<Float>
+        let skyAltAboveClouds: Float
+        let skyBank: Float
+        let skyPitch: Float
+        let skyJetMult: Float
+        if isSkyIslands {
+            if snapshot.skyFlight.isInitialized {
+                riderWorldPosition = SIMD3<Float>(
+                    riderSample.position.x + skyHorizRight.x * snapshot.skyFlight.lateralOffset,
+                    snapshot.skyFlight.worldY,
+                    riderSample.position.z + skyHorizRight.z * snapshot.skyFlight.lateralOffset
+                )
+                skyAltAboveClouds = snapshot.skyFlight.altitudeAboveClouds
+                skyBank = snapshot.skyFlight.bankAngle
+                skyPitch = snapshot.skyFlight.pitchAngle
+                skyJetMult = snapshot.skyFlight.jetStreamMultiplier
+            } else {
+                riderWorldPosition = riderSample.position + SIMD3<Float>(0, 14.0, 0)
+                skyAltAboveClouds = 14.0
+                skyBank = 0.0
+                skyPitch = 0.0
+                skyJetMult = 1.0
+            }
+        } else {
+            riderWorldPosition = riderSample.position
+            skyAltAboveClouds = 0.0
+            skyBank = 0.0
+            skyPitch = 0.0
+            skyJetMult = 1.0
+        }
 
         // Advance articulated rider pose FIRST so head turn, chase-camera glance pan, and shadow cascades stay 100% in sync!
         let arcSpan = Float(max(1.0, dAhead - dBehind))
@@ -1910,48 +2099,62 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         let tAheadH = simd_normalize(SIMD2<Float>(curveAhead.tangent.x, curveAhead.tangent.z))
         let rightH = simd_normalize(SIMD2<Float>(riderSample.right.x, riderSample.right.z))
         let signedCurvature = simd_dot(tAheadH - tBehindH, rightH) / arcSpan
+        let effectiveLookYaw: Float = isSkyIslands ? (snapshot.skyFlight.steerInput * 0.28) : snapshot.lookYaw
         let pose: RiderPoseState
         if let dt = frameDelta {
             pose = riderAnimator.step(
                 dt: dt,
                 cadenceRPM: snapshot.cadenceRPM,
-                speedMS: snapshot.speedMS,
+                speedMS: snapshot.speedMS * Double(skyJetMult),
                 curvature: signedCurvature,
                 powerFraction: snapshot.powerFraction,
                 isPaused: snapshot.isPaused,
                 visualTime: Float(snapshot.visualTime),
-                lookYawTarget: snapshot.lookYaw
+                lookYawTarget: effectiveLookYaw
             )
         } else {
             let snapCrank = Float(snapshot.visualTime * (snapshot.cadenceRPM / 60.0) * .pi * 2.0)
                 .truncatingRemainder(dividingBy: .pi * 2.0)
             pose = RiderAnimator.snapPose(
                 cadenceRPM: snapshot.cadenceRPM,
-                speedMS: snapshot.speedMS,
+                speedMS: snapshot.speedMS * Double(skyJetMult),
                 curvature: signedCurvature,
                 powerFraction: snapshot.powerFraction,
                 crankAngle: snapshot.isPaused ? 1.05 : snapCrank,
                 isPaused: snapshot.isPaused,
                 visualTime: Float(snapshot.visualTime),
-                lookYaw: snapshot.lookYaw
+                lookYaw: effectiveLookYaw
             )
         }
 
-        let cam = Self.computeChaseCamera(
-            riderPosition: riderSample.position,
-            riderTangent: riderSample.tangent,
-            lookPosition: lookSample.position,
-            lookYaw: pose.lookYaw
-        )
+        let cam: (camPos: SIMD3<Float>, lookTarget: SIMD3<Float>, forward: SIMD3<Float>, gazeHorizFwd: SIMD3<Float>, camYaw: Float)
+        if isSkyIslands {
+            cam = Self.computeSkyChaseCamera(
+                riderPosition: riderWorldPosition,
+                riderForward: skyHorizFwd,
+                riderRight: skyHorizRight,
+                altitudeAboveClouds: skyAltAboveClouds,
+                bankAngle: skyBank,
+                lookYaw: pose.lookYaw
+            )
+        } else {
+            cam = Self.computeChaseCamera(
+                riderPosition: riderWorldPosition,
+                riderTangent: riderSample.tangent,
+                lookPosition: lookSample.position,
+                lookYaw: pose.lookYaw
+            )
+        }
         let camPos = cam.camPos
         let lookTarget = cam.lookTarget
         let forward = cam.forward
         let camYaw = cam.camYaw
 
-        // Dynamic FOV widens slightly on fast descents for exhilarating speed sense;
+        // Dynamic FOV widens slightly on fast descents & jet streams for exhilarating speed sense;
         // Reversed-Z (near = 1.0, far = 0.0) gives far superior float32 depth precision all the way to 1150m!
         let speedBoost = Float(max(0, min(1, (snapshot.speedMS - 7.5) / 10.0)))
-        let fovDeg: Float = 62.0 + speedBoost * 9.0
+        let jetFOVBoost = isSkyIslands ? max(0.0, min(11.0, (skyJetMult - 1.0) * 12.5)) : 0.0
+        let fovDeg: Float = (isSkyIslands ? 64.0 : 62.0) + speedBoost * 9.0 + jetFOVBoost
         let unjitteredProj = Self.perspectiveRightHandedReversedZ(
             fovYRadians: fovDeg * .pi / 180.0, aspect: aspect, nearZ: 0.4, farZ: 1150.0
         )
@@ -1977,6 +2180,9 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         case .riverValley:
             // Warm golden afternoon cross-sun high enough to flood the broad valley floor, rivers & wooded hills with light
             sunDir = simd_normalize(SIMD3<Float>(0.62, 0.58, -0.52))
+        case .skyIslands:
+            // Luminous golden-hour low sunset sun framing the floating sky islands with backlit trees & warm peach glow
+            sunDir = simd_normalize(SIMD3<Float>(0.72, 0.25, -0.65))
         }
 
         // Build 3 texel-snapped orthographic directional shadow cascades (Near 2.15cm/tx, Mid 7.8cm/tx, Far 24.4cm/tx)
@@ -1984,7 +2190,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         let cascadeVPs = cascadeSpecs.map { spec in
             ShadowCascadeBuilder.buildLightVP(
                 spec: spec,
-                riderPosition: riderSample.position,
+                riderPosition: riderWorldPosition,
                 horizForward: cam.gazeHorizFwd,
                 sunDir: sunDir,
                 shadowMapSize: shadowMapSize
@@ -2031,8 +2237,29 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             wildlifeGaitParams: .zero
         )
 
-        // Build articulated cyclist + bicycle geometry using the synchronized frame pose so it casts real shadows AND renders cleanly.
-        RiderMeshBuilder.build(pose: pose, appearance: snapshot.riderAppearance, into: &riderScratchVerts)
+        // Build articulated cyclist + bicycle geometry (with translucent glider wings in Sky Islands!)
+        let skyWingFlex: Float = isSkyIslands
+            ? max(-0.8, min(1.0, snapshot.skyFlight.verticalSpeedMS * 0.08 + abs(skyBank) * 0.45 + (skyJetMult - 1.0) * 0.25))
+            : 0.0
+        RiderMeshBuilder.build(
+            pose: pose,
+            appearance: snapshot.riderAppearance,
+            gliderWings: isSkyIslands,
+            wingFlex: skyWingFlex,
+            into: &riderScratchVerts
+        )
+        var riderWingsBufForFrame: MTLBuffer? = nil
+        if isSkyIslands {
+            RiderMeshBuilder.buildGliderWingSails(wingFlex: skyWingFlex, into: &riderWingsScratchVerts)
+            if !riderWingsScratchVerts.isEmpty, let wingBuf = ensureRiderWingsRingBuffers(vertexCount: riderWingsScratchVerts.count) {
+                riderWingsScratchVerts.withUnsafeBytes { raw in
+                    if let src = raw.baseAddress {
+                        memcpy(wingBuf.contents(), src, raw.count)
+                    }
+                }
+                riderWingsBufForFrame = wingBuf
+            }
+        }
         // Forward rider unclip & lean into wildlifeParams.zw so the road shader adds crisp ground contact occlusion under tires & planted shoe!
         uniforms.wildlifeParams.z = pose.unclipAmount * pose.unclipAmount * (3.0 - 2.0 * pose.unclipAmount)
         uniforms.wildlifeParams.w = pose.totalBikeLean
@@ -2045,22 +2272,32 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                     memcpy(riderBuf.contents(), src, raw.count)
                 }
             }
-            let fwd = riderSample.tangent
             let worldUp = SIMD3<Float>(0, 1, 0)
+            let fwd: SIMD3<Float>
+            let lean: Float
+            if isSkyIslands {
+                // Pitch nose up in updrafts / down in downdrafts and yaw gently into steering turns
+                let yawAng = snapshot.skyFlight.steerInput * 0.14
+                let yawedH = simd_normalize(skyHorizFwd * cos(yawAng) + skyHorizRight * sin(yawAng))
+                fwd = simd_normalize(yawedH * cos(skyPitch) + worldUp * sin(skyPitch))
+                lean = skyBank + pose.cadenceLean * 0.45
+            } else {
+                fwd = riderSample.tangent
+                lean = pose.totalBikeLean
+            }
             let rightBase = simd_normalize(simd_cross(fwd, worldUp))
             let upBase = simd_normalize(simd_cross(rightBase, fwd))
 
-            // Positive leanAngle tilts top of bike (+up) toward +rightBase (leaning INTO a right curve!)
-            let lean = pose.totalBikeLean
+            // Positive leanAngle tilts top of bike (+up) toward +rightBase (leaning INTO a right turn!)
             let up = simd_normalize(upBase * cos(lean) + rightBase * sin(lean))
             let right = simd_normalize(simd_cross(fwd, up))
 
-            // Rider local space faces -Z, so local +Z maps to -fwd; tires sit flush on road deck (y = 0)
+            // Rider local space faces -Z, so local +Z maps to -fwd
             riderUniforms.modelMatrix = simd_float4x4(columns: (
                 SIMD4<Float>(right, 0),
                 SIMD4<Float>(up, 0),
                 SIMD4<Float>(-fwd, 0),
-                SIMD4<Float>(riderSample.position, 1)
+                SIMD4<Float>(riderWorldPosition, 1)
             ))
             // Tag rider/bike pixels in HDR alpha (0.0 vs. 1.0 static world) for exact TAA rider motion reprojection
             riderUniforms.markerParams.z = 1.0
@@ -2091,6 +2328,10 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             buffers = riverValleyBuffers
             flockSim = riverFlockSimulator
             groundSim = riverGroundSimulator
+        case .skyIslands:
+            buffers = skyIslandsBuffers
+            flockSim = skyIslandsFlockSimulator
+            groundSim = skyIslandsGroundSimulator
         }
 
         // Update visible dynamic corvid flocks & terrain-walking ground wildlife once per frame before shadow & main passes
@@ -2250,6 +2491,15 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 shadowEnc.setVertexBuffer(natBuf, offset: 0, index: 0)
                 shadowEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.worldVertexCount)
             }
+            if isSkyIslands {
+                drawSkyMeshChunks(
+                    encoder: shadowEnc,
+                    vertexBuffer: skyIslandVertexBuffer,
+                    chunks: skyIslandChunks,
+                    minDist: minTerrainDist,
+                    maxDist: maxTerrainDist
+                )
+            }
             drawIndexedMeshWindow(
                 encoder: shadowEnc,
                 vertexBuffer: buffers.terrainVertexBuffer,
@@ -2353,7 +2603,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             }
 
             // Compact 3D roadside section signs cast crisp shadows in near & mid cascades
-            if spec.includeMediumCasters,
+            if !isSkyIslands,
+               spec.includeMediumCasters,
                snapshot.sectionMarkerStyle == .roadSign,
                let signBuf = signVertexBuffer, signVertexCount > 0 {
                 shadowEnc.setRenderPipelineState(shadowSignPipeline)
@@ -2422,6 +2673,16 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         // When glancing sideways, expand behind-rider course draw windows so side-edge trees/shrubs/terrain stay lush!
         let glanceBackExtra: Float = min(1.0, abs(camYaw) / 0.75) * 95.0
 
+        if isSkyIslands {
+            drawSkyMeshChunks(
+                encoder: encoder,
+                vertexBuffer: skyIslandVertexBuffer,
+                chunks: skyIslandChunks,
+                minDist: riderDist - 140 - glanceBackExtra,
+                maxDist: riderDist + 1100
+            )
+        }
+
         drawIndexedMeshWindow(
             encoder: encoder,
             vertexBuffer: buffers.roadVertexBuffer,
@@ -2478,7 +2739,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             fallbackMesh: broadleafMeshBuffer, fallbackCount: broadleafMeshCount,
             instanceBuffer: nil, distances: [],
             variantMeshes: broadleafVariantMeshes, variantInstances: buffers.broadleafVariantBuffers,
-            minDist: riderDist - 35 - glanceBackExtra, maxDist: riderDist + 700,
+            minDist: riderDist - 35 - glanceBackExtra, maxDist: riderDist + (isSkyIslands ? 1050 : 700),
             isShadowPass: false,
             restorePipeline: scenePipelines.nature,
             pbrScenePipeline: scenePipelines.pbrNature
@@ -2582,8 +2843,9 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         encoder.setFragmentTexture(activeShadowTex, index: 0)
         bindWorldPBRTextures(to: encoder)
 
-        // 2d. Compact 3D Roadside Section Signs (when Road Sign marker style is selected)
-        if snapshot.sectionMarkerStyle == .roadSign,
+        // 2d. Compact 3D Roadside Section Signs (when Road Sign marker style is selected; skipped in Sky Islands)
+        if !isSkyIslands,
+           snapshot.sectionMarkerStyle == .roadSign,
            let signBuf = signVertexBuffer, signVertexCount > 0,
            let signTex = signTextureArray {
             encoder.setRenderPipelineState(scenePipelines.sectionSign)
@@ -2623,6 +2885,30 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+
+        // 3c. Translucent Sky Islands Atmospheric Effects & Glider Wing Sails (waterfalls, rising warm updrafts,
+        //     cool sinking downdrafts, luminous jet streams & sunlit translucent glider wings!)
+        if isSkyIslands {
+            encoder.setRenderPipelineState(scenePipelines.skyEffects)
+            encoder.setDepthStencilState(skyEffectsDepthState)
+            encoder.setCullMode(.none)
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
+            drawSkyMeshChunks(
+                encoder: encoder,
+                vertexBuffer: skyEffectsVertexBuffer,
+                chunks: skyEffectsChunks,
+                minDist: riderDist - 140 - glanceBackExtra,
+                maxDist: riderDist + 920
+            )
+            if riderBufForFrame != nil, let wingBuf = riderWingsBufForFrame, !riderWingsScratchVerts.isEmpty {
+                encoder.setRenderPipelineState(scenePipelines.skyWings)
+                encoder.setVertexBuffer(wingBuf, offset: 0, index: 0)
+                encoder.setVertexBytes(&riderUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                encoder.setFragmentBytes(&riderUniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: riderWingsScratchVerts.count)
+            }
+        }
 
         encoder.endEncoding()
 
