@@ -1004,4 +1004,263 @@ final class SkyIslandsTests: XCTestCase {
             }
         }
     }
+
+    func testBankAndYawOnsetEasingExitPauseAndReset() {
+        let course = CourseGenerator.generate(from: .arcadeShowcase)
+        let emptyField = SkyIslandsField(course: course, seed: 42, islands: [], thermals: [], jetStreams: [])
+
+        var ctrl = SkyFlightController()
+        ctrl.reset(toCourseDistance: 60.0, field: emptyField)
+
+        // 1. Zero single-frame yaw or bank snap when steer input transitions 0 -> +1 before physics advances
+        let preStepState = ctrl.makeRenderState(steerInput: 1.0)
+        XCTAssertEqual(preStepState.steerInput, 1.0, accuracy: 1e-6, "Raw steerInput stays immediate for HUD indicators")
+        XCTAssertEqual(preStepState.smoothedSteer, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(preStepState.bankAngle, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(MetalRideRenderer.skyAircraftYawAngle(bankAngle: preStepState.bankAngle), 0.0, accuracy: 1e-6,
+                       "Aircraft yaw must not snap sideways on initial button press")
+
+        // 2. Gradual S-curve onset at 60 Hz: early rate is tiny vs mid-ramp peak, monotonic, zero overshoot
+        let dt: Float = 1.0 / 60.0
+        var prevBank: Float = 0.0
+        var firstFrameBank: Float = 0.0
+        var firstFrameRate: Float = 0.0
+        var rateAt50ms: Float = 0.0
+        var peakRate: Float = 0.0
+        var peakRateTime: Float = 0.0
+
+        for frame in 1...120 { // 2.0 s full right steer
+            ctrl.step(dt: dt, baseForwardSpeedMS: 10.5, steerInput: 1.0, isPaused: false, field: emptyField)
+            let bank = ctrl.bankAngle
+            let rate = (bank - prevBank) / dt
+            XCTAssertGreaterThanOrEqual(bank, prevBank - 1e-5, "Onset bank angle must increase monotonically")
+            XCTAssertLessThanOrEqual(bank, 0.44 + 1e-5, "Onset bank angle must never overshoot max bank")
+            if frame == 1 {
+                firstFrameBank = bank
+                firstFrameRate = rate
+            }
+            if frame == 3 { // 50 ms
+                rateAt50ms = rate
+            }
+            if rate > peakRate {
+                peakRate = rate
+                peakRateTime = Float(frame) * dt
+            }
+            prevBank = bank
+        }
+
+        let firstFrameYaw = MetalRideRenderer.skyAircraftYawAngle(bankAngle: firstFrameBank)
+        XCTAssertLessThan(firstFrameBank, 0.002, "First-frame bank increment must be very gentle")
+        XCTAssertLessThan(firstFrameYaw, 0.001, "First-frame yaw increment must have zero abrupt snap")
+        XCTAssertGreaterThan(peakRate, 0.4, "Mid-ramp roll rate should build cleanly into the turn")
+        XCTAssertLessThan(firstFrameRate, peakRate * 0.05,
+                          "First-frame bank rate (\(firstFrameRate)) should be tiny relative to mid-ramp peak (\(peakRate))")
+        XCTAssertLessThan(rateAt50ms, peakRate * 0.15,
+                          "Early 50ms bank rate (\(rateAt50ms)) should ramp gradually compared to peak (\(peakRate))")
+        XCTAssertGreaterThanOrEqual(peakRateTime, 0.25, "Peak bank rate should occur mid-ramp, not at t=0")
+        XCTAssertLessThanOrEqual(peakRateTime, 0.70, "Bank should accelerate cleanly without sluggish delay")
+        XCTAssertGreaterThan(ctrl.bankAngle, 0.42, "Sustained steering should reach full sweeping bank")
+        XCTAssertGreaterThan(MetalRideRenderer.skyAircraftYawAngle(bankAngle: ctrl.bankAngle), 0.13,
+                             "Full bank should reach full coordinated turn yaw")
+
+        // 3. Smooth exit back to level flight with zero overshoot or oscillation
+        var exitPrevBank = ctrl.bankAngle
+        for _ in 0..<180 { // 3.0 s neutral
+            ctrl.step(dt: dt, baseForwardSpeedMS: 10.5, steerInput: 0.0, isPaused: false, field: emptyField)
+            XCTAssertGreaterThanOrEqual(ctrl.bankAngle, -1e-5, "Exit must never overshoot into opposite bank")
+            XCTAssertLessThanOrEqual(ctrl.bankAngle, exitPrevBank + 1e-5, "Steady exit must return monotonically to level")
+            exitPrevBank = ctrl.bankAngle
+        }
+        XCTAssertLessThan(abs(ctrl.bankAngle), 0.005, "Airplane should settle back to level flight after release")
+        XCTAssertLessThan(abs(ctrl.smoothedSteer), 0.005)
+
+        // 4. Mid-ramp release (while bankVelocity > 0) must still level cleanly without negative overshoot
+        //    and round off quickly without prolonged post-release climb
+        var midCtrl = SkyFlightController()
+        midCtrl.reset(toCourseDistance: 60.0, field: emptyField)
+        for _ in 0..<24 { // 0.40 s hold (peak roll velocity)
+            midCtrl.step(dt: dt, baseForwardSpeedMS: 10.5, steerInput: 1.0, isPaused: false, field: emptyField)
+        }
+        XCTAssertGreaterThan(midCtrl.bankVelocity, 0.3, "Mid-ramp should carry positive roll velocity")
+        let bankAtRelease = midCtrl.bankAngle
+        var postReleasePeak = bankAtRelease
+        var postReleasePeakDelay: Float = 0.0
+        for step in 1...180 {
+            midCtrl.step(dt: dt, baseForwardSpeedMS: 10.5, steerInput: 0.0, isPaused: false, field: emptyField)
+            XCTAssertGreaterThanOrEqual(midCtrl.bankAngle, -1e-5,
+                                        "Mid-ramp release must coast smoothly to zero without negative overshoot")
+            if midCtrl.bankAngle > postReleasePeak {
+                postReleasePeak = midCtrl.bankAngle
+                postReleasePeakDelay = Float(step) * dt
+            }
+        }
+        XCTAssertLessThanOrEqual(postReleasePeakDelay, 0.25,
+                                 "Mid-ramp release should round off promptly rather than climbing for too long")
+        XCTAssertLessThan(abs(midCtrl.bankAngle), 0.005)
+
+        // 4b. 20 Hz tick-rate onset check (matching RideEngine's 20 Hz clock tick cadence)
+        var ctrl20 = SkyFlightController()
+        ctrl20.reset(toCourseDistance: 60.0, field: emptyField)
+        let dt20: Float = 0.05
+        var prev20: Float = 0.0
+        var firstRate20: Float = 0.0
+        var peakRate20: Float = 0.0
+        for tick in 1...40 {
+            ctrl20.step(dt: dt20, baseForwardSpeedMS: 10.5, steerInput: 1.0, isPaused: false, field: emptyField)
+            let rate = (ctrl20.bankAngle - prev20) / dt20
+            if tick == 1 { firstRate20 = rate }
+            peakRate20 = max(peakRate20, rate)
+            prev20 = ctrl20.bankAngle
+        }
+        XCTAssertGreaterThan(peakRate20, 0.4)
+        XCTAssertLessThan(firstRate20, peakRate20 * 0.10,
+                          "First 50ms tick bank rate (\(firstRate20)) should be small relative to 20 Hz peak (\(peakRate20))")
+
+        // 5. Left steering mirrors right steering symmetrically
+        var leftCtrl = SkyFlightController()
+        leftCtrl.reset(toCourseDistance: 60.0, field: emptyField)
+        for _ in 0..<45 {
+            leftCtrl.step(dt: dt, baseForwardSpeedMS: 10.5, steerInput: -1.0, isPaused: false, field: emptyField)
+        }
+        XCTAssertLessThan(leftCtrl.bankAngle, -0.15)
+        XCTAssertLessThan(MetalRideRenderer.skyAircraftYawAngle(bankAngle: leftCtrl.bankAngle), -0.04)
+
+        // 6. Pause freezes all bank/steer dynamics; reset zeroes roll velocity & smoothed steer cleanly
+        let frozenBank = leftCtrl.bankAngle
+        let frozenBankVel = leftCtrl.bankVelocity
+        let frozenSteer = leftCtrl.smoothedSteer
+        let frozenLatVel = leftCtrl.lateralVelocity
+        for _ in 0..<10 {
+            leftCtrl.step(dt: dt, baseForwardSpeedMS: 10.5, steerInput: 1.0, isPaused: true, field: emptyField)
+        }
+        XCTAssertEqual(leftCtrl.bankAngle, frozenBank, accuracy: 1e-6)
+        XCTAssertEqual(leftCtrl.bankVelocity, frozenBankVel, accuracy: 1e-6)
+        XCTAssertEqual(leftCtrl.smoothedSteer, frozenSteer, accuracy: 1e-6)
+        XCTAssertEqual(leftCtrl.lateralVelocity, frozenLatVel, accuracy: 1e-6)
+
+        leftCtrl.reset(toCourseDistance: 60.0, field: emptyField)
+        XCTAssertEqual(leftCtrl.bankAngle, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(leftCtrl.bankVelocity, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(leftCtrl.smoothedSteer, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(leftCtrl.lateralVelocity, 0.0, accuracy: 1e-6)
+
+        // After reset, first step right must match fresh onset (no stale roll momentum)
+        leftCtrl.step(dt: dt, baseForwardSpeedMS: 10.5, steerInput: 1.0, isPaused: false, field: emptyField)
+        XCTAssertEqual(leftCtrl.bankAngle, firstFrameBank, accuracy: 1e-5)
+    }
+
+    @MainActor
+    func testAcceleratedPlaybackLateTickSteeringHasNoSingleFrameJump() {
+        let (engine, cleanup) = makeIsolatedEngine()
+        defer { cleanup() }
+
+        engine.ergControlMode = .strictERG
+        engine.visualStyle = .skyIslands
+        engine.playbackSpeed = 12.0
+
+        // Establish a clean tick anchor at t0 (using an explicit deterministic clock).
+        let t0 = Date(timeIntervalSinceReferenceDate: 1_000_000.0)
+        engine.advanceClock(dt: 0.05, now: t0)
+
+        // 1. Late-tick press: frame just before press (33.33ms), press right at 40ms, next 120 Hz frame at 41.67ms.
+        //    Only the 1.67ms (20ms scaled at 12x) since press should apply right steer, NOT the full 500ms since t0!
+        let snapBeforePress = engine.makeRenderSnapshot(
+            frameDelta: 1.0 / 120.0,
+            now: t0.addingTimeInterval(0.03333)
+        )
+        engine.setLookRightHeld(true, at: t0.addingTimeInterval(0.040))
+        let snapAfterPress = engine.makeRenderSnapshot(
+            frameDelta: 1.0 / 120.0,
+            now: t0.addingTimeInterval(0.04167)
+        )
+
+        let pressBankDelta = abs(snapAfterPress.skyFlight.bankAngle - snapBeforePress.skyFlight.bankAngle)
+        let pressYawDelta = abs(
+            MetalRideRenderer.skyAircraftYawAngle(bankAngle: snapAfterPress.skyFlight.bankAngle)
+                - MetalRideRenderer.skyAircraftYawAngle(bankAngle: snapBeforePress.skyFlight.bankAngle)
+        )
+        let pressLatDelta = abs(snapAfterPress.skyFlight.lateralOffset - snapBeforePress.skyFlight.lateralOffset)
+        XCTAssertEqual(snapAfterPress.skyFlight.steerInput, 1.0, accuracy: 1e-6)
+        XCTAssertLessThan(pressBankDelta, 0.015,
+                          "Late-tick press at 12x must not snap bank angle in one frame (delta=\(pressBankDelta) rad)")
+        XCTAssertLessThan(pressYawDelta, 0.005,
+                          "Late-tick press at 12x must not snap aircraft yaw in one frame (delta=\(pressYawDelta) rad)")
+        XCTAssertLessThan(pressLatDelta, 0.15,
+                          "Late-tick press at 12x must not retroactively displace laterally (delta=\(pressLatDelta) m)")
+
+        // Preview right at the 50ms tick boundary must match the committed 20 Hz tick state with no seam.
+        let snapAtTickEnd = engine.makeRenderSnapshot(
+            frameDelta: 1.0 / 120.0,
+            now: t0.addingTimeInterval(0.050)
+        )
+        engine.advanceClock(dt: 0.05, now: t0.addingTimeInterval(0.050))
+        XCTAssertEqual(engine.skyFlightState.bankAngle, snapAtTickEnd.skyFlight.bankAngle, accuracy: 1e-3,
+                       "Committed tick bankAngle must stay seamless with end-of-tick render preview")
+        XCTAssertEqual(engine.skyFlightState.lateralOffset, snapAtTickEnd.skyFlight.lateralOffset, accuracy: 0.05,
+                       "Committed tick lateralOffset must stay seamless with end-of-tick render preview")
+
+        // 2. Late-tick reversal from sustained right steer -> left steer at 12x playback.
+        //    Two 50ms ticks at 12x = 1.2s scaled steering -> full right bank (~0.43 rad) in clear air.
+        var tCur = t0.addingTimeInterval(0.050)
+        for _ in 0..<2 {
+            tCur = tCur.addingTimeInterval(0.050)
+            engine.advanceClock(dt: 0.05, now: tCur)
+        }
+        XCTAssertGreaterThan(engine.skyFlightState.bankAngle, 0.35, "Sustained right steer should establish strong bank")
+
+        let snapBeforeRev = engine.makeRenderSnapshot(
+            frameDelta: 1.0 / 120.0,
+            now: tCur.addingTimeInterval(0.03333)
+        )
+        engine.setLookRightHeld(false, at: tCur.addingTimeInterval(0.040))
+        engine.setLookLeftHeld(true, at: tCur.addingTimeInterval(0.040))
+        let snapAfterRev = engine.makeRenderSnapshot(
+            frameDelta: 1.0 / 120.0,
+            now: tCur.addingTimeInterval(0.04167)
+        )
+
+        let revBankDelta = abs(snapAfterRev.skyFlight.bankAngle - snapBeforeRev.skyFlight.bankAngle)
+        let revYawDelta = abs(
+            MetalRideRenderer.skyAircraftYawAngle(bankAngle: snapAfterRev.skyFlight.bankAngle)
+                - MetalRideRenderer.skyAircraftYawAngle(bankAngle: snapBeforeRev.skyFlight.bankAngle)
+        )
+        XCTAssertLessThan(revBankDelta, 0.03,
+                          "Late-tick reversal at 12x must not snap bank angle in one frame (delta=\(revBankDelta) rad)")
+        XCTAssertLessThan(revYawDelta, 0.01,
+                          "Late-tick reversal at 12x must not snap aircraft yaw in one frame (delta=\(revYawDelta) rad)")
+        engine.setLookLeftHeld(false, at: tCur.addingTimeInterval(0.045))
+
+        // 3. Delayed-tick tap regression (250ms tick hitch at 4x playback):
+        //    Right tap [+10ms, +100ms] must remain included in previews at +150ms and +250ms
+        //    (monotonic lateral progress, no rewind!) and agree seamlessly with the committed 250ms tick.
+        let (delayEngine, delayCleanup) = makeIsolatedEngine()
+        defer { delayCleanup() }
+        delayEngine.ergControlMode = .strictERG
+        delayEngine.visualStyle = .skyIslands
+        delayEngine.playbackSpeed = 4.0
+
+        let td0 = Date(timeIntervalSinceReferenceDate: 2_000_000.0)
+        delayEngine.advanceClock(dt: 0.05, now: td0)
+        delayEngine.setLookRightHeld(true, at: td0.addingTimeInterval(0.010))
+        delayEngine.setLookRightHeld(false, at: td0.addingTimeInterval(0.100))
+
+        let snapAt150 = delayEngine.makeRenderSnapshot(
+            frameDelta: 1.0 / 60.0,
+            now: td0.addingTimeInterval(0.150)
+        )
+        let snapAt250 = delayEngine.makeRenderSnapshot(
+            frameDelta: 1.0 / 60.0,
+            now: td0.addingTimeInterval(0.250)
+        )
+        XCTAssertGreaterThan(snapAt150.skyFlight.lateralOffset, 1.0,
+                             "150ms preview should include the [+10ms, +100ms] right tap")
+        XCTAssertGreaterThanOrEqual(snapAt250.skyFlight.lateralOffset, snapAt150.skyFlight.lateralOffset - 1e-3,
+                                    "Delayed-tick 250ms preview must not rewind past the earlier tap")
+
+        delayEngine.advanceClock(dt: 0.25, now: td0.addingTimeInterval(0.250))
+        XCTAssertEqual(delayEngine.skyFlightState.lateralOffset, snapAt250.skyFlight.lateralOffset, accuracy: 0.05,
+                       "Committed 250ms tick lateralOffset must match the 250ms preview with no snap")
+        XCTAssertEqual(delayEngine.skyFlightState.bankAngle, snapAt250.skyFlight.bankAngle, accuracy: 1e-3,
+                       "Committed 250ms tick bankAngle must match the 250ms preview with no snap")
+    }
 }

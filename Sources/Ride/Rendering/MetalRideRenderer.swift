@@ -1977,6 +1977,11 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         }
     }
 
+    /// Computes smooth coordinated-turn aircraft yaw from the eased wing bank angle (zero single-frame snap).
+    nonisolated static func skyAircraftYawAngle(bankAngle: Float) -> Float {
+        max(-0.14, min(0.14, bankAngle * (0.14 / 0.44)))
+    }
+
     /// Panoramic aerial chase camera for the Sky Islands world: frames the broad 10m Gossamer human-powered airplane
     /// cleanly, anticipates turns gently, and tilts smoothly downward at panoramic altitudes over the grand islands below.
     static func computeSkyChaseCamera(
@@ -2137,7 +2142,9 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         let tAheadH = simd_normalize(SIMD2<Float>(curveAhead.tangent.x, curveAhead.tangent.z))
         let rightH = simd_normalize(SIMD2<Float>(riderSample.right.x, riderSample.right.z))
         let signedCurvature = simd_dot(tAheadH - tBehindH, rightH) / arcSpan
-        let effectiveLookYaw: Float = isSkyIslands ? (snapshot.skyFlight.steerInput * 0.28) : snapshot.lookYaw
+        let effectiveLookYaw: Float = isSkyIslands
+            ? (snapshot.skyFlight.isInitialized ? snapshot.skyFlight.smoothedSteer * 0.28 : 0.0)
+            : snapshot.lookYaw
         let pose: RiderPoseState
         if let dt = frameDelta {
             pose = riderAnimator.step(
@@ -2322,8 +2329,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             let fwd: SIMD3<Float>
             let lean: Float
             if isSkyIslands {
-                // Pitch nose up in updrafts / down in downdrafts and yaw gently into steering turns
-                let yawAng = snapshot.skyFlight.steerInput * 0.14
+                // Pitch nose up in updrafts / down in downdrafts and yaw smoothly in coordination with wing bank
+                let yawAng = Self.skyAircraftYawAngle(bankAngle: skyBank)
                 let yawedH = simd_normalize(skyHorizFwd * cos(yawAng) + skyHorizRight * sin(yawAng))
                 fwd = simd_normalize(yawedH * cos(skyPitch) + worldUp * sin(skyPitch))
                 lean = skyBank + pose.cadenceLean * 0.08

@@ -174,12 +174,23 @@ public final class RideEngine: ObservableObject {
     @Published public var visualStyle: VisualStyle = .alpineHigh {
         didSet {
             guard oldValue != visualStyle else { return }
+            let switchNow = Date()
+            updateLookYawFromButtons(at: switchNow)
             if visualStyle == .skyIslands {
                 let field = ensureSkyIslandsField()
                 skyFlightController.reset(toCourseDistance: currentDistanceMeters, field: field)
                 skyFlightState = skyFlightController.makeRenderState(steerInput: skySteerInput)
+                // Anchor any already-held steering to the world-entry timestamp rather than backdating it to lastTickDate.
+                skySteerAtTickStart = 0.0
+                pendingSkySteerTransitions.removeAll(keepingCapacity: true)
+                if skySteerInput != 0.0 && !isEffectivelyPaused && !isFrozen {
+                    pendingSkySteerTransitions.append((date: switchNow, steer: skySteerInput))
+                } else {
+                    skySteerAtTickStart = skySteerInput
+                }
+            } else {
+                resetSkySteerTimeline()
             }
-            updateLookYawFromButtons()
         }
     }
     @Published public var playbackSpeed: Double = 1.0 {   // 1x, 4x, 12x for desk preview (locked to 1x in Bluetooth)
@@ -346,6 +357,8 @@ public final class RideEngine: ObservableObject {
     @Published public private(set) var skyFlightState: SkyFlightRenderState = .default
     private var skyIslandsFieldCache: (version: Int, field: SkyIslandsField)?
     private var skyFlightController = SkyFlightController()
+    private var skySteerAtTickStart: Float = 0.0
+    private var pendingSkySteerTransitions: [(date: Date, steer: Float)] = []
     /// Persistent mapping from Zwift Click V2 buttons to rider operations.
     @Published public var clickButtonMapping: ClickButtonMapping = .default {
         didSet {
@@ -364,11 +377,11 @@ public final class RideEngine: ObservableObject {
     private var lookLeftHeld: Bool = false
     private var lookRightHeld: Bool = false
 
-    func setClickHeld(_ buttons: ClickButtons, suppressedDiscrete: ClickButtons = []) {
+    func setClickHeld(_ buttons: ClickButtons, suppressedDiscrete: ClickButtons = [], at now: Date = Date()) {
         guard !isFrozen, clickHeld != buttons else { return }
         let newlyPressed = buttons.subtracting(clickHeld).subtracting(suppressedDiscrete)
         clickHeld = buttons
-        updateLookYawFromButtons()
+        updateLookYawFromButtons(at: now)
         if !newlyPressed.isEmpty {
             for button in ClickButton.allCases where newlyPressed.contains(button.flag) {
                 let action = clickButtonMapping.action(for: button)
@@ -531,18 +544,18 @@ public final class RideEngine: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: workItem)
     }
 
-    public func setLookLeftHeld(_ held: Bool) {
+    public func setLookLeftHeld(_ held: Bool, at now: Date = Date()) {
         if held && isFrozen { return }
         guard lookLeftHeld != held else { return }
         lookLeftHeld = held
-        updateLookYawFromButtons()
+        updateLookYawFromButtons(at: now)
     }
 
-    public func setLookRightHeld(_ held: Bool) {
+    public func setLookRightHeld(_ held: Bool, at now: Date = Date()) {
         if held && isFrozen { return }
         guard lookRightHeld != held else { return }
         lookRightHeld = held
-        updateLookYawFromButtons()
+        updateLookYawFromButtons(at: now)
     }
 
     public func resetLook() {
@@ -552,12 +565,106 @@ public final class RideEngine: ObservableObject {
         if lookYawTarget != 0.0 {
             lookYawTarget = 0.0
         }
-        if skySteerInput != 0.0 {
-            skySteerInput = 0.0
+        setSkySteerInput(0.0, at: Date())
+    }
+
+    private func setSkySteerInput(_ nextSteer: Float, at now: Date) {
+        guard skySteerInput != nextSteer else { return }
+        skySteerInput = nextSteer
+        if visualStyle == .skyIslands && !isEffectivelyPaused && !isFrozen {
+            if let last = pendingSkySteerTransitions.last, abs(now.timeIntervalSince(last.date)) < 1e-9 {
+                pendingSkySteerTransitions[pendingSkySteerTransitions.count - 1].steer = nextSteer
+            } else {
+                pendingSkySteerTransitions.append((date: now, steer: nextSteer))
+            }
+        } else {
+            skySteerAtTickStart = nextSteer
+            pendingSkySteerTransitions.removeAll(keepingCapacity: true)
         }
     }
 
-    private func updateLookYawFromButtons() {
+    private func resetSkySteerTimeline() {
+        skySteerAtTickStart = skySteerInput
+        pendingSkySteerTransitions.removeAll(keepingCapacity: true)
+    }
+
+    /// Integrates Sky Islands flight physics across `[startDate, endDate]`, splitting at any mid-tick steering
+    /// transitions so late-tick button presses/reversals never retroactively apply across the elapsed tick
+    /// (especially under 4x/12x accelerated playback).
+    private func stepSkyFlightWithTransitions(
+        controller: inout SkyFlightController,
+        startDate: Date,
+        endDate: Date,
+        totalScaledDt: Float,
+        baseForwardSpeedMS: Float,
+        isPaused: Bool,
+        field: SkyIslandsField,
+        anchorCourseDistance: Double? = nil
+    ) {
+        let wallSpan = endDate.timeIntervalSince(startDate)
+        if isPaused || pendingSkySteerTransitions.isEmpty || totalScaledDt <= 1e-6 || wallSpan <= 1e-9 {
+            controller.step(
+                dt: totalScaledDt,
+                baseForwardSpeedMS: baseForwardSpeedMS,
+                steerInput: skySteerInput,
+                isPaused: isPaused,
+                field: field,
+                anchorCourseDistance: anchorCourseDistance
+            )
+            return
+        }
+
+        let startAnchor = anchorCourseDistance.map { max(0.0, $0 - Double(max(0.0, baseForwardSpeedMS) * totalScaledDt)) }
+        var cursorDate = startDate
+        var activeSteer = skySteerAtTickStart
+        var accumScaledDt: Float = 0
+
+        for transition in pendingSkySteerTransitions {
+            if transition.date <= startDate {
+                activeSteer = transition.steer
+                continue
+            }
+            if transition.date >= endDate {
+                break
+            }
+            let segWall = max(0.0, transition.date.timeIntervalSince(cursorDate))
+            let segDt = Float((segWall / wallSpan) * Double(totalScaledDt))
+            if segDt > 1e-6 {
+                accumScaledDt += segDt
+                let segAnchor: Double?
+                if let anchorCourseDistance, let startAnchor {
+                    let frac = min(1.0, Double(accumScaledDt / totalScaledDt))
+                    segAnchor = startAnchor + (anchorCourseDistance - startAnchor) * frac
+                } else {
+                    segAnchor = nil
+                }
+                controller.step(
+                    dt: segDt,
+                    baseForwardSpeedMS: baseForwardSpeedMS,
+                    steerInput: activeSteer,
+                    isPaused: false,
+                    field: field,
+                    anchorCourseDistance: segAnchor
+                )
+            }
+            cursorDate = transition.date
+            activeSteer = transition.steer
+        }
+
+        let remDt = max(0.0, totalScaledDt - accumScaledDt)
+        if remDt > 1e-6 {
+            controller.step(
+                dt: remDt,
+                baseForwardSpeedMS: baseForwardSpeedMS,
+                steerInput: activeSteer,
+                isPaused: false,
+                field: field,
+                anchorCourseDistance: anchorCourseDistance
+            )
+        }
+    }
+
+    private func updateLookYawFromButtons(at now: Date = Date()) {
         let clickLookLeft = ClickButton.allCases.contains {
             clickHeld.contains($0.flag) && clickButtonMapping.action(for: $0) == .lookLeft
         }
@@ -568,16 +675,12 @@ public final class RideEngine: ObservableObject {
         let right = lookRightHeld || clickLookRight
         if visualStyle == .skyIslands {
             let nextSteer: Float = (left == right) ? 0.0 : (left ? -1.0 : 1.0)
-            if skySteerInput != nextSteer {
-                skySteerInput = nextSteer
-            }
+            setSkySteerInput(nextSteer, at: now)
             if lookYawTarget != 0.0 {
                 lookYawTarget = 0.0
             }
         } else {
-            if skySteerInput != 0.0 {
-                skySteerInput = 0.0
-            }
+            setSkySteerInput(0.0, at: now)
             let next: Float
             if left == right {
                 next = 0.0
@@ -602,6 +705,7 @@ public final class RideEngine: ObservableObject {
     }
 
     private func resetSkyFlightIfActive(toDistance distance: Double) {
+        resetSkySteerTimeline()
         guard visualStyle == .skyIslands else { return }
         let field = ensureSkyIslandsField()
         skyFlightController.reset(toCourseDistance: distance, field: field)
@@ -1552,6 +1656,7 @@ public final class RideEngine: ObservableObject {
             flushRecoveryCheckpoint(now: now, sync: false)
         }
         lastTickDate = Date()
+        resetSkySteerTimeline()
         updateDerivedState()
     }
 
@@ -1585,6 +1690,7 @@ public final class RideEngine: ObservableObject {
             }
         }
         lastTickDate = Date()
+        resetSkySteerTimeline()
         updateDerivedState()
     }
 
@@ -1821,14 +1927,14 @@ public final class RideEngine: ObservableObject {
         return steady
     }
 
-    public func makeRenderSnapshot(frameDelta: Double) -> RideRenderSnapshot {
+    public func makeRenderSnapshot(frameDelta: Double, now: Date = Date()) -> RideRenderSnapshot {
         // World clock advances even when paused (so streams, wind & wildlife stay alive),
         // but halts completely when frozen to preserve the exact frame.
         if !isFrozen {
             visualClock += frameDelta
         }
         let effectivelyPaused = isEffectivelyPaused || isFrozen
-        let dtSinceTick = effectivelyPaused ? 0.0 : max(0, min(0.15, Date().timeIntervalSince(lastTickDate)))
+        let dtSinceTick = effectivelyPaused ? 0.0 : max(0, min(0.15, now.timeIntervalSince(lastTickDate)))
         let speedMultiplier = effectivePlaybackSpeed
 
         let liveElapsed: TimeInterval
@@ -1858,12 +1964,15 @@ public final class RideEngine: ObservableObject {
         let snapshotSkyFlight: SkyFlightRenderState
         if visualStyle == .skyIslands {
             let field = ensureSkyIslandsField()
+            let skyDtSinceTick = effectivelyPaused ? 0.0 : max(0, min(0.25, now.timeIntervalSince(lastTickDate)))
             var preview = skyFlightController
-            if !effectivelyPaused && dtSinceTick > 0 {
-                preview.step(
-                    dt: Float(dtSinceTick * speedMultiplier),
+            if !effectivelyPaused && skyDtSinceTick > 0 {
+                stepSkyFlightWithTransitions(
+                    controller: &preview,
+                    startDate: lastTickDate,
+                    endDate: lastTickDate.addingTimeInterval(skyDtSinceTick),
+                    totalScaledDt: Float(skyDtSinceTick * speedMultiplier),
                     baseForwardSpeedMS: Float(effectiveSpeedMS),
-                    steerInput: skySteerInput,
                     isPaused: false,
                     field: field
                 )
@@ -1902,6 +2011,7 @@ public final class RideEngine: ObservableObject {
     private func startClock() {
         stopClock()
         lastTickDate = Date()
+        resetSkySteerTimeline()
         timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.clockTick()
@@ -1918,13 +2028,18 @@ public final class RideEngine: ObservableObject {
         guard !isFrozen else { return }
         let now = Date()
         let dt = min(0.25, max(0, now.timeIntervalSince(lastTickDate)))
-        lastTickDate = now
         advanceClock(dt: dt, now: now)
     }
 
     /// Advances workout timeline & auto-pause / coast-to-stop kinematics by `dt` seconds (exposed for unit tests).
     public func advanceClock(dt: TimeInterval, now: Date = Date()) {
         guard !isFrozen else { return }
+        let previousTickDate = lastTickDate
+        let skyStartDate = (now.timeIntervalSince(previousTickDate) >= dt - 1e-6)
+            ? previousTickDate
+            : now.addingTimeInterval(-dt)
+        let skyEndDate = skyStartDate.addingTimeInterval(dt)
+        lastTickDate = now
 
         // Stale BLE telemetry watchdog: if the trainer stops sending power/cadence packets for >= 4.5 s,
         // zero live watts/cadence so we never record phantom power or stay awake on a silent RF dropout.
@@ -2092,15 +2207,27 @@ public final class RideEngine: ObservableObject {
             } else {
                 baseFlightSpeedMS = 0.0
             }
-            skyFlightController.step(
-                dt: scaledDt,
+            stepSkyFlightWithTransitions(
+                controller: &skyFlightController,
+                startDate: skyStartDate,
+                endDate: skyEndDate,
+                totalScaledDt: scaledDt,
                 baseForwardSpeedMS: baseFlightSpeedMS,
-                steerInput: skySteerInput,
                 isPaused: isEffectivelyPaused && !didAdvanceThisTick,
                 field: field,
                 anchorCourseDistance: currentDistanceMeters
             )
             skyFlightState = skyFlightController.makeRenderState(steerInput: skySteerInput)
+        }
+        if !pendingSkySteerTransitions.isEmpty {
+            var activeAtNow = skySteerAtTickStart
+            for transition in pendingSkySteerTransitions where transition.date <= now {
+                activeAtNow = transition.steer
+            }
+            pendingSkySteerTransitions.removeAll { $0.date <= now }
+            skySteerAtTickStart = pendingSkySteerTransitions.isEmpty ? skySteerInput : activeAtNow
+        } else {
+            skySteerAtTickStart = skySteerInput
         }
         evaluateIntervalAudioCues(wasExtended: wasExtended, dt: dt, speedMultiplier: speedMultiplier)
         let isActivelyRecording: Bool
@@ -2182,6 +2309,7 @@ public final class RideEngine: ObservableObject {
                 zeroPedalDuration = 0
                 coastFactor = max(coastFactor, 0.25)
                 lastTickDate = Date()
+                resetSkySteerTimeline()
                 updateDerivedState()
                 pushTrainerControl()
             }

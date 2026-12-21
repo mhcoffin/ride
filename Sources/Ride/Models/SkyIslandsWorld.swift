@@ -884,6 +884,8 @@ public struct SkyFlightRenderState: Sendable, Equatable {
     public var shearDirection: Float
     /// Current user steering input (`-1` left, `0` neutral, `+1` right).
     public var steerInput: Float
+    /// Aerodynamically eased steering command (`-1` left, `0` neutral, `+1` right) synchronized with wing bank onset/exit.
+    public var smoothedSteer: Float
 
     public static let `default` = SkyFlightRenderState(
         isInitialized: false,
@@ -899,7 +901,8 @@ public struct SkyFlightRenderState: Sendable, Equatable {
         pitchAngle: 0,
         shearIntensity: 0,
         shearDirection: 0,
-        steerInput: 0
+        steerInput: 0,
+        smoothedSteer: 0
     )
 }
 
@@ -914,12 +917,16 @@ public struct SkyFlightController: Sendable {
     public private(set) var visualDistanceLead: Double = 0
     public private(set) var lateralOffset: Float = 0
     public private(set) var lateralVelocity: Float = 0
+    /// Aerodynamically eased pilot steering command `[-1...1]` for smooth roll & lateral-acceleration onset.
+    public private(set) var smoothedSteer: Float = 0
     /// Rider altitude offset relative to course spline Y (allows smooth flight over cloud gaps).
     public private(set) var altitudeOffsetFromCourse: Float = 14.0
     public private(set) var verticalVelocity: Float = 0
     public private(set) var jetStreamMultiplier: Float = 1.0
     public private(set) var jetStreamIntensity: Float = 0.0
     public private(set) var bankAngle: Float = 0.0
+    /// Current wing roll angular velocity (rad/s) for critically-damped 2nd-order banking inertia.
+    public private(set) var bankVelocity: Float = 0.0
     public private(set) var pitchAngle: Float = 0.0
     public private(set) var shearIntensity: Float = 0.0
     public private(set) var shearDirection: Float = 0.0
@@ -934,10 +941,12 @@ public struct SkyFlightController: Sendable {
         visualDistanceLead = 0
         lateralOffset = 0
         lateralVelocity = 0
+        smoothedSteer = 0
         verticalVelocity = 0
         jetStreamMultiplier = 1.0
         jetStreamIntensity = 0
         bankAngle = 0
+        bankVelocity = 0
         pitchAngle = 0
         shearIntensity = 0
         shearDirection = 0
@@ -1042,7 +1051,8 @@ public struct SkyFlightController: Sendable {
             pitchAngle: pitchAngle,
             shearIntensity: shearIntensity,
             shearDirection: shearDirection,
-            steerInput: steerInput
+            steerInput: steerInput,
+            smoothedSteer: smoothedSteer
         )
     }
 
@@ -1149,10 +1159,16 @@ public struct SkyFlightController: Sendable {
         let nextSample = field.course.sample(atDistance: Double(nextWrappedS))
         let nextRight = SkyIslandsField.horizontalRight(from: nextSample)
 
-        // 2. Lateral steering with sweeping Gossamer aerodynamic authority & gentle corridor edge cushion
+        // 2. Lateral steering with eased Gossamer aerodynamic onset & gentle corridor edge cushion
+        let clampedSteer: Float = steerInput.isFinite ? max(-1.0, min(1.0, steerInput)) : 0.0
+        let steerSmoothRate: Float = abs(clampedSteer) > 0.05 ? 6.5 : 12.0
+        smoothedSteer += (clampedSteer - smoothedSteer) * (1.0 - exp(-clampedDt * steerSmoothRate))
+        if abs(clampedSteer) < 1e-5 && abs(smoothedSteer) < 1e-5 {
+            smoothedSteer = 0.0
+        }
         let maxLatSpeed: Float = 24.0 + max(0, (jetStreamMultiplier - 1.0) * 8.0)
-        let targetSteerVel = max(-1.0, min(1.0, steerInput)) * maxLatSpeed
-        let steerAccelRate: Float = abs(steerInput) > 0.05 ? 3.8 : 2.8
+        let targetSteerVel = smoothedSteer * maxLatSpeed
+        let steerAccelRate: Float = abs(clampedSteer) > 0.05 ? 3.8 : 2.8
         lateralVelocity += (targetSteerVel - lateralVelocity) * (1.0 - exp(-clampedDt * steerAccelRate))
 
         let maxLatBound = SkyIslandsField.maxSteerLateralMeters
@@ -1368,9 +1384,27 @@ public struct SkyFlightController: Sendable {
         lastWorldY = nextWorldY
         lastAltitudeAboveClouds = max(0, nextWorldY - finalCloudY)
 
-        // 5. Smooth aerodynamic wing bank & pitch angles
+        // 5. Smooth aerodynamic wing bank (exact critically-damped 2nd-order roll inertia) & pitch angles
         let steerBank = max(-0.44, min(0.44, lateralVelocity * 0.024 + shearSigned * 0.16))
-        bankAngle += (steerBank - bankAngle) * (1.0 - exp(-clampedDt * 7.5))
+        let bankOmega: Float = 10.0
+        let bankX0 = bankAngle - steerBank
+        let bankDecay = exp(-clampedDt * bankOmega)
+        let bankB = bankVelocity + bankOmega * bankX0
+        let unclampedBank = steerBank + (bankX0 + bankB * clampedDt) * bankDecay
+        bankVelocity = (bankVelocity - bankOmega * bankB * clampedDt) * bankDecay
+        if unclampedBank > 0.44 {
+            bankAngle = 0.44
+            if bankVelocity > 0 { bankVelocity = 0.0 }
+        } else if unclampedBank < -0.44 {
+            bankAngle = -0.44
+            if bankVelocity < 0 { bankVelocity = 0.0 }
+        } else {
+            bankAngle = unclampedBank
+        }
+        if abs(steerBank) < 1e-5 && abs(bankAngle) < 1e-5 && abs(bankVelocity) < 1e-5 {
+            bankAngle = 0.0
+            bankVelocity = 0.0
+        }
 
         let slopePitch = atan(Float(nextSample.grade)) * 0.65
         let climbPitch = max(-0.30, min(0.32, verticalVelocity * 0.030))
