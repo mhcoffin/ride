@@ -1,3 +1,5 @@
+import AppKit
+import Metal
 import XCTest
 import simd
 @testable import Ride
@@ -1262,5 +1264,421 @@ final class SkyIslandsTests: XCTestCase {
                        "Committed 250ms tick lateralOffset must match the 250ms preview with no snap")
         XCTAssertEqual(delayEngine.skyFlightState.bankAngle, snapAt250.skyFlight.bankAngle, accuracy: 1e-3,
                        "Committed 250ms tick bankAngle must match the 250ms preview with no snap")
+    }
+
+    @MainActor
+    func testSkyCurrentsProminenceClampingPersistenceAndSnapshot() {
+        // 1. Direct clamping, 5% quantization, and non-finite guards
+        XCTAssertEqual(RideEngine.clampedSkyCurrentsProminence(1.0), 1.0, accuracy: 1e-9)
+        XCTAssertEqual(RideEngine.clampedSkyCurrentsProminence(0.5), 0.5, accuracy: 1e-9)
+        XCTAssertEqual(RideEngine.clampedSkyCurrentsProminence(2.5), 2.5, accuracy: 1e-9)
+        XCTAssertEqual(RideEngine.clampedSkyCurrentsProminence(0.1), 0.5, accuracy: 1e-9)
+        XCTAssertEqual(RideEngine.clampedSkyCurrentsProminence(-3.0), 0.5, accuracy: 1e-9)
+        XCTAssertEqual(RideEngine.clampedSkyCurrentsProminence(4.2), 2.5, accuracy: 1e-9)
+        XCTAssertEqual(RideEngine.clampedSkyCurrentsProminence(.greatestFiniteMagnitude), 2.5, accuracy: 1e-9)
+        XCTAssertEqual(RideEngine.clampedSkyCurrentsProminence(-.greatestFiniteMagnitude), 0.5, accuracy: 1e-9)
+        XCTAssertEqual(RideEngine.clampedSkyCurrentsProminence(.nan), 1.0, accuracy: 1e-9)
+        XCTAssertEqual(RideEngine.clampedSkyCurrentsProminence(.infinity), 1.0, accuracy: 1e-9)
+        XCTAssertEqual(RideEngine.clampedSkyCurrentsProminence(-.infinity), 1.0, accuracy: 1e-9)
+        XCTAssertEqual(RideEngine.clampedSkyCurrentsProminence(1.73), 1.75, accuracy: 1e-9)
+        XCTAssertEqual(RideEngine.clampedSkyCurrentsProminence(1.72), 1.70, accuracy: 1e-9)
+
+        // 2. Hermetic UserDefaults persistence, clamping on assignment & reload, and snapshot forwarding
+        let suiteName = "ride.test.skycurrents.prominence.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ride-skycurrents-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let engine = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            startPlaying: false,
+            persistTrainerMode: false,
+            userDefaults: defaults,
+            appSupportDirectory: tempDir
+        )
+        defer { engine.freeze() }
+
+        XCTAssertEqual(engine.skyCurrentsProminence, 1.0, accuracy: 1e-9)
+        XCTAssertEqual(engine.makeRenderSnapshot(frameDelta: 0.016).skyCurrentsProminence, 1.0, accuracy: 1e-9)
+
+        engine.skyCurrentsProminence = 2.24
+        XCTAssertEqual(engine.skyCurrentsProminence, 2.25, accuracy: 1e-9)
+        XCTAssertEqual(defaults.double(forKey: RideEngine.skyCurrentsProminenceDefaultsKey), 2.25, accuracy: 1e-9)
+        XCTAssertEqual(engine.makeRenderSnapshot(frameDelta: 0.016).skyCurrentsProminence, 2.25, accuracy: 1e-9)
+
+        let reloaded = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            startPlaying: false,
+            persistTrainerMode: false,
+            userDefaults: defaults,
+            appSupportDirectory: tempDir
+        )
+        defer { reloaded.freeze() }
+        XCTAssertEqual(reloaded.skyCurrentsProminence, 2.25, accuracy: 1e-9)
+        XCTAssertEqual(reloaded.makeRenderSnapshot(frameDelta: 0.016).skyCurrentsProminence, 2.25, accuracy: 1e-9)
+
+        // NaN/Inf/out-of-range live assignments clamp cleanly and persist valid values
+        engine.skyCurrentsProminence = .nan
+        XCTAssertEqual(engine.skyCurrentsProminence, 1.0, accuracy: 1e-9)
+        XCTAssertEqual(defaults.double(forKey: RideEngine.skyCurrentsProminenceDefaultsKey), 1.0, accuracy: 1e-9)
+
+        engine.skyCurrentsProminence = .infinity
+        XCTAssertEqual(engine.skyCurrentsProminence, 1.0, accuracy: 1e-9)
+
+        engine.skyCurrentsProminence = 9.0
+        XCTAssertEqual(engine.skyCurrentsProminence, 2.5, accuracy: 1e-9)
+        XCTAssertEqual(engine.makeRenderSnapshot(frameDelta: 0.016).skyCurrentsProminence, 2.5, accuracy: 1e-9)
+
+        engine.skyCurrentsProminence = 0.05
+        XCTAssertEqual(engine.skyCurrentsProminence, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(engine.makeRenderSnapshot(frameDelta: 0.016).skyCurrentsProminence, 0.5, accuracy: 1e-9)
+
+        // Out-of-range and corrupt persisted UserDefaults values recover cleanly on init
+        defaults.set(99.0, forKey: RideEngine.skyCurrentsProminenceDefaultsKey)
+        let clampedHighReload = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            startPlaying: false,
+            persistTrainerMode: false,
+            userDefaults: defaults,
+            appSupportDirectory: tempDir
+        )
+        defer { clampedHighReload.freeze() }
+        XCTAssertEqual(clampedHighReload.skyCurrentsProminence, 2.5, accuracy: 1e-9)
+
+        defaults.set(true, forKey: RideEngine.skyCurrentsProminenceDefaultsKey)
+        let corruptBoolReload = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            startPlaying: false,
+            persistTrainerMode: false,
+            userDefaults: defaults,
+            appSupportDirectory: tempDir
+        )
+        defer { corruptBoolReload.freeze() }
+        XCTAssertEqual(corruptBoolReload.skyCurrentsProminence, 1.0, accuracy: 1e-9)
+
+        // Uniform layout parity preserved (exact 608B stride, shadowCascadeParams at 448B)
+        XCTAssertEqual(MemoryLayout<RideUniforms>.stride, 608)
+        XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.shadowCascadeParams), 448)
+    }
+
+    @MainActor
+    func testSkyCurrentsProminenceMetalRenderVerification() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal GPU unavailable in this test environment")
+        }
+        let cmdQueue = try XCTUnwrap(device.makeCommandQueue(), "Expected Metal command queue")
+        let renderer = try XCTUnwrap(MetalRideRenderer(engine: nil, loadCustomAssets: false), "Expected MetalRideRenderer to initialize")
+
+        func rgbaPixels(from image: NSImage, width: Int, height: Int) throws -> [UInt8] {
+            var rect = CGRect(x: 0, y: 0, width: width, height: height)
+            let cg = try XCTUnwrap(image.cgImage(forProposedRect: &rect, context: nil, hints: nil), "Failed to extract CGImage from rendered NSImage")
+            var pixels = [UInt8](repeating: 0, count: width * height * 4)
+            let cs = CGColorSpaceCreateDeviceRGB()
+            try pixels.withUnsafeMutableBytes { rawBuf in
+                let baseAddress = try XCTUnwrap(rawBuf.baseAddress, "Expected pixel buffer base address")
+                let ctx = try XCTUnwrap(
+                    CGContext(
+                        data: baseAddress,
+                        width: width,
+                        height: height,
+                        bitsPerComponent: 8,
+                        bytesPerRow: width * 4,
+                        space: cs,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                    ),
+                    "Failed to create RGBA8 CGContext"
+                )
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+            }
+            return pixels
+        }
+
+        // Part A: Full MetalRideRenderer pipeline verification on real Sky Islands updraft, downdraft, and jet stream
+        let course = CourseGenerator.generate(from: .arcadeShowcase)
+        let field = SkyIslandsField.generate(for: course)
+        let updraft = try XCTUnwrap(field.thermals.first(where: { $0.kind == .updraft && $0.courseDistance > 70 }))
+        let downdraft = try XCTUnwrap(field.thermals.first(where: { $0.kind == .downdraft && $0.courseDistance > 70 }))
+        let jetStream = try XCTUnwrap(field.jetStreams.first(where: { $0.startDistance > 70 }))
+
+        func makeCurrentSnapshot(
+            approachDistance: Double,
+            lateralOffset: Float,
+            worldY: Float,
+            prominence: Double
+        ) -> RideRenderSnapshot {
+            let sample = course.sample(atDistance: approachDistance)
+            let cloudY = field.cloudSurfaceHeight(sample: sample, lateral: lateralOffset)
+            let flight = SkyFlightRenderState(
+                isInitialized: true,
+                visualDistance: approachDistance,
+                lateralOffset: lateralOffset,
+                altitudeAboveClouds: max(8.0, worldY - cloudY),
+                worldY: worldY,
+                verticalSpeedMS: 0,
+                jetStreamMultiplier: 1.0,
+                jetStreamIntensity: 0,
+                activeThermal: nil,
+                bankAngle: 0,
+                pitchAngle: 0,
+                shearIntensity: 0,
+                shearDirection: 0,
+                steerInput: 0,
+                smoothedSteer: 0
+            )
+            return RideRenderSnapshot(
+                elapsed: sample.time,
+                distance: sample.distance,
+                physicalElevation: sample.physicalElevation,
+                grade: sample.grade,
+                speedMS: 10.0,
+                targetWatts: 220,
+                actualWatts: 220,
+                ftp: 260,
+                cadenceRPM: 88,
+                zone: sample.zone,
+                style: .skyIslands,
+                isPaused: false,
+                visualTime: 8.5,
+                wildlifeDensities: .uniform(0.0),
+                skyFlight: flight,
+                skyCurrentsProminence: prominence
+            )
+        }
+
+        let w = 320, h = 180
+
+        func verifyCurrentSignal(
+            label: String,
+            approachDistance: Double,
+            lateralOffset: Float,
+            worldY: Float,
+            chromaMetric: (_ r: Double, _ g: Double, _ b: Double) -> Double,
+            minBoostDelta: Double,
+            minSubtleDelta: Double,
+            verifyNaNFallback: Bool = false
+        ) throws {
+            let snapLow = makeCurrentSnapshot(approachDistance: approachDistance, lateralOffset: lateralOffset, worldY: worldY, prominence: 0.5)
+            let snapMid = makeCurrentSnapshot(approachDistance: approachDistance, lateralOffset: lateralOffset, worldY: worldY, prominence: 1.0)
+            let snapHigh = makeCurrentSnapshot(approachDistance: approachDistance, lateralOffset: lateralOffset, worldY: worldY, prominence: 2.5)
+
+            let imgLow = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snapLow, width: w, height: h, enableTAA: false))
+            XCTAssertEqual(renderer.inspectLastCompositeMasks()?.nanOrInfCount, 0, "\(label) @ 50% must have zero NaN/Inf")
+            let imgMid = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snapMid, width: w, height: h, enableTAA: false))
+            XCTAssertEqual(renderer.inspectLastCompositeMasks()?.nanOrInfCount, 0, "\(label) @ 100% must have zero NaN/Inf")
+            let imgHigh = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snapHigh, width: w, height: h, enableTAA: false))
+            XCTAssertEqual(renderer.inspectLastCompositeMasks()?.nanOrInfCount, 0, "\(label) @ 250% must have zero NaN/Inf")
+
+            let pxLow = try rgbaPixels(from: imgLow, width: w, height: h)
+            let pxMid = try rgbaPixels(from: imgMid, width: w, height: h)
+            let pxHigh = try rgbaPixels(from: imgHigh, width: w, height: h)
+
+            var activeCount = 0
+            var lowSignalSum = 0.0
+            var midSignalSum = 0.0
+            var highSignalSum = 0.0
+            for idx in stride(from: 0, to: pxHigh.count, by: 4) {
+                let dR = abs(Int(pxHigh[idx]) - Int(pxLow[idx]))
+                let dG = abs(Int(pxHigh[idx + 1]) - Int(pxLow[idx + 1]))
+                let dB = abs(Int(pxHigh[idx + 2]) - Int(pxLow[idx + 2]))
+                if dR + dG + dB >= 12 {
+                    activeCount += 1
+                    lowSignalSum += chromaMetric(Double(pxLow[idx]), Double(pxLow[idx + 1]), Double(pxLow[idx + 2]))
+                    midSignalSum += chromaMetric(Double(pxMid[idx]), Double(pxMid[idx + 1]), Double(pxMid[idx + 2]))
+                    highSignalSum += chromaMetric(Double(pxHigh[idx]), Double(pxHigh[idx + 1]), Double(pxHigh[idx + 2]))
+                }
+            }
+            XCTAssertGreaterThan(activeCount, 180, "\(label) must cover a substantial visible screen region")
+            let meanLow = lowSignalSum / Double(max(1, activeCount))
+            let meanMid = midSignalSum / Double(max(1, activeCount))
+            let meanHigh = highSignalSum / Double(max(1, activeCount))
+            XCTAssertGreaterThan(meanMid - meanLow, minSubtleDelta,
+                                 "\(label): 50% prominence must visibly soften current signal vs 100% (low=\(meanLow), mid=\(meanMid))")
+            XCTAssertGreaterThan(meanHigh - meanMid, minBoostDelta,
+                                 "\(label): 250% prominence must visibly boost current contrast/signal vs 100% (mid=\(meanMid), high=\(meanHigh))")
+
+            if verifyNaNFallback {
+                let snapNaN = makeCurrentSnapshot(approachDistance: approachDistance, lateralOffset: lateralOffset, worldY: worldY, prominence: .nan)
+                let imgNaN = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snapNaN, width: w, height: h, enableTAA: false))
+                XCTAssertEqual(renderer.inspectLastCompositeMasks()?.nanOrInfCount, 0)
+                let pxNaN = try rgbaPixels(from: imgNaN, width: w, height: h)
+                XCTAssertEqual(pxNaN, pxMid, "Non-finite snapshot prominence must safely fall back to 100% baseline")
+            }
+        }
+
+        // 1. Updraft (kind == 1): warm amber-gold contrast (R - B)
+        try verifyCurrentSignal(
+            label: "Updraft",
+            approachDistance: Double(updraft.courseDistance) - 55.0,
+            lateralOffset: updraft.lateralOffset,
+            worldY: updraft.baseY + (updraft.topY - updraft.baseY) * 0.42,
+            chromaMetric: { r, _, b in r - b },
+            minBoostDelta: 10.0,
+            minSubtleDelta: 1.0,
+            verifyNaNFallback: true
+        )
+
+        // 2. Downdraft (kind == 2): cool sapphire contrast (B - R)
+        try verifyCurrentSignal(
+            label: "Downdraft",
+            approachDistance: Double(downdraft.courseDistance) - 55.0,
+            lateralOffset: downdraft.lateralOffset,
+            worldY: downdraft.baseY + (downdraft.topY - downdraft.baseY) * 0.42,
+            chromaMetric: { r, _, b in b - r },
+            minBoostDelta: 10.0,
+            minSubtleDelta: 2.0
+        )
+
+        // 3. Jet Stream (kind == 3): luminous cyan contrast ((G + B) * 0.5 - R)
+        let jetMidDist = jetStream.startDistance + min(jetStream.length * 0.35, 60.0)
+        let jetMidPos = jetStream.centerPosition(in: field, atDistance: jetMidDist)
+        let jetLat = jetStream.lateralCenter(atDistance: jetMidDist)
+        try verifyCurrentSignal(
+            label: "JetStream",
+            approachDistance: Double(jetStream.startDistance) - 24.0,
+            lateralOffset: jetLat,
+            worldY: jetMidPos.y,
+            chromaMetric: { r, g, b in (g + b) * 0.5 - r },
+            minBoostDelta: 6.0,
+            minSubtleDelta: 1.0
+        )
+
+        // Part B: Direct `skyEffectsFragment` GPU pass verifying exact bit-for-bit invariance of waterfalls (kind == 0)
+        // and Gossamer Mylar wings (kind == 4), plus exact 0.0 == 1.0 default identity and alpha envelope bounds on kinds 1..3.
+        let library = try device.makeLibrary(source: RideShaders.source, options: nil)
+        let vFunc = try XCTUnwrap(library.makeFunction(name: "skyEffectsVertex"))
+        let fFunc = try XCTUnwrap(library.makeFunction(name: "skyEffectsFragment"))
+
+        let vDesc = MTLVertexDescriptor()
+        vDesc.attributes[0].format = .float3; vDesc.attributes[0].offset = MemoryLayout<RideVertex>.offset(of: \.position)!; vDesc.attributes[0].bufferIndex = 0
+        vDesc.attributes[1].format = .float3; vDesc.attributes[1].offset = MemoryLayout<RideVertex>.offset(of: \.normal)!;   vDesc.attributes[1].bufferIndex = 0
+        vDesc.attributes[2].format = .float4; vDesc.attributes[2].offset = MemoryLayout<RideVertex>.offset(of: \.color)!;    vDesc.attributes[2].bufferIndex = 0
+        vDesc.attributes[3].format = .float2; vDesc.attributes[3].offset = MemoryLayout<RideVertex>.offset(of: \.uv)!;       vDesc.attributes[3].bufferIndex = 0
+        vDesc.attributes[4].format = .float4; vDesc.attributes[4].offset = MemoryLayout<RideVertex>.offset(of: \.extra)!;    vDesc.attributes[4].bufferIndex = 0
+        vDesc.layouts[0].stride = MemoryLayout<RideVertex>.stride
+
+        let pDesc = MTLRenderPipelineDescriptor()
+        pDesc.vertexFunction = vFunc
+        pDesc.fragmentFunction = fFunc
+        pDesc.vertexDescriptor = vDesc
+        pDesc.colorAttachments[0].pixelFormat = .rgba32Float
+        pDesc.colorAttachments[0].isBlendingEnabled = false
+        pDesc.colorAttachments[1].pixelFormat = .r8Unorm
+        let pipeline = try device.makeRenderPipelineState(descriptor: pDesc)
+
+        let qw = 64, qh = 64
+        let colorDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: qw, height: qh, mipmapped: false)
+        colorDesc.usage = [.renderTarget, .shaderRead]
+        colorDesc.storageMode = .shared
+        let maskDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: qw, height: qh, mipmapped: false)
+        maskDesc.usage = [.renderTarget]
+        maskDesc.storageMode = .private
+        let colorTex = try XCTUnwrap(device.makeTexture(descriptor: colorDesc))
+        let maskTex = try XCTUnwrap(device.makeTexture(descriptor: maskDesc))
+
+        func renderEffectQuad(kind: Float, prominenceUniform: Float) throws -> [SIMD4<Float>] {
+            let z: Float = -60.0 // comfortably inside near/far fades (viewDist = 60m)
+            let extra0 = SIMD4<Float>(kind, 0.20, 1.1, 48.0)
+            let extra1 = SIMD4<Float>(kind, 0.80, 1.1, 48.0)
+            let col = SIMD4<Float>(0.96, 0.94, 0.86, 1.0)
+            let n = SIMD3<Float>(0, 0, 1)
+            let verts: [RideVertex] = [
+                RideVertex(position: SIMD3(-1, -1, z), normal: n, color: col, uv: SIMD2(0.0, 0.2), extra: extra0),
+                RideVertex(position: SIMD3( 1, -1, z), normal: n, color: col, uv: SIMD2(1.0, 0.2), extra: extra0),
+                RideVertex(position: SIMD3(-1,  1, z), normal: n, color: col, uv: SIMD2(0.0, 0.8), extra: extra1),
+                RideVertex(position: SIMD3( 1, -1, z), normal: n, color: col, uv: SIMD2(1.0, 0.2), extra: extra0),
+                RideVertex(position: SIMD3( 1,  1, z), normal: n, color: col, uv: SIMD2(1.0, 0.8), extra: extra1),
+                RideVertex(position: SIMD3(-1,  1, z), normal: n, color: col, uv: SIMD2(0.0, 0.8), extra: extra1),
+            ]
+            // Orthographic-like clip mapping so x,y in [-1,1] fill the 64x64 viewport while worldPos stays at z = -60m
+            var vp = matrix_identity_float4x4
+            vp.columns.2 = SIMD4<Float>(0, 0, -1.0 / 200.0, 0)
+            var u = RideUniforms(
+                viewProjection: vp,
+                invViewProjection: matrix_identity_float4x4,
+                modelMatrix: matrix_identity_float4x4,
+                lightViewProjection: matrix_identity_float4x4,
+                shadowLightVP0: matrix_identity_float4x4,
+                shadowLightVP1: matrix_identity_float4x4,
+                shadowLightVP2: matrix_identity_float4x4,
+                shadowCascadeParams: SIMD4<Float>(32, 132, 445, prominenceUniform),
+                cameraPos: SIMD4<Float>(0, 0, 0, 5.0),
+                forwardDir: SIMD4<Float>(0, 0, -1, 3.0),
+                zoneColor: SIMD4<Float>(1, 1, 1, 1),
+                rideParams: .zero,
+                sunDir: SIMD4<Float>(simd_normalize(SIMD3<Float>(0.5, 0.4, -0.7)), 0),
+                wildlifeParams: .zero,
+                markerParams: .zero,
+                wildlifeLegIK: .zero,
+                wildlifeGaitParams: .zero
+            )
+            let rp = MTLRenderPassDescriptor()
+            rp.colorAttachments[0].texture = colorTex
+            rp.colorAttachments[0].loadAction = .clear
+            rp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+            rp.colorAttachments[0].storeAction = .store
+            rp.colorAttachments[1].texture = maskTex
+            rp.colorAttachments[1].loadAction = .clear
+            rp.colorAttachments[1].storeAction = .dontCare
+
+            let cmd = try XCTUnwrap(cmdQueue.makeCommandBuffer())
+            let enc = try XCTUnwrap(cmd.makeRenderCommandEncoder(descriptor: rp))
+            enc.setRenderPipelineState(pipeline)
+            enc.setVertexBytes(verts, length: MemoryLayout<RideVertex>.stride * verts.count, index: 0)
+            enc.setVertexBytes(&u, length: MemoryLayout<RideUniforms>.stride, index: 1)
+            enc.setFragmentBytes(&u, length: MemoryLayout<RideUniforms>.stride, index: 0)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: verts.count)
+            enc.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+
+            var out = [SIMD4<Float>](repeating: .zero, count: qw * qh)
+            colorTex.getBytes(&out, bytesPerRow: qw * MemoryLayout<SIMD4<Float>>.stride, from: MTLRegionMake2D(0, 0, qw, qh), mipmapLevel: 0)
+            return out
+        }
+
+        // Waterfall (kind == 0) and Gossamer Mylar Wings (kind == 4) must be bit-for-bit unchanged across 0.5, 1.0, and 2.5
+        for (kind, name) in [(Float(0.0), "Waterfall"), (Float(4.0), "GossamerWing")] {
+            let pLow = try renderEffectQuad(kind: kind, prominenceUniform: 0.5)
+            let pMid = try renderEffectQuad(kind: kind, prominenceUniform: 1.0)
+            let pHigh = try renderEffectQuad(kind: kind, prominenceUniform: 2.5)
+            let nonZeroAlpha = pMid.filter { $0.w > 0.05 }.count
+            XCTAssertGreaterThan(nonZeroAlpha, qw * qh / 2, "\(name) quad must render visible pixels")
+            XCTAssertEqual(pLow, pMid, "\(name) (kind == \(Int(kind))) must be completely unaltered at 50% prominence")
+            XCTAssertEqual(pHigh, pMid, "\(name) (kind == \(Int(kind))) must be completely unaltered at 250% prominence")
+        }
+
+        // Air currents (kind == 1, 2, 3): 0.0 fallback == 1.0 baseline, alpha reduces at 0.5, lifts smoothly up to ~0.86-0.88 at 2.5
+        for (kind, baseCap, boostCap, name) in [
+            (Float(1.0), Float(0.54), Float(0.88), "Updraft"),
+            (Float(2.0), Float(0.50), Float(0.86), "Downdraft"),
+            (Float(3.0), Float(0.54), Float(0.88), "JetStream")
+        ] {
+            let pZero = try renderEffectQuad(kind: kind, prominenceUniform: 0.0)
+            let pLow = try renderEffectQuad(kind: kind, prominenceUniform: 0.5)
+            let pMid = try renderEffectQuad(kind: kind, prominenceUniform: 1.0)
+            let pHigh = try renderEffectQuad(kind: kind, prominenceUniform: 2.5)
+            XCTAssertEqual(pZero, pMid, "\(name): reserved 0.0 uniform must fall back identically to 1.0")
+
+            let meanAlphaLow = pLow.map(\.w).reduce(0, +) / Float(pLow.count)
+            let meanAlphaMid = pMid.map(\.w).reduce(0, +) / Float(pMid.count)
+            let meanAlphaHigh = pHigh.map(\.w).reduce(0, +) / Float(pHigh.count)
+            let maxAlphaMid = pMid.map(\.w).max() ?? 0
+            let maxAlphaHigh = pHigh.map(\.w).max() ?? 0
+
+            XCTAssertGreaterThan(meanAlphaMid, meanAlphaLow * 1.7, "\(name): 50% prominence should substantially lower alpha")
+            XCTAssertGreaterThan(meanAlphaHigh, meanAlphaMid * 1.8, "\(name): 250% prominence should substantially boost alpha")
+            XCTAssertLessThanOrEqual(maxAlphaMid, baseCap + 0.002, "\(name): 100% alpha must respect baseline cap \(baseCap)")
+            XCTAssertGreaterThan(maxAlphaHigh, baseCap + 0.12, "\(name): 250% alpha should lift cleanly above baseline cap")
+            XCTAssertLessThanOrEqual(maxAlphaHigh, boostCap + 0.002, "\(name): 250% alpha must respect boosted cap \(boostCap)")
+        }
     }
 }

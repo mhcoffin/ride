@@ -43,14 +43,26 @@ public final class RideEngine: ObservableObject {
     public static let unitSystemDefaultsKey = "ride.unitSystem"
     public static let intervalAudioCuesDefaultsKey = "ride.intervalAudioCuesEnabled"
     public static let intervalAudioVolumeDefaultsKey = "ride.intervalAudioVolume"
+    public static let skyCurrentsProminenceDefaultsKey = "ride.skyCurrentsProminence"
     public nonisolated static let defaultIntervalAudioVolume: Double = IntervalAudioCuePlayer.defaultVolume
     public nonisolated static let minIntervalAudioVolume: Double = IntervalAudioCuePlayer.minVolume
     public nonisolated static let maxIntervalAudioVolume: Double = IntervalAudioCuePlayer.maxVolume
+    public nonisolated static let defaultSkyCurrentsProminence: Double = 1.0
+    public nonisolated static let minSkyCurrentsProminence: Double = 0.50
+    public nonisolated static let maxSkyCurrentsProminence: Double = 2.50
     public nonisolated static let defaultRiderWeightKg: Double = 75.0
     public nonisolated static let minRiderWeightKg: Double = 35.0
     public nonisolated static let maxRiderWeightKg: Double = 180.0
     public nonisolated static let minIntensityBias: Double = 0.50
     public nonisolated static let maxIntensityBias: Double = 2.00
+
+    /// Clamps and quantizes Sky Islands air-current visibility/prominence to 5% steps within `0.50...2.50` (`50%`–`250%`).
+    public nonisolated static func clampedSkyCurrentsProminence(_ value: Double) -> Double {
+        guard value.isFinite else { return defaultSkyCurrentsProminence }
+        let clamped = max(minSkyCurrentsProminence, min(maxSkyCurrentsProminence, value))
+        let quantized = (clamped * 20.0).rounded() / 20.0
+        return max(minSkyCurrentsProminence, min(maxSkyCurrentsProminence, quantized))
+    }
 
     /// Clamps and quantizes a workout intensity multiplier to whole 1% increments within 50%–200% (matching TrainerRoad).
     public nonisolated static func clampedIntensityBias(_ value: Double) -> Double {
@@ -263,6 +275,17 @@ public final class RideEngine: ObservableObject {
             if let data = try? JSONEncoder().encode(clamped) {
                 userDefaults.set(data, forKey: Self.renderPerformanceDefaultsKey)
             }
+        }
+    }
+    /// Per-machine Sky Islands air-current visibility multiplier (`0.50...2.50`, default `1.00`) for updrafts, downdrafts, and jet streams.
+    @Published public var skyCurrentsProminence: Double = RideEngine.defaultSkyCurrentsProminence {
+        didSet {
+            let clamped = Self.clampedSkyCurrentsProminence(skyCurrentsProminence)
+            if clamped != skyCurrentsProminence {
+                skyCurrentsProminence = clamped
+                return
+            }
+            userDefaults.set(clamped, forKey: Self.skyCurrentsProminenceDefaultsKey)
         }
     }
     /// Unique identifier bumped whenever a new custom jersey photo is loaded or cleared.
@@ -883,6 +906,12 @@ public final class RideEngine: ObservableObject {
            CFGetTypeID(savedVolume) != CFBooleanGetTypeID() {
             self._intervalAudioVolume = Published(
                 initialValue: IntervalAudioCuePlayer.clampedVolume(savedVolume.doubleValue)
+            )
+        }
+        if let savedProminence = userDefaults.object(forKey: Self.skyCurrentsProminenceDefaultsKey) as? NSNumber,
+           CFGetTypeID(savedProminence) != CFBooleanGetTypeID() {
+            self._skyCurrentsProminence = Published(
+                initialValue: Self.clampedSkyCurrentsProminence(savedProminence.doubleValue)
             )
         }
         if persistTrainerMode {
@@ -2004,7 +2033,8 @@ public final class RideEngine: ObservableObject {
             riderAppearance: riderAppearance,
             renderPerformance: renderPerformance,
             unitSystem: unitSystem,
-            skyFlight: snapshotSkyFlight
+            skyFlight: snapshotSkyFlight,
+            skyCurrentsProminence: skyCurrentsProminence
         )
     }
 

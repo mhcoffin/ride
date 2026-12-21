@@ -13,7 +13,7 @@ public enum RideShaders {
         float4x4 shadowLightVP0;
         float4x4 shadowLightVP1;
         float4x4 shadowLightVP2;
-        float4 shadowCascadeParams; // x = split0, y = split1, z = split2, w = reserved
+        float4 shadowCascadeParams; // x = split0, y = split1, z = split2, w = skyCurrentsProminence (0.5..2.5)
         float4 cameraPos;       // xyz = camera world pos, w = time
         float4 forwardDir;      // xyz = camera forward dir, w = visualStyle (0 = Forest Valley, 1 = Alpine High)
         float4 zoneColor;       // rgb = active PowerZone color, w = powerFraction
@@ -7416,6 +7416,8 @@ public enum RideShaders {
 
         float3 col = float3(1.0);
         float alpha = 0.0;
+        float currentProminence = clamp(u.shadowCascadeParams.w > 0.0 ? u.shadowCascadeParams.w : 1.0, 0.5, 2.5);
+        float currentBoost = clamp((currentProminence - 1.0) / 1.5, 0.0, 1.0);
 
         if (kind == 0) {
             // Plunging Sky Island Waterfall Curtain: braided sunlit aerated water plumes dissolving into cloud mist!
@@ -7438,7 +7440,7 @@ public enum RideShaders {
         } else if (kind == 1) {
             // Warm Rising Updraft Thermal Column: sunlit golden-amber rising helical mist & glowing ascending motes!
             float across = in.uv.x;
-            float edgeFade = pow(sin(clamp(across, 0.0, 1.0) * 3.14159265), 1.35);
+            float edgeFade = pow(max(0.0, sin(clamp(across, 0.0, 1.0) * 3.14159265)), mix(1.35, 0.80, currentBoost));
             float endFade = smoothstep(0.0, 0.14, flowCoord) * (1.0 - smoothstep(0.84, 1.0, flowCoord));
             float riseScroll = flowCoord * 7.5 - t * 1.45 + phase;
             float bandWave = 0.5 + 0.5 * sin(riseScroll * 3.14159265);
@@ -7447,43 +7449,48 @@ public enum RideShaders {
             float moteNoise = vnoise2(float2(across * 14.0 + phase, riseScroll * 3.2));
             float motes = smoothstep(0.82, 0.95, moteNoise) * 1.8;
 
-            float3 amberCore = float3(1.65, 1.04, 0.32);
-            float3 sunGold   = float3(2.25, 1.62, 0.64);
-            col = mix(amberCore, sunGold, clamp(bandWave * 0.62 + wisps * 0.38, 0.0, 1.0)) + float3(1.6, 1.25, 0.5) * motes;
+            float3 amberCore = mix(float3(1.65, 1.04, 0.32), float3(2.15, 0.78, 0.05), currentBoost);
+            float3 sunGold   = mix(float3(2.25, 1.62, 0.64), float3(2.75, 1.38, 0.12), currentBoost);
+            float3 moteTint  = mix(float3(1.60, 1.25, 0.50), float3(2.10, 1.15, 0.16), currentBoost);
+            col = mix(amberCore, sunGold, clamp(bandWave * 0.62 + wisps * 0.38, 0.0, 1.0)) + moteTint * motes;
             float camNearFade = smoothstep(10.0, 26.0, in.viewDist);
             float distSoft = (1.0 - smoothstep(560.0, 1080.0, in.viewDist)) * camNearFade;
-            alpha = clamp((0.14 + 0.26 * bandWave * wisps + motes * 0.26) * edgeFade * endFade * distSoft, 0.0, 0.54);
+            float maxAlpha = mix(0.54, 0.88, currentBoost);
+            alpha = clamp((0.14 + 0.26 * bandWave * wisps + motes * 0.26) * currentProminence * edgeFade * endFade * distSoft, 0.0, maxAlpha);
         } else if (kind == 2) {
             // Cool Sinking Downdraft Column: serene sapphire-violet descending mist wisps curving downward!
             float across = in.uv.x;
-            float edgeFade = pow(sin(clamp(across, 0.0, 1.0) * 3.14159265), 1.35);
+            float edgeFade = pow(max(0.0, sin(clamp(across, 0.0, 1.0) * 3.14159265)), mix(1.35, 0.80, currentBoost));
             float endFade = smoothstep(0.0, 0.14, flowCoord) * (1.0 - smoothstep(0.84, 1.0, flowCoord));
             float sinkScroll = flowCoord * 6.8 + t * 1.35 + phase;
             float bandWave = 0.5 + 0.5 * sin(sinkScroll * 3.14159265);
             float veil = fbm2(float2(across * 3.6, sinkScroll * 0.7));
 
-            float3 coolSapphire = float3(0.32, 0.64, 1.38);
-            float3 mistViolet   = float3(0.56, 0.78, 1.56);
+            float3 coolSapphire = mix(float3(0.32, 0.64, 1.38), float3(0.06, 0.34, 1.72), currentBoost);
+            float3 mistViolet   = mix(float3(0.56, 0.78, 1.56), float3(0.22, 0.48, 2.02), currentBoost);
             col = mix(coolSapphire, mistViolet, clamp(bandWave * 0.55 + veil * 0.45, 0.0, 1.0));
             float camNearFade = smoothstep(10.0, 26.0, in.viewDist);
             float distSoft = (1.0 - smoothstep(560.0, 1080.0, in.viewDist)) * camNearFade;
-            alpha = clamp((0.14 + 0.26 * bandWave * veil) * edgeFade * endFade * distSoft, 0.0, 0.50);
+            float maxAlpha = mix(0.50, 0.86, currentBoost);
+            alpha = clamp((0.14 + 0.26 * bandWave * veil) * currentProminence * edgeFade * endFade * distSoft, 0.0, maxAlpha);
         } else if (kind == 3) {
             // Luminous Horizontal Jet Stream Slipstream Ribbon: fast forward-racing wind-shear streaks & pulse chevrons!
             float across = in.uv.x;
-            float edgeFade = pow(sin(clamp(across, 0.0, 1.0) * 3.14159265), 1.55);
+            float edgeFade = pow(max(0.0, sin(clamp(across, 0.0, 1.0) * 3.14159265)), mix(1.55, 0.90, currentBoost));
             float endFade = smoothstep(0.0, 0.12, flowCoord) * (1.0 - smoothstep(0.88, 1.0, flowCoord));
             float chevron = abs(across - 0.5) * 0.26;
             float streamScroll = (flowCoord * (spanLen * 0.085) - chevron) - t * 2.9 + phase;
             float pulse = pow(0.5 + 0.5 * sin(streamScroll * 3.14159265), 2.4);
             float streak = fbm2(float2(across * 4.5, streamScroll * 0.55));
 
-            float3 cyanWind = float3(0.58, 1.38, 1.82);
-            float3 silverCore = float3(1.52, 1.88, 2.02);
+            float3 cyanWind   = mix(float3(0.58, 1.38, 1.82), float3(0.04, 1.18, 2.05), currentBoost);
+            float3 silverCore = mix(float3(1.52, 1.88, 2.02), float3(0.22, 1.78, 2.48), currentBoost);
             col = mix(cyanWind, silverCore, clamp(pulse * 0.72 + streak * 0.28, 0.0, 1.0));
             float camNearFade = smoothstep(11.0, 28.0, in.viewDist);
             float distSoft = (1.0 - smoothstep(640.0, 1180.0, in.viewDist)) * camNearFade;
-            alpha = clamp((0.12 + 0.30 * pulse + 0.12 * streak) * edgeFade * endFade * distSoft, 0.0, 0.54);
+            float maxAlpha = mix(0.54, 0.88, currentBoost);
+            float baseBody = mix(0.12, 0.19, currentBoost);
+            alpha = clamp((baseBody + 0.30 * pulse + 0.12 * streak) * currentProminence * edgeFade * endFade * distSoft, 0.0, maxAlpha);
         } else if (kind == 4) {
             // Translucent Sunlit Gossamer Mylar Airplane Membrane (kind == 4):
             // flowCoord (in.extra.y): 0.0 = main wing with 8 ribs, 0.35 = tail film, 1.0 = whisper-sheer cockpit shroud!

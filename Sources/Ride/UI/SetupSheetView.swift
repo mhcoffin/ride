@@ -914,6 +914,54 @@ public struct SetupSheetView: View {
                     .padding(16)
                     .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
 
+                    // Sky Islands
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Label("Sky Islands", systemImage: "cloud.sun.fill")
+                                .font(.headline)
+                            Spacer()
+                            if abs(engine.skyCurrentsProminence - RideEngine.defaultSkyCurrentsProminence) >= 0.005 {
+                                Button("Reset") {
+                                    engine.skyCurrentsProminence = RideEngine.defaultSkyCurrentsProminence
+                                }
+                                .font(.caption2.weight(.semibold))
+                                .buttonStyle(.plain)
+                                .foregroundStyle(Color.accentColor)
+                                .help("Reset Sky Currents Visibility back to 100%")
+                                .accessibilityLabel("Reset Sky Currents Visibility to 100%")
+                            }
+                        }
+
+                        let prominencePercent = Int((engine.skyCurrentsProminence * 100.0).rounded())
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Sky Currents Visibility")
+                                    .font(.caption.weight(.semibold))
+                                Spacer()
+                                Text("\(prominencePercent)%")
+                                    .font(.caption.bold().monospaced())
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            Slider(
+                                value: $engine.skyCurrentsProminence,
+                                in: RideEngine.minSkyCurrentsProminence...RideEngine.maxSkyCurrentsProminence,
+                                step: 0.05
+                            )
+                            .controlSize(.small)
+                            .accessibilityLabel("Sky Currents Visibility")
+                            .accessibilityValue("\(prominencePercent)%")
+                        }
+
+                        Text("Adjusts Sky Islands updrafts, downdrafts, and jet streams for different displays.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(16)
+                    .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
+
                     // Rider Appearance (Jersey, Bibs, Socks, Shoes, Hair, Skin)
                     RiderAppearanceCard(engine: engine, onOpenJerseyEditor: onOpenJerseyEditor)
                 }

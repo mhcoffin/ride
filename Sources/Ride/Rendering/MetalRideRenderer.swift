@@ -13,7 +13,7 @@ struct RideUniforms {
     var shadowLightVP0: simd_float4x4           // Cascade 0: near hero (0..32m, ~2.15cm/texel)
     var shadowLightVP1: simd_float4x4           // Cascade 1: mid valley (32..132m, ~7.8cm/texel)
     var shadowLightVP2: simd_float4x4           // Cascade 2: far peaks & forests (132..445m, ~24.4cm/texel)
-    var shadowCascadeParams: SIMD4<Float>       // x = split0, y = split1, z = split2, w = reserved
+    var shadowCascadeParams: SIMD4<Float>       // x = split0, y = split1, z = split2, w = skyCurrentsProminence (0.5..2.5)
     var cameraPos: SIMD4<Float>
     var forwardDir: SIMD4<Float>
     var zoneColor: SIMD4<Float>
@@ -2242,6 +2242,10 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             )
         }
 
+        let skyCurrentsProminence: Float = snapshot.skyCurrentsProminence.isFinite
+            ? Float(max(RideEngine.minSkyCurrentsProminence, min(RideEngine.maxSkyCurrentsProminence, snapshot.skyCurrentsProminence)))
+            : Float(RideEngine.defaultSkyCurrentsProminence)
+
         var uniforms = RideUniforms(
             viewProjection: vp,
             invViewProjection: invVP,
@@ -2254,7 +2258,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 cascadeSpecs[0].splitDist,
                 cascadeSpecs[1].splitDist,
                 cascadeSpecs[2].splitDist,
-                0.0
+                skyCurrentsProminence
             ),
             cameraPos: SIMD4<Float>(camPos, Float(snapshot.visualTime)),
             forwardDir: SIMD4<Float>(forward, Float(snapshot.style.rawValue)),
@@ -3427,7 +3431,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             shadowLightVP0: cascadeVPs[0],
             shadowLightVP1: cascadeVPs[1],
             shadowLightVP2: cascadeVPs[2],
-            shadowCascadeParams: SIMD4<Float>(32, 132, 445, 0),
+            shadowCascadeParams: SIMD4<Float>(32, 132, 445, 1.0),
             cameraPos: SIMD4<Float>(cameraPos, 0),
             forwardDir: SIMD4<Float>(simd_normalize(lookTarget - cameraPos), 1.0),
             zoneColor: SIMD4<Float>(1, 1, 1, 1),

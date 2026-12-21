@@ -276,6 +276,8 @@ public struct RideRenderSnapshot: Sendable {
     public var unitSystem: MeasurementUnitSystem = .metric
     /// Sky Islands flight telemetry (used only when `style == .skyIslands`).
     public var skyFlight: SkyFlightRenderState = .default
+    /// Per-machine Sky Islands air-current visibility multiplier (`0.50...2.50`, default `1.00`).
+    public var skyCurrentsProminence: Double = 1.0
 
     public var powerFraction: Double {
         targetWatts / max(1, ftp)
