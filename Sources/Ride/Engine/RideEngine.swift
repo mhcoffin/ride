@@ -44,17 +44,50 @@ public final class RideEngine: ObservableObject {
     public static let intervalAudioCuesDefaultsKey = "ride.intervalAudioCuesEnabled"
     public static let intervalAudioVolumeDefaultsKey = "ride.intervalAudioVolume"
     public static let skyCurrentsProminenceDefaultsKey = "ride.skyCurrentsProminence"
+    public static let softErgPreferredCadenceDefaultsKey = "ride.softErgPreferredCadence"
+    public static let standingCadenceThresholdDefaultsKey = "ride.standingCadenceThresholdRPM"
     public nonisolated static let defaultIntervalAudioVolume: Double = IntervalAudioCuePlayer.defaultVolume
     public nonisolated static let minIntervalAudioVolume: Double = IntervalAudioCuePlayer.minVolume
     public nonisolated static let maxIntervalAudioVolume: Double = IntervalAudioCuePlayer.maxVolume
     public nonisolated static let defaultSkyCurrentsProminence: Double = 1.0
     public nonisolated static let minSkyCurrentsProminence: Double = 0.50
     public nonisolated static let maxSkyCurrentsProminence: Double = 2.50
+    public nonisolated static let defaultPreferredCadenceRPM: Double = 88.0
+    public nonisolated static let minPreferredCadenceRPM: Double = 65.0
+    public nonisolated static let maxPreferredCadenceRPM: Double = 105.0
+    public nonisolated static let preferredCadenceUIMinRPM: Double = 70.0
+    public nonisolated static let preferredCadenceUIMaxRPM: Double = 100.0
+    public nonisolated static let defaultStandingCadenceThresholdRPM: Double = 60.0
+    public nonisolated static let minStandingCadenceThresholdRPM: Double = 45.0
+    public nonisolated static let maxStandingCadenceThresholdRPM: Double = 70.0
+    public nonisolated static let minStandingPreferredGapRPM: Double = 10.0
     public nonisolated static let defaultRiderWeightKg: Double = 75.0
     public nonisolated static let minRiderWeightKg: Double = 35.0
     public nonisolated static let maxRiderWeightKg: Double = 180.0
     public nonisolated static let minIntensityBias: Double = 0.50
     public nonisolated static let maxIntensityBias: Double = 2.00
+
+    /// Maximum allowed standing cadence threshold (RPM) given `preferredCadenceRPM`,
+    /// preserving at least a 10 RPM gap so standing climb and seated neutral cadence never collide.
+    public nonisolated static func maxStandingCadenceThreshold(forPreferredCadence preferredCadenceRPM: Double) -> Double {
+        let safePreferred = preferredCadenceRPM.isFinite ? preferredCadenceRPM : defaultPreferredCadenceRPM
+        return min(
+            maxStandingCadenceThresholdRPM,
+            max(minStandingCadenceThresholdRPM, floor(safePreferred - minStandingPreferredGapRPM))
+        )
+    }
+
+    /// Clamps and rounds `standingCadenceThresholdRPM` to `45...70` RPM and at least 10 RPM below `preferredCadenceRPM`.
+    public nonisolated static func clampedStandingCadenceThreshold(
+        _ value: Double,
+        preferredCadenceRPM: Double = defaultPreferredCadenceRPM
+    ) -> Double {
+        let maxAllowed = maxStandingCadenceThreshold(forPreferredCadence: preferredCadenceRPM)
+        guard value.isFinite else {
+            return min(defaultStandingCadenceThresholdRPM, maxAllowed)
+        }
+        return max(minStandingCadenceThresholdRPM, min(maxAllowed, value.rounded()))
+    }
 
     /// Clamps and quantizes Sky Islands air-current visibility/prominence to 5% steps within `0.50...2.50` (`50%`–`250%`).
     public nonisolated static func clampedSkyCurrentsProminence(_ value: Double) -> Double {
@@ -76,7 +109,6 @@ public final class RideEngine: ObservableObject {
     private static let sectionMarkerStyleDefaultsKey = "ride.sectionMarkerStyle"
     private static let continueAfterWorkoutDefaultsKey = "ride.continueAfterWorkout"
     private static let ergControlModeDefaultsKey = "ride.ergControlMode"
-    private static let softErgPreferredCadenceDefaultsKey = "ride.softErgPreferredCadence"
     private static let softErgDrivetrainScaleDefaultsKey = "ride.softErgDrivetrainScale"
     private static let customJerseyDefaultsKey = "ride.customJerseySettings"
     private static let riderAppearanceDefaultsKey = "ride.riderAppearanceSettings"
@@ -361,18 +393,46 @@ public final class RideEngine: ObservableObject {
             pushTrainerControl()
         }
     }
-    /// Preferred steady-state cadence (RPM) used by Soft-ERG auto-gearing on single-speed / Zwift Cog trainers.
-    @Published public var softErgPreferredCadence: Double = 88.0 {
+    /// Preferred steady-state cadence (RPM) used as the neutral climb zero-point in Sky Islands
+    /// and by Soft-ERG auto-gearing on single-speed / Zwift Cog trainers.
+    @Published public var softErgPreferredCadence: Double = RideEngine.defaultPreferredCadenceRPM {
         didSet {
-            let clamped = max(65.0, min(105.0, softErgPreferredCadence))
-            if clamped != softErgPreferredCadence { softErgPreferredCadence = clamped; return }
+            let clamped = softErgPreferredCadence.isFinite
+                ? max(Self.minPreferredCadenceRPM, min(Self.maxPreferredCadenceRPM, softErgPreferredCadence))
+                : Self.defaultPreferredCadenceRPM
+            if clamped != softErgPreferredCadence {
+                softErgPreferredCadence = clamped
+                return
+            }
             userDefaults.set(clamped, forKey: Self.softErgPreferredCadenceDefaultsKey)
+            let clampedStanding = Self.clampedStandingCadenceThreshold(
+                standingCadenceThresholdRPM,
+                preferredCadenceRPM: clamped
+            )
+            if clampedStanding != standingCadenceThresholdRPM {
+                standingCadenceThresholdRPM = clampedStanding
+            }
             softErgController.preferredCadenceRPM = clamped
             if ergControlMode == .softERG {
                 softErgController.resetForSegment(targetWatts: targetWatts)
                 syncSoftErgPublishedState()
                 pushTrainerControl()
             }
+        }
+    }
+    /// Active pedaling cadence threshold (RPM) below which the rider avatar stands out of the saddle
+    /// and Sky Islands engages the power-gated standing climb boost.
+    @Published public var standingCadenceThresholdRPM: Double = RideEngine.defaultStandingCadenceThresholdRPM {
+        didSet {
+            let clamped = Self.clampedStandingCadenceThreshold(
+                standingCadenceThresholdRPM,
+                preferredCadenceRPM: softErgPreferredCadence
+            )
+            if clamped != standingCadenceThresholdRPM {
+                standingCadenceThresholdRPM = clamped
+                return
+            }
+            userDefaults.set(clamped, forKey: Self.standingCadenceThresholdDefaultsKey)
         }
     }
     /// Interactive Desk Simulator rider output multiplier in Soft-ERG mode (0.45 = soft-pedal, 1.0 = on target, 1.75 = punching!).
@@ -655,7 +715,12 @@ public final class RideEngine: ObservableObject {
         baseForwardSpeedMS: Float,
         isPaused: Bool,
         field: SkyIslandsField,
-        anchorCourseDistance: Double? = nil
+        anchorCourseDistance: Double? = nil,
+        cadenceRPM: Double? = nil,
+        powerWatts: Double = 0.0,
+        ftpWatts: Double = 260.0,
+        preferredCadenceRPM: Double = RideEngine.defaultPreferredCadenceRPM,
+        standingThresholdRPM: Double = RideEngine.defaultStandingCadenceThresholdRPM
     ) {
         let wallSpan = endDate.timeIntervalSince(startDate)
         if isPaused || pendingSkySteerTransitions.isEmpty || totalScaledDt <= 1e-6 || wallSpan <= 1e-9 {
@@ -665,7 +730,12 @@ public final class RideEngine: ObservableObject {
                 steerInput: skySteerInput,
                 isPaused: isPaused,
                 field: field,
-                anchorCourseDistance: anchorCourseDistance
+                anchorCourseDistance: anchorCourseDistance,
+                cadenceRPM: cadenceRPM,
+                powerWatts: powerWatts,
+                ftpWatts: ftpWatts,
+                preferredCadenceRPM: preferredCadenceRPM,
+                standingThresholdRPM: standingThresholdRPM
             )
             return
         }
@@ -700,7 +770,12 @@ public final class RideEngine: ObservableObject {
                     steerInput: activeSteer,
                     isPaused: false,
                     field: field,
-                    anchorCourseDistance: segAnchor
+                    anchorCourseDistance: segAnchor,
+                    cadenceRPM: cadenceRPM,
+                    powerWatts: powerWatts,
+                    ftpWatts: ftpWatts,
+                    preferredCadenceRPM: preferredCadenceRPM,
+                    standingThresholdRPM: standingThresholdRPM
                 )
             }
             cursorDate = transition.date
@@ -715,7 +790,12 @@ public final class RideEngine: ObservableObject {
                 steerInput: activeSteer,
                 isPaused: false,
                 field: field,
-                anchorCourseDistance: anchorCourseDistance
+                anchorCourseDistance: anchorCourseDistance,
+                cadenceRPM: cadenceRPM,
+                powerWatts: powerWatts,
+                ftpWatts: ftpWatts,
+                preferredCadenceRPM: preferredCadenceRPM,
+                standingThresholdRPM: standingThresholdRPM
             )
         }
     }
@@ -980,9 +1060,28 @@ public final class RideEngine: ObservableObject {
             self.ergControlMode = savedErgMode
             self.simulatedTrainer.isSoftERGMode = (savedErgMode == .softERG)
         }
-        let savedCad = userDefaults.double(forKey: Self.softErgPreferredCadenceDefaultsKey)
-        if savedCad >= 65.0 && savedCad <= 105.0 {
-            self.softErgPreferredCadence = savedCad
+        if let savedCad = userDefaults.object(forKey: Self.softErgPreferredCadenceDefaultsKey) as? NSNumber,
+           CFGetTypeID(savedCad) != CFBooleanGetTypeID() {
+            let val = savedCad.doubleValue
+            if val.isFinite && val >= Self.minPreferredCadenceRPM && val <= Self.maxPreferredCadenceRPM {
+                self._softErgPreferredCadence = Published(initialValue: val)
+            }
+        }
+        if let savedStanding = userDefaults.object(forKey: Self.standingCadenceThresholdDefaultsKey) as? NSNumber,
+           CFGetTypeID(savedStanding) != CFBooleanGetTypeID() {
+            self._standingCadenceThresholdRPM = Published(
+                initialValue: Self.clampedStandingCadenceThreshold(
+                    savedStanding.doubleValue,
+                    preferredCadenceRPM: self.softErgPreferredCadence
+                )
+            )
+        } else {
+            self._standingCadenceThresholdRPM = Published(
+                initialValue: Self.clampedStandingCadenceThreshold(
+                    Self.defaultStandingCadenceThresholdRPM,
+                    preferredCadenceRPM: self.softErgPreferredCadence
+                )
+            )
         }
         let savedScale = userDefaults.double(forKey: Self.softErgDrivetrainScaleDefaultsKey)
         if savedScale >= 0.45 && savedScale <= 2.20 {
@@ -1719,6 +1818,7 @@ public final class RideEngine: ObservableObject {
         }
         lastTickDate = Date()
         resetSkySteerTimeline()
+        skyFlightController.resetCadenceSmoothing()
         updateDerivedState()
     }
 
@@ -1744,6 +1844,7 @@ public final class RideEngine: ObservableObject {
                     currentWatts = 0
                     cadenceRPM = 0
                 }
+                skyFlightController.resetCadenceSmoothing()
                 let now = Date()
                 recordActivityTick(now: now, dt: 0.001, isActive: false)
                 flushRecoveryCheckpoint(now: now, sync: false)
@@ -2036,7 +2137,12 @@ public final class RideEngine: ObservableObject {
                     totalScaledDt: Float(skyDtSinceTick * speedMultiplier),
                     baseForwardSpeedMS: Float(effectiveSpeedMS),
                     isPaused: false,
-                    field: field
+                    field: field,
+                    cadenceRPM: effectiveCadence,
+                    powerWatts: currentWatts,
+                    ftpWatts: ftp,
+                    preferredCadenceRPM: softErgPreferredCadence,
+                    standingThresholdRPM: standingCadenceThresholdRPM
                 )
             }
             snapshotSkyFlight = preview.makeRenderState(steerInput: skySteerInput)
@@ -2067,7 +2173,8 @@ public final class RideEngine: ObservableObject {
             renderPerformance: renderPerformance,
             unitSystem: unitSystem,
             skyFlight: snapshotSkyFlight,
-            skyCurrentsProminence: skyCurrentsProminence
+            skyCurrentsProminence: skyCurrentsProminence,
+            standingCadenceThresholdRPM: standingCadenceThresholdRPM
         )
     }
 
@@ -2125,12 +2232,14 @@ public final class RideEngine: ObservableObject {
                 coastFactor = max(coastFactor, 0.25)
             } else {
                 coastFactor = 0.0
+                skyFlightController.resetCadenceSmoothing()
                 recordActivityTick(now: now, dt: dt, isActive: false)
                 return
             }
         }
         guard isPlaying else {
             coastFactor = 0.0
+            skyFlightController.resetCadenceSmoothing()
             recordActivityTick(now: now, dt: dt, isActive: false)
             return
         }
@@ -2158,6 +2267,7 @@ public final class RideEngine: ObservableObject {
                     coastFactor = 0.0
                     liveRoadSpeedMS = 0.0
                     softErgCoastStartSpeedMS = nil
+                    skyFlightController.resetCadenceSmoothing()
                     updateDerivedState()
                     recordActivityTick(now: now, dt: dt, isActive: false)
                     if enteredAutoPause {
@@ -2270,15 +2380,21 @@ public final class RideEngine: ObservableObject {
             } else {
                 baseFlightSpeedMS = 0.0
             }
+            let skyIsPaused = isEffectivelyPaused && !didAdvanceThisTick
             stepSkyFlightWithTransitions(
                 controller: &skyFlightController,
                 startDate: skyStartDate,
                 endDate: skyEndDate,
                 totalScaledDt: scaledDt,
                 baseForwardSpeedMS: baseFlightSpeedMS,
-                isPaused: isEffectivelyPaused && !didAdvanceThisTick,
+                isPaused: skyIsPaused,
                 field: field,
-                anchorCourseDistance: currentDistanceMeters
+                anchorCourseDistance: currentDistanceMeters,
+                cadenceRPM: skyIsPaused ? 0.0 : cadenceRPM,
+                powerWatts: currentWatts,
+                ftpWatts: ftp,
+                preferredCadenceRPM: softErgPreferredCadence,
+                standingThresholdRPM: standingCadenceThresholdRPM
             )
             skyFlightState = skyFlightController.makeRenderState(steerInput: skySteerInput)
         }

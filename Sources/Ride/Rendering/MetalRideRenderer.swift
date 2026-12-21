@@ -2155,7 +2155,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 powerFraction: snapshot.powerFraction,
                 isPaused: snapshot.isPaused,
                 visualTime: Float(snapshot.visualTime),
-                lookYawTarget: effectiveLookYaw
+                lookYawTarget: effectiveLookYaw,
+                standingCadenceThresholdRPM: snapshot.standingCadenceThresholdRPM
             )
         } else {
             let snapCrank = Float(snapshot.visualTime * (snapshot.cadenceRPM / 60.0) * .pi * 2.0)
@@ -2168,7 +2169,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 crankAngle: snapshot.isPaused ? 1.05 : snapCrank,
                 isPaused: snapshot.isPaused,
                 visualTime: Float(snapshot.visualTime),
-                lookYaw: effectiveLookYaw
+                lookYaw: effectiveLookYaw,
+                standingCadenceThresholdRPM: snapshot.standingCadenceThresholdRPM
             )
         }
 

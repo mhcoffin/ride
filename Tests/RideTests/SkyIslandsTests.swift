@@ -13,9 +13,11 @@ final class SkyIslandsTests: XCTestCase {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("ride-skyislands-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let recorder = ActivityRecorder(activitiesDirectory: tempDir.appendingPathComponent("Activities", isDirectory: true))
         let engine = RideEngine(
             workout: workout,
             loadPersistedCustomJersey: false,
+            activityRecorder: recorder,
             startPlaying: true,
             persistTrainerMode: false,
             userDefaults: defaults,
@@ -1680,5 +1682,558 @@ final class SkyIslandsTests: XCTestCase {
             XCTAssertGreaterThan(maxAlphaHigh, baseCap + 0.12, "\(name): 250% alpha should lift cleanly above baseline cap")
             XCTAssertLessThanOrEqual(maxAlphaHigh, boostCap + 0.002, "\(name): 250% alpha must respect boosted cap \(boostCap)")
         }
+    }
+
+    // MARK: - Cadence-Controlled Rate of Climb & Standing Cadence Threshold
+
+    func testCadenceClimbRateCurveKeyPointsAndTightGapClamping() {
+        let ftp = 260.0
+        let pref = 88.0
+        let stand = 60.0
+        let realWatts = 200.0
+
+        // 1. Coasting (0..12 RPM) glides strictly level (0 m/s) even if powerWatts > 0
+        for rpm in [0.0, 4.0, 12.0] {
+            let v = SkyFlightController.cadenceClimbRateMS(
+                cadenceRPM: rpm,
+                powerWatts: realWatts,
+                ftpWatts: ftp,
+                preferredCadenceRPM: pref,
+                standingThresholdRPM: stand
+            )
+            XCTAssertEqual(v, 0.0, accuracy: 1e-4, "Coasting at \(rpm) RPM should glide level")
+        }
+
+        // 2. Standing climb plateau (45..60 RPM) with real power yields +10.5 m/s
+        for rpm in [45.0, 52.0, 60.0] {
+            let v = SkyFlightController.cadenceClimbRateMS(
+                cadenceRPM: rpm,
+                powerWatts: realWatts,
+                ftpWatts: ftp,
+                preferredCadenceRPM: pref,
+                standingThresholdRPM: stand
+            )
+            XCTAssertEqual(v, 10.5, accuracy: 0.05, "Standing at \(rpm) RPM with real watts should hit +10.5 m/s plateau")
+        }
+
+        // 3. Lazy low-cadence soft-pedaling (near-zero watts) gets NO false standing climb boost
+        let lazyStanding = SkyFlightController.cadenceClimbRateMS(
+            cadenceRPM: 50.0,
+            powerWatts: 10.0,
+            ftpWatts: ftp,
+            preferredCadenceRPM: pref,
+            standingThresholdRPM: stand
+        )
+        XCTAssertLessThan(lazyStanding, -6.0, "Low-cadence soft-pedaling with near-zero watts must not trigger standing climb boost")
+
+        // 4. Seated descent (~73 RPM -> ~-7.2 m/s)
+        let seatedDescent = SkyFlightController.cadenceClimbRateMS(
+            cadenceRPM: 73.0,
+            powerWatts: realWatts,
+            ftpWatts: ftp,
+            preferredCadenceRPM: pref,
+            standingThresholdRPM: stand
+        )
+        XCTAssertEqual(seatedDescent, -7.19, accuracy: 0.15, "73 RPM seated descent should be ~-7.2 m/s")
+
+        // 5. ±2.5 RPM deadband around preferredCadence (85.5..90.5 RPM) yields strictly 0 m/s
+        for rpm in [85.5, 86.5, 88.0, 89.5, 90.5] {
+            let v = SkyFlightController.cadenceClimbRateMS(
+                cadenceRPM: rpm,
+                powerWatts: realWatts,
+                ftpWatts: ftp,
+                preferredCadenceRPM: pref,
+                standingThresholdRPM: stand
+            )
+            XCTAssertEqual(v, 0.0, accuracy: 1e-4, "Cadence \(rpm) RPM inside ±2.5 RPM deadband should glide level")
+        }
+
+        // 6. Seated climb (+10 RPM -> ~+6.3 m/s) and high-RPM saturation toward +10.0 m/s
+        let seatedClimb10 = SkyFlightController.cadenceClimbRateMS(
+            cadenceRPM: 98.0,
+            powerWatts: realWatts,
+            ftpWatts: ftp,
+            preferredCadenceRPM: pref,
+            standingThresholdRPM: stand
+        )
+        XCTAssertEqual(seatedClimb10, 6.26, accuracy: 0.15, "+10 RPM above preferred cadence should climb at ~+6.3 m/s")
+
+        let highSpin = SkyFlightController.cadenceClimbRateMS(
+            cadenceRPM: 125.0,
+            powerWatts: realWatts,
+            ftpWatts: ftp,
+            preferredCadenceRPM: pref,
+            standingThresholdRPM: stand
+        )
+        XCTAssertGreaterThan(highSpin, 9.8)
+        XCTAssertLessThanOrEqual(highSpin, 10.0 + 1e-4)
+
+        // 7. Tight-gap clamping when standingThresholdRPM is near preferredCadenceRPM (e.g., pref=70, stand=68 -> standEdge=60)
+        let tightStanding = SkyFlightController.cadenceClimbRateMS(
+            cadenceRPM: 60.0,
+            powerWatts: realWatts,
+            ftpWatts: ftp,
+            preferredCadenceRPM: 70.0,
+            standingThresholdRPM: 68.0
+        )
+        let tightValley = SkyFlightController.cadenceClimbRateMS(
+            cadenceRPM: 65.0,
+            powerWatts: realWatts,
+            ftpWatts: ftp,
+            preferredCadenceRPM: 70.0,
+            standingThresholdRPM: 68.0
+        )
+        let tightZero = SkyFlightController.cadenceClimbRateMS(
+            cadenceRPM: 70.0,
+            powerWatts: realWatts,
+            ftpWatts: ftp,
+            preferredCadenceRPM: 70.0,
+            standingThresholdRPM: 68.0
+        )
+        XCTAssertEqual(tightStanding, 10.5, accuracy: 0.05, "Tight gap should clamp standEdge to preferred - 10 (60 RPM)")
+        XCTAssertLessThan(tightValley, 0.0, "Between standEdge+transW (64) and deadband (67.5), seated descent should remain cleanly separated")
+        XCTAssertEqual(tightZero, 0.0, accuracy: 1e-4, "Tight-gap clamping must preserve exact 0 m/s neutral point at preferredCadence")
+
+        // 8. Non-finite inputs safely return 0.0
+        XCTAssertEqual(
+            SkyFlightController.cadenceClimbRateMS(
+                cadenceRPM: .nan,
+                powerWatts: realWatts,
+                ftpWatts: ftp,
+                preferredCadenceRPM: pref,
+                standingThresholdRPM: stand
+            ),
+            0.0,
+            accuracy: 1e-6
+        )
+    }
+
+    @MainActor
+    func testSkyIslandsAlwaysUsesPreferredCadenceIgnoringWorkoutTargetCadence() {
+        let fixedID = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
+        let highTargetCadenceWorkout = Workout(
+            id: fixedID,
+            name: "High Target Cadence Drill",
+            subtitle: "Interval explicitly asks for 102 RPM",
+            intervals: [
+                WorkoutInterval(
+                    name: "High Cadence Spin",
+                    duration: 180,
+                    startPowerFraction: 0.75,
+                    endPowerFraction: 0.75,
+                    targetCadence: 102
+                )
+            ]
+        )
+        let (engine, cleanup) = makeIsolatedEngine(workout: highTargetCadenceWorkout)
+        defer { cleanup() }
+
+        // Stay in Desk Simulator mode with timer-driven simulator stopped so we inject deterministic telemetry
+        // without starting real CoreBluetooth scanning or leaving the engine unfreezable.
+        engine.simulatedTrainer.stop()
+        // Use a non-default preferredCadence (78 RPM) distinct from both default (88 RPM) and workout targetCadence (102 RPM).
+        engine.softErgPreferredCadence = 78.0
+        engine.standingCadenceThresholdRPM = 60.0
+        engine.visualStyle = .skyIslands
+        XCTAssertEqual(engine.currentTargetCadence, 102, "Test fixture must have an active workout targetCadence != preferredCadence")
+
+        // Confirm starting stretch [0..40 m] is strictly thermal-free (thermals begin at >= 95 m)
+        let now = Date()
+        for i in 1...40 { // 2.0 s (~18-20 m from start)
+            let t = now.addingTimeInterval(Double(i) * 0.05)
+            engine.injectTelemetryForTesting(TrainerTelemetry(watts: 210, cadenceRPM: 78, heartRateBPM: 140, timestamp: t))
+            engine.advanceClock(dt: 0.05, now: t)
+            XCTAssertNil(engine.skyFlightState.activeThermal,
+                         "Opening clear segment must stay outside thermal columns so level-flight check is unconditional")
+        }
+        // Pedaling at non-default preferredCadence (78 RPM) must fly level (~0 m/s), proving NEITHER default 88 RPM
+        // NOR workout targetCadence (102 RPM) is used as the zero point.
+        XCTAssertEqual(engine.skyFlightState.verticalSpeedMS, 0.0, accuracy: 0.15,
+                       "Pedaling at preferredCadence (78 RPM) must fly level even when workout targetCadence is 102 RPM")
+
+        // Now pedal at 88 RPM: equal to the old default (88), 14 RPM BELOW workout targetCadence (102),
+        // but +10 RPM ABOVE the rider's preferredCadence (78) -> must climb strongly (~+6.26 m/s)!
+        let worldYBeforeClimb = engine.skyFlightState.worldY
+        for i in 41...100 {
+            let t = now.addingTimeInterval(Double(i) * 0.05)
+            engine.injectTelemetryForTesting(TrainerTelemetry(watts: 210, cadenceRPM: 88, heartRateBPM: 146, timestamp: t))
+            engine.advanceClock(dt: 0.05, now: t)
+            XCTAssertNil(engine.skyFlightState.activeThermal)
+        }
+        XCTAssertEqual(engine.skyFlightState.verticalSpeedMS, 6.26, accuracy: 0.35,
+                       "Pedaling at 88 RPM (+10 above preferredCadence 78) must establish ~+6.26 m/s climb rate despite workout targetCadence 102")
+        XCTAssertGreaterThan(engine.skyFlightState.worldY, worldYBeforeClimb + 12.0,
+                             "Sustained +10 RPM climb above preferredCadence must gain substantial world altitude")
+    }
+
+    func testFlightControllerCadenceIntegrationThermalsSmoothingAndBounds() {
+        let course = CourseGenerator.generate(from: .arcadeShowcase)
+        let emptyField = SkyIslandsField(course: course, seed: 42, islands: [], thermals: [], jetStreams: [])
+
+        // 1. Climb with high seated cadence, descend with low seated cadence, climb standing
+        var ctrl = SkyFlightController()
+        ctrl.reset(toCourseDistance: 100.0, field: emptyField)
+        let startAlt = ctrl.lastAltitudeAboveClouds
+
+        // High seated cadence (98 RPM) -> strong climb, activeThermal stays nil
+        for _ in 0..<80 { // 4.0 s
+            ctrl.step(
+                dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                cadenceRPM: 98.0, powerWatts: 220.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
+            )
+        }
+        let afterClimbAlt = ctrl.lastAltitudeAboveClouds
+        XCTAssertGreaterThan(afterClimbAlt, startAlt + 15.0, "Spinning +10 RPM above preferred should climb cleanly")
+        XCTAssertNil(ctrl.activeThermal, "Cadence climbing outside thermal zones must keep activeThermal == nil")
+
+        // Low seated cadence (73 RPM) -> smooth descent
+        for _ in 0..<80 { // 4.0 s
+            ctrl.step(
+                dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                cadenceRPM: 73.0, powerWatts: 200.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
+            )
+        }
+        let afterDescentAlt = ctrl.lastAltitudeAboveClouds
+        XCTAssertLessThan(afterDescentAlt, afterClimbAlt - 12.0, "Pedaling at 73 RPM should descend smoothly")
+
+        // Standing cadence (55 RPM with real power) -> +10.5 m/s boost climbs rapidly
+        for _ in 0..<80 { // 4.0 s
+            ctrl.step(
+                dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                cadenceRPM: 55.0, powerWatts: 240.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
+            )
+        }
+        XCTAssertGreaterThan(ctrl.lastAltitudeAboveClouds, afterDescentAlt + 20.0, "Standing with real power should trigger strong climb boost")
+
+        // 2. Pause resets cadence smoothing independently of reset(), and resuming at preferred cadence
+        //    clears stale 55 RPM standing drive immediately!
+        XCTAssertGreaterThan(ctrl.smoothedCadenceClimbMS, 8.0)
+        let velBeforePause = ctrl.verticalVelocity
+        XCTAssertGreaterThan(velBeforePause, 8.0)
+        ctrl.step(
+            dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: true, field: emptyField,
+            cadenceRPM: 55.0, powerWatts: 240.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
+        )
+        XCTAssertEqual(ctrl.smoothedCadenceClimbMS, 0.0, accuracy: 1e-6, "Pausing must clear cadence smoothing state")
+        // Resume directly (without reset) at 88 RPM: smoothedCadenceClimbMS stays 0 and verticalVelocity decays monotonically toward 0
+        var prevVel = ctrl.verticalVelocity
+        for _ in 0..<40 { // 2.0 s
+            ctrl.step(
+                dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                cadenceRPM: 88.0, powerWatts: 220.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
+            )
+            XCTAssertEqual(ctrl.smoothedCadenceClimbMS, 0.0, accuracy: 1e-4)
+            XCTAssertLessThanOrEqual(ctrl.verticalVelocity, prevVel + 1e-4,
+                                     "Resuming at preferred cadence after pause must decay climb smoothly without stale standing drive")
+            prevVel = ctrl.verticalVelocity
+        }
+        XCTAssertLessThan(abs(ctrl.verticalVelocity), 0.25)
+
+        // Reset independently zeroes both verticalVelocity and smoothedCadenceClimbMS
+        ctrl.reset(toCourseDistance: 100.0, field: emptyField)
+        XCTAssertEqual(ctrl.verticalVelocity, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(ctrl.smoothedCadenceClimbMS, 0.0, accuracy: 1e-6)
+
+        // 2b. Coasting regressions from steady 88 RPM pedaling:
+        //     (a) Stopping to 0 RPM / 0 W must glide level (no -6.5 m/s dive through descending band)
+        //     (b) 0 RPM dropout with residual 210 W must NOT trigger a phantom standing climb
+        //     (c) Coasting 1 s then resuming at 88 RPM / 250 W must NOT trigger a phantom standing kick
+        var coastCtrl = SkyFlightController()
+        coastCtrl.reset(toCourseDistance: 100.0, field: emptyField)
+        for _ in 0..<20 { // steady 88 RPM, 210 W
+            coastCtrl.step(
+                dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                cadenceRPM: 88.0, powerWatts: 210.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
+            )
+        }
+        for _ in 0..<20 { // 1.0 s coast at 0 RPM / 0 W
+            coastCtrl.step(
+                dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                cadenceRPM: 0.0, powerWatts: 0.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
+            )
+            XCTAssertLessThan(abs(coastCtrl.verticalVelocity), 0.15,
+                              "Stopping pedaling from 88 RPM must glide level instead of diving through descending band")
+        }
+        // Resume pedaling after 1 s coast at 88 RPM / 250 W -> zero phantom standing kick
+        for _ in 0..<20 {
+            coastCtrl.step(
+                dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                cadenceRPM: 88.0, powerWatts: 250.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
+            )
+            XCTAssertLessThan(abs(coastCtrl.verticalVelocity), 0.15,
+                              "Resuming at 88 RPM / 250 W after 1 s coast must not trigger a phantom standing climb kick")
+        }
+        // Brief 0-RPM cadence sensor dropout while residual power stays 210 W -> must glide level, not boost
+        for _ in 0..<10 {
+            coastCtrl.step(
+                dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                cadenceRPM: 0.0, powerWatts: 210.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
+            )
+            XCTAssertLessThan(abs(coastCtrl.verticalVelocity), 0.15,
+                              "0-RPM cadence dropout with residual watts must not trigger a phantom standing boost")
+        }
+        // Boundary coasting reading just above 12 RPM (12.5 RPM for 1 s, both 0 W and residual 210 W, then returning to 88 RPM)
+        // must also glide level without diving or sweeping through the standing boost band!
+        for watts in [0.0, 210.0] {
+            var edgeCoast = SkyFlightController()
+            edgeCoast.reset(toCourseDistance: 100.0, field: emptyField)
+            for _ in 0..<20 {
+                edgeCoast.step(
+                    dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                    cadenceRPM: 88.0, powerWatts: 210.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
+                )
+            }
+            for _ in 0..<20 { // 1.0 s at 12.5 RPM
+                edgeCoast.step(
+                    dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                    cadenceRPM: 12.5, powerWatts: watts, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
+                )
+                XCTAssertLessThan(abs(edgeCoast.verticalVelocity), 0.15,
+                                  "12.5 RPM coasting (\(watts) W) must glide level instead of diving or climbing")
+            }
+            for _ in 0..<20 { // return to 88 RPM
+                edgeCoast.step(
+                    dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                    cadenceRPM: 88.0, powerWatts: 250.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
+                )
+                XCTAssertLessThan(abs(edgeCoast.verticalVelocity), 0.15,
+                                  "Recovering to 88 RPM after 12.5 RPM coasting must not sweep through standing boost")
+            }
+        }
+        // Continuity across the 28 RPM coasting roll-off boundary (27.5 RPM vs 28.0 RPM from steady 88 RPM at 210 W)
+        var ctrl275 = SkyFlightController()
+        var ctrl280 = SkyFlightController()
+        ctrl275.reset(toCourseDistance: 100.0, field: emptyField)
+        ctrl280.reset(toCourseDistance: 100.0, field: emptyField)
+        for _ in 0..<20 {
+            ctrl275.step(dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                         cadenceRPM: 88.0, powerWatts: 210.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0)
+            ctrl280.step(dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                         cadenceRPM: 88.0, powerWatts: 210.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0)
+        }
+        for _ in 0..<4 { // 0.20 s at 27.5 RPM vs 28.0 RPM
+            ctrl275.step(dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                         cadenceRPM: 27.5, powerWatts: 210.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0)
+            ctrl280.step(dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                         cadenceRPM: 28.0, powerWatts: 210.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0)
+        }
+        XCTAssertGreaterThan(ctrl275.verticalVelocity, 0.5)
+        XCTAssertEqual(ctrl275.verticalVelocity, ctrl280.verticalVelocity, accuracy: 0.15,
+                       "Adjacent 27.5 RPM and 28.0 RPM transitions must produce continuous climb response with no regime jump")
+        for _ in 0..<40 { // Smooth recovery back to 88 RPM
+            ctrl275.step(dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                         cadenceRPM: 88.0, powerWatts: 210.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0)
+            ctrl280.step(dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                         cadenceRPM: 88.0, powerWatts: 210.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0)
+        }
+        XCTAssertLessThan(abs(ctrl275.verticalVelocity), 0.15)
+        XCTAssertLessThan(abs(ctrl280.verticalVelocity), 0.15)
+
+        // 3. Additive combination with thermal updraft & downdraft (activeThermal still strictly reflects thermal zone)
+        let sample = course.sample(atDistance: 120.0)
+        let baseCloudY = emptyField.cloudSurfaceHeight(sample: sample, lateral: 0.0)
+        let updraftZone = SkyThermalZone(
+            id: 1, kind: .updraft, courseDistance: 120.0, lateralOffset: 0.0,
+            basePosition: SIMD3<Float>(sample.position.x, baseCloudY, sample.position.z),
+            baseY: baseCloudY - 10.0, topY: baseCloudY + 180.0, radius: 40.0, peakVerticalSpeedMS: 10.0
+        )
+        let upField = SkyIslandsField(course: course, seed: 42, islands: [], thermals: [updraftZone], jetStreams: [])
+
+        var thermalOnly = SkyFlightController()
+        var thermalPlusClimb = SkyFlightController()
+        thermalOnly.reset(toCourseDistance: 120.0, field: upField)
+        thermalPlusClimb.reset(toCourseDistance: 120.0, field: upField)
+        for _ in 0..<40 {
+            thermalOnly.step(
+                dt: 0.05, baseForwardSpeedMS: 0.1, steerInput: 0.0, isPaused: false, field: upField,
+                cadenceRPM: 88.0, powerWatts: 220.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
+            )
+            thermalPlusClimb.step(
+                dt: 0.05, baseForwardSpeedMS: 0.1, steerInput: 0.0, isPaused: false, field: upField,
+                cadenceRPM: 102.0, powerWatts: 220.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
+            )
+        }
+        XCTAssertEqual(thermalOnly.activeThermal, .updraft)
+        XCTAssertEqual(thermalPlusClimb.activeThermal, .updraft)
+        XCTAssertGreaterThan(thermalPlusClimb.verticalVelocity, thermalOnly.verticalVelocity + 5.0,
+                             "Cadence climb rate must combine additively with thermal updraft velocity")
+
+        // 4. Strict adherence to minCloudClearanceMeters & maxAltitudeAboveCloudMeters under sustained cadence climb/descent
+        var ceilingCtrl = SkyFlightController()
+        ceilingCtrl.reset(toCourseDistance: 100.0, field: emptyField)
+        for _ in 0..<600 { // 30s sustained standing climb (+10.5 m/s) -> hits 155m ceiling
+            ceilingCtrl.step(
+                dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                cadenceRPM: 52.0, powerWatts: 250.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
+            )
+            XCTAssertLessThanOrEqual(
+                ceilingCtrl.lastAltitudeAboveClouds,
+                SkyIslandsField.maxAltitudeAboveCloudMeters + 0.05,
+                "Sustained standing climb must strictly respect maxAltitudeAboveCloudMeters"
+            )
+        }
+        XCTAssertGreaterThan(ceilingCtrl.lastAltitudeAboveClouds, SkyIslandsField.maxAltitudeAboveCloudMeters - 1.0)
+        XCTAssertLessThanOrEqual(ceilingCtrl.verticalVelocity, 0.05,
+                                 "Variometer vertical speed must not remain falsely positive when pinned at the altitude ceiling")
+
+        var floorCtrl = SkyFlightController()
+        floorCtrl.reset(toCourseDistance: 100.0, field: emptyField)
+        for _ in 0..<400 { // 20s sustained seated descent (-7.2 m/s) -> skims clouds cleanly
+            floorCtrl.step(
+                dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                cadenceRPM: 73.0, powerWatts: 180.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
+            )
+            XCTAssertGreaterThanOrEqual(
+                floorCtrl.lastAltitudeAboveClouds,
+                SkyIslandsField.minCloudClearanceMeters - 0.05,
+                "Sustained seated descent must strictly respect minCloudClearanceMeters"
+            )
+        }
+        XCTAssertLessThan(floorCtrl.lastAltitudeAboveClouds, SkyIslandsField.minCloudClearanceMeters + 1.0,
+                          "Sustained 73 RPM descent must actually reach the cloud-skimming floor")
+
+        // Floor variometer check: sitting on the cloud floor in a strong downdraft (-10 m/s) + 73 RPM descent (-7.2 m/s)
+        // must NOT report a false positive "rising" verticalVelocity (> 0.55 m/s)
+        let downdraftZone = SkyThermalZone(
+            id: 2, kind: .downdraft, courseDistance: 120.0, lateralOffset: 0.0,
+            basePosition: SIMD3<Float>(sample.position.x, baseCloudY, sample.position.z),
+            baseY: baseCloudY - 10.0, topY: baseCloudY + 180.0, radius: 40.0, peakVerticalSpeedMS: -10.0
+        )
+        let downField = SkyIslandsField(course: course, seed: 42, islands: [], thermals: [downdraftZone], jetStreams: [])
+        var downFloorCtrl = SkyFlightController()
+        downFloorCtrl.reset(toCourseDistance: 120.0, field: downField)
+        for _ in 0..<120 {
+            downFloorCtrl.step(
+                dt: 0.05, baseForwardSpeedMS: 0.05, steerInput: 0.0, isPaused: false, field: downField,
+                cadenceRPM: 73.0, powerWatts: 180.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
+            )
+        }
+        XCTAssertEqual(downFloorCtrl.activeThermal, .downdraft)
+        XCTAssertLessThan(downFloorCtrl.lastAltitudeAboveClouds, SkyIslandsField.minCloudClearanceMeters + 0.5)
+        XCTAssertLessThan(downFloorCtrl.verticalVelocity, 0.55,
+                          "Cloud-floor clamp during downdraft + 73 RPM descent must not trigger false HUD rising indicator")
+
+        // 5. Real generated field with deliberate island shear encounters while climbing/descending with cadence:
+        //    verifies non-zero shear engagement, full 10m wingspan island clearance, AND strict floor/ceiling bounds!
+        let realField = SkyIslandsField.generate(for: course)
+        var islandCtrl = SkyFlightController()
+        islandCtrl.reset(toCourseDistance: 40.0, field: realField)
+        var peakShear: Float = 0.0
+        for stepIdx in 0..<600 {
+            let cadence: Double = (stepIdx % 200 < 100) ? 55.0 : 73.0
+            islandCtrl.step(
+                dt: 0.05, baseForwardSpeedMS: 11.0, steerInput: 1.0, isPaused: false, field: realField,
+                cadenceRPM: cadence, powerWatts: 220.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
+            )
+            peakShear = max(peakShear, islandCtrl.shearIntensity)
+            let sNow = course.sampleForRide(atDistance: islandCtrl.visualDistance)
+            let hr = SkyIslandsField.horizontalRight(from: sNow)
+            let wx = sNow.position.x + hr.x * islandCtrl.lateralOffset
+            let wz = sNow.position.z + hr.z * islandCtrl.lateralOffset
+            let cloudY = realField.renderedCloudSurfaceHeight(atDistance: Float(sNow.distance), lateral: islandCtrl.lateralOffset, worldXZ: SIMD2(wx, wz))
+            XCTAssertGreaterThanOrEqual(islandCtrl.lastWorldY, cloudY + SkyIslandsField.minCloudClearanceMeters - 0.05)
+            XCTAssertLessThanOrEqual(islandCtrl.lastAltitudeAboveClouds, SkyIslandsField.maxAltitudeAboveCloudMeters + 0.05)
+            for isl in realField.islands where abs(isl.courseDistance - Float(sNow.distance)) < isl.topRadius * 1.8 + 40.0 {
+                let localY = islandCtrl.lastWorldY - isl.worldPosition.y
+                let hullR = isl.maxHullRadius(inLocalYRange: localY - 1.5, localY + 5.2)
+                if hullR > 0.1 {
+                    let dXZ = hypot(wx - isl.worldPosition.x, wz - isl.worldPosition.z)
+                    XCTAssertGreaterThanOrEqual(dXZ, hullR + 5.0,
+                                                "Cadence altitude changes must preserve full 10m wingspan clearance around island \(isl.id)")
+                }
+            }
+        }
+        XCTAssertGreaterThan(peakShear, 0.35, "Island-clearance regression must actually exercise aerodynamic shear")
+
+        // 5b. Ceiling + island shear regression at 2900m on Arcade Showcase (standing climb at 55 RPM)
+        var shearCeilCtrl = SkyFlightController()
+        shearCeilCtrl.reset(toCourseDistance: 2900.0, field: realField)
+        for _ in 0..<600 {
+            shearCeilCtrl.step(
+                dt: 0.05, baseForwardSpeedMS: 11.0, steerInput: 0.0, isPaused: false, field: realField,
+                cadenceRPM: 55.0, powerWatts: 220.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
+            )
+            XCTAssertLessThanOrEqual(
+                shearCeilCtrl.lastAltitudeAboveClouds,
+                SkyIslandsField.maxAltitudeAboveCloudMeters + 0.05,
+                "Post-shear cloud re-check must strictly preserve the 155m altitude ceiling"
+            )
+            let sNow = course.sampleForRide(atDistance: shearCeilCtrl.visualDistance)
+            let hr = SkyIslandsField.horizontalRight(from: sNow)
+            let wx = sNow.position.x + hr.x * shearCeilCtrl.lateralOffset
+            let wz = sNow.position.z + hr.z * shearCeilCtrl.lateralOffset
+            for isl in realField.islands where abs(isl.courseDistance - Float(sNow.distance)) < isl.topRadius * 1.8 + 40.0 {
+                let localY = shearCeilCtrl.lastWorldY - isl.worldPosition.y
+                let hullR = isl.maxHullRadius(inLocalYRange: localY - 1.5, localY + 5.2)
+                if hullR > 0.1 {
+                    let dXZ = hypot(wx - isl.worldPosition.x, wz - isl.worldPosition.z)
+                    XCTAssertGreaterThanOrEqual(dXZ, hullR + 5.0)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testStandingCadenceThresholdPersistenceGapClampingAndSnapshotSync() {
+        let suiteName = "ride.test.cadenceSettings.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ride-cadence-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+        let recorder1 = ActivityRecorder(activitiesDirectory: tempDir.appendingPathComponent("Activities1", isDirectory: true))
+        let recorder2 = ActivityRecorder(activitiesDirectory: tempDir.appendingPathComponent("Activities2", isDirectory: true))
+
+        // 1. Fresh defaults: preferred 88 RPM, standing 60 RPM
+        let engine1 = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            activityRecorder: recorder1,
+            startPlaying: false,
+            persistTrainerMode: false,
+            userDefaults: defaults,
+            appSupportDirectory: tempDir
+        )
+        defer { engine1.freeze() }
+        XCTAssertEqual(engine1.softErgPreferredCadence, 88.0, accuracy: 0.001)
+        XCTAssertEqual(engine1.standingCadenceThresholdRPM, 60.0, accuracy: 0.001)
+
+        // 2. Clamping to 45...70 RPM and persisting in isolated UserDefaults
+        engine1.standingCadenceThresholdRPM = 30.0
+        XCTAssertEqual(engine1.standingCadenceThresholdRPM, 45.0, accuracy: 0.001)
+        engine1.standingCadenceThresholdRPM = 85.0
+        XCTAssertEqual(engine1.standingCadenceThresholdRPM, 70.0, accuracy: 0.001)
+        engine1.standingCadenceThresholdRPM = 66.0
+        XCTAssertEqual(engine1.standingCadenceThresholdRPM, 66.0, accuracy: 0.001)
+        XCTAssertEqual(defaults.double(forKey: RideEngine.standingCadenceThresholdDefaultsKey), 66.0, accuracy: 0.001)
+
+        // Render snapshot propagates configured standing threshold to MetalRideRenderer / RiderAnimator
+        let snap1 = engine1.makeRenderSnapshot(frameDelta: 0.016)
+        XCTAssertEqual(snap1.standingCadenceThresholdRPM, 66.0, accuracy: 0.001)
+
+        // 3. Tight-gap clamping: lowering preferredCadence to 72 clamps standing threshold from 66 -> 62 (>= 10 RPM gap)
+        engine1.softErgPreferredCadence = 72.0
+        XCTAssertEqual(engine1.standingCadenceThresholdRPM, 62.0, accuracy: 0.001)
+        engine1.standingCadenceThresholdRPM = 68.0
+        XCTAssertEqual(engine1.standingCadenceThresholdRPM, 62.0, accuracy: 0.001,
+                       "Standing threshold must stay at least 10 RPM below preferredCadence")
+
+        // 4. Persisted reload in a second RideEngine instance restores both settings accurately
+        let engine2 = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            activityRecorder: recorder2,
+            startPlaying: false,
+            persistTrainerMode: false,
+            userDefaults: defaults,
+            appSupportDirectory: tempDir
+        )
+        defer { engine2.freeze() }
+        XCTAssertEqual(engine2.softErgPreferredCadence, 72.0, accuracy: 0.001)
+        XCTAssertEqual(engine2.standingCadenceThresholdRPM, 62.0, accuracy: 0.001)
+        XCTAssertEqual(engine2.makeRenderSnapshot(frameDelta: 0.016).standingCadenceThresholdRPM, 62.0, accuracy: 0.001)
     }
 }

@@ -7,7 +7,7 @@ public struct RiderPoseState: Sendable {
     public var crankAngle: Float
     /// Wheel spin angle in radians.
     public var wheelAngle: Float
-    /// 0.0 = seated in saddle, 1.0 = standing out of saddle (cadence < 50 RPM).
+    /// 0.0 = seated in saddle, 1.0 = standing out of saddle (cadence below configured standing threshold).
     public var standAmount: Float
     /// 0.0 = clipped in and riding, 1.0 = stopped and unclipped with right foot planted on the road.
     public var unclipAmount: Float
@@ -58,8 +58,8 @@ public struct RiderPoseState: Sendable {
 /// Integrates trainer cadence, road speed, curve banking, cadence-synced rock, standing & unclipping transitions
 /// smoothly across frames with zero phase jumps when live RPM fluctuates.
 public final class RiderAnimator {
-    /// Active pedaling cadences strictly below this threshold trigger out-of-the-saddle standing posture.
-    public static let standingCadenceThresholdRPM: Double = 50.0
+    /// Default active pedaling cadence strictly below which the rider stands out of the saddle.
+    public static let standingCadenceThresholdRPM: Double = 60.0
     public static let wheelRadiusMeters: Float = Float(CyclingPhysics.wheelRadiusMeters)
 
     public private(set) var crankAngle: Float = 0.9
@@ -86,7 +86,8 @@ public final class RiderAnimator {
         powerFraction: Double,
         isPaused: Bool,
         visualTime: Float = 0.0,
-        lookYawTarget: Float = 0.0
+        lookYawTarget: Float = 0.0,
+        standingCadenceThresholdRPM: Double = RiderAnimator.standingCadenceThresholdRPM
     ) -> RiderPoseState {
         let clampedDt = max(0, min(0.1, dt))
         let safeCadence = isPaused ? 0.0 : max(0, min(200, cadenceRPM))
@@ -114,8 +115,11 @@ public final class RiderAnimator {
         unclipAmount += (unclipTarget - unclipAmount) * (1.0 - exp(-clampedDt * unclipRate))
         if abs(unclipAmount - unclipTarget) < 0.002 { unclipAmount = unclipTarget }
 
-        // Stand out of the saddle at slow grinding cadences (0.5 < RPM < 50) when not stopped
-        let shouldStand = !shouldUnclip && (safeCadence > 0.5 && safeCadence < Self.standingCadenceThresholdRPM)
+        // Stand out of the saddle at slow grinding cadences (0.5 < RPM < threshold) when not stopped
+        let effectiveStandingThreshold = standingCadenceThresholdRPM.isFinite
+            ? standingCadenceThresholdRPM
+            : Self.standingCadenceThresholdRPM
+        let shouldStand = !shouldUnclip && (safeCadence > 0.5 && safeCadence < effectiveStandingThreshold)
         let standTarget: Float = shouldStand ? 1.0 : 0.0
         let standRate: Float = shouldStand ? 3.8 : 3.2
         standAmount += (standTarget - standAmount) * (1.0 - exp(-clampedDt * standRate))
@@ -181,12 +185,16 @@ public final class RiderAnimator {
         wheelAngle: Float = 0.4,
         isPaused: Bool = false,
         visualTime: Float = 0.0,
-        lookYaw: Float = 0.0
+        lookYaw: Float = 0.0,
+        standingCadenceThresholdRPM: Double = RiderAnimator.standingCadenceThresholdRPM
     ) -> RiderPoseState {
         let unclip: Float = (isPaused || (speedMS < 0.35 && cadenceRPM < 3.0)) ? 1.0 : 0.0
         let effectiveSpeed = isPaused ? 0.0 : speedMS
         let effectiveCadence = isPaused ? 0.0 : cadenceRPM
-        let stand: Float = (unclip < 0.5 && effectiveCadence > 0.5 && effectiveCadence < standingCadenceThresholdRPM) ? 1.0 : 0.0
+        let effectiveStandingThreshold = standingCadenceThresholdRPM.isFinite
+            ? standingCadenceThresholdRPM
+            : Self.standingCadenceThresholdRPM
+        let stand: Float = (unclip < 0.5 && effectiveCadence > 0.5 && effectiveCadence < effectiveStandingThreshold) ? 1.0 : 0.0
         let curveLean = computeCurveLean(curvature: curvature, speedMS: effectiveSpeed)
         let cadenceLean = computeCadenceLean(
             crankAngle: crankAngle,

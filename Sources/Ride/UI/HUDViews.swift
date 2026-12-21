@@ -307,8 +307,8 @@ public struct SkyFlightVariometerHUD: View {
         let flight = engine.skyFlightState
         let altMeters = max(0, Int(flight.altitudeAboveClouds.rounded()))
         let vertRate = flight.verticalSpeedMS
-        let isRising = flight.activeThermal == .updraft || vertRate > 0.55
-        let isSinking = flight.activeThermal == .downdraft || vertRate < -0.55
+        let isRising = vertRate > 0.55
+        let isSinking = vertRate < -0.55
         let inJet = flight.jetStreamMultiplier > 1.06
         let inShear = flight.shearIntensity > 0.14
         let isPanoramic = flight.altitudeAboveClouds >= 42.0

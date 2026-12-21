@@ -281,10 +281,10 @@ final class RideTests: XCTestCase {
         var delta = pose.crankAngle - startCrank
         if delta < 0 { delta += .pi * 2.0 }
         XCTAssertEqual(delta, .pi, accuracy: 0.02)
-        // Seated above 50 RPM
+        // Seated at or above default standing threshold (60 RPM)
         XCTAssertLessThan(pose.standAmount, 0.05)
 
-        // 2. Slow grinding cadence (< 50 RPM) smoothly transitions to standing out of saddle
+        // 2. Slow grinding cadence (< threshold) smoothly transitions to standing out of saddle
         //    and curve lean follows physics: atan(v^2 * curvature / g)
         let curveR150: Float = 1.0 / 150.0 // R = 150m right-hand curve
         for _ in 0..<40 {
@@ -312,11 +312,49 @@ final class RideTests: XCTestCase {
         XCTAssertLessThan(seatedRock, 0)
         XCTAssertLessThan(standingRock, seatedRock)
 
-        // 4. Spinning back up >= 50 RPM returns to seated
+        // 4. Spinning back up >= threshold returns to seated
         for _ in 0..<40 {
             pose = animator.step(dt: 0.05, cadenceRPM: 82.0, speedMS: 10.0, curvature: 0.0, powerFraction: 0.80, isPaused: false)
         }
         XCTAssertLessThan(pose.standAmount, 0.05)
+
+        // 5. Configurable standing cadence threshold controls both step() and snapPose()
+        let customAnimator = RiderAnimator()
+        var customPose = RiderPoseState()
+        for _ in 0..<40 {
+            customPose = customAnimator.step(
+                dt: 0.05,
+                cadenceRPM: 55.0,
+                speedMS: 9.0,
+                curvature: 0.0,
+                powerFraction: 0.95,
+                isPaused: false,
+                standingCadenceThresholdRPM: 60.0
+            )
+        }
+        XCTAssertGreaterThan(customPose.standAmount, 0.95, "55 RPM should stand when threshold is 60 RPM")
+        for _ in 0..<40 {
+            customPose = customAnimator.step(
+                dt: 0.05,
+                cadenceRPM: 55.0,
+                speedMS: 9.0,
+                curvature: 0.0,
+                powerFraction: 0.95,
+                isPaused: false,
+                standingCadenceThresholdRPM: 50.0
+            )
+        }
+        XCTAssertLessThan(customPose.standAmount, 0.05, "55 RPM should remain seated when threshold is lowered to 50 RPM")
+        XCTAssertEqual(
+            RiderAnimator.snapPose(cadenceRPM: 65.0, speedMS: 9.0, curvature: 0.0, powerFraction: 1.0, standingCadenceThresholdRPM: 70.0).standAmount,
+            1.0,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            RiderAnimator.snapPose(cadenceRPM: 65.0, speedMS: 9.0, curvature: 0.0, powerFraction: 1.0, standingCadenceThresholdRPM: 60.0).standAmount,
+            0.0,
+            accuracy: 0.001
+        )
     }
 
     func testRiderMeshBuilderSeatedVsStandingHeight() {

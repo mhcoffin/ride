@@ -907,11 +907,14 @@ public struct SkyFlightRenderState: Sendable, Equatable {
 }
 
 /// Stateful, pure aerodynamic flight controller for Sky Islands:
-/// handles lateral steering, thermal updrafts/downdrafts, bounded jet-stream visual speed boost,
-/// exact rendered-cloud-mesh skimming, and analytical non-penetrating shear deflection around sky islands.
+/// handles lateral steering, thermal updrafts/downdrafts, cadence-controlled climb/descent,
+/// bounded jet-stream visual speed boost, exact rendered-cloud-mesh skimming, and analytical
+/// non-penetrating shear deflection around sky islands.
 public struct SkyFlightController: Sendable {
     /// Maximum visual lead (meters) accumulated by jet streams ahead of workout progress so the cloudscape stays aligned with current effort.
     public static let maxJetVisualLeadMeters: Double = 120.0
+    /// Exponential smoothing time constant (seconds) for live cadence input so single-packet jitter and seated/standing shifts feel smooth.
+    public static let cadenceSmoothingTauSeconds: Double = 0.40
     public private(set) var visualDistance: Double = 0
     /// Bounded visual lead ahead of baseline workout progress accumulated during jet streams.
     public private(set) var visualDistanceLead: Double = 0
@@ -919,6 +922,9 @@ public struct SkyFlightController: Sendable {
     public private(set) var lateralVelocity: Float = 0
     /// Aerodynamically eased pilot steering command `[-1...1]` for smooth roll & lateral-acceleration onset.
     public private(set) var smoothedSteer: Float = 0
+    /// Exponentially filtered cadence climb-rate drive (m/s) so single-packet cadence jitter and
+    /// seated/standing transitions feel smooth without sweeping across non-monotonic curve bands.
+    public private(set) var smoothedCadenceClimbMS: Float = 0.0
     /// Rider altitude offset relative to course spline Y (allows smooth flight over cloud gaps).
     public private(set) var altitudeOffsetFromCourse: Float = 14.0
     public private(set) var verticalVelocity: Float = 0
@@ -936,12 +942,59 @@ public struct SkyFlightController: Sendable {
 
     public init() {}
 
+    /// Pure cadence-to-climb-rate curve (m/s) for Sky Islands flight control.
+    /// Always anchored to the rider's `preferredCadenceRPM` (never workout interval `targetCadence`),
+    /// with a C1-smooth ±2.5 RPM deadband, coasting roll-off to level glide, and a power-gated
+    /// +10.5 m/s standing climb boost when actively pedaling below `standEdge`.
+    public static func cadenceClimbRateMS(
+        cadenceRPM: Double,
+        powerWatts: Double,
+        ftpWatts: Double,
+        preferredCadenceRPM: Double,
+        standingThresholdRPM: Double
+    ) -> Float {
+        guard cadenceRPM.isFinite, preferredCadenceRPM.isFinite, standingThresholdRPM.isFinite else {
+            return 0.0
+        }
+        let safePower = powerWatts.isFinite ? max(0.0, powerWatts) : 0.0
+        let safeFTP = (ftpWatts.isFinite && ftpWatts > 0.0) ? ftpWatts : 260.0
+
+        let standEdge = min(standingThresholdRPM, preferredCadenceRPM - 10.0)
+
+        // 1. C1-smooth seated climb / descent with ±2.5 RPM deadband around preferredCadenceRPM
+        let delta = cadenceRPM - preferredCadenceRPM
+        let u = max(0.0, abs(delta) - 2.5)
+        let eff = u * (u / (u + 1.5))
+        let vSeated = delta >= 0.0
+            ? 10.0 * tanh(eff / 8.5)
+            : -8.5 * tanh(eff / 9.0)
+
+        // 2. Coasting roll-off so stopping / coasting at 0 RPM glides level instead of climbing or diving
+        let activePedal = smoothstepDouble(12.0, 28.0, cadenceRPM)
+
+        // 3. Standing climb boost (+10.5 m/s plateau below standEdge, gated on real power)
+        let transW = max(4.0, min(8.0, 0.42 * (preferredCadenceRPM - standEdge - 2.5)))
+        let inStanding = 1.0 - smoothstepDouble(standEdge, standEdge + transW, cadenceRPM)
+        let powerGate = smoothstepDouble(max(25.0, safeFTP * 0.15), max(45.0, safeFTP * 0.25), safePower)
+        let standWeight = activePedal * inStanding * powerGate
+
+        let seatedScaled = vSeated * activePedal
+        let v = seatedScaled + (10.5 - seatedScaled) * standWeight
+        return Float(v)
+    }
+
+    /// Clears cached cadence filter state (called on pause so resuming never carries stale pre-pause cadence drive).
+    public mutating func resetCadenceSmoothing() {
+        smoothedCadenceClimbMS = 0.0
+    }
+
     public mutating func reset(toCourseDistance distance: Double, field: SkyIslandsField) {
         visualDistance = max(0, distance)
         visualDistanceLead = 0
         lateralOffset = 0
         lateralVelocity = 0
         smoothedSteer = 0
+        smoothedCadenceClimbMS = 0.0
         verticalVelocity = 0
         jetStreamMultiplier = 1.0
         jetStreamIntensity = 0
@@ -1065,14 +1118,27 @@ public struct SkyFlightController: Sendable {
         steerInput: Float,
         isPaused: Bool,
         field: SkyIslandsField,
-        anchorCourseDistance: Double? = nil
+        anchorCourseDistance: Double? = nil,
+        cadenceRPM: Double? = nil,
+        powerWatts: Double = 0.0,
+        ftpWatts: Double = 260.0,
+        preferredCadenceRPM: Double = RideEngine.defaultPreferredCadenceRPM,
+        standingThresholdRPM: Double = RideEngine.defaultStandingCadenceThresholdRPM
     ) {
         var remaining = max(0.0, min(4.0, dt))
-        guard remaining > 0 else { return }
         if isPaused {
-            stepSubstep(dt: min(0.05, remaining), baseForwardSpeedMS: 0, steerInput: steerInput, isPaused: true, field: field)
+            smoothedCadenceClimbMS = 0.0
+            guard remaining > 0 else { return }
+            stepSubstep(
+                dt: min(0.05, remaining),
+                baseForwardSpeedMS: 0,
+                steerInput: steerInput,
+                isPaused: true,
+                field: field
+            )
             return
         }
+        guard remaining > 0 else { return }
         let maxSubstep: Float = 0.05
         let totalTime = remaining
         let startAnchor = anchorCourseDistance.map { max(0.0, $0 - Double(max(0.0, baseForwardSpeedMS) * totalTime)) }
@@ -1093,7 +1159,12 @@ public struct SkyFlightController: Sendable {
                 steerInput: steerInput,
                 isPaused: false,
                 field: field,
-                anchorCourseDistance: stepAnchor
+                anchorCourseDistance: stepAnchor,
+                cadenceRPM: cadenceRPM,
+                powerWatts: powerWatts,
+                ftpWatts: ftpWatts,
+                preferredCadenceRPM: preferredCadenceRPM,
+                standingThresholdRPM: standingThresholdRPM
             )
             remaining -= h
         }
@@ -1105,7 +1176,12 @@ public struct SkyFlightController: Sendable {
         steerInput: Float,
         isPaused: Bool,
         field: SkyIslandsField,
-        anchorCourseDistance: Double? = nil
+        anchorCourseDistance: Double? = nil,
+        cadenceRPM: Double? = nil,
+        powerWatts: Double = 0.0,
+        ftpWatts: Double = 260.0,
+        preferredCadenceRPM: Double = RideEngine.defaultPreferredCadenceRPM,
+        standingThresholdRPM: Double = RideEngine.defaultStandingCadenceThresholdRPM
     ) {
         let safeBaseSpeed = isPaused ? 0.0 : max(0.0, baseForwardSpeedMS)
         let wrappedS = Float(field.course.rideCourseDistance(forDistance: visualDistance))
@@ -1119,6 +1195,7 @@ public struct SkyFlightController: Sendable {
         )
 
         if isPaused {
+            smoothedCadenceClimbMS = 0.0
             let cloudY = field.renderedCloudSurfaceHeight(
                 atDistance: wrappedS,
                 lateral: lateralOffset,
@@ -1182,15 +1259,37 @@ public struct SkyFlightController: Sendable {
         lateralOffset += lateralVelocity * clampedDt
         lateralOffset = max(-maxLatBound, min(maxLatBound, lateralOffset))
 
-        // 3. Updrafts & Downdrafts + buoyant cloud-mountain skimming against exact rendered cloud triangles
+        // 3. Updrafts & Downdrafts + cadence-controlled climb/descent + buoyant cloud-mountain skimming
         let thermalEval = field.evaluateThermal(atDistance: nextWrappedS, worldPos: curWorldPos)
         activeThermal = thermalEval.activeKind
 
-        var targetVertVel: Float = thermalEval.verticalSpeedMS
+        let cadenceClimbMS: Float
+        if let rawCadence = cadenceRPM, rawCadence.isFinite {
+            let clampedCadence = max(0.0, min(200.0, rawCadence))
+            let rawCadenceClimbMS = Self.cadenceClimbRateMS(
+                cadenceRPM: clampedCadence,
+                powerWatts: powerWatts,
+                ftpWatts: ftpWatts,
+                preferredCadenceRPM: preferredCadenceRPM,
+                standingThresholdRPM: standingThresholdRPM
+            )
+            let alpha = Float(1.0 - exp(-Double(clampedDt) / Self.cadenceSmoothingTauSeconds))
+            smoothedCadenceClimbMS += (rawCadenceClimbMS - smoothedCadenceClimbMS) * alpha
+            if abs(rawCadenceClimbMS) < 1e-4 && abs(smoothedCadenceClimbMS) < 1e-4 {
+                smoothedCadenceClimbMS = 0.0
+            }
+            cadenceClimbMS = smoothedCadenceClimbMS
+        } else {
+            smoothedCadenceClimbMS = 0.0
+            cadenceClimbMS = 0.0
+        }
+
+        var targetVertVel: Float = thermalEval.verticalSpeedMS + cadenceClimbMS
         if abs(targetVertVel) < 0.05 {
             targetVertVel = 0.0
         }
-        let vertResponse: Float = abs(thermalEval.verticalSpeedMS) > 0.1 ? 3.2 : 2.1
+        let hasVerticalDrive = abs(thermalEval.verticalSpeedMS) > 0.1 || abs(cadenceClimbMS) > 0.1
+        let vertResponse: Float = hasVerticalDrive ? 3.2 : 2.1
         verticalVelocity += (targetVertVel - verticalVelocity) * (1.0 - exp(-clampedDt * vertResponse))
 
         var nextWorldY = nextSample.position.y + altitudeOffsetFromCourse + verticalVelocity * clampedDt
@@ -1205,16 +1304,18 @@ public struct SkyFlightController: Sendable {
         if nextWorldY < minAllowedY {
             let liftNeeded = minAllowedY - nextWorldY
             nextWorldY = minAllowedY
-            verticalVelocity = max(verticalVelocity, min(8.0, liftNeeded / max(0.05, clampedDt) * 0.45))
+            let terrainLift = max(0.0, liftNeeded + min(0.0, verticalVelocity) * clampedDt)
+            verticalVelocity = max(0.0, max(verticalVelocity, min(8.0, terrainLift / max(0.05, clampedDt) * 0.45)))
         } else if nextWorldY > maxAllowedY {
             nextWorldY = maxAllowedY
-            if verticalVelocity > 0 { verticalVelocity *= 0.5 }
+            verticalVelocity = min(verticalVelocity, 0.0)
         }
 
         // 4. Analytical Aerodynamic Shear Forces around grand Sky Islands with lookahead & full-diameter feasibility!
         //    Protects the full 10m Gossamer wingspan (`hardWingMargin = 5.6m`) across its banked vertical span [-1.5, +5.2]m.
         var shearPeak: Float = 0.0
         var shearSigned: Float = 0.0
+        var forcedCanopyLift = false
         let boundaryThickness: Float = 24.0
         let hardWingMargin: Float = RiderMeshBuilder.gossamerWingspanMeters * 0.5 + 0.6 // 5.6m > 5.0m half-wingspan!
         let feasibilityBuffer: Float = 8.0
@@ -1338,6 +1439,7 @@ public struct SkyFlightController: Sendable {
                         }
                     } else {
                         nextWorldY = max(nextWorldY, island.worldPosition.y + island.canopyHeight + 5.5)
+                        forcedCanopyLift = true
                         targetLat = lateralOffset
                     }
                     // If the chosen full-width exit would require jumping across the island (> 3.5m) while the opposite
@@ -1361,24 +1463,36 @@ public struct SkyFlightController: Sendable {
         resolveIslandShearPass(pass: 0)
         resolveIslandShearPass(pass: 1)
 
-        // Re-clamp vertical clearance against exact rendered cloud mesh triangles at final post-shear world XZ;
-        // if raising for clouds expands a tapered cliff hull above us, run a bounded coupled re-check!
+        // Re-clamp both floor and ceiling against exact rendered cloud mesh triangles at final post-shear world XZ;
+        // if adjusting altitude expands a tapered island hull, run a bounded coupled re-check!
         var finalXZ = SIMD2<Float>(
             nextSample.position.x + nextRight.x * lateralOffset,
             nextSample.position.z + nextRight.z * lateralOffset
         )
         var finalCloudY = field.renderedCloudSurfaceHeight(atDistance: nextWrappedS, lateral: lateralOffset, worldXZ: finalXZ)
-        if nextWorldY < finalCloudY + SkyIslandsField.minCloudClearanceMeters {
-            nextWorldY = finalCloudY + SkyIslandsField.minCloudClearanceMeters
+        for _ in 0..<2 {
+            let finalMinY = finalCloudY + SkyIslandsField.minCloudClearanceMeters
+            let finalMaxY = finalCloudY + SkyIslandsField.maxAltitudeAboveCloudMeters
+            if nextWorldY < finalMinY {
+                nextWorldY = finalMinY
+            } else if !forcedCanopyLift && nextWorldY > finalMaxY {
+                nextWorldY = finalMaxY
+                verticalVelocity = min(verticalVelocity, 0.0)
+            } else {
+                break
+            }
             resolveIslandShearPass(pass: 1)
             finalXZ = SIMD2<Float>(
                 nextSample.position.x + nextRight.x * lateralOffset,
                 nextSample.position.z + nextRight.z * lateralOffset
             )
             finalCloudY = field.renderedCloudSurfaceHeight(atDistance: nextWrappedS, lateral: lateralOffset, worldXZ: finalXZ)
-            if nextWorldY < finalCloudY + SkyIslandsField.minCloudClearanceMeters {
-                nextWorldY = finalCloudY + SkyIslandsField.minCloudClearanceMeters
-            }
+        }
+        if nextWorldY < finalCloudY + SkyIslandsField.minCloudClearanceMeters {
+            nextWorldY = finalCloudY + SkyIslandsField.minCloudClearanceMeters
+        } else if !forcedCanopyLift && nextWorldY > finalCloudY + SkyIslandsField.maxAltitudeAboveCloudMeters {
+            nextWorldY = finalCloudY + SkyIslandsField.maxAltitudeAboveCloudMeters
+            verticalVelocity = min(verticalVelocity, 0.0)
         }
         altitudeOffsetFromCourse = nextWorldY - nextSample.position.y
         lastWorldY = nextWorldY
@@ -1420,6 +1534,13 @@ public struct SkyFlightController: Sendable {
 @inline(__always)
 private func smoothstepFloat(_ edge0: Float, _ edge1: Float, _ x: Float) -> Float {
     let denom = max(1e-6, edge1 - edge0)
+    let t = max(0.0, min(1.0, (x - edge0) / denom))
+    return t * t * (3.0 - 2.0 * t)
+}
+
+@inline(__always)
+private func smoothstepDouble(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
+    let denom = max(1e-9, edge1 - edge0)
     let t = max(0.0, min(1.0, (x - edge0) / denom))
     return t * t * (3.0 - 2.0 * t)
 }

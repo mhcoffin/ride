@@ -312,6 +312,56 @@ public struct SetupSheetView: View {
 
                         Divider()
 
+                        // Preferred Cadence & Standing Cadence Threshold (always visible in Strict & Soft-ERG)
+                        VStack(alignment: .leading, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text("Preferred Cadence")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text("\(Int(engine.softErgPreferredCadence.rounded())) RPM")
+                                        .font(.caption.bold().monospaced())
+                                        .monospacedDigit()
+                                }
+                                Slider(
+                                    value: $engine.softErgPreferredCadence,
+                                    in: RideEngine.preferredCadenceUIMinRPM...RideEngine.preferredCadenceUIMaxRPM,
+                                    step: 1
+                                )
+                                .controlSize(.small)
+                                Text("Neutral cruise cadence for Sky Islands climb control and Soft-ERG auto-gearing.")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            let maxStandingThreshold = RideEngine.maxStandingCadenceThreshold(
+                                forPreferredCadence: engine.softErgPreferredCadence
+                            )
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text("Standing Cadence Threshold")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text("\(Int(engine.standingCadenceThresholdRPM.rounded())) RPM")
+                                        .font(.caption.bold().monospaced())
+                                        .monospacedDigit()
+                                }
+                                Slider(
+                                    value: $engine.standingCadenceThresholdRPM,
+                                    in: RideEngine.minStandingCadenceThresholdRPM...maxStandingThreshold,
+                                    step: 1
+                                )
+                                .controlSize(.small)
+                                Text("Pedaling below this cadence triggers out-of-the-saddle posture and Sky Islands standing climb boost.")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Divider()
+
                         // Drivetrain Preset (Road vs Climbing)
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
@@ -457,30 +507,18 @@ public struct SetupSheetView: View {
                             .fixedSize(horizontal: false, vertical: true)
 
                         if engine.ergControlMode == .softERG {
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Text("Auto-Gear Cadence")
-                                        .font(.caption.weight(.semibold))
-                                    Spacer()
-                                    Text("\(Int(engine.softErgPreferredCadence.rounded())) RPM")
-                                        .font(.caption.bold().monospaced())
-                                        .monospacedDigit()
-                                }
-                                Slider(value: $engine.softErgPreferredCadence, in: 70...100, step: 1)
-                                    .controlSize(.small)
-                                HStack {
-                                    Text(String(format: "Zwift Cog Auto-Cal: %.2f×", engine.softErgDrivetrainScale))
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                    Spacer()
-                                    if abs(engine.softErgDrivetrainScale - 1.0) >= 0.03 {
-                                        Button("Reset") {
-                                            engine.resetSoftErgCalibration()
-                                        }
-                                        .font(.caption2.weight(.semibold))
-                                        .buttonStyle(.plain)
-                                        .foregroundStyle(Color.accentColor)
+                            HStack {
+                                Text(String(format: "Zwift Cog Auto-Cal: %.2f×", engine.softErgDrivetrainScale))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                if abs(engine.softErgDrivetrainScale - 1.0) >= 0.03 {
+                                    Button("Reset") {
+                                        engine.resetSoftErgCalibration()
                                     }
+                                    .font(.caption2.weight(.semibold))
+                                    .buttonStyle(.plain)
+                                    .foregroundStyle(Color.accentColor)
                                 }
                             }
                             .padding(10)
