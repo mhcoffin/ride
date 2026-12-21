@@ -314,6 +314,44 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         return (nanOrInf, riderCore, riderEdge, waterPx, overlapPx)
     }
 
+    /// Test-only GPU readback of `waterMaskResolveTex` (R8Unorm) to verify the Sky Islands cloud-sea GTAO exemption tag
+    /// (`0.06`, i.e. ~15/255) covers rendered cloud pixels while staying strictly below the `0.08` water-SSR threshold.
+    internal func inspectLastSkyCloudMaskStats() -> (skyCloudTagPixels: Int, maxMaskValue: Float)? {
+        guard let t = hdrTargets,
+              let cmdBuf = commandQueue.makeCommandBuffer(),
+              let blit = cmdBuf.makeBlitCommandEncoder() else {
+            return nil
+        }
+        let w = t.width
+        let h = t.height
+        guard let maskBuf = device.makeBuffer(length: w * h, options: .storageModeShared) else {
+            return nil
+        }
+        blit.copy(
+            from: t.waterMaskResolveTex, sourceSlice: 0, sourceLevel: 0,
+            sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+            sourceSize: MTLSize(width: w, height: h, depth: 1),
+            to: maskBuf, destinationOffset: 0,
+            destinationBytesPerRow: w,
+            destinationBytesPerImage: w * h
+        )
+        blit.endEncoding()
+        cmdBuf.commit()
+        cmdBuf.waitUntilCompleted()
+
+        let maskPtr = maskBuf.contents().bindMemory(to: UInt8.self, capacity: w * h)
+        var cloudTagCount = 0
+        var maxVal: Float = 0.0
+        for idx in 0..<(w * h) {
+            let wm = Float(maskPtr[idx]) / 255.0
+            if wm > maxVal { maxVal = wm }
+            if wm >= 0.015 && wm < 0.08 {
+                cloudTagCount += 1
+            }
+        }
+        return (cloudTagCount, maxVal)
+    }
+
     // Depth-reprojected Temporal Anti-Aliasing (TAA) state (Halton 2,3 jitter + ping-pong HDR history)
     private static let taaHaltonJitter: [SIMD2<Float>] = [
         SIMD2<Float>( 0.000000, -0.166667),
