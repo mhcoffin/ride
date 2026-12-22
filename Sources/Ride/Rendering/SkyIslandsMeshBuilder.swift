@@ -43,6 +43,9 @@ public struct SkyIslandsCourseBuild {
     public let islandVertices: [RideVertex]
     public let islandChunks: [SkyMeshChunk]
     public let effectsVertices: [RideVertex]
+    /// Slices inside `effectsVertices` for island spring ponds & brooks (`kind == 6`, rendered with islands before 3D clouds).
+    public let islandWaterChunks: [SkyMeshChunk]
+    /// Slices inside `effectsVertices` for waterfalls, thermals, and jet streams (`kind == 0..3`, depth-composited with 3D clouds).
     public let effectsChunks: [SkyMeshChunk]
     public let coniferVariantInstances: [[NatureInstance]]
     public let broadleafVariantInstances: [[NatureInstance]]
@@ -50,21 +53,10 @@ public struct SkyIslandsCourseBuild {
     public let islandFloraSlices: [SkyIslandFloraSlices]
 }
 
-/// Builds the open-3D toroidal Sky Islands archipelago: camera-centered world-snapped cloud-sea clipmap,
-/// craggy floating sky islands with lush meadows, ponds, brooks, groves & plunging waterfalls,
-/// and diegetic translucent atmospheric indicators (updrafts, downdrafts & 3D jet streams).
+/// Builds the open-3D toroidal Sky Islands archipelago: craggy floating sky islands with lush meadows,
+/// ponds, brooks, groves & plunging waterfalls, plus diegetic translucent atmospheric indicators
+/// (updrafts, downdrafts & 3D jet streams) designed to live inside the true 3D volumetric cloudscape.
 public enum SkyIslandsMeshBuilder {
-    /// World-space grid snap for the camera-centered cloud-sea clipmap (exact divisor of `worldExtent = 6400`: `6400 / 256 = 25`).
-    public static let cloudClipmapSnapMeters: Float = 256.0
-
-    /// Snaps a world XZ position to the exact `256 m` cloud-sea clipmap origin lattice so vertices never swim as the aircraft flies.
-    @inline(__always)
-    public static func snapCloudClipmapOrigin(_ xz: SIMD2<Float>) -> SIMD2<Float> {
-        SIMD2<Float>(
-            (xz.x / cloudClipmapSnapMeters).rounded() * cloudClipmapSnapMeters,
-            (xz.y / cloudClipmapSnapMeters).rounded() * cloudClipmapSnapMeters
-        )
-    }
 
     public static func build(
         for course: Course,
@@ -94,6 +86,7 @@ public enum SkyIslandsMeshBuilder {
         var islandVerts: [RideVertex] = []
         var islandChunks: [SkyMeshChunk] = []
         var effectsVerts: [RideVertex] = []
+        var islandWaterChunks: [SkyMeshChunk] = []
         var effectsChunks: [SkyMeshChunk] = []
 
         var coniferVariants = [[NatureInstance]](repeating: [], count: cVarCount)
@@ -240,25 +233,36 @@ public enum SkyIslandsMeshBuilder {
                 vulture: SkyInstanceSlice(start: vultureStart, count: vultures.count - vultureStart)
             ))
 
-            // Shimmering island spring pond, meandering brook & plunging waterfall mist curtain
-            let fxStart = effectsVerts.count
+            // Shimmering island spring pond & meandering brook (rendered directly onto the island before 3D clouds)
             if !island.isOuterVista || island.hasWaterfall {
+                let waterStart = effectsVerts.count
                 appendIslandWaterFeatures(island, into: &effectsVerts)
+                let waterCount = effectsVerts.count - waterStart
+                if waterCount > 0 {
+                    islandWaterChunks.append(SkyMeshChunk(
+                        center: SIMD3<Float>(island.worldPosition.x, island.worldPosition.y + 1.5, island.worldPosition.z),
+                        boundingRadius: island.topRadius * 1.4 + 12.0,
+                        vertexStart: waterStart,
+                        vertexCount: waterCount
+                    ))
+                }
             }
+            // Plunging waterfall mist curtain (depth-composited with foreground & background 3D volumetric clouds)
             if island.hasWaterfall {
+                let fxStart = effectsVerts.count
                 appendIslandWaterfall(island, into: &effectsVerts)
-            }
-            let fxCount = effectsVerts.count - fxStart
-            if fxCount > 0 {
-                let drop = island.hasWaterfall ? max(24.0, island.waterfallDrop) : 4.0
-                let fxMidY = island.worldPosition.y - drop * 0.45
-                let fxRad = hypot(island.topRadius * 1.4 + 14.0, drop * 0.55 + 10.0)
-                effectsChunks.append(SkyMeshChunk(
-                    center: SIMD3<Float>(island.worldPosition.x, fxMidY, island.worldPosition.z),
-                    boundingRadius: fxRad,
-                    vertexStart: fxStart,
-                    vertexCount: fxCount
-                ))
+                let fxCount = effectsVerts.count - fxStart
+                if fxCount > 0 {
+                    let drop = max(24.0, island.waterfallDrop)
+                    let fxMidY = island.worldPosition.y - drop * 0.45
+                    let fxRad = hypot(island.topRadius * 1.4 + 14.0, drop * 0.55 + 10.0)
+                    effectsChunks.append(SkyMeshChunk(
+                        center: SIMD3<Float>(island.worldPosition.x, fxMidY, island.worldPosition.z),
+                        boundingRadius: fxRad,
+                        vertexStart: fxStart,
+                        vertexCount: fxCount
+                    ))
+                }
             }
         }
 
@@ -325,6 +329,7 @@ public enum SkyIslandsMeshBuilder {
             islandVertices: islandVerts,
             islandChunks: islandChunks,
             effectsVertices: effectsVerts,
+            islandWaterChunks: islandWaterChunks,
             effectsChunks: effectsChunks,
             coniferVariantInstances: coniferVariants,
             broadleafVariantInstances: broadleafVariants,
@@ -340,228 +345,6 @@ public enum SkyIslandsMeshBuilder {
         let zq = Int((inst.positionAndScale.z * 29.3).rounded(.towardZero))
         let raw = xq &* 73856093 ^ zq &* 19349663
         return Int(UInt(bitPattern: raw) % UInt(count))
-    }
-
-    // MARK: - Camera-Centered World-Snapped Seamless 360° Cloud Sea Clipmap
-
-    /// Builds a seamless 5-ring nested geometry clipmap centered at `snappedOriginXZ` (a multiple of `256 m`),
-    /// spanning `±4096 m` around the camera in all 360° directions with zero vertex swimming and zero T-junction cracks.
-    /// Ring 0 (`±384 m`, `16 m` spacing) matches `SkyIslandsField.renderedCloudSurfaceHeight(atWorldXZ:)` triangle-for-triangle!
-    /// Evaluates the exact continuous Losasso-Hoppe geomorph vertex elevation applied by `worldVertex` for Sky Islands cloud clipmap vertices.
-    /// Guarantees `0.000 m` height discontinuity across every `256 m` clipmap snap (including transition strips) while preserving exact `renderedCloudSurfaceHeight` inside Ring 0.
-    @inline(__always)
-    public static func morphedCloudVertexY(_ v: RideVertex, cameraXZ: SIMD2<Float>) -> Float {
-        let morph = cloudMorphFactor(v, cameraXZ: cameraXZ)
-        return v.position.y + v.uv.x * morph
-    }
-
-    /// Evaluates the exact continuous geomorph vertex normal applied by `worldVertex` for Sky Islands cloud clipmap vertices
-    /// (interpolates between fine normal in `v.normal` and exact coarse-edge normal stored in `v.color.xyz`).
-    @inline(__always)
-    public static func morphedCloudVertexNormal(_ v: RideVertex, cameraXZ: SIMD2<Float>) -> SIMD3<Float> {
-        let morph = cloudMorphFactor(v, cameraXZ: cameraXZ)
-        let coarseN = SIMD3<Float>(v.color.x, v.color.y, v.color.z)
-        return v.normal + (coarseN - v.normal) * morph
-    }
-
-    @inline(__always)
-    private static func cloudMorphFactor(_ v: RideVertex, cameraXZ: SIMD2<Float>) -> Float {
-        let morphEnd = v.uv.y
-        guard morphEnd > 1.0 else { return 0.0 }
-        let morphStart = v.extra.w
-        let chebDist = max(abs(v.position.x - cameraXZ.x), abs(v.position.z - cameraXZ.y))
-        let denom = max(1.0, morphEnd - morphStart)
-        let t = max(0.0, min(1.0, (chebDist - morphStart) / denom))
-        return t * t * (3.0 - 2.0 * t)
-    }
-
-    public static func buildCloudSeaClipmapMesh(
-        field: SkyIslandsField,
-        snappedOriginXZ: SIMD2<Float>
-    ) -> (vertices: [RideVertex], indices: [UInt32]) {
-        struct ClipRingSpec {
-            let step: Float
-            let halfCells: Int
-            let holeHalfCells: Int
-            let stitchOuter: Bool
-            let morphStart: Float
-            let morphEnd: Float
-        }
-        // All steps (16, 32, 64, 128, 256) evenly divide worldExtent = 6400 m -> exact periodic seam wrap!
-        // Disjoint camera-distance morph bands complete ONE FULL FINE CELL inside each transition strip
-        // (outerHalf - step - 128 = 240, 608, 1344, 2816), while Ring k+1's inner seam stays 100% unmorphed
-        // (512 < 520, 896 < 1024, 1664 < 2176) -> exact 0.000 m height & 0.000° normal continuity across every 256 m snap!
-        let rings: [ClipRingSpec] = [
-            ClipRingSpec(step:  16.0, halfCells: 24, holeHalfCells:  0, stitchOuter: true,  morphStart:  176.0, morphEnd:  240.0), // [-384,  +384]
-            ClipRingSpec(step:  32.0, halfCells: 24, holeHalfCells: 12, stitchOuter: true,  morphStart:  520.0, morphEnd:  608.0), // [-768,  +768]
-            ClipRingSpec(step:  64.0, halfCells: 24, holeHalfCells: 12, stitchOuter: true,  morphStart: 1024.0, morphEnd: 1344.0), // [-1536, +1536]
-            ClipRingSpec(step: 128.0, halfCells: 24, holeHalfCells: 12, stitchOuter: true,  morphStart: 2176.0, morphEnd: 2816.0), // [-3072, +3072]
-            ClipRingSpec(step: 256.0, halfCells: 16, holeHalfCells: 12, stitchOuter: false, morphStart:    0.0, morphEnd:    0.0)  // [-4096, +4096]
-        ]
-
-        var vertices: [RideVertex] = []
-        var indices: [UInt32] = []
-        vertices.reserveCapacity(10_500)
-        indices.reserveCapacity(48_000)
-
-        let baseDeckRefY = SkyIslandsField.baseCloudDeckY + 8.0
-
-        @inline(__always)
-        func sampleCloudVertex(worldX: Float, worldZ: Float, normalEps: Float, morphStart: Float, morphEnd: Float) -> RideVertex {
-            let y = field.cloudSurfaceHeight(atWorldXZ: SIMD2<Float>(worldX, worldZ))
-            let yX0 = field.cloudSurfaceHeight(atWorldXZ: SIMD2<Float>(worldX - normalEps, worldZ))
-            let yX1 = field.cloudSurfaceHeight(atWorldXZ: SIMD2<Float>(worldX + normalEps, worldZ))
-            let yZ0 = field.cloudSurfaceHeight(atWorldXZ: SIMD2<Float>(worldX, worldZ - normalEps))
-            let yZ1 = field.cloudSurfaceHeight(atWorldXZ: SIMD2<Float>(worldX, worldZ + normalEps))
-            let n = simd_normalize(SIMD3<Float>((yX0 - yX1) / (2.0 * normalEps), 1.0, (yZ0 - yZ1) / (2.0 * normalEps)))
-
-            let prom = max(-1.0, min(2.0, (y - baseDeckRefY) / 18.0))
-            let gapT = max(0.0, min(1.0, (SkyIslandsField.baseCloudDeckY + 15.0 - y) / 13.0))
-            let gap = gapT * gapT * (3.0 - 2.0 * gapT) * 0.72
-            // Cloud sea (matID == 1) does not use vertex color in worldFragment, so color.xyz carries the coarse normal
-            // target for continuous Losasso-Hoppe normal morphing across 256 m clipmap snaps (initialized to fine normal).
-            return RideVertex(
-                position: SIMD3<Float>(worldX, y, worldZ),
-                normal: n,
-                color: SIMD4<Float>(n.x, n.y, n.z, 1.0),
-                uv: SIMD2<Float>(0.0, morphEnd),
-                extra: SIMD4<Float>(RideMaterialID.terrain.rawValue, prom, gap, morphStart)
-            )
-        }
-
-        for ring in rings {
-            let cells = ring.halfCells * 2
-            let N = cells + 1
-            let baseVertOffset = vertices.count
-            let normalEps: Float = 8.0
-
-            // 1. Sample grid vertices for this ring
-            var ringVerts: [RideVertex] = []
-            ringVerts.reserveCapacity(N * N)
-            for gz in -ring.halfCells...ring.halfCells {
-                let wz = snappedOriginXZ.y + Float(gz) * ring.step
-                for gx in -ring.halfCells...ring.halfCells {
-                    let wx = snappedOriginXZ.x + Float(gx) * ring.step
-                    ringVerts.append(sampleCloudVertex(
-                        worldX: wx, worldZ: wz, normalEps: normalEps,
-                        morphStart: ring.morphStart, morphEnd: ring.morphEnd
-                    ))
-                }
-            }
-
-            // 2. Compute exact Losasso-Hoppe geomorph height delta (`uv.x = coarseY - fineY`) AND coarse normal (`color.xyz`)
-            //    matching Ring k+1's [i00, i01, i10, i10, i01, i11] split!
-            //    Because every ring's step and 2*step divide 256 m, even (rx, rz) indices always align 1:1 with Ring k+1 vertices.
-            if ring.morphEnd > 1.0 {
-                for rz in 0...cells {
-                    let zOdd = (rz & 1) == 1
-                    for rx in 0...cells {
-                        let xOdd = (rx & 1) == 1
-                        if !xOdd && !zOdd { continue }
-                        let idx = rz * N + rx
-                        let aIdx: Int
-                        let bIdx: Int
-                        if xOdd && !zOdd {
-                            aIdx = rz * N + (rx - 1)
-                            bIdx = rz * N + (rx + 1)
-                        } else if !xOdd && zOdd {
-                            aIdx = (rz - 1) * N + rx
-                            bIdx = (rz + 1) * N + rx
-                        } else {
-                            // Midpoint of Ring k+1's shared anti-diagonal i10=(rx+1, rz-1) -- i01=(rx-1, rz+1)
-                            aIdx = (rz - 1) * N + (rx + 1)
-                            bIdx = (rz + 1) * N + (rx - 1)
-                        }
-                        let coarseY = 0.5 * (ringVerts[aIdx].position.y + ringVerts[bIdx].position.y)
-                        let coarseN = 0.5 * (ringVerts[aIdx].normal + ringVerts[bIdx].normal)
-                        ringVerts[idx].uv.x = coarseY - ringVerts[idx].position.y
-                        ringVerts[idx].color = SIMD4<Float>(coarseN.x, coarseN.y, coarseN.z, 1.0)
-                    }
-                }
-            }
-
-            vertices.append(contentsOf: ringVerts)
-
-            @inline(__always)
-            func vIdx(_ rx: Int, _ rz: Int) -> UInt32 {
-                UInt32(baseVertOffset + rz * N + rx)
-            }
-
-            // 3. Emit interior quad triangles with exact Ring 0 diagonal split [i00, i01, i10, i10, i01, i11]
-            let holeLo = ring.halfCells - ring.holeHalfCells
-            let holeHi = ring.halfCells + ring.holeHalfCells
-            let rMin = ring.stitchOuter ? 1 : 0
-            let rMax = ring.stitchOuter ? (cells - 1) : cells
-            for rz in rMin..<rMax {
-                for rx in rMin..<rMax {
-                    if ring.holeHalfCells > 0 && rx >= holeLo && rx < holeHi && rz >= holeLo && rz < holeHi {
-                        continue
-                    }
-                    let i00 = vIdx(rx, rz)
-                    let i10 = vIdx(rx + 1, rz)
-                    let i01 = vIdx(rx, rz + 1)
-                    let i11 = vIdx(rx + 1, rz + 1)
-                    indices.append(contentsOf: [i00, i01, i10, i10, i01, i11])
-                }
-            }
-
-            // 4. Emit true watertight 2:1 transition triangles around the 1-cell outer border (ZERO T-junctions!)
-            if ring.stitchOuter {
-                // Bottom-Left L-corner
-                indices.append(contentsOf: [
-                    vIdx(0, 0), vIdx(1, 1), vIdx(2, 0),
-                    vIdx(2, 0), vIdx(1, 1), vIdx(2, 1),
-                    vIdx(0, 0), vIdx(0, 2), vIdx(1, 1),
-                    vIdx(0, 2), vIdx(1, 2), vIdx(1, 1)
-                ])
-                // Bottom-Right L-corner
-                indices.append(contentsOf: [
-                    vIdx(cells - 2, 0), vIdx(cells - 1, 1), vIdx(cells, 0),
-                    vIdx(cells - 2, 0), vIdx(cells - 2, 1), vIdx(cells - 1, 1),
-                    vIdx(cells, 0),     vIdx(cells - 1, 1), vIdx(cells, 2),
-                    vIdx(cells - 1, 1), vIdx(cells - 1, 2), vIdx(cells, 2)
-                ])
-                // Top-Left L-corner
-                indices.append(contentsOf: [
-                    vIdx(0, cells - 2), vIdx(0, cells),     vIdx(1, cells - 1),
-                    vIdx(0, cells - 2), vIdx(1, cells - 1), vIdx(1, cells - 2),
-                    vIdx(1, cells - 1), vIdx(0, cells),     vIdx(2, cells),
-                    vIdx(1, cells - 1), vIdx(2, cells),     vIdx(2, cells - 1)
-                ])
-                // Top-Right L-corner
-                indices.append(contentsOf: [
-                    vIdx(cells - 1, cells - 1), vIdx(cells - 2, cells),     vIdx(cells, cells),
-                    vIdx(cells - 2, cells - 1), vIdx(cells - 2, cells),     vIdx(cells - 1, cells - 1),
-                    vIdx(cells - 1, cells - 1), vIdx(cells, cells),         vIdx(cells, cells - 2),
-                    vIdx(cells - 1, cells - 2), vIdx(cells - 1, cells - 1), vIdx(cells, cells - 2)
-                ])
-
-                // Straight 2:1 transition strips along the 4 outer borders (sharing ONLY even outer vertices with Ring k+1!)
-                for k in stride(from: 2, to: cells - 2, by: 2) {
-                    // Bottom strip (rz = 0)
-                    let bb0 = vIdx(k, 0), bb2 = vIdx(k + 2, 0)
-                    let bt0 = vIdx(k, 1), bt1 = vIdx(k + 1, 1), bt2 = vIdx(k + 2, 1)
-                    indices.append(contentsOf: [bb0, bt0, bt1,  bb0, bt1, bb2,  bb2, bt1, bt2])
-
-                    // Top strip (rz = cells - 1)
-                    let tb0 = vIdx(k, cells - 1), tb1 = vIdx(k + 1, cells - 1), tb2 = vIdx(k + 2, cells - 1)
-                    let tt0 = vIdx(k, cells),     tt2 = vIdx(k + 2, cells)
-                    indices.append(contentsOf: [tb0, tt0, tb1,  tb1, tt0, tt2,  tb1, tt2, tb2])
-
-                    // Left strip (rx = 0)
-                    let ll0 = vIdx(0, k), ll2 = vIdx(0, k + 2)
-                    let lr0 = vIdx(1, k), lr1 = vIdx(1, k + 1), lr2 = vIdx(1, k + 2)
-                    indices.append(contentsOf: [ll0, lr1, lr0,  ll0, ll2, lr1,  ll2, lr2, lr1])
-
-                    // Right strip (rx = cells - 1)
-                    let rl0 = vIdx(cells - 1, k), rl1 = vIdx(cells - 1, k + 1), rl2 = vIdx(cells - 1, k + 2)
-                    let rr0 = vIdx(cells, k),     rr2 = vIdx(cells, k + 2)
-                    indices.append(contentsOf: [rl0, rl1, rr0,  rl1, rr2, rr0,  rl1, rl2, rr2])
-                }
-            }
-        }
-
-        return (vertices, indices)
     }
 
     // MARK: - Floating Sky Island 3D Geometry (Smoothly Contoured Highland Meadow + Overhanging Moss Rim + Craggy Spire)

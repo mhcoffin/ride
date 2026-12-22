@@ -233,8 +233,9 @@ public final class RideEngine: ObservableObject {
             resetSkyBankTimeline()
             updateLookYawFromButtons(at: switchNow, allowSkyRisingEdge: false)
             if visualStyle == .skyIslands {
+                skyVisualClockOrigin = visualClock
                 let field = ensureSkyIslandsField()
-                skyFlightController.reset(field: field)
+                skyFlightController.reset(field: field, worldTime: 0.0)
                 skyFlightState = skyFlightController.makeRenderState()
             }
         }
@@ -829,9 +830,12 @@ public final class RideEngine: ObservableObject {
         powerWatts: Double = 0.0,
         ftpWatts: Double = 260.0,
         preferredCadenceRPM: Double = RideEngine.defaultPreferredCadenceRPM,
-        standingThresholdRPM: Double = RideEngine.defaultStandingCadenceThresholdRPM
+        standingThresholdRPM: Double = RideEngine.defaultStandingCadenceThresholdRPM,
+        worldTime: Float = 0.0,
+        unscaledCloudDt: Float = 0.0
     ) {
         let wallSpan = endDate.timeIntervalSince(startDate)
+        let safeCloudDt = unscaledCloudDt.isFinite ? max(0.0, unscaledCloudDt) : 0.0
         if isPaused || pendingSkyBankTransitions.isEmpty || totalScaledDt <= 1e-6 || wallSpan <= 1e-9 {
             controller.step(
                 dt: totalScaledDt,
@@ -843,7 +847,9 @@ public final class RideEngine: ObservableObject {
                 powerWatts: powerWatts,
                 ftpWatts: ftpWatts,
                 preferredCadenceRPM: preferredCadenceRPM,
-                standingThresholdRPM: standingThresholdRPM
+                standingThresholdRPM: standingThresholdRPM,
+                worldTime: worldTime,
+                unscaledCloudDt: safeCloudDt
             )
             return
         }
@@ -851,6 +857,7 @@ public final class RideEngine: ObservableObject {
         var cursorDate = startDate
         var activeNotch = skyBankNotchAtTickStart
         var accumScaledDt: Float = 0
+        var accumCloudDt: Float = 0
 
         for transition in pendingSkyBankTransitions {
             if transition.date <= startDate {
@@ -861,9 +868,10 @@ public final class RideEngine: ObservableObject {
                 break
             }
             let segWall = max(0.0, transition.date.timeIntervalSince(cursorDate))
-            let segDt = Float((segWall / wallSpan) * Double(totalScaledDt))
+            let segFrac = segWall / wallSpan
+            let segDt = Float(segFrac * Double(totalScaledDt))
+            let segCloudDt = Float(segFrac * Double(safeCloudDt))
             if segDt > 1e-6 {
-                accumScaledDt += segDt
                 controller.step(
                     dt: segDt,
                     baseForwardSpeedMS: baseForwardSpeedMS,
@@ -874,14 +882,19 @@ public final class RideEngine: ObservableObject {
                     powerWatts: powerWatts,
                     ftpWatts: ftpWatts,
                     preferredCadenceRPM: preferredCadenceRPM,
-                    standingThresholdRPM: standingThresholdRPM
+                    standingThresholdRPM: standingThresholdRPM,
+                    worldTime: worldTime + accumCloudDt,
+                    unscaledCloudDt: segCloudDt
                 )
+                accumScaledDt += segDt
+                accumCloudDt += segCloudDt
             }
             cursorDate = transition.date
             activeNotch = transition.notch
         }
 
         let remDt = max(0.0, totalScaledDt - accumScaledDt)
+        let remCloudDt = max(0.0, safeCloudDt - accumCloudDt)
         if remDt > 1e-6 {
             controller.step(
                 dt: remDt,
@@ -893,10 +906,27 @@ public final class RideEngine: ObservableObject {
                 powerWatts: powerWatts,
                 ftpWatts: ftpWatts,
                 preferredCadenceRPM: preferredCadenceRPM,
-                standingThresholdRPM: standingThresholdRPM
+                standingThresholdRPM: standingThresholdRPM,
+                worldTime: worldTime + accumCloudDt,
+                unscaledCloudDt: remCloudDt
             )
         }
         controller.setBankTrimNotch(activeNotch)
+    }
+
+    /// Keeps persistent Sky Islands cloud immersion/updraft state & published HUD telemetry synchronized
+    /// with live drifting clouds while paused (without mutating frozen frames or publishing redundant diffs).
+    private func refreshPausedSkyCloudTelemetry() {
+        guard visualStyle == .skyIslands && !isFrozen else { return }
+        let field = ensureSkyIslandsField()
+        skyFlightController.refreshCloudSample(field: field, worldTime: Float(activeSkyWorldTime))
+        let nextState = skyFlightController.makeRenderState()
+        if !skyFlightState.isInitialized
+            || abs(nextState.cloudDensity - skyFlightState.cloudDensity) > 1e-4
+            || abs(nextState.cloudUpdraftMS - skyFlightState.cloudUpdraftMS) > 1e-4
+            || nextState.isInsideCloud != skyFlightState.isInsideCloud {
+            skyFlightState = nextState
+        }
     }
 
     private func updateLookYawFromButtons(
@@ -970,8 +1000,9 @@ public final class RideEngine: ObservableObject {
         skyBankTrimNotch = 0
         resetSkyBankTimeline()
         guard visualStyle == .skyIslands else { return }
+        skyVisualClockOrigin = visualClock
         let field = ensureSkyIslandsField()
-        skyFlightController.reset(field: field)
+        skyFlightController.reset(field: field, worldTime: 0.0)
         skyFlightState = skyFlightController.makeRenderState()
     }
     /// True when a newly loaded workout is paused at the start line waiting for the rider to pedal (or press Space).
@@ -1046,6 +1077,10 @@ public final class RideEngine: ObservableObject {
     public var isPreventingDisplaySleep: Bool { displaySleepActivityToken != nil }
     private var lastTickDate: Date = Date()
     private var visualClock: Double = 0
+    /// Cloud-time baseline anchored to `visualClock` whenever a new Sky Islands flight begins so opening vistas
+    /// always spawn in clear sunny air and controller/renderer/shadows share one identical cloud clock.
+    private var skyVisualClockOrigin: Double = 0
+    private var activeSkyWorldTime: Double { max(0.0, visualClock - skyVisualClockOrigin) }
     /// Seconds spent at zero pedaling (cadence < 5 RPM & power < 15 W) while in live Bluetooth mode.
     private var zeroPedalDuration: TimeInterval = 0
     /// Smooth 1.0 -> 0.0 deceleration factor while coasting to a stop (and 0.0 -> 1.0 smooth takeoff on resume).
@@ -2283,12 +2318,18 @@ public final class RideEngine: ObservableObject {
         }
 
         let effectiveCadence = effectivelyPaused ? 0.0 : cadenceRPM
+        let skyWorldTime = activeSkyWorldTime
         let snapshotSkyFlight: SkyFlightRenderState
         if visualStyle == .skyIslands {
             let field = ensureSkyIslandsField()
             let skyDtSinceTick = effectivelyPaused ? 0.0 : max(0, min(0.25, now.timeIntervalSince(lastTickDate)))
+            if effectivelyPaused && !isFrozen {
+                refreshPausedSkyCloudTelemetry()
+            }
             var preview = skyFlightController
             if !effectivelyPaused && skyDtSinceTick > 0 {
+                let previewCloudStart = max(0.0, skyWorldTime - skyDtSinceTick)
+                let previewCloudSpan = skyWorldTime - previewCloudStart
                 stepSkyFlightWithTransitions(
                     controller: &preview,
                     startDate: lastTickDate,
@@ -2301,8 +2342,12 @@ public final class RideEngine: ObservableObject {
                     powerWatts: currentWatts,
                     ftpWatts: ftp,
                     preferredCadenceRPM: softErgPreferredCadence,
-                    standingThresholdRPM: standingCadenceThresholdRPM
+                    standingThresholdRPM: standingCadenceThresholdRPM,
+                    worldTime: Float(previewCloudStart),
+                    unscaledCloudDt: Float(previewCloudSpan)
                 )
+            } else {
+                preview.refreshCloudSample(field: field, worldTime: Float(skyWorldTime))
             }
             var activeAtPreview = skyBankNotchAtTickStart
             if pendingSkyBankTransitions.isEmpty {
@@ -2330,7 +2375,7 @@ public final class RideEngine: ObservableObject {
             zone: currentZone,
             style: visualStyle,
             isPaused: effectivelyPaused,
-            visualTime: visualClock,
+            visualTime: visualStyle == .skyIslands ? skyWorldTime : visualClock,
             wildlifeDensities: wildlifeDensities,
             sectionMarkerStyle: sectionMarkerStyle,
             ergControlMode: ergControlMode,
@@ -2401,6 +2446,7 @@ public final class RideEngine: ObservableObject {
             } else {
                 coastFactor = 0.0
                 skyFlightController.resetCadenceSmoothing()
+                refreshPausedSkyCloudTelemetry()
                 recordActivityTick(now: now, dt: dt, isActive: false)
                 return
             }
@@ -2408,6 +2454,7 @@ public final class RideEngine: ObservableObject {
         guard isPlaying else {
             coastFactor = 0.0
             skyFlightController.resetCadenceSmoothing()
+            refreshPausedSkyCloudTelemetry()
             recordActivityTick(now: now, dt: dt, isActive: false)
             return
         }
@@ -2436,6 +2483,7 @@ public final class RideEngine: ObservableObject {
                     liveRoadSpeedMS = 0.0
                     softErgCoastStartSpeedMS = nil
                     skyFlightController.resetCadenceSmoothing()
+                    refreshPausedSkyCloudTelemetry()
                     updateDerivedState()
                     recordActivityTick(now: now, dt: dt, isActive: false)
                     if enteredAutoPause {
@@ -2560,7 +2608,9 @@ public final class RideEngine: ObservableObject {
                 powerWatts: currentWatts,
                 ftpWatts: ftp,
                 preferredCadenceRPM: softErgPreferredCadence,
-                standingThresholdRPM: standingCadenceThresholdRPM
+                standingThresholdRPM: standingCadenceThresholdRPM,
+                worldTime: Float(activeSkyWorldTime),
+                unscaledCloudDt: 0.0
             )
         }
         if !pendingSkyBankTransitions.isEmpty {

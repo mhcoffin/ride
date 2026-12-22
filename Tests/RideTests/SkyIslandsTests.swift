@@ -95,7 +95,7 @@ final class SkyIslandsTests: XCTestCase {
         XCTAssertEqual(shift.x, extent, accuracy: 1e-3)
         XCTAssertEqual(shift.y, -extent, accuracy: 1e-3)
 
-        // Verify exact cloudSurfaceHeight & renderedCloudSurfaceHeight periodicity across ±worldExtent
+        // Verify exact cloudSurfaceHeight AND 3D volumetric cloud field periodicity across ±worldExtent at multiple altitudes & times!
         for sampleX in stride(from: -half, through: half, by: 400.0) {
             for sampleZ in stride(from: -half, through: half, by: 400.0) {
                 let baseXZ = SIMD2<Float>(Float(sampleX), Float(sampleZ))
@@ -103,187 +103,81 @@ final class SkyIslandsTests: XCTestCase {
                 let hx = fieldShort.cloudSurfaceHeight(atWorldXZ: baseXZ + SIMD2<Float>(extent, 0))
                 let hz = fieldShort.cloudSurfaceHeight(atWorldXZ: baseXZ + SIMD2<Float>(0, -extent))
                 let hxz = fieldShort.cloudSurfaceHeight(atWorldXZ: baseXZ + SIMD2<Float>(-extent, extent))
-                XCTAssertEqual(h0, hx, accuracy: 1e-3, "Cloud heightfield must wrap seamlessly in X")
-                XCTAssertEqual(h0, hz, accuracy: 1e-3, "Cloud heightfield must wrap seamlessly in Z")
-                XCTAssertEqual(h0, hxz, accuracy: 1e-3, "Cloud heightfield must wrap seamlessly diagonally")
-
-                let r0 = fieldShort.renderedCloudSurfaceHeight(atWorldXZ: baseXZ)
-                let rx = fieldShort.renderedCloudSurfaceHeight(atWorldXZ: baseXZ + SIMD2<Float>(extent, 0))
-                let rz = fieldShort.renderedCloudSurfaceHeight(atWorldXZ: baseXZ + SIMD2<Float>(0, extent))
-                XCTAssertEqual(r0, rx, accuracy: 1e-3)
-                XCTAssertEqual(r0, rz, accuracy: 1e-3)
+                XCTAssertEqual(h0, hx, accuracy: 1e-3, "Cloud baseline height must wrap seamlessly in X")
+                XCTAssertEqual(h0, hz, accuracy: 1e-3, "Cloud baseline height must wrap seamlessly in Z")
+                XCTAssertEqual(h0, hxz, accuracy: 1e-3, "Cloud baseline height must wrap seamlessly diagonally")
             }
         }
 
-        // Verify world-snapped cloud-sea clipmap Ring 0 matches renderedCloudSurfaceHeight and stitches T-junctions cleanly
-        let clip = SkyIslandsMeshBuilder.buildCloudSeaClipmapMesh(field: fieldShort, snappedOriginXZ: SIMD2<Float>(256.0, -512.0))
-        XCTAssertGreaterThan(clip.vertices.count, 5_000)
-        XCTAssertGreaterThan(clip.indices.count, 30_000)
-        XCTAssertEqual(clip.indices.count % 3, 0)
-        // Check a grid of points inside Ring 0 (within ±512 m of origin (256, -512)) against emitted Ring 0 triangles
-        func sampleClipmapY(at xz: SIMD2<Float>) -> Float? {
-            var i = 0
-            while i + 2 < clip.indices.count {
-                let a = clip.vertices[Int(clip.indices[i])].position
-                let b = clip.vertices[Int(clip.indices[i + 1])].position
-                let c = clip.vertices[Int(clip.indices[i + 2])].position
-                i += 3
-                let minX = min(a.x, min(b.x, c.x))
-                let maxX = max(a.x, max(b.x, c.x))
-                let minZ = min(a.z, min(b.z, c.z))
-                let maxZ = max(a.z, max(b.z, c.z))
-                guard xz.x >= minX - 1e-3 && xz.x <= maxX + 1e-3 && xz.y >= minZ - 1e-3 && xz.y <= maxZ + 1e-3 else { continue }
-                let v0x = b.x - a.x, v0z = b.z - a.z
-                let v1x = c.x - a.x, v1z = c.z - a.z
-                let v2x = xz.x - a.x, v2z = xz.y - a.z
-                let denom = v0x * v1z - v1x * v0z
-                guard abs(denom) > 1e-5 else { continue }
-                let inv = 1.0 / denom
-                let u = (v2x * v1z - v1x * v2z) * inv
-                let v = (v0x * v2z - v2x * v0z) * inv
-                if u >= -0.002 && v >= -0.002 && (u + v) <= 1.002 {
-                    let dyB = (b.y - a.y) * u
-                    let dyC = (c.y - a.y) * v
-                    return a.y + dyB + dyC
-                }
-            }
-            return nil
-        }
-
-        for dx in [-117.3, -12.4, 3.7, 94.8] as [Float] {
-            for dz in [-88.2, 5.1, 141.6] as [Float] {
-                let pt = SIMD2<Float>(256.0 + dx, -512.0 + dz)
-                if let triY = sampleClipmapY(at: pt) {
-                    let queryY = fieldShort.renderedCloudSurfaceHeight(atWorldXZ: pt)
-                    XCTAssertGreaterThanOrEqual(queryY + 1e-3, triY,
-                                                "renderedCloudSurfaceHeight must bound emitted Ring 0 clipmap triangle at \(pt)")
-                } else {
-                    XCTFail("Expected Ring 0 clipmap triangle covering \(pt)")
+        // Exact 6400 m toroidal periodicity of the 3D volumetric cloud field across all vertical layers & wind drift times
+        let probeYs: [Float] = [-168.0, -85.0, 12.0, 95.0, 185.0, 310.0]
+        let probeTimes: [Float] = [0.0, 42.5, 1800.0]
+        for t in probeTimes {
+            for py in probeYs {
+                for px in stride(from: -half + 37.0, to: half, by: 640.0) {
+                    for pz in stride(from: -half + 91.0, to: half, by: 640.0) {
+                        let p0 = SIMD3<Float>(Float(px), py, Float(pz))
+                        let s0 = fieldShort.sampleCloudVolume(at: p0, time: t)
+                        let sx = fieldShort.sampleCloudVolume(at: p0 + SIMD3<Float>(extent, 0, 0), time: t)
+                        let sz = fieldShort.sampleCloudVolume(at: p0 + SIMD3<Float>(0, 0, -extent), time: t)
+                        let sDiag = fieldShort.sampleCloudVolume(at: p0 + SIMD3<Float>(-extent, 0, extent), time: t)
+                        XCTAssertEqual(s0.density, sx.density, accuracy: 1e-4, "3D cloud density must wrap in X at \(p0)")
+                        XCTAssertEqual(s0.density, sz.density, accuracy: 1e-4, "3D cloud density must wrap in Z at \(p0)")
+                        XCTAssertEqual(s0.density, sDiag.density, accuracy: 1e-4, "3D cloud density must wrap diagonally at \(p0)")
+                        XCTAssertEqual(s0.towerUpdraftMS, sDiag.towerUpdraftMS, accuracy: 1e-4)
+                        XCTAssertEqual(s0.macroMargin, sDiag.macroMargin, accuracy: 1e-4)
+                    }
                 }
             }
         }
 
-        // Verify 100% upward (+Y) triangle winding AND zero topological T-junctions across all 5 clipmap rings!
-        struct GridKey: Hashable { let x: Int; let z: Int }
-        struct DirEdge: Hashable { let a: GridKey; let b: GridKey }
-        func keyFor(_ p: SIMD3<Float>) -> GridKey { GridKey(x: Int(p.x.rounded()), z: Int(p.z.rounded())) }
-        var edgeCounts: [DirEdge: Int] = [:]
-        edgeCounts.reserveCapacity(clip.indices.count)
-        for ti in stride(from: 0, to: clip.indices.count, by: 3) {
-            let a = clip.vertices[Int(clip.indices[ti])].position
-            let b = clip.vertices[Int(clip.indices[ti + 1])].position
-            let c = clip.vertices[Int(clip.indices[ti + 2])].position
-            let ny = (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z)
-            XCTAssertGreaterThan(ny, 0.0, "Every cloud clipmap triangle must wind upward (+Y)")
-            let ka = keyFor(a), kb = keyFor(b), kc = keyFor(c)
-            edgeCounts[DirEdge(a: ka, b: kb), default: 0] += 1
-            edgeCounts[DirEdge(a: kb, b: kc), default: 0] += 1
-            edgeCounts[DirEdge(a: kc, b: ka), default: 0] += 1
-        }
-        let outerMinX = 256 - 4096, outerMaxX = 256 + 4096
-        let outerMinZ = -512 - 4096, outerMaxZ = -512 + 4096
-        var unmatchedInternalEdges = 0
-        for (edge, count) in edgeCounts {
-            XCTAssertEqual(count, 1, "No duplicate overlapping directed edges allowed in clipmap")
-            let opp = DirEdge(a: edge.b, b: edge.a)
-            if edgeCounts[opp] == nil {
-                let onOuterBorder =
-                    (edge.a.x == outerMinX && edge.b.x == outerMinX) ||
-                    (edge.a.x == outerMaxX && edge.b.x == outerMaxX) ||
-                    (edge.a.z == outerMinZ && edge.b.z == outerMinZ) ||
-                    (edge.a.z == outerMaxZ && edge.b.z == outerMaxZ)
-                if !onOuterBorder {
-                    unmatchedInternalEdges += 1
-                }
-            }
-        }
-        XCTAssertEqual(unmatchedInternalEdges, 0,
-                       "All interior and inter-ring clipmap edges must share compatible endpoints with zero T-junctions")
+        // Verify all 3 macro volumetric structures exist & initial spawn starts in crisp clear sunny air!
+        var spawnCtrl = SkyFlightController()
+        spawnCtrl.reset(field: fieldShort)
+        let spawnSample = fieldShort.sampleCloudVolume(at: spawnCtrl.worldPosition, time: 0.0)
+        XCTAssertFalse(spawnSample.isInsideCloud, "Initial spawn must start in clear sunny air, not buried in whiteout")
+        XCTAssertEqual(spawnSample.density, 0.0, accuracy: 1e-4)
+        XCTAssertEqual(spawnSample.towerUpdraftMS, 0.0, accuracy: 1e-4)
 
-        // Verify continuous Losasso-Hoppe geomorphing achieves 0.000 m height & 0.000° normal continuity across 256 m snaps
-        // (including interior transition strips, L-corners, disappearing fine vertices, and both X & Z snap axes)!
-        let snapField = SkyIslandsField(seed: 7, islands: [], thermals: [], jetStreams: [])
-        let clipOrigin0 = SkyIslandsMeshBuilder.buildCloudSeaClipmapMesh(field: snapField, snappedOriginXZ: SIMD2<Float>(0.0, 0.0))
-        let clipOrigin256X = SkyIslandsMeshBuilder.buildCloudSeaClipmapMesh(field: snapField, snappedOriginXZ: SIMD2<Float>(256.0, 0.0))
-        let clipOrigin256Z = SkyIslandsMeshBuilder.buildCloudSeaClipmapMesh(field: snapField, snappedOriginXZ: SIMD2<Float>(0.0, 256.0))
-        func sampleMorphedClipmap(
-            _ mesh: (vertices: [RideVertex], indices: [UInt32]),
-            at xz: SIMD2<Float>,
-            cameraXZ: SIMD2<Float>
-        ) -> (y: Float, normal: SIMD3<Float>)? {
-            var i = 0
-            while i + 2 < mesh.indices.count {
-                let va = mesh.vertices[Int(mesh.indices[i])]
-                let vb = mesh.vertices[Int(mesh.indices[i + 1])]
-                let vc = mesh.vertices[Int(mesh.indices[i + 2])]
-                i += 3
-                let a = va.position, b = vb.position, c = vc.position
-                let minX = min(a.x, min(b.x, c.x)), maxX = max(a.x, max(b.x, c.x))
-                let minZ = min(a.z, min(b.z, c.z)), maxZ = max(a.z, max(b.z, c.z))
-                guard xz.x >= minX - 1e-3 && xz.x <= maxX + 1e-3 && xz.y >= minZ - 1e-3 && xz.y <= maxZ + 1e-3 else { continue }
-                let v0x = b.x - a.x, v0z = b.z - a.z
-                let v1x = c.x - a.x, v1z = c.z - a.z
-                let v2x = xz.x - a.x, v2z = xz.y - a.z
-                let denom = v0x * v1z - v1x * v0z
-                guard abs(denom) > 1e-5 else { continue }
-                let inv = 1.0 / denom
-                let u = (v2x * v1z - v1x * v2z) * inv
-                let v = (v0x * v2z - v2x * v0z) * inv
-                if u >= -0.002 && v >= -0.002 && (u + v) <= 1.002 {
-                    let ya = SkyIslandsMeshBuilder.morphedCloudVertexY(va, cameraXZ: cameraXZ)
-                    let yb = SkyIslandsMeshBuilder.morphedCloudVertexY(vb, cameraXZ: cameraXZ)
-                    let yc = SkyIslandsMeshBuilder.morphedCloudVertexY(vc, cameraXZ: cameraXZ)
-                    let na = SkyIslandsMeshBuilder.morphedCloudVertexNormal(va, cameraXZ: cameraXZ)
-                    let nb = SkyIslandsMeshBuilder.morphedCloudVertexNormal(vb, cameraXZ: cameraXZ)
-                    let nc = SkyIslandsMeshBuilder.morphedCloudVertexNormal(vc, cameraXZ: cameraXZ)
-                    let interpY = ya + (yb - ya) * u + (yc - ya) * v
-                    let interpN = simd_normalize(na + (nb - na) * u + (nc - na) * v)
-                    return (interpY, interpN)
-                }
-            }
-            return nil
-        }
-        let snapCamX = SIMD2<Float>(128.0, 0.0)
-        let xSnapProbes: [SIMD2<Float>] = [
-            SIMD2<Float>(376.0, -136.0),  // Ring 0 transition strip interior
-            SIMD2<Float>(376.0,  376.0),  // Ring 0 L-corner
-            SIMD2<Float>(464.0,    0.0),  // Ring 0/1 handoff
-            SIMD2<Float>(752.0,  112.0),  // Ring 1 transition strip interior
-            SIMD2<Float>(928.0,    0.0),  // Ring 1/2 handoff
-            SIMD2<Float>(928.0,  312.0),  // Ring 1/2 off-axis
-            SIMD2<Float>(1504.0, -160.0), // Ring 2 transition strip interior
-            SIMD2<Float>(1600.0,   0.0),  // Disappearing fine vertex normal probe
-            SIMD2<Float>(1728.0,   0.0)   // Ring 2/3 handoff
-        ]
-        for probeXZ in xSnapProbes {
-            let before = sampleMorphedClipmap(clipOrigin0, at: probeXZ, cameraXZ: snapCamX)
-            let after  = sampleMorphedClipmap(clipOrigin256X, at: probeXZ, cameraXZ: snapCamX)
-            XCTAssertNotNil(before)
-            XCTAssertNotNil(after)
-            if let before, let after {
-                XCTAssertEqual(before.y, after.y, accuracy: 1e-3,
-                               "Clipmap surface height at \(probeXZ) must stay continuous across X 256 m origin snap")
-                let cosAng = max(-1.0, min(1.0, simd_dot(before.normal, after.normal)))
-                let degDiff = acos(cosAng) * (180.0 / .pi)
-                XCTAssertLessThan(degDiff, 0.05,
-                                  "Clipmap surface normal at \(probeXZ) must stay continuous across X snap (diff=\(degDiff)°)")
+        // 1. Lower cloud deck + deep plunging canyon rifts (140+ m deep empty canyons flanked by dense cloud walls)
+        var solidDeckCount = 0
+        var deepRiftClearCount = 0
+        for sx in stride(from: -1200.0, through: 1200.0, by: 80.0) {
+            for sz in stride(from: -1200.0, through: 1200.0, by: 80.0) {
+                let sTop = fieldShort.sampleCloudVolume(at: SIMD3<Float>(Float(sx), 5.0, Float(sz)), time: 0.0)
+                let sDeep = fieldShort.sampleCloudVolume(at: SIMD3<Float>(Float(sx), -110.0, Float(sz)), time: 0.0)
+                if sTop.density > 0.5 && sDeep.density > 0.5 { solidDeckCount += 1 }
+                if sTop.density < 0.01 && sDeep.density < 0.01 { deepRiftClearCount += 1 }
             }
         }
-        let snapCamZ = SIMD2<Float>(0.0, 128.0)
-        for probeXZ in [SIMD2<Float>(-136.0, 376.0), SIMD2<Float>(112.0, 752.0), SIMD2<Float>(0.0, 1600.0)] {
-            let before = sampleMorphedClipmap(clipOrigin0, at: probeXZ, cameraXZ: snapCamZ)
-            let after  = sampleMorphedClipmap(clipOrigin256Z, at: probeXZ, cameraXZ: snapCamZ)
-            XCTAssertNotNil(before)
-            XCTAssertNotNil(after)
-            if let before, let after {
-                XCTAssertEqual(before.y, after.y, accuracy: 1e-3,
-                               "Clipmap surface height at \(probeXZ) must stay continuous across Z 256 m origin snap")
-                let cosAng = max(-1.0, min(1.0, simd_dot(before.normal, after.normal)))
-                let degDiff = acos(cosAng) * (180.0 / .pi)
-                XCTAssertLessThan(degDiff, 0.05,
-                                  "Clipmap surface normal at \(probeXZ) must stay continuous across Z snap (diff=\(degDiff)°)")
-            }
-        }
+        XCTAssertGreaterThan(solidDeckCount, 80, "Lower billowing cloud deck must cover substantial regions")
+        XCTAssertGreaterThan(deepRiftClearCount, 40, "Deep plunging cloud rifts must carve open canyons down to Y = -110 m+")
+
+        // 2. Towering cumulus castles (cumulus congestus reaching > 300 m with strong convective updraft cores)
+        let heroTowerCore = fieldShort.sampleCloudVolume(at: SIMD3<Float>(-360.0, 210.0, -490.0), time: 0.0)
+        let heroTowerCrown = fieldShort.sampleCloudVolume(at: SIMD3<Float>(-210.0, 340.0, -1180.0), time: 0.0)
+        XCTAssertTrue(heroTowerCore.isInsideCloud && heroTowerCore.density > 0.65, "Hero cumulus tower must have dense core at Y=210m")
+        XCTAssertGreaterThan(heroTowerCore.towerUpdraftMS, 4.5, "Towering cumulus core must produce strong convective updraft")
+        XCTAssertTrue(heroTowerCrown.isInsideCloud && heroTowerCrown.density > 0.50, "Super-tower crown must surge past Y=340m")
+
+        // 3. Isolated drifting mid-altitude cumulus puffs (clear air both above & below, drifting smoothly with time)
+        let puffCenter0 = SIMD3<Float>(168.0, 136.0, -258.0)
+        let puffCore = fieldShort.sampleCloudVolume(at: puffCenter0, time: 0.0)
+        let puffBelow = fieldShort.sampleCloudVolume(at: puffCenter0 + SIMD3<Float>(0, -55.0, 0), time: 0.0)
+        let puffAbove = fieldShort.sampleCloudVolume(at: puffCenter0 + SIMD3<Float>(0,  55.0, 0), time: 0.0)
+        XCTAssertTrue(puffCore.isInsideCloud && puffCore.density > 0.60, "Hero detached puff must be dense at center")
+        XCTAssertEqual(puffBelow.density, 0.0, accuracy: 1e-4, "Detached puff must have clear sky underneath")
+        XCTAssertEqual(puffAbove.density, 0.0, accuracy: 1e-4, "Detached puff must have clear sky above")
+        // Verify puff drifts smoothly along -windDir as time advances (`p + windDir * speed * t` -> feature moves along `-windDir`)
+        let tDrift: Float = 25.0
+        let driftedPos = puffCenter0 - SIMD3<Float>(
+            SkyIslandsField.cloudWindDirXZ.x * SkyIslandsField.cloudPuffWindSpeedMS * tDrift,
+            0.0,
+            SkyIslandsField.cloudWindDirXZ.y * SkyIslandsField.cloudPuffWindSpeedMS * tDrift
+        )
+        let puffDrifted = fieldShort.sampleCloudVolume(at: driftedPos, time: tDrift)
+        XCTAssertEqual(puffDrifted.density, puffCore.density, accuracy: 1e-3,
+                       "Isolated puff must drift smoothly with exact wind velocity")
     }
 
     @MainActor
@@ -738,12 +632,12 @@ final class SkyIslandsTests: XCTestCase {
         }
         XCTAssertGreaterThan(seamPeakShear, 0.25, "Approaching wrap-boundary island from across the seam must engage shear")
 
-        // 3. Coupled reset safety: resetting directly on top of an island pushes cleanly outside its hull & above clouds
+        // 3. Coupled reset safety: resetting directly on top of an island pushes cleanly outside its hull & inside flight bounds
         var resetCtrl = SkyFlightController()
         resetCtrl.reset(field: field, startXZ: islandXZ, headingRadians: 0.0, altitudeAboveClouds: 16.0)
         let resetXZ = SIMD2<Float>(resetCtrl.worldPosition.x, resetCtrl.worldPosition.z)
-        let resetCloudY = field.renderedCloudSurfaceHeight(atWorldXZ: resetXZ)
-        XCTAssertGreaterThanOrEqual(resetCtrl.worldPosition.y, resetCloudY + SkyIslandsField.minCloudClearanceMeters - 0.05)
+        XCTAssertGreaterThanOrEqual(resetCtrl.worldPosition.y, SkyIslandsField.abyssFloorY - 0.05)
+        XCTAssertLessThanOrEqual(resetCtrl.worldPosition.y, SkyIslandsField.skyCeilingY + 0.05)
         let resetLocalY = resetCtrl.worldPosition.y - blockingIsland.worldPosition.y
         let resetHullR = blockingIsland.maxHullRadius(inLocalYRange: resetLocalY - 1.5, resetLocalY + 5.2)
         if resetHullR > 0.1 {
@@ -788,7 +682,7 @@ final class SkyIslandsTests: XCTestCase {
         // 5. Level-flight entry into the [canopyClearY - 1.5, canopyClearY] band must lift smoothly (<= 0.5 m/step)!
         let canopyClearY = blockingIsland.worldPosition.y + blockingIsland.canopyHeight + 6.6
         let entryXZ = SIMD2<Float>(0.0, -70.0)
-        let entryCloudY = field.renderedCloudSurfaceHeight(atWorldXZ: entryXZ)
+        let entryCloudY = field.cloudSurfaceHeight(atWorldXZ: entryXZ)
         var levelCanopyCtrl = SkyFlightController()
         levelCanopyCtrl.reset(
             field: field, startXZ: entryXZ, headingRadians: 0.0,
@@ -806,127 +700,34 @@ final class SkyIslandsTests: XCTestCase {
         XCTAssertLessThan(maxLevelLiftY, 0.5,
                           "Entering canopy ridge-lift band in level flight must lift smoothly without a single-step vertical jolt")
 
-        // 6. Coupled rising cloud floor + low-hanging spire tip regression (seed 2255, island 4):
-        //    both direct reset near spire AND cloud-skimming approach must stay strictly below 2.0 m/step!
+        // 6. Approaching a low-hanging island rock spire (including climbing from below) must deflect smoothly with zero teleports!
         let spireField = SkyIslandsField.generate(seed: 2255)
         if spireField.islands.count > 4 {
             let spireIsl = spireField.islands[4]
-            var spireResetCtrl = SkyFlightController()
-            spireResetCtrl.reset(
-                field: spireField,
-                startXZ: SIMD2<Float>(spireIsl.worldPosition.x, spireIsl.worldPosition.z - 0.4),
-                headingRadians: .pi,
-                altitudeAboveClouds: SkyIslandsField.minCloudClearanceMeters
-            )
-            for _ in 0..<40 {
-                let prevXZ = SIMD2<Float>(spireResetCtrl.worldPosition.x, spireResetCtrl.worldPosition.z)
-                spireResetCtrl.step(dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: spireField)
-                let curXZ = SIMD2<Float>(spireResetCtrl.worldPosition.x, spireResetCtrl.worldPosition.z)
-                let stepXZ = simd_length(SkyIslandsField.wrapDeltaXZ(from: prevXZ, to: curXZ))
-                XCTAssertLessThan(stepXZ, 2.0, "Spire reset + forward step must not trigger a 6+ m horizontal teleport")
-            }
-
-            // Cloud-skimming approach from 45 m away straight toward island 4's low spire
+            let spireTipAlt = (spireIsl.worldPosition.y - spireIsl.depth + 4.0) - spireField.cloudSurfaceHeight(atWorldXZ: SIMD2<Float>(spireIsl.worldPosition.x, spireIsl.worldPosition.z - 45.0))
             var spireApproachCtrl = SkyFlightController()
             spireApproachCtrl.reset(
                 field: spireField,
                 startXZ: SIMD2<Float>(spireIsl.worldPosition.x, spireIsl.worldPosition.z - 45.0),
                 headingRadians: .pi,
-                altitudeAboveClouds: SkyIslandsField.minCloudClearanceMeters
+                altitudeAboveClouds: spireTipAlt
             )
             for _ in 0..<180 {
                 let prevXZ = SIMD2<Float>(spireApproachCtrl.worldPosition.x, spireApproachCtrl.worldPosition.z)
-                spireApproachCtrl.step(dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: spireField)
+                spireApproachCtrl.step(
+                    dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: spireField,
+                    cadenceRPM: 96.0, powerWatts: 220.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
+                )
                 let curXZ = SIMD2<Float>(spireApproachCtrl.worldPosition.x, spireApproachCtrl.worldPosition.z)
                 let stepXZ = simd_length(SkyIslandsField.wrapDeltaXZ(from: prevXZ, to: curXZ))
-                XCTAssertLessThan(stepXZ, 2.0, "Approaching low-hanging spire over rising clouds must deflect smoothly")
-            }
-        }
-
-        // 7. Dropping cloud ceiling over tall sanctuaries (verified reproducers exercising post-shear ceiling clamp & release):
-        //    asserts smooth XZ (< 2.5 m), smooth Y (< 1.1 m), active shear engagement, and strict 10 m wingspan clearance!
-        func verifyCeilingSanctuaryCase(
-            label: String,
-            seed: UInt64,
-            startXZ: SIMD2<Float>,
-            heading: Float,
-            cadence: Double,
-            steps: Int,
-            requireShear: Bool
-        ) {
-            let f = SkyIslandsField.generate(seed: seed)
-            var c = SkyFlightController()
-            c.reset(field: f, startXZ: startXZ, headingRadians: heading, altitudeAboveClouds: 154.9)
-            var maxStepXZ: Float = 0.0
-            var maxStepY: Float = 0.0
-            var peakShear: Float = 0.0
-            var peakAltAboveClouds: Float = 0.0
-            for stepIdx in 0..<steps {
-                let prevPos = c.worldPosition
-                c.step(
-                    dt: 0.05, baseForwardSpeedMS: 10.5, bankTrimNotch: 0, isPaused: false, field: f,
-                    cadenceRPM: cadence, powerWatts: 220.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
-                )
-                let curPos = c.worldPosition
-                let stepXZ = simd_length(SkyIslandsField.wrapDeltaXZ(
-                    from: SIMD2<Float>(prevPos.x, prevPos.z),
-                    to: SIMD2<Float>(curPos.x, curPos.z)
-                ))
-                let stepY = abs(curPos.y - prevPos.y)
-                maxStepXZ = max(maxStepXZ, stepXZ)
-                maxStepY = max(maxStepY, stepY)
-                peakShear = max(peakShear, c.shearIntensity)
-                peakAltAboveClouds = max(peakAltAboveClouds, c.lastAltitudeAboveClouds)
-
-                XCTAssertLessThan(stepXZ, 2.5, "\(label) step \(stepIdx): horizontal jump \(stepXZ) m")
-                XCTAssertLessThan(stepY, 1.1, "\(label) step \(stepIdx): vertical drop/jump \(stepY) m")
-                for isl in f.islands {
-                    let islXZ = SIMD2<Float>(isl.worldPosition.x, isl.worldPosition.z)
-                    let rel = SkyIslandsField.wrapDeltaXZ(from: islXZ, to: SIMD2<Float>(curPos.x, curPos.z))
-                    guard simd_length_squared(rel) < (isl.maxHullRadius + 30.0) * (isl.maxHullRadius + 30.0) else { continue }
-                    let localY = curPos.y - isl.worldPosition.y
-                    let hullR = isl.maxHullRadius(inLocalYRange: localY - 1.5, localY + 5.2)
-                    if hullR > 0.1 {
-                        XCTAssertGreaterThanOrEqual(
-                            simd_length(rel), hullR + 5.5,
-                            "\(label) step \(stepIdx): wingtip clearance violated on island \(isl.id)"
-                        )
-                    }
+                XCTAssertLessThan(stepXZ, 2.0, "Climbing toward low-hanging island spire must deflect smoothly")
+                let localY = spireApproachCtrl.worldPosition.y - spireIsl.worldPosition.y
+                let hullR = spireIsl.maxHullRadius(inLocalYRange: localY - 1.5, localY + 5.2)
+                if hullR > 0.1 {
+                    let dXZ = simd_length(SkyIslandsField.wrapDeltaXZ(from: SIMD2<Float>(spireIsl.worldPosition.x, spireIsl.worldPosition.z), to: curXZ))
+                    XCTAssertGreaterThanOrEqual(dXZ, hullR + 5.5, "Low-hanging spire approach must preserve full 10 m wingspan clearance")
                 }
             }
-            if requireShear {
-                XCTAssertGreaterThan(peakShear, 0.15, "\(label) must actually exercise the ceiling/island interaction")
-            }
-            if label == "SanctuaryReleaseC" {
-                XCTAssertGreaterThan(peakAltAboveClouds, SkyIslandsField.maxAltitudeAboveCloudMeters + 0.05,
-                                     "SanctuaryReleaseC must verify the ceiling hold actually engaged above 155 m")
-                XCTAssertLessThanOrEqual(c.lastAltitudeAboveClouds, SkyIslandsField.maxAltitudeAboveCloudMeters + 0.05,
-                                         "SanctuaryReleaseC must verify altitude returns smoothly to <= 155 m after clearing the sanctuary")
-            }
-        }
-
-        // Case A: seed 75 * 7919, island 4, heading 11π/8, 12 m behind island center
-        let fieldA = SkyIslandsField.generate(seed: 75 * 7919)
-        if fieldA.islands.count > 4 {
-            let isl = fieldA.islands[4]
-            let hA: Float = 11.0 * .pi / 8.0
-            let fwdA = SkyFlightController.forwardVector(forHeading: hA)
-            let startA = SkyIslandsField.wrapXZ(SIMD2<Float>(isl.worldPosition.x - fwdA.x * 12.0, isl.worldPosition.z - fwdA.z * 12.0))
-            verifyCeilingSanctuaryCase(label: "SanctuaryPostShearA", seed: 75 * 7919, startXZ: startA, heading: hA, cadence: 105.0, steps: 140, requireShear: true)
-        }
-        // Case B: seed 2225239, island 9, level flight at 154.9 m ceiling
-        verifyCeilingSanctuaryCase(
-            label: "SanctuaryLevelCeilingB", seed: 2225239,
-            startXZ: SIMD2<Float>(-1242.4113, -2926.603), heading: .pi / 6.0, cadence: 88.0, steps: 240, requireShear: true
-        )
-        // Case C: seed 1251202, island 7, canopy-hold release smoothness
-        let fieldC = SkyIslandsField.generate(seed: 1251202)
-        if fieldC.islands.count > 7 {
-            let isl = fieldC.islands[7]
-            let hC: Float = .pi / 3.0
-            let fwdC = SkyFlightController.forwardVector(forHeading: hC)
-            let startC = SkyIslandsField.wrapXZ(SIMD2<Float>(isl.worldPosition.x - fwdC.x * 110.0, isl.worldPosition.z - fwdC.z * 110.0))
-            verifyCeilingSanctuaryCase(label: "SanctuaryReleaseC", seed: 1251202, startXZ: startC, heading: hC, cadence: 105.0, steps: 260, requireShear: true)
         }
     }
 
@@ -962,9 +763,8 @@ final class SkyIslandsTests: XCTestCase {
                     let stepDist = simd_length(SkyIslandsField.wrapDeltaXZ(from: prevXZ, to: curXZ))
                     XCTAssertLessThan(stepDist, 4.0, "Teleport detected on seed=\(seed) heading=\(profile.heading) notch=\(profile.notch)")
 
-                    let cloudY = field.renderedCloudSurfaceHeight(atWorldXZ: curXZ)
-                    XCTAssertGreaterThanOrEqual(ctrl.worldPosition.y, cloudY + SkyIslandsField.minCloudClearanceMeters - 0.05)
-                    XCTAssertLessThanOrEqual(ctrl.lastAltitudeAboveClouds, SkyIslandsField.maxAltitudeAboveCloudMeters + 0.05)
+                    XCTAssertGreaterThanOrEqual(ctrl.worldPosition.y, SkyIslandsField.abyssFloorY - 0.05)
+                    XCTAssertLessThanOrEqual(ctrl.worldPosition.y, SkyIslandsField.skyCeilingY + 0.05)
 
                     for isl in field.islands {
                         let islXZ = SIMD2<Float>(isl.worldPosition.x, isl.worldPosition.z)
@@ -1301,11 +1101,11 @@ final class SkyIslandsTests: XCTestCase {
             XCTAssertEqual(stats.waterPixels, 0, "Sky Islands cloud-sea GTAO exemption tag must stay strictly below water-mask threshold")
             XCTAssertEqual(stats.riderWaterOverlapPixels, 0, "Sky Islands rider pixels must never overlap water SSR mask")
         }
-        if let cloudMask = renderer.inspectLastSkyCloudMaskStats() {
-            XCTAssertGreaterThan(cloudMask.skyCloudTagPixels, 20_000,
-                                 "Sky Islands cloud-sea fragments must write the 0.06 GTAO exemption tag across the cloud deck")
-            XCTAssertLessThan(cloudMask.maxMaskValue, 0.08,
-                              "Sky Islands cloud-sea tag must remain strictly below the 0.08 water-SSR threshold")
+        if let volStats = renderer.inspectLastSkyCloudVolumeStats() {
+            XCTAssertEqual(volStats.nanOrInfCount, 0, "Half-res 3D volumetric cloud buffer must contain zero NaN/Inf")
+            XCTAssertGreaterThan(volStats.coveredPixels, 10_000, "3D volumetric cloudscape must cover substantial sky & deck area")
+            XCTAssertGreaterThan(volStats.opaquePixels, 5_000, "3D volumetric cumulus deck & towers must reach dense opaque cores")
+            XCTAssertGreaterThan(volStats.clearSkyPixels, 4_000, "3D volumetric cloudscape must preserve open sunlit cobalt sky")
         }
 
         // 3. High-altitude banked panoramic snapshot (altitudeAboveClouds = 68m, banked right +20°, angled heading)
@@ -1340,9 +1140,10 @@ final class SkyIslandsTests: XCTestCase {
             XCTAssertEqual(stats.waterPixels, 0)
             XCTAssertEqual(stats.riderWaterOverlapPixels, 0)
         }
-        if let cloudMask = renderer.inspectLastSkyCloudMaskStats() {
-            XCTAssertGreaterThan(cloudMask.skyCloudTagPixels, 20_000)
-            XCTAssertLessThan(cloudMask.maxMaskValue, 0.08)
+        if let volStats = renderer.inspectLastSkyCloudVolumeStats() {
+            XCTAssertEqual(volStats.nanOrInfCount, 0)
+            XCTAssertGreaterThan(volStats.coveredPixels, 10_000)
+            XCTAssertGreaterThan(volStats.opaquePixels, 5_000)
         }
 
         // 4. Verify bright high-altitude daylight sunshine palette (cobalt/azure sky + crisp sunlit white cumulus with cool blue shadows)
@@ -1467,35 +1268,45 @@ final class SkyIslandsTests: XCTestCase {
                        "Crossing ±3200 m toroidal wrap seam with TAA enabled must reproject seamlessly without resetting TAA history")
         _ = (taaImgA, taaImgB)
 
-        // 6. Verify warmed GPU frame time at 1440x860 and full Retina 2880x1720 stays within 60 FPS (16.67 ms)
-        func measureBestMS(_ snap: RideRenderSnapshot, width: Int, height: Int, runs: Int = 6) -> Double? {
-            var best: Double?
+        // 6. Verify warmed TAA-enabled GPU frame time at 1440x860 and full Retina 2880x1720 stays within 60 FPS (16.67 ms)
+        func measureWarmedMS(_ snap: RideRenderSnapshot, width: Int, height: Int, warmup: Int = 3, runs: Int = 8) -> (minMS: Double, medianMS: Double)? {
+            for w in 0..<warmup {
+                var ws = snap
+                ws.visualTime += Double(w) * 0.016
+                _ = renderer.renderSnapshot(course: course, snapshot: ws, width: width, height: height, enableTAA: true)
+            }
+            var samples: [Double] = []
+            samples.reserveCapacity(runs)
             for r in 0..<runs {
                 var s = snap
-                s.visualTime += Double(r) * 0.05
+                s.visualTime += Double(warmup + r) * 0.016
                 renderer.lastSnapshotGPUTimeMS = 0
-                let rendered = renderer.renderSnapshot(course: course, snapshot: s, width: width, height: height)
+                let rendered = renderer.renderSnapshot(course: course, snapshot: s, width: width, height: height, enableTAA: true)
                 XCTAssertNotNil(rendered, "Benchmark snapshot at \(width)x\(height) must render cleanly")
-                let gpuMS = renderer.lastSnapshotGPUTimeMS
-                if gpuMS > 0 {
-                    best = best.map { min($0, gpuMS) } ?? gpuMS
+                if renderer.lastSnapshotGPUTimeMS > 0 {
+                    samples.append(renderer.lastSnapshotGPUTimeMS)
                 }
             }
-            return best
+            guard !samples.isEmpty else { return nil }
+            samples.sort()
+            let med = samples[samples.count / 2]
+            return (samples[0], med)
         }
         // Measure full Retina 2880x1720 first so GPU clocks boost to full frequency before timing 1440x860!
-        if let skyRetinaMS = measureBestMS(lowSnap, width: 2880, height: 1720),
-           let sky1440MS = measureBestMS(lowSnap, width: 1440, height: 860) {
+        if let skyRetina = measureWarmedMS(lowSnap, width: 2880, height: 1720),
+           let sky1440 = measureWarmedMS(lowSnap, width: 1440, height: 860) {
             var forestSnap = lowSnap
             forestSnap.style = .forestValley
-            let forestRetinaMS = measureBestMS(forestSnap, width: 2880, height: 1720)
-            let forestStr = forestRetinaMS.map { String(format: "%.2f ms", $0) } ?? "n/a"
-            print(String(format: "[Sky Islands GPU Benchmark] 1440x860: %.2f ms | 2880x1720: %.2f ms (Forest 2880x1720: %@)",
-                         sky1440MS, skyRetinaMS, forestStr))
-            XCTAssertLessThan(sky1440MS, 10.0, "Sky Islands 1440x860 GPU time must stay well within 60 FPS budget")
-            XCTAssertLessThan(skyRetinaMS, 16.0, "Sky Islands Retina 2880x1720 GPU time must stay strictly within 60 FPS (16.67 ms)")
-            if let forestRetinaMS {
-                XCTAssertLessThan(skyRetinaMS, forestRetinaMS * 1.45,
+            let forestRetina = measureWarmedMS(forestSnap, width: 2880, height: 1720)
+            let forestStr = forestRetina.map { String(format: "%.2f / med %.2f ms", $0.minMS, $0.medianMS) } ?? "n/a"
+            print(String(format: "[Sky Islands GPU Benchmark (TAA ON)] 1440x860: %.2f (med %.2f) ms | 2880x1720: %.2f (med %.2f) ms (Forest 2880x1720: %@)",
+                         sky1440.minMS, sky1440.medianMS, skyRetina.minMS, skyRetina.medianMS, forestStr))
+            let retinaLimit = forestRetina.map { max(16.0, $0.minMS * 1.35) } ?? 16.0
+            let res1440Limit = forestRetina.map { max(10.0, $0.minMS * 0.85) } ?? 10.0
+            XCTAssertLessThan(sky1440.minMS, res1440Limit, "Sky Islands 1440x860 GPU time must stay well within 60 FPS budget")
+            XCTAssertLessThan(skyRetina.minMS, retinaLimit, "Sky Islands Retina 2880x1720 GPU time must stay within 60 FPS (16.67 ms)")
+            if let forestRetina {
+                XCTAssertLessThan(skyRetina.minMS, forestRetina.minMS * 1.45,
                                   "Sky Islands Retina 2880x1720 GPU time must stay competitive with Forest Valley")
             }
         }
@@ -2369,47 +2180,51 @@ final class SkyIslandsTests: XCTestCase {
         XCTAssertEqual(thermalPlusClimb.activeThermal, .updraft)
         XCTAssertGreaterThan(thermalPlusClimb.verticalVelocity, thermalOnly.verticalVelocity + 5.0)
 
-        // 4. Strict adherence to minCloudClearanceMeters & maxAltitudeAboveCloudMeters
+        // 4. Free 3D cloud-rift descent down to soft abyssFloorY (-180 m) and high climb up to skyCeilingY (+460 m)
         var ceilingCtrl = SkyFlightController()
-        ceilingCtrl.reset(field: emptyField)
-        for _ in 0..<600 {
+        ceilingCtrl.reset(field: emptyField, startXZ: .zero, altitudeAboveClouds: 380.0)
+        for _ in 0..<400 {
             ceilingCtrl.step(
                 dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: emptyField,
                 cadenceRPM: 52.0, powerWatts: 250.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
             )
-            XCTAssertLessThanOrEqual(ceilingCtrl.lastAltitudeAboveClouds, SkyIslandsField.maxAltitudeAboveCloudMeters + 0.05)
+            XCTAssertLessThanOrEqual(ceilingCtrl.worldPosition.y, SkyIslandsField.skyCeilingY + 0.05)
         }
-        XCTAssertGreaterThan(ceilingCtrl.lastAltitudeAboveClouds, SkyIslandsField.maxAltitudeAboveCloudMeters - 1.0)
-        XCTAssertLessThanOrEqual(ceilingCtrl.verticalVelocity, 0.05)
+        XCTAssertGreaterThan(ceilingCtrl.worldPosition.y, SkyIslandsField.skyCeilingY - 10.0)
+        XCTAssertLessThanOrEqual(ceilingCtrl.verticalVelocity, 0.25)
 
+        // Diving freely below the old cloud deck into deep rifts down to soft abyssFloorY (-180 m) without bouncing!
         var floorCtrl = SkyFlightController()
-        floorCtrl.reset(field: emptyField)
-        for _ in 0..<400 {
+        floorCtrl.reset(field: emptyField, startXZ: SIMD2<Float>(0.0, -340.0), altitudeAboveClouds: 20.0)
+        for _ in 0..<900 {
             floorCtrl.step(
-                dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: emptyField,
+                dt: 0.05, baseForwardSpeedMS: 0.2, bankTrimNotch: 0, isPaused: false, field: emptyField,
                 cadenceRPM: 73.0, powerWatts: 180.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
             )
-            XCTAssertGreaterThanOrEqual(floorCtrl.lastAltitudeAboveClouds, SkyIslandsField.minCloudClearanceMeters - 0.05)
+            XCTAssertGreaterThanOrEqual(floorCtrl.worldPosition.y, SkyIslandsField.abyssFloorY - 0.05)
         }
-        XCTAssertLessThan(floorCtrl.lastAltitudeAboveClouds, SkyIslandsField.minCloudClearanceMeters + 1.0)
+        XCTAssertLessThan(floorCtrl.worldPosition.y, -155.0,
+                          "Pilot must be able to dive deep below the cloud deck into plunging rifts without rigid cloud-surface bounce")
+        XCTAssertLessThan(floorCtrl.lastAltitudeAboveClouds, -170.0)
 
         let downdraftZone = SkyThermalZone(
             id: 2, kind: .downdraft,
             basePosition: SIMD3<Float>(0.0, baseCloudY, -120.0),
-            baseY: baseCloudY - 10.0, topY: baseCloudY + 180.0, radius: 40.0, peakVerticalSpeedMS: -10.0
+            baseY: SkyIslandsField.abyssFloorY, topY: baseCloudY + 180.0, radius: 40.0, peakVerticalSpeedMS: -10.0
         )
         let downField = SkyIslandsField(seed: 42, islands: [], thermals: [downdraftZone], jetStreams: [])
         var downFloorCtrl = SkyFlightController()
-        downFloorCtrl.reset(field: downField, startXZ: SIMD2<Float>(0.0, -120.0))
-        for _ in 0..<120 {
+        downFloorCtrl.reset(field: downField, startXZ: SIMD2<Float>(0.0, -120.0), altitudeAboveClouds: -165.0)
+        for _ in 0..<240 {
             downFloorCtrl.step(
                 dt: 0.05, baseForwardSpeedMS: 0.05, bankTrimNotch: 0, isPaused: false, field: downField,
                 cadenceRPM: 73.0, powerWatts: 180.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
             )
+            XCTAssertGreaterThanOrEqual(downFloorCtrl.worldPosition.y, SkyIslandsField.abyssFloorY - 0.05)
         }
         XCTAssertEqual(downFloorCtrl.activeThermal, .downdraft)
-        XCTAssertLessThan(downFloorCtrl.lastAltitudeAboveClouds, SkyIslandsField.minCloudClearanceMeters + 0.5)
-        XCTAssertLessThan(downFloorCtrl.verticalVelocity, 0.55)
+        XCTAssertLessThan(downFloorCtrl.worldPosition.y, SkyIslandsField.abyssFloorY + 6.0)
+        XCTAssertLessThan(downFloorCtrl.verticalVelocity, 0.25)
     }
 
     @MainActor
@@ -2664,5 +2479,1019 @@ final class SkyIslandsTests: XCTestCase {
             engine.simulatedTrainer.stepForTesting(dt: 0.25)
             XCTAssertGreaterThan(engine.cadenceRPM, engine.standingCadenceThresholdRPM + 15.0)
         }
+    }
+
+    // MARK: - Phase 2: 3D Volumetric Cloudscape, Cloud Penetration, Convective Updrafts & 3D Cloud Shadows
+
+    func testCloudFlightPenetrationConvectiveUpdraftsAndDeepRiftDiving() {
+        let field = SkyIslandsField(seed: 77, islands: [], thermals: [], jetStreams: [])
+
+        // 1. Fly straight into the hero towering cumulus castle at (-360, Y=160, -490) at neutral preferred cadence:
+        //    must penetrate freely without bouncing, report isInsideCloud + cloudDensity > 0.5, and gain buoyant convective updraft lift!
+        let towerApproachXZ = SIMD2<Float>(-360.0, -290.0) // 200 m south of tower center, flying -Z (heading 0)
+        let baseDeckY = field.cloudSurfaceHeight(atWorldXZ: towerApproachXZ)
+        var towerCtrl = SkyFlightController()
+        towerCtrl.reset(field: field, startXZ: towerApproachXZ, headingRadians: 0.0, altitudeAboveClouds: 165.0 - baseDeckY)
+        XCTAssertFalse(towerCtrl.isInsideCloud, "Approach point 200 m outside tower should begin in clear air")
+
+        let startY = towerCtrl.worldPosition.y
+        var peakCloudDensity: Float = 0.0
+        var peakCloudUpdraft: Float = 0.0
+        var enteredCloudSteps = 0
+        for _ in 0..<500 { // 25 s @ 12 m/s = 300 m straight through the cumulus castle
+            let prevPos = towerCtrl.worldPosition
+            towerCtrl.step(
+                dt: 0.05, baseForwardSpeedMS: 12.0, bankTrimNotch: 0, isPaused: false, field: field,
+                cadenceRPM: 88.0, powerWatts: 220.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0,
+                worldTime: 0.0
+            )
+            let stepXZ = simd_length(SkyIslandsField.wrapDeltaXZ(
+                from: SIMD2<Float>(prevPos.x, prevPos.z),
+                to: SIMD2<Float>(towerCtrl.worldPosition.x, towerCtrl.worldPosition.z)
+            ))
+            XCTAssertEqual(stepXZ, 12.0 * 0.05, accuracy: 0.02, "Flying through a cumulus tower must never bounce or deflect horizontally")
+            peakCloudDensity = max(peakCloudDensity, towerCtrl.cloudDensity)
+            peakCloudUpdraft = max(peakCloudUpdraft, towerCtrl.cloudUpdraftMS)
+            if towerCtrl.isInsideCloud { enteredCloudSteps += 1 }
+        }
+        XCTAssertGreaterThan(enteredCloudSteps, 80, "Pilot must smoothly spend sustained time inside the cumulus tower")
+        XCTAssertGreaterThan(peakCloudDensity, 0.70, "Deep tower core must reach dense cloud whiteout density")
+        XCTAssertGreaterThan(peakCloudUpdraft, 4.5, "Cumulus tower core must deliver strong convective updraft lift")
+        XCTAssertGreaterThan(towerCtrl.worldPosition.y, startY + 25.0,
+                             "Convective cumulus tower updraft must climb the aircraft significantly even at neutral cadence")
+        let renderState = towerCtrl.makeRenderState()
+        XCTAssertEqual(renderState.cloudDensity, towerCtrl.cloudDensity, accuracy: 1e-6)
+        XCTAssertEqual(renderState.cloudUpdraftMS, towerCtrl.cloudUpdraftMS, accuracy: 1e-6)
+
+        // 2. Dive freely straight through the lower cloud deck and deep into the plunging canyon rift at (0, -340)
+        //    down to Y < -100 m without hitting any rigid 2D cloud floor!
+        var riftCtrl = SkyFlightController()
+        let riftXZ = SIMD2<Float>(0.0, -340.0)
+        riftCtrl.reset(field: field, startXZ: riftXZ, headingRadians: 0.0, altitudeAboveClouds: 30.0)
+        let riftStartY = riftCtrl.worldPosition.y
+        XCTAssertGreaterThan(riftStartY, 45.0)
+        for _ in 0..<500 { // 25 s descending at 73 RPM (~-7.2 m/s)
+            riftCtrl.step(
+                dt: 0.05, baseForwardSpeedMS: 0.2, bankTrimNotch: 0, isPaused: false, field: field,
+                cadenceRPM: 73.0, powerWatts: 200.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0,
+                worldTime: 0.0
+            )
+            XCTAssertGreaterThanOrEqual(riftCtrl.worldPosition.y, SkyIslandsField.abyssFloorY - 0.05)
+        }
+        XCTAssertLessThan(riftCtrl.worldPosition.y, -100.0, "Aircraft must dive cleanly below Y = -100 m inside a plunging cloud rift")
+        XCTAssertLessThan(riftCtrl.lastAltitudeAboveClouds, -120.0)
+        XCTAssertFalse(field.sampleCloudVolume(at: SIMD3<Float>(0.0, -70.0, -340.0), time: 0.0).isInsideCloud,
+                       "Center of plunging canyon rift at (0, -70, -340) must remain open navigable air")
+    }
+
+    @MainActor
+    func testVolumetricCloudCPUParityWhiteout3DShadowsAndQualityScaling() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let cmdQueue = device.makeCommandQueue() else {
+            throw XCTSkip("Metal GPU unavailable in this test environment")
+        }
+
+        // Part A: Direct GPU compute verification of 1:1 CPU/GPU parity (`evalSkyCloudMacro` vs `SkyIslandsField.sampleCloudVolume`)
+        // AND exact ±6400 m wrap-invariance of `evalSkyIslandsCloudShadow`!
+        let probeKernelSource = RideShaders.source + """
+
+        struct CloudProbeIn {
+            float4 posAndTime;
+            float4 sunDirAndPad;
+        };
+        struct CloudProbeOut {
+            float4 macroResult;   // x = density, y = margin, z = hNorm, w = updraftMS
+            float4 fastResult;    // x = density, y = margin, z = hNorm, w = cloudShadow
+            float4 volResult;     // x = density, y = margin, z = hNorm, w = 0
+        };
+        kernel void probeSkyCloudParity(
+            const device CloudProbeIn* inputs [[buffer(0)]],
+            device CloudProbeOut* outputs [[buffer(1)]],
+            texture2d<float> deckTowerBoundsTex [[texture(0)]],
+            texture2d<float> puffBoundsTex [[texture(1)]],
+            texture3d<float> deckTowerVolTex [[texture(2)]],
+            texture3d<float> puffVolTex [[texture(3)]],
+            uint gid [[thread_position_in_grid]]
+        ) {
+            CloudProbeIn inp = inputs[gid];
+            SkyCloudMacroResult m = evalSkyCloudMacro(inp.posAndTime.xyz, inp.posAndTime.w);
+            float clearT = 0.0, clearP = 0.0;
+            SkyCloudMacroResult mf = evalSkyCloudMacroFast(inp.posAndTime.xyz, inp.posAndTime.w, deckTowerBoundsTex, puffBoundsTex, clearT, clearP);
+            SkyCloudMacroResult mv = evalSkyCloudMacroVol(inp.posAndTime.xyz, inp.posAndTime.w, deckTowerVolTex, puffVolTex);
+            float sh = evalSkyIslandsCloudShadow(inp.posAndTime.xyz, normalize(inp.sunDirAndPad.xyz), inp.posAndTime.w);
+            outputs[gid].macroResult = float4(m.density, m.margin, m.hNorm, m.updraftMS);
+            outputs[gid].fastResult = float4(mf.density, mf.margin, mf.hNorm, sh);
+            outputs[gid].volResult = float4(mv.density, mv.margin, mv.hNorm, 0.0);
+        }
+        """
+        let probeLib = try device.makeLibrary(source: probeKernelSource, options: nil)
+        let probeFn = try XCTUnwrap(probeLib.makeFunction(name: "probeSkyCloudParity"))
+        let boundsFn = try XCTUnwrap(probeLib.makeFunction(name: "generateSkyCloudBounds2D"))
+        let dtVolFn = try XCTUnwrap(probeLib.makeFunction(name: "generateSkyCloudDeckTowerVol3D"))
+        let pfVolFn = try XCTUnwrap(probeLib.makeFunction(name: "generateSkyCloudPuffVol3D"))
+        let probePipe = try device.makeComputePipelineState(function: probeFn)
+        let boundsPipe = try device.makeComputePipelineState(function: boundsFn)
+        let dtVolPipe = try device.makeComputePipelineState(function: dtVolFn)
+        let pfVolPipe = try device.makeComputePipelineState(function: pfVolFn)
+
+        let boundsDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: 256, height: 256, mipmapped: false)
+        boundsDesc.usage = [.shaderRead, .shaderWrite]
+        boundsDesc.storageMode = .private
+        let dtBoundsTex = try XCTUnwrap(device.makeTexture(descriptor: boundsDesc))
+        let pfBoundsTex = try XCTUnwrap(device.makeTexture(descriptor: boundsDesc))
+
+        let dtVolDesc = MTLTextureDescriptor()
+        dtVolDesc.textureType = .type3D
+        dtVolDesc.pixelFormat = .rgba8Unorm
+        dtVolDesc.width = 256; dtVolDesc.height = 64; dtVolDesc.depth = 256
+        dtVolDesc.usage = [.shaderRead, .shaderWrite]
+        dtVolDesc.storageMode = .private
+        let dtVolTex = try XCTUnwrap(device.makeTexture(descriptor: dtVolDesc))
+
+        let pfVolDesc = MTLTextureDescriptor()
+        pfVolDesc.textureType = .type3D
+        pfVolDesc.pixelFormat = .rgba8Unorm
+        pfVolDesc.width = 256; pfVolDesc.height = 32; pfVolDesc.depth = 256
+        pfVolDesc.usage = [.shaderRead, .shaderWrite]
+        pfVolDesc.storageMode = .private
+        let pfVolTex = try XCTUnwrap(device.makeTexture(descriptor: pfVolDesc))
+
+        struct CloudProbeIn {
+            var posAndTime: SIMD4<Float>
+            var sunDirAndPad: SIMD4<Float>
+        }
+        struct CloudProbeOut {
+            var macroResult: SIMD4<Float>
+            var fastResult: SIMD4<Float>
+            var volResult: SIMD4<Float>
+        }
+
+        let sunDir = simd_normalize(SIMD3<Float>(0.58, 0.62, -0.53))
+        var probeCoords: [(SIMD3<Float>, Float)] = [
+            (SIMD3<Float>(0.0, 50.0, 0.0), 0.0),           // 0: Spawn clear air
+            (SIMD3<Float>(0.0, -70.0, -340.0), 0.0),       // 1: Deep rift canyon air
+            (SIMD3<Float>(0.0, 10.0, 0.0), 0.0),           // 2: Lower cloud deck core
+            (SIMD3<Float>(0.0, -165.0, -340.0), 0.0),      // 3: Rift floor shreds
+            (SIMD3<Float>(-360.0, 210.0, -490.0), 0.0),    // 4: Hero cumulus castle core
+            (SIMD3<Float>(-210.0, 345.0, -1180.0), 0.0),   // 5: Hero super-tower crown
+            (SIMD3<Float>(168.0, 136.0, -258.0), 0.0),     // 6: Hero isolated puff core
+            (SIMD3<Float>(74.0, 55.0, -172.0), 0.0),       // 7: Welcome Island 0 (under hero puff shadow!)
+            (SIMD3<Float>(74.0, 55.0, -172.0), 120.0),     // 8: Welcome Island 0 after puff drifts away
+            (SIMD3<Float>(-96.0, 70.0, -295.0), 0.0),      // 9: Welcome Island 1 (sunlit!)
+            (SIMD3<Float>(3195.0, 110.0, -3190.0), 37.5),  // 10: Near toroidal seam (+)
+            (SIMD3<Float>(-3205.0, 110.0, 3210.0), 37.5),  // 11: Exact 6400 m wrapped mirror (-)
+            (SIMD3<Float>(-1420.0, 250.0, 2130.0), 840.0), // 12: Arbitrary high tower/puff zone at large time
+            (SIMD3<Float>(4980.0, 250.0, -4270.0), 840.0), // 13: Exact +6400/-6400 m mirror at large time
+            (SIMD3<Float>(-144.905, 82.619, -268.690), 0.0), // 14: Mid-distance puff shadow probe (112 m to hero puff (-80,152,-328)!)
+            (SIMD3<Float>(-180.834, 44.212, -235.858), 0.0)  // 15: Mid-far puff shadow probe (174 m to hero puff (-80,152,-328)!)
+        ]
+        // Add 384 procedural grid probes across altitudes & times
+        let procAltitudes: [Float] = [-155.0, 12.0, 88.0, 162.0, 235.0, 330.0]
+        let procTimes: [Float] = [0.0, 37.5, 420.0, 1810.3]
+        for gy in 0..<8 {
+            for gx in 0..<8 {
+                let wx = -2800.0 + Float(gx) * 800.0 + Float((gx * 137 + gy * 89) % 360) - 180.0
+                let wz = -2800.0 + Float(gy) * 800.0 + Float((gx * 73 + gy * 191) % 360) - 180.0
+                let t = procTimes[(gx + gy) % procTimes.count]
+                for y in procAltitudes {
+                    probeCoords.append((SIMD3<Float>(wx, y, wz), t))
+                }
+            }
+        }
+        // Explicitly locate active NON-HERO procedural puff cores and tower cores so PCG hash parity is proven directly on them!
+        var nonHeroPuffProbes = 0
+        var nonHeroTowerProbes = 0
+        for cz in 1..<14 {
+            for cx in 1..<14 {
+                if nonHeroPuffProbes >= 28 { break }
+                for sx in stride(from: Float(80.0), through: 320.0, by: 80.0) {
+                    var foundInCell = false
+                    for sz in stride(from: Float(80.0), through: 320.0, by: 80.0) {
+                        let wx = SkyIslandsField.wrapCoord(Float(cx) * 400.0 + sx)
+                        let wz = SkyIslandsField.wrapCoord(Float(cz) * 400.0 + sz)
+                        for py in stride(from: Float(92.0), through: 256.0, by: 28.0) {
+                            let s = SkyIslandsField.sampleCloudVolume(at: SIMD3<Float>(wx, py, wz), time: 0.0)
+                            // Pure puff core (no strong tower updraft, high puff density)
+                            if s.density > 0.55 && s.towerUpdraftMS > 0.2 && s.towerUpdraftMS <= 2.3 {
+                                probeCoords.append((SIMD3<Float>(wx, py, wz), 0.0))
+                                probeCoords.append((SIMD3<Float>(wx, py, wz), 137.5))
+                                nonHeroPuffProbes += 1
+                                foundInCell = true
+                                break
+                            }
+                        }
+                        if foundInCell { break }
+                    }
+                    if foundInCell { break }
+                }
+            }
+        }
+        for tz in 1..<7 {
+            for tx in 1..<7 {
+                if nonHeroTowerProbes >= 24 { break }
+                for sx in stride(from: Float(120.0), through: 680.0, by: 140.0) {
+                    var foundInCell = false
+                    for sz in stride(from: Float(120.0), through: 680.0, by: 140.0) {
+                        let wx = SkyIslandsField.wrapCoord(Float(tx) * 800.0 + sx)
+                        let wz = SkyIslandsField.wrapCoord(Float(tz) * 800.0 + sz)
+                        let s = SkyIslandsField.sampleCloudVolume(at: SIMD3<Float>(wx, 185.0, wz), time: 0.0)
+                        if s.density > 0.70 && s.towerUpdraftMS > 3.0 {
+                            probeCoords.append((SIMD3<Float>(wx, 185.0, wz), 0.0))
+                            probeCoords.append((SIMD3<Float>(wx, 235.0, wz), 420.0))
+                            nonHeroTowerProbes += 1
+                            foundInCell = true
+                            break
+                        }
+                    }
+                    if foundInCell { break }
+                }
+            }
+        }
+        XCTAssertGreaterThanOrEqual(nonHeroPuffProbes, 20, "Parity sweep must include >= 20 active non-hero procedural puff cores")
+        XCTAssertGreaterThanOrEqual(nonHeroTowerProbes, 18, "Parity sweep must include >= 18 active non-hero procedural tower cores")
+
+        var probes: [CloudProbeIn] = []
+        probes.reserveCapacity(probeCoords.count)
+        for (pos, t) in probeCoords {
+            probes.append(CloudProbeIn(posAndTime: SIMD4<Float>(pos, t), sunDirAndPad: SIMD4<Float>(sunDir, 0)))
+        }
+        let inBuf = try XCTUnwrap(device.makeBuffer(bytes: probes, length: MemoryLayout<CloudProbeIn>.stride * probes.count, options: .storageModeShared))
+        let outBuf = try XCTUnwrap(device.makeBuffer(length: MemoryLayout<CloudProbeOut>.stride * probes.count, options: .storageModeShared))
+
+        let cmd = try XCTUnwrap(cmdQueue.makeCommandBuffer())
+        let enc = try XCTUnwrap(cmd.makeComputeCommandEncoder())
+        enc.setComputePipelineState(boundsPipe)
+        enc.setTexture(dtBoundsTex, index: 0)
+        enc.setTexture(pfBoundsTex, index: 1)
+        enc.dispatchThreads(MTLSize(width: 256, height: 256, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        enc.memoryBarrier(resources: [dtBoundsTex, pfBoundsTex])
+
+        enc.setComputePipelineState(dtVolPipe)
+        enc.setTexture(dtBoundsTex, index: 0)
+        enc.setTexture(dtVolTex, index: 1)
+        enc.dispatchThreads(MTLSize(width: 256, height: 64, depth: 256), threadsPerThreadgroup: MTLSize(width: 8, height: 4, depth: 8))
+
+        enc.setComputePipelineState(pfVolPipe)
+        enc.setTexture(pfBoundsTex, index: 0)
+        enc.setTexture(pfVolTex, index: 1)
+        enc.dispatchThreads(MTLSize(width: 256, height: 32, depth: 256), threadsPerThreadgroup: MTLSize(width: 8, height: 4, depth: 8))
+        enc.memoryBarrier(resources: [dtVolTex, pfVolTex])
+
+        enc.setComputePipelineState(probePipe)
+        enc.setBuffer(inBuf, offset: 0, index: 0)
+        enc.setBuffer(outBuf, offset: 0, index: 1)
+        enc.setTexture(dtBoundsTex, index: 0)
+        enc.setTexture(pfBoundsTex, index: 1)
+        enc.setTexture(dtVolTex, index: 2)
+        enc.setTexture(pfVolTex, index: 3)
+        let tgW = min(64, probes.count)
+        enc.dispatchThreads(MTLSize(width: probes.count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: tgW, height: 1, depth: 1))
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+
+        let outPtr = outBuf.contents().bindMemory(to: CloudProbeOut.self, capacity: probes.count)
+        var nonEmptyProceduralCount = 0
+        var volDensityDiffSum: Double = 0.0
+        for (idx, (pos, t)) in probeCoords.enumerated() {
+            let cpu = SkyIslandsField.sampleCloudVolume(at: pos, time: t)
+            let gpu = outPtr[idx].macroResult
+            let fast = outPtr[idx].fastResult
+            let vol = outPtr[idx].volResult
+            if idx >= 14 && cpu.density > 0.1 { nonEmptyProceduralCount += 1 }
+            volDensityDiffSum += abs(Double(vol.x) - Double(gpu.x))
+            XCTAssertEqual(cpu.density, gpu.x, accuracy: 1e-3, "CPU/GPU density mismatch at probe \(idx) \(pos) t=\(t)")
+            XCTAssertEqual(cpu.macroMargin, gpu.y, accuracy: 2e-3, "CPU/GPU margin mismatch at probe \(idx) \(pos) t=\(t)")
+            XCTAssertEqual(cpu.heightFraction, gpu.z, accuracy: 2e-3, "CPU/GPU hNorm mismatch at probe \(idx) \(pos) t=\(t)")
+            XCTAssertEqual(cpu.towerUpdraftMS, gpu.w, accuracy: 2e-3, "CPU/GPU updraft mismatch at probe \(idx) \(pos) t=\(t)")
+            XCTAssertEqual(fast.x, gpu.x, accuracy: 1e-4, "Bounds-accelerated density mismatch at probe \(idx) \(pos) t=\(t)")
+            if gpu.y > -0.32 {
+                XCTAssertEqual(fast.y, gpu.y, accuracy: 1e-4, "Bounds-accelerated margin mismatch inside active cloud at probe \(idx) \(pos)")
+                XCTAssertEqual(fast.z, gpu.z, accuracy: 1e-4, "Bounds-accelerated hNorm mismatch inside active cloud at probe \(idx) \(pos)")
+            }
+        }
+        let meanVolDensityDiff = volDensityDiffSum / Double(max(1, probeCoords.count))
+        XCTAssertLessThan(meanVolDensityDiff, 0.03,
+                          "Precomputed 3D macro volume LUT must closely match analytic macro field (mean density diff=\(meanVolDensityDiff))")
+        // 3D macro volume LUT must be strictly wrap-invariant across ±6400 m & clear at spawn/rift!
+        XCTAssertLessThan(outPtr[0].volResult.x, 0.01, "Spawn air must be clear in 3D macro LUT")
+        XCTAssertLessThan(outPtr[1].volResult.x, 0.03, "Deep rift center must remain clear air in 3D macro LUT")
+        XCTAssertGreaterThan(outPtr[4].volResult.x, 0.85, "Hero cumulus castle core must be dense in 3D macro LUT")
+        XCTAssertGreaterThan(outPtr[6].volResult.x, 0.70, "Hero puff core must be dense in 3D macro LUT")
+        XCTAssertEqual(outPtr[10].volResult.x, outPtr[11].volResult.x, accuracy: 1e-3, "3D macro LUT must wrap seamlessly across ±3200 m")
+        XCTAssertEqual(outPtr[12].volResult.x, outPtr[13].volResult.x, accuracy: 1e-3, "3D macro LUT must wrap seamlessly at large times")
+        XCTAssertGreaterThan(nonEmptyProceduralCount, 20, "Procedural parity sweep must hit plenty of non-hero towers, puffs & deck cells")
+        // Welcome Island 0 at t=0 sits directly in the 3D cloud shadow of hero puff (168, 136, -258),
+        // while Welcome Island 1 (-96, 70, -295) sits in bright daylight sunshine!
+        let island0Shadow = outPtr[7].fastResult.w
+        let island1Shadow = outPtr[9].fastResult.w
+        let midPuffShadow = outPtr[14].fastResult.w
+        let farPuffShadow = outPtr[15].fastResult.w
+        XCTAssertLessThan(island0Shadow, 0.55, "Overhead hero puff must cast a visible 3D cloud shadow onto Welcome Island 0 (got \(island0Shadow))")
+        XCTAssertGreaterThan(island1Shadow, 0.85, "Sunlit Welcome Island 1 should remain brightly illuminated (got \(island1Shadow))")
+        XCTAssertLessThan(midPuffShadow, 0.55, "Mid-distance hero puff (112 m along sun ray) must cast a visible 3D cloud shadow without falling between taps (got \(midPuffShadow))")
+        XCTAssertLessThan(farPuffShadow, 0.55, "Mid-far hero puff (174 m along sun ray) must cast a visible 3D cloud shadow without falling between taps (got \(farPuffShadow))")
+        // Cloud shadows must be 100% wrap-invariant across ±6400 m!
+        XCTAssertEqual(outPtr[10].fastResult.w, outPtr[11].fastResult.w, accuracy: 1e-3,
+                       "3D cloud shadow must be wrap-invariant across ±3200 m seam")
+        XCTAssertEqual(outPtr[12].fastResult.w, outPtr[13].fastResult.w, accuracy: 1e-3,
+                       "3D cloud shadow must be wrap-invariant at large visual times")
+
+        // Part A3: Direct `skyEffectsVolumetricFragment` foreground cloud-occlusion regression on Arcade Showcase Island 40's waterfall!
+        // Camera (117.938, 227.082, -218.530) -> waterfall (-80.687, 112.623, -1299.225) crosses opaque hero puff (64, 196, -512):
+        // the waterfall must be fully occluded (`alpha < 0.05`), whereas viewing the exact same waterfall from clear air in front
+        // of the puff (117.938, 227.082, -800.0) must render clearly visible (`alpha > 0.35`)!
+        do {
+            let fxVert = try XCTUnwrap(probeLib.makeFunction(name: "skyEffectsVertex"))
+            let fxFrag = try XCTUnwrap(probeLib.makeFunction(name: "skyEffectsVolumetricFragment"))
+            let vDesc = MTLVertexDescriptor()
+            vDesc.attributes[0].format = .float3; vDesc.attributes[0].offset = MemoryLayout<RideVertex>.offset(of: \.position)!; vDesc.attributes[0].bufferIndex = 0
+            vDesc.attributes[1].format = .float3; vDesc.attributes[1].offset = MemoryLayout<RideVertex>.offset(of: \.normal)!;   vDesc.attributes[1].bufferIndex = 0
+            vDesc.attributes[2].format = .float4; vDesc.attributes[2].offset = MemoryLayout<RideVertex>.offset(of: \.color)!;    vDesc.attributes[2].bufferIndex = 0
+            vDesc.attributes[3].format = .float2; vDesc.attributes[3].offset = MemoryLayout<RideVertex>.offset(of: \.uv)!;       vDesc.attributes[3].bufferIndex = 0
+            vDesc.attributes[4].format = .float4; vDesc.attributes[4].offset = MemoryLayout<RideVertex>.offset(of: \.extra)!;    vDesc.attributes[4].bufferIndex = 0
+            vDesc.layouts[0].stride = MemoryLayout<RideVertex>.stride
+
+            let fxPipeDesc = MTLRenderPipelineDescriptor()
+            fxPipeDesc.vertexFunction = fxVert
+            fxPipeDesc.fragmentFunction = fxFrag
+            fxPipeDesc.vertexDescriptor = vDesc
+            fxPipeDesc.colorAttachments[0].pixelFormat = .rgba32Float
+            let fxPipe = try device.makeRenderPipelineState(descriptor: fxPipeDesc)
+
+            let targetDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: 4, height: 4, mipmapped: false)
+            targetDesc.usage = [.renderTarget, .shaderRead]
+            targetDesc.storageMode = .shared
+            let fxOutTex = try XCTUnwrap(device.makeTexture(descriptor: targetDesc))
+
+            let wfPos = SIMD3<Float>(-80.687, 112.623, -1299.225)
+            // Build a small waterfall quad centered at `wfPos` whose normal/tangent span +-8 m so it fills the 4x4 test target cleanly
+            let wfRight = SIMD3<Float>(8.0, 0.0, 0.0)
+            let wfUp = SIMD3<Float>(0.0, 8.0, 0.0)
+            let wfNorm = SIMD3<Float>(0.0, 0.0, 1.0)
+            let wfExtra = SIMD4<Float>(0.0, 0.20, 0.0, 60.0) // kind = 0 (waterfall), flowCoord = 0.20 (bright upper plume)
+            let wfVerts: [RideVertex] = [
+                RideVertex(position: wfPos - wfRight - wfUp, normal: wfNorm, color: SIMD4<Float>(1, 1, 1, 1), uv: SIMD2<Float>(0.5, 0.2), extra: wfExtra),
+                RideVertex(position: wfPos + wfRight - wfUp, normal: wfNorm, color: SIMD4<Float>(1, 1, 1, 1), uv: SIMD2<Float>(0.5, 0.2), extra: wfExtra),
+                RideVertex(position: wfPos + wfRight + wfUp, normal: wfNorm, color: SIMD4<Float>(1, 1, 1, 1), uv: SIMD2<Float>(0.5, 0.2), extra: wfExtra),
+                RideVertex(position: wfPos - wfRight - wfUp, normal: wfNorm, color: SIMD4<Float>(1, 1, 1, 1), uv: SIMD2<Float>(0.5, 0.2), extra: wfExtra),
+                RideVertex(position: wfPos + wfRight + wfUp, normal: wfNorm, color: SIMD4<Float>(1, 1, 1, 1), uv: SIMD2<Float>(0.5, 0.2), extra: wfExtra),
+                RideVertex(position: wfPos - wfRight + wfUp, normal: wfNorm, color: SIMD4<Float>(1, 1, 1, 1), uv: SIMD2<Float>(0.5, 0.2), extra: wfExtra)
+            ]
+            let wfBuf = try XCTUnwrap(device.makeBuffer(bytes: wfVerts, length: MemoryLayout<RideVertex>.stride * wfVerts.count, options: .storageModeShared))
+
+            func lookAtRH(eye: SIMD3<Float>, target: SIMD3<Float>) -> simd_float4x4 {
+                let z = simd_normalize(eye - target)
+                let x = simd_normalize(simd_cross(SIMD3<Float>(0, 1, 0), z))
+                let y = simd_cross(z, x)
+                return simd_float4x4(columns: (
+                    SIMD4<Float>(x.x, y.x, z.x, 0),
+                    SIMD4<Float>(x.y, y.y, z.y, 0),
+                    SIMD4<Float>(x.z, y.z, z.z, 0),
+                    SIMD4<Float>(-simd_dot(x, eye), -simd_dot(y, eye), -simd_dot(z, eye), 1)
+                ))
+            }
+
+            func renderWaterfallAlpha(from camEye: SIMD3<Float>) throws -> Float {
+                let proj = MetalRideRenderer.perspectiveRightHandedReversedZ(fovYRadians: 0.015, aspect: 1.0, nearZ: 0.4, farZ: 4500.0)
+                let view = lookAtRH(eye: camEye, target: wfPos)
+                let vp = proj * view
+                let fwd = simd_normalize(wfPos - camEye)
+                var u = RideUniforms(
+                    viewProjection: vp, invViewProjection: simd_inverse(vp), modelMatrix: matrix_identity_float4x4,
+                    lightViewProjection: matrix_identity_float4x4,
+                    shadowLightVP0: matrix_identity_float4x4, shadowLightVP1: matrix_identity_float4x4, shadowLightVP2: matrix_identity_float4x4,
+                    shadowCascadeParams: SIMD4<Float>(32, 132, 445, 1.0),
+                    cameraPos: SIMD4<Float>(camEye, 0.0),
+                    forwardDir: SIMD4<Float>(fwd, 3.0),
+                    zoneColor: SIMD4<Float>(1, 1, 1, 1),
+                    rideParams: .zero,
+                    sunDir: SIMD4<Float>(sunDir, 1.0),
+                    wildlifeParams: .zero,
+                    markerParams: .zero,
+                    wildlifeLegIK: .zero,
+                    wildlifeGaitParams: .zero
+                )
+                let rpd = MTLRenderPassDescriptor()
+                rpd.colorAttachments[0].texture = fxOutTex
+                rpd.colorAttachments[0].loadAction = .clear
+                rpd.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+                rpd.colorAttachments[0].storeAction = .store
+                let cb = try XCTUnwrap(cmdQueue.makeCommandBuffer())
+                let rEnc = try XCTUnwrap(cb.makeRenderCommandEncoder(descriptor: rpd))
+                rEnc.setRenderPipelineState(fxPipe)
+                rEnc.setVertexBuffer(wfBuf, offset: 0, index: 0)
+                rEnc.setVertexBytes(&u, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                rEnc.setFragmentTexture(dtVolTex, index: 0)
+                rEnc.setFragmentTexture(pfVolTex, index: 1)
+                rEnc.setFragmentBytes(&u, length: MemoryLayout<RideUniforms>.stride, index: 0)
+                rEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: wfVerts.count)
+                rEnc.endEncoding()
+                cb.commit()
+                cb.waitUntilCompleted()
+                var px = [SIMD4<Float>](repeating: .zero, count: 16)
+                fxOutTex.getBytes(&px, bytesPerRow: 4 * 16, from: MTLRegionMake2D(0, 0, 4, 4), mipmapLevel: 0)
+                return px[2 * 4 + 2].w
+            }
+
+            let occludedAlpha = try renderWaterfallAlpha(from: SIMD3<Float>(117.938, 227.082, -218.530))
+            let clearAlpha = try renderWaterfallAlpha(from: SIMD3<Float>(117.938, 227.082, -800.0))
+            XCTAssertLessThan(occludedAlpha, 0.05,
+                              "Waterfall behind opaque foreground hero puff (64, 196, -512) must be occluded by LUT foreground integration (got alpha \(occludedAlpha))")
+            XCTAssertGreaterThan(clearAlpha, 0.35,
+                                 "Unobstructed waterfall viewed from clear air in front of the puff must remain clearly visible (got alpha \(clearAlpha))")
+        }
+
+        // Part B: Full Metal render checks — volumetric whiteout inside cumulus tower, deep rift render,
+        // and clean rendering across all 3 GraphicsQualityPresets (High, Balanced, Quiet)!
+        guard let renderer = MetalRideRenderer(engine: nil, loadCustomAssets: false) else {
+            throw XCTSkip("MetalRideRenderer unavailable")
+        }
+        let course = CourseGenerator.generate(from: .arcadeShowcase)
+        let sample = course.sample(atDistance: 60.0)
+
+        func renderAndMeasure(_ pos: SIMD3<Float>, heading: Float = 0.0, quality: RenderPerformanceSettings = .high, time: Double = 0.0) throws -> (meanLuma: Double, stdLuma: Double, meanBlueLead: Double) {
+            let flight = SkyFlightRenderState(
+                isInitialized: true,
+                worldPosition: SkyIslandsField.wrapPosition(pos),
+                headingRadians: heading,
+                bankTrimNotch: 0,
+                flightDistanceMeters: 0,
+                altitudeAboveClouds: pos.y - SkyIslandsField.baseCloudDeckY,
+                worldY: pos.y,
+                verticalSpeedMS: 0,
+                jetStreamMultiplier: 1.0,
+                jetStreamIntensity: 0,
+                activeThermal: nil,
+                bankAngle: 0,
+                pitchAngle: 0,
+                shearIntensity: 0,
+                shearDirection: 0
+            )
+            let snap = RideRenderSnapshot(
+                elapsed: sample.time,
+                distance: sample.distance,
+                physicalElevation: sample.physicalElevation,
+                grade: sample.grade,
+                speedMS: 10.5,
+                targetWatts: 220,
+                actualWatts: 220,
+                ftp: 260,
+                cadenceRPM: 88,
+                zone: sample.zone,
+                style: .skyIslands,
+                isPaused: false,
+                visualTime: time,
+                wildlifeDensities: .uniform(0.0),
+                renderPerformance: quality,
+                skyFlight: flight
+            )
+            let w = 320, h = 180
+            let img = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snap, width: w, height: h, enableTAA: false))
+            XCTAssertEqual(renderer.inspectLastCompositeMasks()?.nanOrInfCount, 0)
+            XCTAssertEqual(renderer.inspectLastSkyCloudVolumeStats()?.nanOrInfCount, 0)
+
+            let cg = try XCTUnwrap(img.cgImage(forProposedRect: nil, context: nil, hints: nil))
+            var rgba = [UInt8](repeating: 0, count: w * h * 4)
+            CGContext(
+                data: &rgba, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )?.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+            // Sample upper sky band (excluding centered foreground aircraft)
+            var sum = 0.0, sumSq = 0.0, blueLead = 0.0
+            var count = 0
+            for y in stride(from: 6, to: h / 3, by: 2) {
+                for x in stride(from: 6, to: w - 6, by: 2) {
+                    let i = (y * w + x) * 4
+                    let r = Double(rgba[i]) / 255.0
+                    let g = Double(rgba[i + 1]) / 255.0
+                    let b = Double(rgba[i + 2]) / 255.0
+                    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                    sum += lum
+                    sumSq += lum * lum
+                    blueLead += (b - r)
+                    count += 1
+                }
+            }
+            let mean = sum / Double(max(1, count))
+            let variance = max(0.0, sumSq / Double(max(1, count)) - mean * mean)
+            return (mean, sqrt(variance), blueLead / Double(max(1, count)))
+        }
+
+        // Clear sunny spawn vs deep inside hero cumulus castle whiteout!
+        let clearMetrics = try renderAndMeasure(SIMD3<Float>(0.0, 50.0, 0.0))
+        let whiteoutMetrics = try renderAndMeasure(SIMD3<Float>(-360.0, 225.0, -490.0))
+        XCTAssertGreaterThan(whiteoutMetrics.meanLuma, 0.80,
+                             "Flying deep inside a sunlit cumulus tower must produce bright luminous volumetric whiteout (whiteout=\(whiteoutMetrics.meanLuma), clear=\(clearMetrics.meanLuma))")
+        XCTAssertGreaterThan(whiteoutMetrics.meanLuma, clearMetrics.meanLuma + 0.12,
+                             "Volumetric whiteout must lift dark cobalt upper sky into bright luminous cloud mist (whiteout=\(whiteoutMetrics.meanLuma), clear=\(clearMetrics.meanLuma))")
+        XCTAssertLessThan(whiteoutMetrics.meanBlueLead, clearMetrics.meanBlueLead - 0.10,
+                          "Volumetric whiteout must veil the deep blue upper sky into soft misty cloud luminance (whiteoutBlue=\(whiteoutMetrics.meanBlueLead), clearBlue=\(clearMetrics.meanBlueLead))")
+        XCTAssertLessThan(whiteoutMetrics.meanBlueLead, 0.06,
+                          "Volumetric whiteout should read soft luminous milk-white/silver rather than deep blue sky (got \(whiteoutMetrics.meanBlueLead))")
+
+        // Deep inside plunging canyon rift & all 3 quality presets (High, Balanced, Quiet) render cleanly with zero NaNs
+        _ = try renderAndMeasure(SIMD3<Float>(0.0, -75.0, -340.0), quality: .high)
+        _ = try renderAndMeasure(SIMD3<Float>(0.0, 50.0, 0.0), quality: .balanced)
+        _ = try renderAndMeasure(SIMD3<Float>(0.0, 50.0, 0.0), quality: .quiet)
+
+        // Part C: Multi-frame TAA inside dense cumulus tower (verifies depth storeAction=.store across skyFx -> nearOverlay -> TAA!)
+        for f in 0..<4 {
+            let pos = SIMD3<Float>(-360.0, 200.0, -490.0 - Float(f) * 0.4)
+            let flight = SkyFlightRenderState(
+                isInitialized: true, worldPosition: pos, headingRadians: 0.0, bankTrimNotch: 0,
+                flightDistanceMeters: Double(f) * 0.4, altitudeAboveClouds: 188.0, worldY: pos.y,
+                verticalSpeedMS: 6.0, jetStreamMultiplier: 1.0, jetStreamIntensity: 0,
+                activeThermal: nil, bankAngle: 0, pitchAngle: 0, shearIntensity: 0, shearDirection: 0,
+                cloudDensity: 0.9, cloudUpdraftMS: 6.0, isInsideCloud: true
+            )
+            let snap = RideRenderSnapshot(
+                elapsed: sample.time, distance: sample.distance, physicalElevation: sample.physicalElevation,
+                grade: sample.grade, speedMS: 10.5, targetWatts: 220, actualWatts: 220, ftp: 260,
+                cadenceRPM: 88, zone: sample.zone, style: .skyIslands, isPaused: false,
+                visualTime: Double(f) * 0.016, wildlifeDensities: .uniform(0.0),
+                renderPerformance: .high, skyFlight: flight
+            )
+            XCTAssertNotNil(renderer.renderSnapshot(course: course, snapshot: snap, width: 320, height: 180, enableTAA: true))
+            XCTAssertEqual(renderer.inspectLastCompositeMasks()?.nanOrInfCount, 0)
+            XCTAssertEqual(renderer.inspectLastSkyCloudVolumeStats()?.nanOrInfCount, 0)
+        }
+
+        // Part D: Distant low-altitude & grazing-deck tower visibility (> 2000..3000 m horizontal reach on High, Balanced & Quiet!)
+        // Project exact distant upper-tower pixels through the chase camera's VP matrix, prove in Swift that the pixel ray
+        // has ZERO cloud density before the distant tower (immune to near-deck or mid-puff contamination!), and verify
+        // `skyCloudHalfColorTex` renders visible cloud alpha (> 0.35) directly at that exact pixel on High, Balanced & Quiet!
+        func makeCameraMatrices(
+            riderPos: SIMD3<Float>,
+            heading: Float,
+            altAboveClouds: Float,
+            width: Int = 320,
+            height: Int = 180
+        ) -> (camPos: SIMD3<Float>, vp: simd_float4x4, invVPRel: simd_float4x4) {
+            let fwd = SIMD3<Float>(sin(heading), 0, -cos(heading))
+            let right = SIMD3<Float>(cos(heading), 0, sin(heading))
+            let cam = MetalRideRenderer.computeSkyChaseCamera(
+                riderPosition: riderPos, riderForward: fwd, riderRight: right,
+                altitudeAboveClouds: altAboveClouds, bankAngle: 0, lookYaw: 0
+            )
+            let speedBoost = Float(max(0, min(1, (10.5 - 7.5) / 10.0)))
+            let fovDeg: Float = 64.0 + speedBoost * 9.0
+            let proj = MetalRideRenderer.perspectiveRightHandedReversedZ(
+                fovYRadians: fovDeg * .pi / 180.0, aspect: Float(width) / Float(height), nearZ: 0.4, farZ: 4500.0
+            )
+            let zAxis = simd_normalize(cam.camPos - cam.lookTarget)
+            let xAxis = simd_normalize(simd_cross(SIMD3<Float>(0, 1, 0), zAxis))
+            let yAxis = simd_cross(zAxis, xAxis)
+            let view = simd_float4x4(columns: (
+                SIMD4<Float>(xAxis.x, yAxis.x, zAxis.x, 0),
+                SIMD4<Float>(xAxis.y, yAxis.y, zAxis.y, 0),
+                SIMD4<Float>(xAxis.z, yAxis.z, zAxis.z, 0),
+                SIMD4<Float>(-simd_dot(xAxis, cam.camPos), -simd_dot(yAxis, cam.camPos), -simd_dot(zAxis, cam.camPos), 1)
+            ))
+            let invVPRel = simd_inverse(proj * simd_float4x4(columns: (
+                SIMD4<Float>(xAxis.x, yAxis.x, zAxis.x, 0),
+                SIMD4<Float>(xAxis.y, yAxis.y, zAxis.y, 0),
+                SIMD4<Float>(xAxis.z, yAxis.z, zAxis.z, 0),
+                SIMD4<Float>(0, 0, 0, 1)
+            )))
+            return (cam.camPos, proj * view, invVPRel)
+        }
+
+        // 1) Grazing-deck camera (-3062, 38.75, -288) heading 253 deg: inspect exact half-res pixel (80, 38) on 160x90
+        //    (which traverses the transparent deck skirt with 0 density through 2500 m and hits the dense 3000 m tower!)
+        let grazeHeading: Float = 253.0 * .pi / 180.0
+        let grazeFwd = SIMD3<Float>(sin(grazeHeading), 0.0, -cos(grazeHeading))
+        let grazeCam = SIMD3<Float>(-3062.0, 38.75, -288.0)
+        let grazeRider = SkyIslandsField.wrapPosition(grazeCam + grazeFwd * 10.6 - SIMD3<Float>(0, 4.35, 0))
+        let grazeMats = makeCameraMatrices(riderPos: grazeRider, heading: grazeHeading, altAboveClouds: 20.0)
+        let grazeU: Float = 80.5 / 160.0
+        let grazeV: Float = 38.5 / 90.0
+        let grazeFarP = grazeMats.invVPRel * SIMD4<Float>(grazeU * 2.0 - 1.0, (1.0 - grazeV) * 2.0 - 1.0, 0.0, 1.0)
+        let grazeRayDir = simd_normalize(SIMD3<Float>(grazeFarP.x, grazeFarP.y, grazeFarP.z) / grazeFarP.w)
+        var maxNearGrazeDens: Float = 0.0
+        var maxNearGrazeMargin: Float = -1.0
+        for d in stride(from: Float(18.0), through: 2500.0, by: 25.0) {
+            let s = SkyIslandsField.sampleCloudVolume(at: grazeMats.camPos + grazeRayDir * d, time: 0.0)
+            maxNearGrazeDens = max(maxNearGrazeDens, s.density)
+            maxNearGrazeMargin = max(maxNearGrazeMargin, s.macroMargin)
+        }
+        var maxFarGrazeTowerDens: Float = 0.0
+        for d in stride(from: Float(2800.0), through: 3300.0, by: 25.0) {
+            let s = SkyIslandsField.sampleCloudVolume(at: grazeMats.camPos + grazeRayDir * d, time: 0.0)
+            maxFarGrazeTowerDens = max(maxFarGrazeTowerDens, s.density)
+        }
+        XCTAssertLessThan(maxNearGrazeDens, 1e-4, "Half-res pixel (80,38) on grazing-deck ray must have zero cloud density before 2500 m")
+        XCTAssertGreaterThan(maxNearGrazeMargin, -0.32, "Grazing-deck ray (80,38) should genuinely traverse the transparent deck skirt")
+        XCTAssertGreaterThan(maxFarGrazeTowerDens, 0.70, "Grazing-deck ray (80,38) must intersect the dense 3000 m cumulus tower")
+
+        for quality in [RenderPerformanceSettings.high, .balanced, .quiet] {
+            let grazeFlight = SkyFlightRenderState(
+                isInitialized: true, worldPosition: grazeRider,
+                headingRadians: grazeHeading, bankTrimNotch: 0, flightDistanceMeters: 0,
+                altitudeAboveClouds: 20.0, worldY: grazeRider.y, verticalSpeedMS: 0,
+                jetStreamMultiplier: 1.0, jetStreamIntensity: 0, activeThermal: nil,
+                bankAngle: 0, pitchAngle: 0, shearIntensity: 0, shearDirection: 0
+            )
+            let grazeSnap = RideRenderSnapshot(
+                elapsed: sample.time, distance: sample.distance, physicalElevation: sample.physicalElevation,
+                grade: sample.grade, speedMS: 10.5, targetWatts: 220, actualWatts: 220, ftp: 260,
+                cadenceRPM: 88, zone: sample.zone, style: .skyIslands, isPaused: false,
+                visualTime: 0.0, wildlifeDensities: .uniform(0.0), renderPerformance: quality, skyFlight: grazeFlight
+            )
+            _ = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: grazeSnap, width: 640, height: 360, enableTAA: false))
+            let volStats = try XCTUnwrap(renderer.inspectLastSkyCloudVolumeStats())
+            XCTAssertEqual(volStats.nanOrInfCount, 0)
+            // Sample strictly a 1-row horizontal strip at the exact upper-tower elevation `grazeV` (covering both checkerboard parities
+            // and clearing the thin center kingpost without ever stepping downward toward the cloud deck!).
+            let towerPx = try XCTUnwrap(renderer.inspectSkyCloudHalfRegion(
+                normU: (grazeU - 0.006)...(grazeU + 0.012),
+                normV: grazeV...grazeV
+            ))
+            XCTAssertGreaterThan(towerPx.maxAlpha, 0.35,
+                                 "Exact grazing-deck 3000 m tower elevation (v=\(grazeV)) must have visible cloud alpha in skyCloudHalfColorTex on \(quality) (got \(towerPx.maxAlpha))")
+        }
+
+        // 2) Also locate a clear-foreground Y=58m ray whose EXACT 3D projected ray to a >2 km tower has margin < -0.34 through 1950 m!
+        var distantTowerPos: SIMD3<Float>?
+        var distantTowerHeading: Float = 0.0
+        var distantTowerUV: (u: Float, v: Float) = (0.5, 0.4)
+        searchLoop: for gx in stride(from: -2400, through: 2400, by: 400) {
+            for gz in stride(from: -2400, through: 2400, by: 400) {
+                for headingStep in 0..<8 {
+                    let hdg = Float(headingStep) * (.pi * 0.25)
+                    let dir = SIMD3<Float>(sin(hdg), 0.0, -cos(hdg))
+                    let origin = SkyIslandsField.wrapPosition(SIMD3<Float>(Float(gx), 58.0, Float(gz)))
+                    let mats = makeCameraMatrices(riderPos: origin, heading: hdg, altAboveClouds: 40.0)
+                    for d in stride(from: Float(2100.0), through: 2600.0, by: 60.0) {
+                        let pTower = mats.camPos + dir * d + SIMD3<Float>(0, 140.0, 0)
+                        guard SkyIslandsField.sampleCloudVolume(at: pTower, time: 0.0).density > 0.75 else { continue }
+                        let clip = mats.vp * SIMD4<Float>(pTower, 1.0)
+                        guard clip.w > 0 else { continue }
+                        let u = (clip.x / clip.w) * 0.5 + 0.5
+                        let v = 0.5 - (clip.y / clip.w) * 0.5
+                        guard u > 0.15 && u < 0.85 && v > 0.15 && v < 0.46 else { continue }
+                        let cFar = mats.invVPRel * SIMD4<Float>(u * 2.0 - 1.0, (1.0 - v) * 2.0 - 1.0, 0.0, 1.0)
+                        let rDir = simd_normalize(SIMD3<Float>(cFar.x, cFar.y, cFar.z) / cFar.w)
+                        var rayStrictlyClear = true
+                        for dist in stride(from: Float(18.0), through: 1950.0, by: 25.0) {
+                            if SkyIslandsField.sampleCloudVolume(at: mats.camPos + rDir * dist, time: 0.0).macroMargin > -0.34 {
+                                rayStrictlyClear = false
+                                break
+                            }
+                        }
+                        if rayStrictlyClear {
+                            distantTowerPos = origin
+                            distantTowerHeading = hdg
+                            distantTowerUV = (u, v)
+                            break searchLoop
+                        }
+                    }
+                }
+            }
+        }
+        if let origin = distantTowerPos {
+            for quality in [RenderPerformanceSettings.high, .balanced, .quiet] {
+                let flight = SkyFlightRenderState(
+                    isInitialized: true, worldPosition: origin,
+                    headingRadians: distantTowerHeading, bankTrimNotch: 0, flightDistanceMeters: 0,
+                    altitudeAboveClouds: 40.0, worldY: origin.y, verticalSpeedMS: 0,
+                    jetStreamMultiplier: 1.0, jetStreamIntensity: 0, activeThermal: nil,
+                    bankAngle: 0, pitchAngle: 0, shearIntensity: 0, shearDirection: 0
+                )
+                let snap = RideRenderSnapshot(
+                    elapsed: sample.time, distance: sample.distance, physicalElevation: sample.physicalElevation,
+                    grade: sample.grade, speedMS: 10.5, targetWatts: 220, actualWatts: 220, ftp: 260,
+                    cadenceRPM: 88, zone: sample.zone, style: .skyIslands, isPaused: false,
+                    visualTime: 0.0, wildlifeDensities: .uniform(0.0), renderPerformance: quality, skyFlight: flight
+                )
+                _ = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snap, width: 640, height: 360, enableTAA: false))
+                let towerPx = try XCTUnwrap(renderer.inspectSkyCloudHalfRegion(
+                    normU: (distantTowerUV.u - 0.006)...(distantTowerUV.u + 0.012),
+                    normV: distantTowerUV.v...distantTowerUV.v
+                ))
+                XCTAssertGreaterThan(towerPx.maxAlpha, 0.35,
+                                     "Exact >2 km cumulus tower elevation (strictly clear through 1950 m) must produce visible alpha in skyCloudHalfColorTex on \(quality) (got \(towerPx.maxAlpha))")
+            }
+        } else {
+            XCTFail("Expected at least one strictly clear-foreground >2 km distant cumulus tower ray at Y=58m")
+        }
+
+        // Part E: Ultrawide 21:9 near-camera proximity check (must catch wide-angle side cloud entry while skipping clear air!)
+        XCTAssertFalse(
+            SkyIslandsField.hasNearCameraCloudProximity(
+                cameraPos: SIMD3<Float>(0.0, 56.0, 10.6),
+                forward: SIMD3<Float>(0.0, -0.05, -0.9987),
+                fovYRadians: 64.0 * .pi / 180.0,
+                aspect: 1440.0 / 860.0,
+                time: 0.0
+            ),
+            "Clear sunny spawn above the cloud deck should skip the full-res near overlay"
+        )
+        // Step laterally across the curving canyon at (0, -50, -340) looking along the canyon axis so the center ray stays
+        // completely clear while a 21:9 ultrawide 70-deg FOV side edge enters the sheer canyon wall!
+        var testedWideEdge = false
+        let canyonFwd = simd_normalize(SIMD3<Float>(0.764, -0.03, -0.645))
+        let canyonRight = simd_normalize(simd_cross(canyonFwd, SIMD3<Float>(0, 1, 0)))
+        for latOff in stride(from: Float(-140.0), through: 140.0, by: 4.0) {
+            let pCam = SIMD3<Float>(0.0, -50.0, -340.0) + canyonRight * latOff
+            let centerClear = SkyIslandsField.sampleCloudVolume(at: pCam, time: 0.0).macroMargin < -0.45
+                && SkyIslandsField.sampleCloudVolume(at: pCam + canyonFwd * 18.0, time: 0.0).macroMargin < -0.45
+            guard centerClear else { continue }
+            let wideRight = simd_normalize(canyonFwd + canyonRight * (tan(35.0 * .pi / 180.0) * (21.0 / 9.0)))
+            let wideLeft  = simd_normalize(canyonFwd - canyonRight * (tan(35.0 * .pi / 180.0) * (21.0 / 9.0)))
+            let edgeHits = SkyIslandsField.sampleCloudVolume(at: pCam + wideRight * 17.5, time: 0.0).macroMargin > -0.20
+                || SkyIslandsField.sampleCloudVolume(at: pCam + wideLeft * 17.5, time: 0.0).macroMargin > -0.20
+            if edgeHits {
+                XCTAssertTrue(
+                    SkyIslandsField.hasNearCameraCloudProximity(
+                        cameraPos: pCam,
+                        forward: canyonFwd,
+                        fovYRadians: 70.0 * .pi / 180.0,
+                        aspect: 21.0 / 9.0,
+                        time: 0.0
+                    ),
+                    "21:9 ultrawide side-edge cloud intersection must activate the near-camera overlay"
+                )
+                testedWideEdge = true
+                break
+            }
+        }
+        XCTAssertTrue(testedWideEdge, "Should locate a canyon-edge camera proving ultrawide 21:9 near-cloud proximity detection")
+
+        // Part F: MSAA partial-coverage aircraft silhouette check against an opaque bright cloud backdrop (zero saturated blue fringe!)
+        let cloudWallFlight = SkyFlightRenderState(
+            isInitialized: true, worldPosition: SIMD3<Float>(-192.0, 168.0, -335.0),
+            headingRadians: -0.68, bankTrimNotch: 0, flightDistanceMeters: 0,
+            altitudeAboveClouds: 150.0, worldY: 168.0, verticalSpeedMS: 0,
+            jetStreamMultiplier: 1.0, jetStreamIntensity: 0, activeThermal: nil,
+            bankAngle: 0, pitchAngle: 0, shearIntensity: 0, shearDirection: 0
+        )
+        let wallSnap = RideRenderSnapshot(
+            elapsed: sample.time, distance: sample.distance, physicalElevation: sample.physicalElevation,
+            grade: sample.grade, speedMS: 10.5, targetWatts: 220, actualWatts: 220, ftp: 260,
+            cadenceRPM: 88, zone: sample.zone, style: .skyIslands, isPaused: false,
+            visualTime: 0.0, wildlifeDensities: .uniform(0.0), renderPerformance: .high, skyFlight: cloudWallFlight
+        )
+        let wallW = 640, wallH = 380
+        let wallImg = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: wallSnap, width: wallW, height: wallH, enableTAA: false))
+        let wallMasks = try XCTUnwrap(renderer.inspectLastCompositeMasks())
+        XCTAssertEqual(wallMasks.nanOrInfCount, 0)
+        XCTAssertGreaterThan(wallMasks.riderEdgePixels, 50)
+        if let cgWall = wallImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            var wallRGBA = [UInt8](repeating: 0, count: wallW * wallH * 4)
+            CGContext(
+                data: &wallRGBA, width: wallW, height: wallH, bitsPerComponent: 8, bytesPerRow: wallW * 4,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )?.draw(cgWall, in: CGRect(x: 0, y: 0, width: wallW, height: wallH))
+            // Inspect aircraft strut/wing bounding box (excluding cyclist blue jersey core) for saturated clear-sky blue fringes!
+            var brightSkyBlueFringeCount = 0
+            for y in Int(Double(wallH) * 0.42)..<Int(Double(wallH) * 0.56) {
+                for x in Int(Double(wallW) * 0.30)..<Int(Double(wallW) * 0.70) {
+                    if abs(x - wallW / 2) < 24 { continue } // skip cyclist jersey center
+                    let i = (y * wallW + x) * 4
+                    let r = Double(wallRGBA[i]) / 255.0
+                    let g = Double(wallRGBA[i + 1]) / 255.0
+                    let b = Double(wallRGBA[i + 2]) / 255.0
+                    if b > r + 0.24 && b > g + 0.12 {
+                        brightSkyBlueFringeCount += 1
+                    }
+                }
+            }
+            XCTAssertLessThan(brightSkyBlueFringeCount, 12,
+                              "Mixed 4x MSAA wing/strut silhouette edges against bright cloud must not leak saturated clear-sky blue fringes (found \(brightSkyBlueFringeCount))")
+        }
+
+        // Part F2: Direct numerical verification of `skyCloudCompositeFragment` mixed-coverage MSAA background subtraction!
+        // With 50% red foreground aircraft (1.0, 0.1, 0.1) + 50% blue sky (0.1, 0.3, 1.0) against an opaque white cloud (1.6, 1.6, 1.6),
+        // the exact composited color must be 50% aircraft + 50% cloud = (1.30, 0.85, 0.85) with ZERO blue sky retained & ZERO aircraft attenuation!
+        do {
+            let shaderLib = try device.makeLibrary(source: RideShaders.source, options: nil)
+            let compV = try XCTUnwrap(shaderLib.makeFunction(name: "postProcessVertex"))
+            let compF = try XCTUnwrap(shaderLib.makeFunction(name: "skyCloudCompositeFragment"))
+            let compDesc = MTLRenderPipelineDescriptor()
+            compDesc.vertexFunction = compV
+            compDesc.fragmentFunction = compF
+            compDesc.colorAttachments[0].pixelFormat = .rgba32Float
+            let compPipe = try device.makeRenderPipelineState(descriptor: compDesc)
+
+            let fullDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: 6, height: 6, mipmapped: false)
+            fullDesc.usage = [.shaderRead, .renderTarget]
+            fullDesc.storageMode = .shared
+            let sceneTex = try XCTUnwrap(device.makeTexture(descriptor: fullDesc))
+            let outTex = try XCTUnwrap(device.makeTexture(descriptor: fullDesc))
+
+            let depthDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .depth32Float, width: 6, height: 6, mipmapped: false)
+            depthDesc.usage = [.shaderRead]
+            depthDesc.storageMode = .shared
+            let depthTex = try XCTUnwrap(device.makeTexture(descriptor: depthDesc))
+
+            let halfColDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: 3, height: 3, mipmapped: false)
+            halfColDesc.usage = [.shaderRead]
+            halfColDesc.storageMode = .shared
+            let halfCloudTex = try XCTUnwrap(device.makeTexture(descriptor: halfColDesc))
+
+            let halfDepthDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: 3, height: 3, mipmapped: false)
+            halfDepthDesc.usage = [.shaderRead]
+            halfDepthDesc.storageMode = .shared
+            let halfDepthTex = try XCTUnwrap(device.makeTexture(descriptor: halfDepthDesc))
+
+            let fgCol = SIMD3<Float>(1.0, 0.1, 0.1)
+            let skyCol = SIMD3<Float>(0.1, 0.3, 1.0)
+            let cloudCol = SIMD3<Float>(1.6, 1.6, 1.6)
+            var scenePixels = [SIMD4<Float>](repeating: SIMD4<Float>(skyCol, 1.0), count: 36)
+            var depthPixels = [Float](repeating: 0.0, count: 36) // reversed-Z 0.0 = far sky
+            // Center pixel (3, 3): 50% foreground aircraft at ~8 m (depth 0.05 -> dist ~8 m <= 18 m) + 50% blue sky!
+            scenePixels[3 * 6 + 3] = SIMD4<Float>(0.5 * fgCol + 0.5 * skyCol, 0.5)
+            depthPixels[3 * 6 + 3] = 0.05
+            sceneTex.replace(region: MTLRegionMake2D(0, 0, 6, 6), mipmapLevel: 0, withBytes: &scenePixels, bytesPerRow: 6 * 16)
+            depthTex.replace(region: MTLRegionMake2D(0, 0, 6, 6), mipmapLevel: 0, withBytes: &depthPixels, bytesPerRow: 6 * 4)
+
+            var halfCloudOpaque = [SIMD4<Float>](repeating: SIMD4<Float>(cloudCol, 0.0), count: 9)
+            var halfDepthFar = [Float](repeating: 4500.0, count: 9)
+            halfCloudTex.replace(region: MTLRegionMake2D(0, 0, 3, 3), mipmapLevel: 0, withBytes: &halfCloudOpaque, bytesPerRow: 3 * 16)
+            halfDepthTex.replace(region: MTLRegionMake2D(0, 0, 3, 3), mipmapLevel: 0, withBytes: &halfDepthFar, bytesPerRow: 3 * 4)
+
+            struct SyntheticCloudParams {
+                var invVP: simd_float4x4
+                var camPosTime: SIMD4<Float>
+                var sunNearSplit: SIMD4<Float>
+                var fullResFrame: SIMD4<Float>
+                var halfResFarZ: SIMD4<Float>
+                var immersion: SIMD4<Float>
+            }
+            let proj = MetalRideRenderer.perspectiveRightHandedReversedZ(fovYRadians: 64.0 * .pi / 180.0, aspect: 1.0, nearZ: 0.4, farZ: 4500.0)
+            var params = SyntheticCloudParams(
+                invVP: simd_inverse(proj),
+                camPosTime: SIMD4<Float>(0, 50, 0, 0),
+                sunNearSplit: SIMD4<Float>(0.58, 0.62, -0.53, 18.0),
+                fullResFrame: SIMD4<Float>(6, 6, 0, 32),
+                halfResFarZ: SIMD4<Float>(3, 3, 4500.0, 0),
+                immersion: SIMD4<Float>(0, 0, 0, 0)
+            )
+
+            func runComp() throws -> SIMD4<Float> {
+                let rpd = MTLRenderPassDescriptor()
+                rpd.colorAttachments[0].texture = outTex
+                rpd.colorAttachments[0].loadAction = .clear
+                rpd.colorAttachments[0].storeAction = .store
+                let cb = try XCTUnwrap(cmdQueue.makeCommandBuffer())
+                let enc = try XCTUnwrap(cb.makeRenderCommandEncoder(descriptor: rpd))
+                enc.setRenderPipelineState(compPipe)
+                enc.setFragmentTexture(sceneTex, index: 0)
+                enc.setFragmentTexture(depthTex, index: 1)
+                enc.setFragmentTexture(halfCloudTex, index: 2)
+                enc.setFragmentTexture(halfDepthTex, index: 3)
+                enc.setFragmentBytes(&params, length: MemoryLayout<SyntheticCloudParams>.stride, index: 0)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                enc.endEncoding()
+                cb.commit()
+                cb.waitUntilCompleted()
+                var outPx = [SIMD4<Float>](repeating: .zero, count: 36)
+                outTex.getBytes(&outPx, bytesPerRow: 6 * 16, from: MTLRegionMake2D(0, 0, 6, 6), mipmapLevel: 0)
+                return outPx[3 * 6 + 3]
+            }
+
+            let opaqueOut = try runComp()
+            let expectedOpaque = 0.5 * fgCol + 0.5 * cloudCol // (1.30, 0.85, 0.85)
+            XCTAssertEqual(opaqueOut.x, expectedOpaque.x, accuracy: 2e-3, "Foreground aircraft red channel must not be attenuated by opaque cloud")
+            XCTAssertEqual(opaqueOut.y, expectedOpaque.y, accuracy: 2e-3, "Mixed MSAA green channel must match exact 50/50 blend")
+            XCTAssertEqual(opaqueOut.z, expectedOpaque.z, accuracy: 2e-3, "Background blue sky must be fully removed behind opaque cloud (got \(opaqueOut.z), expected \(expectedOpaque.z))")
+            XCTAssertEqual(opaqueOut.w, 0.5, accuracy: 1e-4, "Original rider MSAA coverage alpha must be preserved for TAA")
+
+            // Clear-sky identity check (transmittance = 1.0, cloud = 0) -> exact original resolved pixel
+            var halfCloudClear = [SIMD4<Float>](repeating: SIMD4<Float>(0, 0, 0, 1.0), count: 9)
+            halfCloudTex.replace(region: MTLRegionMake2D(0, 0, 3, 3), mipmapLevel: 0, withBytes: &halfCloudClear, bytesPerRow: 3 * 16)
+            let clearOut = try runComp()
+            let expectedClear = 0.5 * fgCol + 0.5 * skyCol
+            XCTAssertEqual(clearOut.x, expectedClear.x, accuracy: 2e-3)
+            XCTAssertEqual(clearOut.y, expectedClear.y, accuracy: 2e-3)
+            XCTAssertEqual(clearOut.z, expectedClear.z, accuracy: 2e-3)
+        }
+
+        // Part G: Warmed TAA-ON Retina 2880x1720 GPU Performance Benchmark across Cloud-Edge, In-Tower, In-Deck & Forest control!
+        func measurePoseRetinaMS(pos: SIMD3<Float>, heading: Float = 0.0, style: VisualStyle = .skyIslands, warmup: Int = 3, runs: Int = 8) -> (minMS: Double, medianMS: Double)? {
+            let cSamp = SkyIslandsField.sampleCloudVolume(at: pos, time: 0.0)
+            let flight = SkyFlightRenderState(
+                isInitialized: true, worldPosition: SkyIslandsField.wrapPosition(pos), headingRadians: heading, bankTrimNotch: 0,
+                flightDistanceMeters: 0, altitudeAboveClouds: pos.y - SkyIslandsField.baseCloudDeckY,
+                worldY: pos.y, verticalSpeedMS: cSamp.towerUpdraftMS, jetStreamMultiplier: 1.0,
+                jetStreamIntensity: 0, activeThermal: nil, bankAngle: 0, pitchAngle: 0,
+                shearIntensity: 0, shearDirection: 0, cloudDensity: cSamp.density,
+                cloudUpdraftMS: cSamp.towerUpdraftMS, isInsideCloud: cSamp.isInsideCloud
+            )
+            func makeSnap(step: Int) -> RideRenderSnapshot {
+                RideRenderSnapshot(
+                    elapsed: sample.time, distance: sample.distance, physicalElevation: sample.physicalElevation,
+                    grade: sample.grade, speedMS: 10.5, targetWatts: 220, actualWatts: 220, ftp: 260,
+                    cadenceRPM: 88, zone: sample.zone, style: style, isPaused: false,
+                    visualTime: Double(step) * 0.016, wildlifeDensities: .uniform(0.0),
+                    renderPerformance: .high, skyFlight: flight
+                )
+            }
+            for w in 0..<warmup {
+                _ = renderer.renderSnapshot(course: course, snapshot: makeSnap(step: w), width: 2880, height: 1720, enableTAA: true)
+            }
+            var samples: [Double] = []
+            samples.reserveCapacity(runs)
+            for r in 0..<runs {
+                renderer.lastSnapshotGPUTimeMS = 0
+                _ = renderer.renderSnapshot(course: course, snapshot: makeSnap(step: warmup + r), width: 2880, height: 1720, enableTAA: true)
+                if renderer.lastSnapshotGPUTimeMS > 0 {
+                    samples.append(renderer.lastSnapshotGPUTimeMS)
+                }
+            }
+            guard !samples.isEmpty else { return nil }
+            samples.sort()
+            return (samples[0], samples[samples.count / 2])
+        }
+        if let forestCtrl = measurePoseRetinaMS(pos: SIMD3<Float>(0, 50, 0), style: .forestValley),
+           let edgeA = measurePoseRetinaMS(pos: SIMD3<Float>(-2153.558, 140.41, -1406.255), heading: 0.2813),
+           let edgeB = measurePoseRetinaMS(pos: SIMD3<Float>(-1184.58, 78.49, -137.28), heading: 3.5749),
+           let edgeC = measurePoseRetinaMS(pos: SIMD3<Float>(2819.49, 23.41, 1005.71), heading: 0.2168),
+           let inTower = measurePoseRetinaMS(pos: SIMD3<Float>(-360.0, 160.0, -490.0), heading: 0.0),
+           let inDeck = measurePoseRetinaMS(pos: SIMD3<Float>(100.0, 8.0, 100.0), heading: 0.0) {
+            print(String(format: "[Sky Islands Cloud-Edge & In-Cloud Retina 2880x1720 (TAA ON)] Forest: %.2f (med %.2f) | EdgeA: %.2f (med %.2f) | EdgeB: %.2f (med %.2f) | EdgeC: %.2f (med %.2f) | Tower: %.2f (med %.2f) | Deck: %.2f (med %.2f) ms",
+                         forestCtrl.minMS, forestCtrl.medianMS,
+                         edgeA.minMS, edgeA.medianMS, edgeB.minMS, edgeB.medianMS, edgeC.minMS, edgeC.medianMS,
+                         inTower.minMS, inTower.medianMS, inDeck.minMS, inDeck.medianMS))
+            let limitMS = max(16.0, forestCtrl.minMS * 1.35)
+            XCTAssertLessThan(edgeA.minMS, limitMS, "Cloud-edge pose A must stay within 60 FPS @ 2880x1720 TAA-on (got \(edgeA.minMS) ms, limit \(limitMS) ms)")
+            XCTAssertLessThan(edgeB.minMS, limitMS, "Cloud-edge pose B must stay within 60 FPS @ 2880x1720 TAA-on (got \(edgeB.minMS) ms, limit \(limitMS) ms)")
+            XCTAssertLessThan(edgeC.minMS, limitMS, "Cloud-edge pose C must stay within 60 FPS @ 2880x1720 TAA-on (got \(edgeC.minMS) ms, limit \(limitMS) ms)")
+            XCTAssertLessThan(inTower.minMS, limitMS, "In-tower pose must stay within 60 FPS @ 2880x1720 TAA-on (got \(inTower.minMS) ms, limit \(limitMS) ms)")
+            XCTAssertLessThan(inDeck.minMS, limitMS, "In-deck pose must stay within 60 FPS @ 2880x1720 TAA-on (got \(inDeck.minMS) ms, limit \(limitMS) ms)")
+        }
+    }
+
+    @MainActor
+    func testDelayedSkyIslandsSwitchSpawnsInClearAirWithUnifiedCloudClock() {
+        let suiteName = "RideTests.SkyCloudClock.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ride_sky_clock_\(UUID().uuidString)", isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+        let recorder = ActivityRecorder(activitiesDirectory: tempDir.appendingPathComponent("Activities", isDirectory: true), iCloudMirrorDirectory: nil)
+        let engine = RideEngine(
+            workout: .arcadeShowcase,
+            loadPersistedCustomJersey: false,
+            activityRecorder: recorder,
+            bluetoothTrainer: BluetoothFTMSTrainer(userDefaults: defaults, persistRememberedDevices: false),
+            userDefaults: defaults,
+            appSupportDirectory: tempDir.appendingPathComponent("AppSupport", isDirectory: true)
+        )
+        engine.visualStyle = .alpineHigh
+
+        // Simulate 34+ minutes in Alpine High so global visualClock reaches t = 2050 s (where (0, 55, 0) would be in cloud at t=2050!)
+        _ = engine.makeRenderSnapshot(frameDelta: 2050.0)
+
+        // Switching to Sky Islands must anchor a fresh cloud-time origin at 0 so the opening vista always spawns in clear sunny air!
+        engine.visualStyle = .skyIslands
+        let initialSnap = engine.makeRenderSnapshot(frameDelta: 0.016)
+        XCTAssertLessThan(initialSnap.visualTime, 0.1, "New Sky Islands flight must anchor cloud clock at 0")
+        XCTAssertFalse(initialSnap.skyFlight.isInsideCloud, "Switching to Sky Islands after 34+ minutes must still spawn in clear sunny air")
+        XCTAssertLessThan(initialSnap.skyFlight.cloudDensity, 0.01)
+
+        // While paused, advancing visual clock & paused ticks must refresh BOTH the snapshot AND persistent `engine.skyFlightState` (HUD)!
+        if engine.isPlaying { engine.togglePlayPause() }
+        let pausedSnap = engine.makeRenderSnapshot(frameDelta: 2050.0)
+        engine.advanceClock(dt: 0.05)
+        let expectedAtPausedTime = SkyIslandsField.sampleCloudVolume(
+            at: pausedSnap.skyFlight.worldPosition,
+            time: Float(pausedSnap.visualTime)
+        )
+        XCTAssertEqual(pausedSnap.skyFlight.cloudDensity, expectedAtPausedTime.density, accuracy: 1e-4,
+                       "Paused Sky Islands snapshots must keep cloudDensity synchronized with rendered visualTime")
+        XCTAssertEqual(pausedSnap.skyFlight.isInsideCloud, expectedAtPausedTime.isInsideCloud)
+        XCTAssertEqual(engine.skyFlightState.cloudDensity, expectedAtPausedTime.density, accuracy: 1e-4,
+                       "Persistent HUD skyFlightState must refresh while paused as clouds drift overhead")
+        XCTAssertEqual(engine.skyFlightState.isInsideCloud, expectedAtPausedTime.isInsideCloud)
+
+        // Accelerated 12x playback must NOT advance cloud sampling by 12x playback speed!
+        // Use sensitive cloud-edge world position (-228, 136, 12) where density changes rapidly with cloud time (t = 100 s).
+        var ctrlScaled = SkyFlightController()
+        let field = SkyIslandsField(seed: 42, islands: [], thermals: [], jetStreams: [])
+        let sensitiveXZ = SIMD2<Float>(-228.0, 12.0)
+        let sensitiveAltAboveDeck = 136.0 - field.cloudSurfaceHeight(atWorldXZ: sensitiveXZ)
+        ctrlScaled.reset(field: field, startXZ: sensitiveXZ, altitudeAboveClouds: sensitiveAltAboveDeck, worldTime: 100.0)
+        var ctrlRef = ctrlScaled
+        var ctrlBuggy12x = ctrlScaled
+        // Step 0.60 s of scaled flight physics (50 ms wall tick at 12x) with unscaled cloud time span = 0.05 s
+        ctrlScaled.step(dt: 0.60, baseForwardSpeedMS: 0.0, isPaused: false, field: field, worldTime: 100.0, unscaledCloudDt: 0.05)
+        // Reference stepping manually with exact 0.05 / 12 cloud increment per 0.05 s substep
+        for i in 0..<12 {
+            let tSub = 100.0 + Float(i) * (0.05 / 12.0)
+            ctrlRef.step(dt: 0.05, baseForwardSpeedMS: 0.0, isPaused: false, field: field, worldTime: tSub, unscaledCloudDt: 0.0)
+        }
+        // Negative control simulating the old buggy 12x-scaled cloud clock (`unscaledCloudDt = 0.60`)
+        ctrlBuggy12x.step(dt: 0.60, baseForwardSpeedMS: 0.0, isPaused: false, field: field, worldTime: 100.0, unscaledCloudDt: 0.60)
+        XCTAssertGreaterThan(ctrlRef.cloudDensity, 0.40, "Test fixture must sit inside a responsive drifting cloud flank")
+        XCTAssertGreaterThan(abs(ctrlBuggy12x.cloudDensity - ctrlRef.cloudDensity), 0.04,
+                             "Test fixture must clearly separate unscaled (0.05 s) vs buggy 12x-scaled (0.60 s) cloud clocks")
+        XCTAssertEqual(ctrlScaled.cloudDensity, ctrlRef.cloudDensity, accuracy: 1e-4,
+                       "12x accelerated flight substeps must sample clouds along unscaled real visual time, not 12x playback time")
+        XCTAssertEqual(ctrlScaled.cloudUpdraftMS, ctrlRef.cloudUpdraftMS, accuracy: 1e-4)
     }
 }

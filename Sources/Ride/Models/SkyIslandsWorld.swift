@@ -481,19 +481,61 @@ public struct SkyJetStream: Identifiable, Sendable {
     }
 }
 
+/// Point sample of the deterministic 6400×6400 m periodic 3D volumetric cloudscape.
+/// Mirrors the GPU macro cloud field (`evalSkyCloudMacro` in `RideShaders.swift`) 1:1.
+public struct SkyCloudVolumeSample: Sendable, Equatable {
+    /// Macro volumetric cloud density in `[0...1]` (`0` = clear air, `1` = dense cumulus core).
+    public let density: Float
+    /// Convective upward air velocity inside rising cumulus towers / domes in m/s (`0...~9.0`).
+    public let towerUpdraftMS: Float
+    /// True when the sample lies inside visible volumetric cloud mist (`density >= SkyIslandsField.cloudInsideDensityThreshold`).
+    public let isInsideCloud: Bool
+    /// Local normalized height inside the active cloud structure `[0...1]` (`0` = shadowed base, `1` = sunlit crown).
+    public let heightFraction: Float
+    /// Signed macro boundary margin (positive inside macro cloud volume, negative in clear air).
+    public let macroMargin: Float
+
+    public init(
+        density: Float,
+        towerUpdraftMS: Float,
+        isInsideCloud: Bool,
+        heightFraction: Float,
+        macroMargin: Float
+    ) {
+        self.density = density
+        self.towerUpdraftMS = towerUpdraftMS
+        self.isInsideCloud = isInsideCloud
+        self.heightFraction = heightFraction
+        self.macroMargin = macroMargin
+    }
+}
+
 /// Complete deterministic open-3D toroidal Sky Islands archipelago, thermal columns, and jet streams.
 /// Wraps seamlessly across `[-halfWorldExtent, +halfWorldExtent)` in both X and Z with zero edges or corridor walls.
 public struct SkyIslandsField: Sendable {
-    /// Total periodic world extent along X and Z (meters). Exact multiple of 16, 32, 64, 128, and 256 m clipmap steps.
+    /// Total periodic world extent along X and Z (meters).
     public static let worldExtent: Float = 6400.0
     /// Half world extent (`±3200.0 m`).
     public static let halfWorldExtent: Float = 3200.0
-    /// Baseline elevation of the undulating cloud sea deck (world Y meters).
+    /// Baseline elevation of the lower undulating cloud deck (world Y meters).
     public static let baseCloudDeckY: Float = 20.0
-    /// Near-field world-snapped cloud-sea mesh lattice step (meters, exact divisor of `worldExtent`: 6400 / 16 = 400).
-    public static let cloudNearGridStep: Float = 16.0
-    public static let minCloudClearanceMeters: Float = 3.8
-    public static let maxAltitudeAboveCloudMeters: Float = 155.0
+    /// Soft generous lower abyssal flight floor well below the deep plunging cloud rift bottoms (world Y meters).
+    public static let abyssFloorY: Float = -180.0
+    /// Generous upper sky altitude ceiling above the tallest cumulus congestus tower crowns (world Y meters).
+    public static let skyCeilingY: Float = 460.0
+    /// Vertical bounds of the 3D volumetric cloud field (world Y meters).
+    public static let cloudVolumeMinY: Float = -195.0
+    public static let cloudVolumeMaxY: Float = 435.0
+    /// Density threshold at which the aircraft is considered inside volumetric cloud mist.
+    public static let cloudInsideDensityThreshold: Float = 0.15
+    /// Default spawn clearance above the baseline cloud deck (places spawn in crisp sunny air overlooking the rift & towers).
+    public static let defaultSpawnAltitudeAboveDeck: Float = 26.0
+    /// Rational unit horizontal cloud drift vector `(4/5, -3/5)` preserving exact 6400 m toroidal periodicity.
+    public static let cloudWindDirXZ = SIMD2<Float>(0.80, -0.60)
+    /// Slow majestic drift speed of the lower cloud deck and cumulus castles (m/s).
+    public static let cloudDeckWindSpeedMS: Float = 1.6
+    /// Gentle mid-air drift speed of isolated cumulus puffs (m/s).
+    public static let cloudPuffWindSpeedMS: Float = 4.5
 
     public let seed: UInt64
     public let islands: [SkyIsland]
@@ -606,35 +648,405 @@ public struct SkyIslandsField: Sendable {
         return Self.baseCloudDeckY + massifLift + billow
     }
 
-    /// Evaluates the exact world-snapped Ring 0 cloud-sea mesh triangle height at `worldXZ`,
-    /// returning `max(continuousHeight, renderedTriangleHeight)` so the Gossamer aircraft
-    /// never clips a single rendered cloud triangle anywhere in the 6400×6400 m basin.
-    public func renderedCloudSurfaceHeight(atWorldXZ xz: SIMD2<Float>) -> Float {
-        let continuousY = cloudSurfaceHeight(atWorldXZ: xz)
-        let step = Self.cloudNearGridStep
-        let ix = floor(xz.x / step)
-        let iz = floor(xz.y / step)
-        let x0 = ix * step
-        let z0 = iz * step
-        let x1 = (ix + 1.0) * step
-        let z1 = (iz + 1.0) * step
+    // MARK: - Periodic 3D Volumetric Cloud Field (1:1 CPU / GPU Macro Volume Evaluator)
 
-        let y00 = cloudSurfaceHeight(atWorldXZ: SIMD2<Float>(x0, z0))
-        let y10 = cloudSurfaceHeight(atWorldXZ: SIMD2<Float>(x1, z0))
-        let y01 = cloudSurfaceHeight(atWorldXZ: SIMD2<Float>(x0, z1))
-        let y11 = cloudSurfaceHeight(atWorldXZ: SIMD2<Float>(x1, z1))
+    @inline(__always)
+    private static func wrap6400(_ v: Float) -> Float {
+        guard v.isFinite else { return 0.0 }
+        return v - floor(v * (1.0 / 6400.0)) * 6400.0
+    }
 
-        // Exact same diagonal split as SkyIslandsMeshBuilder.buildCloudSeaClipmapMesh:
-        // Triangle 0: (p00, p01, p10) where u + v <= 1; Triangle 1: (p10, p01, p11) where u + v >= 1.
-        let u = max(0.0, min(1.0, (xz.x - x0) / step))
-        let v = max(0.0, min(1.0, (xz.y - z0) / step))
-        let triY: Float
-        if u + v <= 1.0 {
-            triY = y00 + (y10 - y00) * u + (y01 - y00) * v
-        } else {
-            triY = y11 + (y01 - y11) * (1.0 - u) + (y10 - y11) * (1.0 - v)
+    /// Deterministic 32-bit PCG integer hash (100% bit-for-bit identical to Metal `skyCloudHashU32` — zero float FMA/fract drift!).
+    @inline(__always)
+    private static func cloudHashU32(_ v: UInt32) -> UInt32 {
+        let x = v &* 747_796_405 &+ 2_891_336_453
+        let word = ((x >> ((x >> 28) &+ 4)) ^ x) &* 277_803_737
+        return (word >> 22) ^ word
+    }
+
+    /// Exact bit-for-bit parity with Metal `skyCloudCellHash3(uint, uint, uint)` in `RideShaders.swift`.
+    @inline(__always)
+    private static func cloudCellHash3(_ icx: Int, _ icz: Int, salt: UInt32) -> SIMD3<Float> {
+        let base = UInt32(bitPattern: Int32(icx)) &* 374_761_393
+            &+ UInt32(bitPattern: Int32(icz)) &* 668_265_263
+            &+ salt &* 1_442_695_041
+        let h0 = cloudHashU32(base)
+        let h1 = cloudHashU32(base &+ 0x9E37_79B9)
+        let h2 = cloudHashU32(base &+ 0x3C6E_F372)
+        let inv24: Float = 1.0 / 16_777_216.0
+        return SIMD3<Float>(
+            Float(h0 >> 8) * inv24,
+            Float(h1 >> 8) * inv24,
+            Float(h2 >> 8) * inv24
+        )
+    }
+
+    @inline(__always)
+    private static func sminCloud(_ a: Float, _ b: Float, _ k: Float) -> Float {
+        let h = max(0.0, min(1.0, 0.5 + 0.5 * (b - a) / k))
+        return b + (a - b) * h - k * h * (1.0 - h)
+    }
+
+    /// Evaluates the deterministic 100% `6400×6400 m` toroidally periodic 3D volumetric cloudscape at `worldPos` & `time`:
+    /// 1. Lower billowing cumulus-stratus deck (`Y ≈ -155…+38 m`) carved by deep plunging canyon rifts (`140–185 m` deep) + lower rift-floor shreds.
+    /// 2. Towering multi-lobed cumulus castles (`cumulus congestus`, `Y ≈ +25…+415 m`) with buoyant convective updraft cores (`+5.6…+9.0 m/s`).
+    /// 3. Detached mid-altitude drifting cumulus puffs (`Y ≈ +55…+270 m`, `50–115 m` across) gently sailing with the wind.
+    /// Mirrors GPU `evalSkyCloudMacro(worldPos, t)` 1:1 in float32.
+    public static func sampleCloudVolume(at worldPos: SIMD3<Float>, time: Float = 0.0) -> SkyCloudVolumeSample {
+        guard worldPos.x.isFinite, worldPos.y.isFinite, worldPos.z.isFinite else {
+            return SkyCloudVolumeSample(density: 0, towerUpdraftMS: 0, isInsideCloud: false, heightFraction: 0.5, macroMargin: -1.0)
         }
-        return max(continuousY, triY)
+        let y = worldPos.y
+        if y < -200.0 || y > 440.0 {
+            return SkyCloudVolumeSample(density: 0, towerUpdraftMS: 0, isInsideCloud: false, heightFraction: y > 0 ? 1.0 : 0.0, macroMargin: -1.0)
+        }
+        let safeTime = time.isFinite ? time : 0.0
+        let k0: Float = (.pi * 2.0) / 6400.0
+
+        let deckOffX = wrap6400(cloudWindDirXZ.x * (safeTime * cloudDeckWindSpeedMS))
+        let deckOffZ = wrap6400(cloudWindDirXZ.y * (safeTime * cloudDeckWindSpeedMS))
+        let pxDeck = wrap6400(worldPos.x + deckOffX)
+        let pzDeck = wrap6400(worldPos.z + deckOffZ)
+
+        var deckDens: Float = 0.0
+        var deckMargin: Float = -1.0
+        var deckH: Float = 0.5
+        var shredDens: Float = 0.0
+        var shredMargin: Float = -1.0
+
+        // 1. Lower Billowing Cloud Deck with Deep Plunging Canyon Rifts + Abyssal Floor Shreds
+        if y < 68.0 {
+            let ax = pxDeck * k0
+            let az = pzDeck * k0
+
+            let warpX = 0.34 * sin(ax * 3.0 - az * 2.0 + 0.70) + 0.15 * cos(ax * 5.0 + az * 4.0 - 1.20)
+            let warpZ = 0.34 * cos(ax * 2.0 + az * 3.0 - 0.50) + 0.15 * sin(ax * 4.0 - az * 5.0 + 1.80)
+            let qx = ax + warpX
+            let qz = az + warpZ
+
+            let canyonA = abs(sin(qx * 3.0 + qz * 2.0 + 0.088))
+            let canyonB = abs(sin(qx * 2.0 - qz * 3.0 - 1.75))
+            let riftRaw = min(canyonA, canyonB)
+
+            // Organic billowing canyon wall terraces & overhanging ledges along the 170 m vertical cloud cliffs
+            let wallShelf = sin(y * 0.025 + qx * 7.0 - qz * 5.0) * 0.068
+                          + cos(y * 0.044 - qx * 5.0 + qz * 8.0) * 0.042
+            let riftHalfW = 0.18 + smoothstepFloat(-150.0, 22.0, y) * 0.15
+            let wallDist = (riftRaw + wallShelf) - riftHalfW
+            let deckWallMask = smoothstepFloat(-0.09, 0.15, wallDist)
+
+            let baseWave = sin(ax * 5.0 + az * 4.0 + 0.4) * cos(ax * 4.0 - az * 6.0 - 0.8)
+            let medWave = sin(ax * 11.0 - az * 9.0 + 1.3) * 0.55 + cos(ax * 17.0 + az * 13.0 - 0.6) * 0.30
+            let deckTopY = 18.0 + baseWave * 15.0 + medWave * 8.5
+            let deckBotY = -152.0 + sin(ax * 4.0 - az * 3.0 + 0.9) * 14.0
+
+            let topFade = 1.0 - smoothstepFloat(deckTopY - 14.0, deckTopY + 5.0, y)
+            let botFade = smoothstepFloat(deckBotY - 12.0, deckBotY + 22.0, y)
+            deckDens = topFade * botFade * deckWallMask * 0.92
+
+            let vertMargin = min((deckTopY + 6.0 - y) / 26.0, (y - (deckBotY - 12.0)) / 30.0)
+            let horizMargin = wallDist / 0.14
+            deckMargin = min(vertMargin, horizMargin)
+            let upperBandH = max(0.0, min(1.0, (y - (deckTopY - 95.0)) / 95.0))
+            let fullSpanH = max(0.0, min(1.0, (y - deckBotY) / max(1.0, deckTopY - deckBotY)))
+            deckH = upperBandH * 0.72 + fullSpanH * 0.28
+
+            // Ethereal misty lower stratus shreds drifting across the deep rift floor (Y ~ -192..-126 m)
+            if y < -120.0 {
+                let shredWave = 0.5 + 0.5 * sin(ax * 13.0 + az * 11.0 + 1.1) * cos(ax * 19.0 - az * 15.0 - 0.7)
+                let shredEnv = smoothstepFloat(-192.0, -168.0, y) * (1.0 - smoothstepFloat(-152.0, -126.0, y))
+                shredDens = smoothstepFloat(0.38, 0.84, shredWave) * shredEnv * 0.44
+                shredMargin = shredEnv > 0.001 ? ((shredWave - 0.38) * 1.4 - (1.0 - shredEnv) * 0.8) : -1.0
+            }
+        }
+
+        // 2. Towering Multi-Lobed Cumulus Castles (periodic 8x8 grid of 800 m cells -> exact 6400 m period!)
+        var towerDens: Float = 0.0
+        var towerMargin: Float = -1.0
+        var towerH: Float = 0.5
+        var updraftMS: Float = 0.0
+
+        if y > -20.0 && y < 435.0 {
+            let cellSize: Float = 800.0
+            let invCellSize: Float = 1.0 / 800.0
+            let baseCX = floor(pxDeck * invCellSize - 0.5)
+            let baseCZ = floor(pzDeck * invCellSize - 0.5)
+
+            for oz in 0...1 {
+                for ox in 0...1 {
+                    let cx = baseCX + Float(ox)
+                    let cz = baseCZ + Float(oz)
+                    let wcx = cx - floor(cx * 0.125) * 8.0
+                    let wcz = cz - floor(cz * 0.125) * 8.0
+                    let icx = Int((wcx + 0.5).rounded(.towardZero)) & 7
+                    let icz = Int((wcz + 0.5).rounded(.towardZero)) & 7
+
+                    let h0 = cloudCellHash3(icx, icz, salt: 17)
+
+                    var active = h0.x < 0.72
+                    var fx = 0.24 + 0.52 * h0.y
+                    var fz = 0.24 + 0.52 * h0.z
+                    var isHero = false
+                    var rBase: Float = 0.0
+                    var yTop: Float = 0.0
+                    var ang: Float = 0.0
+
+                    // Periodic hero cumulus castles framing the opening vista while keeping spawn (0, 50, 0) in crisp clear air
+                    if icx == 7 && icz == 7 {
+                        active = true; isHero = true; fx = 0.55; fz = 0.3875; rBase = 170.0; yTop = 345.0; ang = 0.85
+                    } else if icx == 0 && icz == 7 {
+                        active = true; isHero = true; fx = 0.5375; fz = 0.2375; rBase = 185.0; yTop = 385.0; ang = 2.35
+                    } else if icx == 7 && icz == 6 {
+                        active = true; isHero = true; fx = 0.7375; fz = 0.525; rBase = 195.0; yTop = 415.0; ang = 4.10
+                    } else if icx == 0 && icz == 6 {
+                        active = true; isHero = true; fx = 0.35; fz = 0.3125; rBase = 175.0; yTop = 360.0; ang = 5.20
+                    } else if (icx == 0 || icx == 7) && icz == 0 {
+                        fz = max(fz, 0.44)
+                    }
+
+                    guard active else { continue }
+
+                    let dx = pxDeck - (cx + fx) * cellSize
+                    let dz = pzDeck - (cz + fz) * cellSize
+                    let d2XZ = dx * dx + dz * dz
+                    if d2XZ > 104_000.0 { continue }
+
+                    if !isHero {
+                        let h1 = cloudCellHash3(icx, icz, salt: 43)
+                        rBase = 115.0 + 75.0 * h1.x
+                        yTop = 215.0 + 185.0 * h1.y
+                        ang = h1.z * 6.2831853
+                    }
+
+                    let maxR = rBase * 1.65
+                    if d2XZ > maxR * maxR { continue }
+
+                    let ca = cos(ang)
+                    let sa = sin(ang)
+
+                    // Lobe 0: broad flat-bottomed cumulus shelf pedestal emerging organically from the lower cloud deck
+                    let r0xz = rBase * 1.18
+                    let dy0Raw = y - 48.0
+                    let dy0 = (dy0Raw < 0.0 ? dy0Raw * 1.45 : dy0Raw) / 50.0
+                    let d0 = sqrt((dx * dx + dz * dz) / (r0xz * r0xz) + dy0 * dy0)
+
+                    // Lobe 1: leaning main convective column (broken off-axis so towers read craggy, never stacked spheres!)
+                    let lean1 = max(0.0, (y - 40.0) / max(1.0, yTop)) * rBase * 0.26
+                    let ox1 = dx - ca * (rBase * 0.18 + lean1) + sa * rBase * 0.10
+                    let oz1 = dz - sa * (rBase * 0.18 + lean1) - ca * rBase * 0.10
+                    let r1xz = rBase * 0.72
+                    let dy1 = (y - yTop * 0.44) / (yTop * 0.32)
+                    let d1 = sqrt((ox1 * ox1 + oz1 * oz1) / (r1xz * r1xz) + dy1 * dy1)
+
+                    // Lobe 2: stepped asymmetric lower-flank cauliflower shoulder turret
+                    let ox2 = dx + ca * rBase * 0.44 - sa * rBase * 0.22
+                    let oz2 = dz + sa * rBase * 0.44 + ca * rBase * 0.22
+                    let r2xz = rBase * 0.60
+                    let dy2 = (y - yTop * 0.48) / (yTop * 0.24)
+                    let d2 = sqrt((ox2 * ox2 + oz2 * oz2) / (r2xz * r2xz) + dy2 * dy2)
+
+                    // Lobe 3: dramatic overhanging asymmetric cumulus congestus summit crown
+                    let ox3 = dx - (ca * 0.26 - sa * 0.24) * rBase
+                    let oz3 = dz - (sa * 0.26 + ca * 0.24) * rBase
+                    let r3xz = rBase * 0.56
+                    let dy3 = (y - yTop * 0.80) / (yTop * 0.23)
+                    let d3 = sqrt((ox3 * ox3 + oz3 * oz3) / (r3xz * r3xz) + dy3 * dy3)
+
+                    let dUnion = sminCloud(sminCloud(d0, d1, 0.26), sminCloud(d2, d3, 0.26), 0.26)
+                    let m = 1.0 - dUnion
+                    if m > towerMargin {
+                        towerMargin = m
+                        towerH = max(0.0, min(1.0, (y - 18.0) / max(1.0, yTop - 18.0)))
+                    }
+                    let dens = smoothstepFloat(-0.08, 0.36, m) * 0.96
+                    if dens > towerDens {
+                        towerDens = dens
+                    }
+                    if m > -0.04 {
+                        let coreFactor = smoothstepFloat(-0.04, 0.45, m)
+                        let vertBuoy = smoothstepFloat(8.0, 52.0, y) * (1.0 - smoothstepFloat(yTop * 0.80, yTop + 8.0, y))
+                        let peakUp = 5.6 + 3.4 * max(0.0, min(1.0, (yTop - 210.0) / 190.0))
+                        updraftMS = max(updraftMS, peakUp * coreFactor * vertBuoy)
+                    }
+                }
+            }
+        }
+
+        // 3. Isolated Drifting Mid-Altitude Cumulus Puffs (periodic 16x16 grid of 400 m cells -> exact 6400 m period!)
+        var puffDens: Float = 0.0
+        var puffMargin: Float = -1.0
+        var puffH: Float = 0.5
+
+        if y > 38.0 && y < 305.0 {
+            let puffOffX = wrap6400(cloudWindDirXZ.x * (safeTime * cloudPuffWindSpeedMS))
+            let puffOffZ = wrap6400(cloudWindDirXZ.y * (safeTime * cloudPuffWindSpeedMS))
+            let pxPuff = wrap6400(worldPos.x + puffOffX)
+            let pzPuff = wrap6400(worldPos.z + puffOffZ)
+
+            let cellSize: Float = 400.0
+            let invCellSize: Float = 1.0 / 400.0
+            let baseCX = floor(pxPuff * invCellSize - 0.5)
+            let baseCZ = floor(pzPuff * invCellSize - 0.5)
+
+            for oz in 0...1 {
+                for ox in 0...1 {
+                    let cx = baseCX + Float(ox)
+                    let cz = baseCZ + Float(oz)
+                    let wcx = cx - floor(cx * 0.0625) * 16.0
+                    let wcz = cz - floor(cz * 0.0625) * 16.0
+                    let icx = Int((wcx + 0.5).rounded(.towardZero)) & 15
+                    let icz = Int((wcz + 0.5).rounded(.towardZero)) & 15
+
+                    let h0 = cloudCellHash3(icx, icz, salt: 71)
+
+                    var active = h0.x < 0.72
+                    var fx = 0.24 + 0.52 * h0.y
+                    var fz = 0.24 + 0.52 * h0.z
+                    var isHero = false
+                    var rPuff: Float = 0.0
+                    var hPuff: Float = 0.0
+                    var yPuff: Float = 0.0
+                    var ang: Float = 0.0
+
+                    // Periodic hero mid-air puffs: frame spawn vista & cast crisp 3D cloud shadows across welcome islands!
+                    if icx == 0 && icz == 15 {
+                        // Sunward overhead of Welcome Island 0 (+74, 55, -172) along sunDir (+0.58, +0.62, -0.53)
+                        active = true; isHero = true; fx = 0.42; fz = 0.355; rPuff = 45.0; hPuff = 22.0; yPuff = 136.0; ang = 0.65
+                    } else if icx == 15 && icz == 15 {
+                        active = true; isHero = true; fx = 0.80; fz = 0.18; rPuff = 38.0; hPuff = 18.0; yPuff = 152.0; ang = 2.15
+                    } else if icx == 0 && icz == 14 {
+                        active = true; isHero = true; fx = 0.16; fz = 0.72; rPuff = 46.0; hPuff = 21.0; yPuff = 196.0; ang = 3.80
+                    } else if icx == 15 && icz == 14 {
+                        active = true; isHero = true; fx = 0.74; fz = 0.38; rPuff = 48.0; hPuff = 24.0; yPuff = 185.0; ang = 5.10
+                    }
+
+                    guard active else { continue }
+
+                    let dx = pxPuff - (cx + fx) * cellSize
+                    let dz = pzPuff - (cz + fz) * cellSize
+                    let d2XZ = dx * dx + dz * dz
+                    if d2XZ > 10_800.0 { continue }
+
+                    if !isHero {
+                        let h1 = cloudCellHash3(icx, icz, salt: 97)
+                        rPuff = 26.0 + 30.0 * h1.x
+                        hPuff = 14.0 + 15.0 * h1.y
+                        yPuff = 76.0 + 185.0 * h1.z
+                        ang = (h0.y + h1.x) * 6.2831853
+                        if (icx == 0 || icx == 15) && icz == 0 {
+                            yPuff = max(yPuff, 128.0)
+                        }
+                    }
+
+                    let dy = y - yPuff
+                    let maxR = rPuff * 1.85
+                    if d2XZ > maxR * maxR || abs(dy) > hPuff * 1.85 { continue }
+
+                    // Flat condensation base (lower half compressed 1.5x) + fluffy asymmetric sibling dome
+                    let dy0S = (dy < 0.0) ? (dy * 1.50) : dy
+                    let d0 = sqrt((dx * dx + dz * dz) / (rPuff * rPuff) + (dy0S * dy0S) / (hPuff * hPuff))
+
+                    let ca = cos(ang)
+                    let sa = sin(ang)
+                    let dx1 = dx - ca * rPuff * 0.42
+                    let dz1 = dz - sa * rPuff * 0.42
+                    let dy1 = y - (yPuff + hPuff * 0.22)
+                    let dy1S = (dy1 < 0.0) ? (dy1 * 1.45) : dy1
+                    let r1 = rPuff * 0.68
+                    let h1v = hPuff * 0.78
+                    let d1 = sqrt((dx1 * dx1 + dz1 * dz1) / (r1 * r1) + (dy1S * dy1S) / (h1v * h1v))
+
+                    let dPuff = sminCloud(d0, d1, 0.25)
+                    let m = 1.0 - dPuff
+                    if m > puffMargin {
+                        puffMargin = m
+                        puffH = max(0.0, min(1.0, (dy + hPuff * 0.68) / max(1.0, hPuff * 1.75)))
+                    }
+                    let dens = smoothstepFloat(-0.08, 0.38, m) * 0.90
+                    if dens > puffDens {
+                        puffDens = dens
+                    }
+                    if m > 0.0 {
+                        updraftMS = max(updraftMS, 2.2 * smoothstepFloat(0.0, 0.50, m))
+                    }
+                }
+            }
+        }
+
+        // Combine structures smoothly so heightFraction transitions cleanly where towers surge out of the deck
+        let lowerDens = max(deckDens, shredDens)
+        let lowerMargin = max(deckMargin, shredMargin)
+        let lowerH = (shredMargin > deckMargin) ? 0.18 : deckH
+        let upperDens = max(towerDens, puffDens)
+        let upperMargin = max(towerMargin, puffMargin)
+        let upperH = (puffMargin > towerMargin) ? puffH : towerH
+
+        let macroDensity = max(lowerDens, upperDens)
+        let macroMargin = max(lowerMargin, upperMargin)
+        let wUpper = smoothstepFloat(-0.12, 0.12, upperMargin - lowerMargin)
+        let heightFraction = lowerH + (upperH - lowerH) * wUpper
+
+        return SkyCloudVolumeSample(
+            density: macroDensity,
+            towerUpdraftMS: updraftMS,
+            isInsideCloud: macroDensity >= cloudInsideDensityThreshold,
+            heightFraction: heightFraction,
+            macroMargin: macroMargin
+        )
+    }
+
+    /// Instance convenience wrapper for evaluating the shared 3D periodic volumetric cloud field.
+    public func sampleCloudVolume(at worldPos: SIMD3<Float>, time: Float = 0.0) -> SkyCloudVolumeSample {
+        Self.sampleCloudVolume(at: worldPos, time: time)
+    }
+
+    /// Conservative projection-exact frustum check for whether any volumetric cloud intersects the near-camera
+    /// `[0.4 m, 18.0 m]` full-resolution overlay wedge across arbitrary aspect ratios (including 21:9 ultrawide) and dynamic FOV.
+    /// Skips the full-res overlay completely (`0.00 ms`) in clear open air while activating smoothly before any cloud enters screen!
+    public static func hasNearCameraCloudProximity(
+        cameraPos: SIMD3<Float>,
+        forward: SIMD3<Float>,
+        fovYRadians: Float = 1.20,
+        aspect: Float = 1.78,
+        time: Float
+    ) -> Bool {
+        if cameraPos.y < cloudVolumeMinY - 25.0 || cameraPos.y > cloudVolumeMaxY + 25.0 {
+            return false
+        }
+        let fwd = simd_length_squared(forward) > 1e-6 ? simd_normalize(forward) : SIMD3<Float>(0, 0, -1)
+        let worldUp = abs(fwd.y) < 0.98 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(0, 0, -1)
+        let right = simd_normalize(simd_cross(fwd, worldUp))
+        let up = simd_normalize(simd_cross(right, fwd))
+
+        let safeFovY = max(0.35, min(2.40, fovYRadians.isFinite ? fovYRadians : 1.20))
+        let safeAspect = max(0.50, min(4.0, aspect.isFinite ? aspect : 1.78))
+        let tanHalfY = tan(safeFovY * 0.5)
+        let tanHalfX = tanHalfY * safeAspect
+
+        // Probe origin + center + 4 corners + 4 edge midpoints of the actual view frustum at 10 m and 18 m!
+        let dirs: [SIMD3<Float>] = [
+            fwd,
+            simd_normalize(fwd + right * tanHalfX + up * tanHalfY),
+            simd_normalize(fwd - right * tanHalfX + up * tanHalfY),
+            simd_normalize(fwd + right * tanHalfX - up * tanHalfY),
+            simd_normalize(fwd - right * tanHalfX - up * tanHalfY),
+            simd_normalize(fwd + right * tanHalfX),
+            simd_normalize(fwd - right * tanHalfX),
+            simd_normalize(fwd + up * tanHalfY),
+            simd_normalize(fwd - up * tanHalfY)
+        ]
+        if sampleCloudVolume(at: cameraPos, time: time).macroMargin > -0.36 {
+            return true
+        }
+        for dir in dirs {
+            if sampleCloudVolume(at: cameraPos + dir * 10.0, time: time).macroMargin > -0.36 {
+                return true
+            }
+            if sampleCloudVolume(at: cameraPos + dir * 18.0, time: time).macroMargin > -0.36 {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - Deterministic 3D Basin Generation
@@ -990,7 +1402,7 @@ public struct SkyFlightRenderState: Sendable, Equatable {
     public var bankTrimNotch: Int
     /// Cumulative horizontal distance flown through the Sky Islands world (meters).
     public var flightDistanceMeters: Double
-    /// Rider world altitude above local cloud surface (meters).
+    /// Rider signed altitude relative to the local baseline cloud deck (meters; negative inside deep cloud rifts).
     public var altitudeAboveClouds: Float
     /// Rider world Y position (meters, identical to `worldPosition.y`).
     public var worldY: Float
@@ -1010,6 +1422,52 @@ public struct SkyFlightRenderState: Sendable, Equatable {
     public var shearIntensity: Float
     /// Direction of shear push relative to aircraft (`-1` pushed left, `+1` pushed right, `0` none).
     public var shearDirection: Float
+    /// Smoothly sampled 3D volumetric cloud density at the aircraft (`0` = clear air, `1` = dense cloud core).
+    public var cloudDensity: Float
+    /// Convective upward air velocity inside rising cumulus towers / domes (m/s, `0...~9.0`).
+    public var cloudUpdraftMS: Float
+    /// True when the aircraft is actively flying inside volumetric cloud mist.
+    public var isInsideCloud: Bool
+
+    public init(
+        isInitialized: Bool,
+        worldPosition: SIMD3<Float>,
+        headingRadians: Float,
+        bankTrimNotch: Int,
+        flightDistanceMeters: Double,
+        altitudeAboveClouds: Float,
+        worldY: Float,
+        verticalSpeedMS: Float,
+        jetStreamMultiplier: Float,
+        jetStreamIntensity: Float,
+        activeThermal: SkyThermalKind?,
+        bankAngle: Float,
+        pitchAngle: Float,
+        shearIntensity: Float,
+        shearDirection: Float,
+        cloudDensity: Float = 0.0,
+        cloudUpdraftMS: Float = 0.0,
+        isInsideCloud: Bool = false
+    ) {
+        self.isInitialized = isInitialized
+        self.worldPosition = worldPosition
+        self.headingRadians = headingRadians
+        self.bankTrimNotch = bankTrimNotch
+        self.flightDistanceMeters = flightDistanceMeters
+        self.altitudeAboveClouds = altitudeAboveClouds
+        self.worldY = worldY
+        self.verticalSpeedMS = verticalSpeedMS
+        self.jetStreamMultiplier = jetStreamMultiplier
+        self.jetStreamIntensity = jetStreamIntensity
+        self.activeThermal = activeThermal
+        self.bankAngle = bankAngle
+        self.pitchAngle = pitchAngle
+        self.shearIntensity = shearIntensity
+        self.shearDirection = shearDirection
+        self.cloudDensity = cloudDensity
+        self.cloudUpdraftMS = cloudUpdraftMS
+        self.isInsideCloud = isInsideCloud
+    }
 
     /// Target bank angle in degrees corresponding to `bankTrimNotch`.
     public var targetBankDegrees: Float {
@@ -1018,12 +1476,12 @@ public struct SkyFlightRenderState: Sendable, Equatable {
 
     public static let `default` = SkyFlightRenderState(
         isInitialized: false,
-        worldPosition: SIMD3<Float>(0, 34.0, 0),
+        worldPosition: SIMD3<Float>(0, 48.0, 0),
         headingRadians: 0.0,
         bankTrimNotch: 0,
         flightDistanceMeters: 0.0,
-        altitudeAboveClouds: 14.0,
-        worldY: 34.0,
+        altitudeAboveClouds: SkyIslandsField.defaultSpawnAltitudeAboveDeck,
+        worldY: 48.0,
         verticalSpeedMS: 0.0,
         jetStreamMultiplier: 1.0,
         jetStreamIntensity: 0.0,
@@ -1031,15 +1489,19 @@ public struct SkyFlightRenderState: Sendable, Equatable {
         bankAngle: 0.0,
         pitchAngle: 0.0,
         shearIntensity: 0.0,
-        shearDirection: 0.0
+        shearDirection: 0.0,
+        cloudDensity: 0.0,
+        cloudUpdraftMS: 0.0,
+        isInsideCloud: false
     )
 }
 
 /// Stateful, pure open-3D aerodynamic flight controller for Sky Islands:
 /// handles true heading + coordinated bank-to-turn flight across a seamless 6400×6400 m toroidal world,
 /// tap-to-set bank trim (`-3...3` notches = `-30°...+30°`), thermal updrafts/downdrafts,
+/// convective cumulus tower updrafts & free flight through 3D clouds/rifts,
 /// cadence-controlled climb/descent & standing boost, jet-stream speed boosts,
-/// exact rendered-cloud-mesh clearance, and smooth 3D analytical island shear deflection.
+/// soft abyssal floor & generous upper sky ceiling, and smooth 3D analytical island shear deflection.
 public struct SkyFlightController: Sendable {
     public static let minBankTrimNotch: Int = -3
     public static let maxBankTrimNotch: Int = 3
@@ -1050,7 +1512,7 @@ public struct SkyFlightController: Sendable {
     /// Exponential smoothing time constant (seconds) for live cadence input so single-packet jitter and seated/standing shifts feel smooth.
     public static let cadenceSmoothingTauSeconds: Double = 0.40
 
-    public private(set) var worldPosition: SIMD3<Float> = SIMD3<Float>(0, 34.0, 0)
+    public private(set) var worldPosition: SIMD3<Float> = SIMD3<Float>(0, 48.0, 0)
     public private(set) var headingRadians: Float = 0.0
     public private(set) var bankTrimNotch: Int = 0
     public private(set) var flightDistanceMeters: Double = 0.0
@@ -1068,8 +1530,11 @@ public struct SkyFlightController: Sendable {
     public private(set) var shearIntensity: Float = 0.0
     public private(set) var shearDirection: Float = 0.0
     public private(set) var activeThermal: SkyThermalKind? = nil
-    public private(set) var lastAltitudeAboveClouds: Float = 14.0
-    public private(set) var lastWorldY: Float = 34.0
+    public private(set) var cloudDensity: Float = 0.0
+    public private(set) var cloudUpdraftMS: Float = 0.0
+    public private(set) var isInsideCloud: Bool = false
+    public private(set) var lastAltitudeAboveClouds: Float = SkyIslandsField.defaultSpawnAltitudeAboveDeck
+    public private(set) var lastWorldY: Float = 48.0
 
     public init() {}
 
@@ -1159,12 +1624,14 @@ public struct SkyFlightController: Sendable {
         smoothedCadenceClimbMS = 0.0
     }
 
-    /// Resets flight state cleanly into open 3D toroidal space, guaranteeing cloud clearance and full 10 m wingspan island clearance.
+    /// Resets flight state cleanly into open 3D toroidal space, guaranteeing `[abyssFloorY, skyCeilingY]` bounds
+    /// and full 10 m wingspan island clearance. Allows spawning at any altitude (including inside deep rifts or beside towers).
     public mutating func reset(
         field: SkyIslandsField,
         startXZ: SIMD2<Float> = .zero,
         headingRadians initialHeading: Float = 0.0,
-        altitudeAboveClouds initialAltitude: Float = 14.0
+        altitudeAboveClouds initialAltitude: Float = SkyIslandsField.defaultSpawnAltitudeAboveDeck,
+        worldTime: Float = 0.0
     ) {
         headingRadians = Self.normalizeAngle(initialHeading)
         bankTrimNotch = 0
@@ -1182,22 +1649,18 @@ public struct SkyFlightController: Sendable {
         activeThermal = nil
 
         var spawnXZ = SkyIslandsField.wrapXZ(startXZ)
-        let clampedInitAlt = max(SkyIslandsField.minCloudClearanceMeters, min(SkyIslandsField.maxAltitudeAboveCloudMeters, initialAltitude))
-        var spawnY = field.renderedCloudSurfaceHeight(atWorldXZ: spawnXZ) + clampedInitAlt
+        let baseDeckY = field.cloudSurfaceHeight(atWorldXZ: spawnXZ)
+        let safeInitAlt = initialAltitude.isFinite ? initialAltitude : SkyIslandsField.defaultSpawnAltitudeAboveDeck
+        var spawnY = max(SkyIslandsField.abyssFloorY, min(SkyIslandsField.skyCeilingY, baseDeckY + safeInitAlt))
         let hardWingMargin: Float = RiderMeshBuilder.gossamerWingspanMeters * 0.5 + 0.8 // 5.8m protects full 10m wingspan
         let right2D = {
             let r = Self.rightVector(forHeading: headingRadians)
             return SIMD2<Float>(r.x, r.z)
         }()
 
-        // Coupled cloud + 3D toroidal island spawn safety loop
+        // 3D toroidal island spawn safety loop
         for _ in 0..<5 {
             var changed = false
-            let cloudY = field.renderedCloudSurfaceHeight(atWorldXZ: spawnXZ)
-            if spawnY < cloudY + SkyIslandsField.minCloudClearanceMeters {
-                spawnY = cloudY + SkyIslandsField.minCloudClearanceMeters
-                changed = true
-            }
             for island in field.islands {
                 let localY = spawnY - island.worldPosition.y
                 let hullR = island.maxHullRadius(inLocalYRange: localY - 3.0, localY + 8.5)
@@ -1214,26 +1677,26 @@ public struct SkyFlightController: Sendable {
             }
             if !changed { break }
         }
-
-        let finalCloudY = field.renderedCloudSurfaceHeight(atWorldXZ: spawnXZ)
-        if spawnY < finalCloudY + SkyIslandsField.minCloudClearanceMeters {
-            spawnY = finalCloudY + SkyIslandsField.minCloudClearanceMeters
-            for island in field.islands {
-                let localY = spawnY - island.worldPosition.y
-                let hullR = island.maxHullRadius(inLocalYRange: localY - 3.0, localY + 8.5)
-                guard hullR > 0.001 else { continue }
-                let hardR = hullR + hardWingMargin
-                let islXZ = SIMD2<Float>(island.worldPosition.x, island.worldPosition.z)
-                let dist = simd_length(SkyIslandsField.wrapDeltaXZ(from: islXZ, to: spawnXZ))
-                if dist < hardR {
-                    spawnY = max(spawnY, island.worldPosition.y + island.canopyHeight + 6.6)
-                }
-            }
-        }
+        spawnY = max(SkyIslandsField.abyssFloorY, min(SkyIslandsField.skyCeilingY, spawnY))
 
         worldPosition = SIMD3<Float>(spawnXZ.x, spawnY, spawnXZ.y)
+        let finalDeckY = field.cloudSurfaceHeight(atWorldXZ: spawnXZ)
         lastWorldY = spawnY
-        lastAltitudeAboveClouds = max(0.0, spawnY - finalCloudY)
+        lastAltitudeAboveClouds = spawnY - finalDeckY
+
+        let cloudSamp = field.sampleCloudVolume(at: worldPosition, time: worldTime)
+        cloudDensity = cloudSamp.density
+        cloudUpdraftMS = cloudSamp.towerUpdraftMS
+        isInsideCloud = cloudSamp.isInsideCloud
+    }
+
+    /// Refreshes sampled cloud density & immersion telemetry at the aircraft's current position (used while paused
+    /// so HUD & wing flex stay in lockstep with live drifting clouds).
+    public mutating func refreshCloudSample(field: SkyIslandsField, worldTime: Float) {
+        let cloudSamp = field.sampleCloudVolume(at: worldPosition, time: worldTime)
+        cloudDensity = cloudSamp.density
+        cloudUpdraftMS = cloudSamp.towerUpdraftMS
+        isInsideCloud = cloudSamp.isInsideCloud
     }
 
     public func makeRenderState() -> SkyFlightRenderState {
@@ -1252,7 +1715,10 @@ public struct SkyFlightController: Sendable {
             bankAngle: bankAngle,
             pitchAngle: pitchAngle,
             shearIntensity: shearIntensity,
-            shearDirection: shearDirection
+            shearDirection: shearDirection,
+            cloudDensity: cloudDensity,
+            cloudUpdraftMS: cloudUpdraftMS,
+            isInsideCloud: isInsideCloud
         )
     }
 
@@ -1268,21 +1734,37 @@ public struct SkyFlightController: Sendable {
         powerWatts: Double = 0.0,
         ftpWatts: Double = 260.0,
         preferredCadenceRPM: Double = RideEngine.defaultPreferredCadenceRPM,
-        standingThresholdRPM: Double = RideEngine.defaultStandingCadenceThresholdRPM
+        standingThresholdRPM: Double = RideEngine.defaultStandingCadenceThresholdRPM,
+        worldTime: Float = 0.0,
+        unscaledCloudDt: Float? = nil
     ) {
         if let overrideNotch {
             bankTrimNotch = Self.clampedBankTrimNotch(overrideNotch)
         }
         var remaining = max(0.0, min(4.0, dt))
+        let safeTime = worldTime.isFinite ? worldTime : 0.0
         if isPaused {
             smoothedCadenceClimbMS = 0.0
-            let cloudY = field.renderedCloudSurfaceHeight(atWorldXZ: SIMD2<Float>(worldPosition.x, worldPosition.z))
+            let deckY = field.cloudSurfaceHeight(atWorldXZ: SIMD2<Float>(worldPosition.x, worldPosition.z))
             lastWorldY = worldPosition.y
-            lastAltitudeAboveClouds = max(0.0, worldPosition.y - cloudY)
+            lastAltitudeAboveClouds = worldPosition.y - deckY
+            let cloudSamp = field.sampleCloudVolume(at: worldPosition, time: safeTime)
+            cloudDensity = cloudSamp.density
+            cloudUpdraftMS = cloudSamp.towerUpdraftMS
+            isInsideCloud = cloudSamp.isInsideCloud
             return
         }
         guard remaining > 0 else { return }
+        let totalDt = remaining
+        let safeCloudSpan: Float = {
+            if let span = unscaledCloudDt, span.isFinite {
+                return max(0.0, span)
+            }
+            return totalDt
+        }()
+        let cloudRate = (totalDt > 1e-6) ? (safeCloudSpan / totalDt) : 0.0
         let maxSubstep: Float = 0.05
+        var simTime = safeTime
         while remaining > 1e-6 {
             let h = min(maxSubstep, remaining)
             stepSubstep(
@@ -1293,8 +1775,10 @@ public struct SkyFlightController: Sendable {
                 powerWatts: powerWatts,
                 ftpWatts: ftpWatts,
                 preferredCadenceRPM: preferredCadenceRPM,
-                standingThresholdRPM: standingThresholdRPM
+                standingThresholdRPM: standingThresholdRPM,
+                worldTime: simTime
             )
+            simTime += h * cloudRate
             remaining -= h
         }
     }
@@ -1307,7 +1791,8 @@ public struct SkyFlightController: Sendable {
         powerWatts: Double,
         ftpWatts: Double,
         preferredCadenceRPM: Double,
-        standingThresholdRPM: Double
+        standingThresholdRPM: Double,
+        worldTime: Float
     ) {
         let safeBaseSpeed = max(0.0, baseForwardSpeedMS.isFinite ? baseForwardSpeedMS : 0.0)
 
@@ -1366,9 +1851,19 @@ public struct SkyFlightController: Sendable {
         ))
         flightDistanceMeters += Double(moveDist)
 
-        // 4. Updrafts & Downdrafts + cadence-controlled climb/descent + buoyant cloud-surface clearance
+        // 4. Thermal columns + 3D volumetric convective cumulus updrafts + cadence-controlled climb/descent!
+        //    No rigid 2D cloud floor: aircraft dives freely into deep cloud rifts and flies straight through clouds.
         let thermalEval = field.evaluateThermal(at: worldPosition)
         activeThermal = thermalEval.activeKind
+
+        let cloudEval = field.sampleCloudVolume(at: worldPosition, time: worldTime)
+        let cloudDensAlpha = 1.0 - exp(-clampedDt * 8.0)
+        let cloudUpAlpha = 1.0 - exp(-clampedDt * 3.5)
+        cloudDensity += (cloudEval.density - cloudDensity) * cloudDensAlpha
+        cloudUpdraftMS += (cloudEval.towerUpdraftMS - cloudUpdraftMS) * cloudUpAlpha
+        if cloudEval.density < 1e-4 && cloudDensity < 1e-4 { cloudDensity = 0.0 }
+        if cloudEval.towerUpdraftMS < 1e-4 && cloudUpdraftMS < 1e-4 { cloudUpdraftMS = 0.0 }
+        isInsideCloud = cloudDensity >= SkyIslandsField.cloudInsideDensityThreshold
 
         let cadenceClimbMS: Float
         if let rawCadence = cadenceRPM, rawCadence.isFinite {
@@ -1391,43 +1886,43 @@ public struct SkyFlightController: Sendable {
             cadenceClimbMS = 0.0
         }
 
-        var targetVertVel: Float = thermalEval.verticalSpeedMS + cadenceClimbMS
+        // Soft abyssal buoyancy cushion only in the bottom 18 m above the deep rift floor (-162..-180 m)
+        let minAllowedY = SkyIslandsField.abyssFloorY
+        let maxAllowedY = SkyIslandsField.skyCeilingY
+        var targetVertVel: Float = thermalEval.verticalSpeedMS + cloudUpdraftMS + cadenceClimbMS
+        if worldPosition.y < minAllowedY + 18.0 && targetVertVel < 0.0 {
+            let cushionFrac = max(0.0, min(1.0, (worldPosition.y - minAllowedY) / 18.0))
+            targetVertVel *= cushionFrac * cushionFrac
+        }
+        if worldPosition.y > maxAllowedY - 18.0 && targetVertVel > 0.0 {
+            let ceilFrac = max(0.0, min(1.0, (maxAllowedY - worldPosition.y) / 18.0))
+            targetVertVel *= ceilFrac * ceilFrac
+        }
         if abs(targetVertVel) < 0.05 {
             targetVertVel = 0.0
         }
-        let hasVerticalDrive = abs(thermalEval.verticalSpeedMS) > 0.1 || abs(cadenceClimbMS) > 0.1
+        let hasVerticalDrive = abs(thermalEval.verticalSpeedMS) > 0.1 || cloudUpdraftMS > 0.1 || abs(cadenceClimbMS) > 0.1
         let vertResponse: Float = hasVerticalDrive ? 3.2 : 2.1
         verticalVelocity += (targetVertVel - verticalVelocity) * (1.0 - exp(-clampedDt * vertResponse))
 
         var nextWorldY = worldPosition.y + verticalVelocity * clampedDt
-        let initialCloudY = field.renderedCloudSurfaceHeight(atWorldXZ: nextXZ)
-        let minAllowedY = initialCloudY + SkyIslandsField.minCloudClearanceMeters
-        let maxAllowedY = initialCloudY + SkyIslandsField.maxAltitudeAboveCloudMeters
         if nextWorldY < minAllowedY {
-            let liftNeeded = minAllowedY - nextWorldY
             nextWorldY = minAllowedY
-            let terrainLift = max(0.0, liftNeeded + min(0.0, verticalVelocity) * clampedDt)
-            verticalVelocity = max(0.0, max(verticalVelocity, min(8.0, terrainLift / max(0.05, clampedDt) * 0.45)))
+            verticalVelocity = max(0.0, verticalVelocity)
         } else if nextWorldY > maxAllowedY {
-            // Rate-limit ceiling-driven descent so releasing from a canopy-top hold glides smoothly back to 155 m!
-            nextWorldY = max(maxAllowedY, worldPosition.y - 18.0 * clampedDt)
-            verticalVelocity = min(verticalVelocity, 0.0)
+            nextWorldY = maxAllowedY
+            verticalVelocity = min(0.0, verticalVelocity)
         }
 
         // 5. Smooth 3D Toroidal Aerodynamic Shear Forces around Floating Sky Islands (no corridor walls!)
         //    Protects the full 10m Gossamer wingspan (`hardWingMargin = 5.6m`) across vertical span [-1.5, +5.2]m.
         var shearPeak: Float = 0.0
         var shearSigned: Float = 0.0
-        var forcedCanopyLift = false
         let boundaryThickness: Float = 24.0
         let hardWingMargin: Float = RiderMeshBuilder.gossamerWingspanMeters * 0.5 + 0.6 // 5.6m > 5.0m half-wingspan!
 
-        // 5a. Smooth buoyant canopy-top ridge cushion & vertical-shelf guard:
-        //     - Rate-limited ridge lift glides smoothly over treetops without sudden vertical or horizontal jumps.
-        //     - Holds altitude over tall sanctuaries even when the cloud ceiling dips momentarily beneath the canopy.
-        //     - Constrains forward creep into rising-cloud-floor spire pinholes so low-hanging spires peel smoothly.
+        // 5a. Smooth buoyant canopy-top ridge cushion & vertical-shelf guard
         let prevWorldY = worldPosition.y
-        let prevXZ = SIMD2<Float>(worldPosition.x, worldPosition.z)
         for island in field.islands {
             let islXZ = SIMD2<Float>(island.worldPosition.x, island.worldPosition.z)
             let relXZ = SkyIslandsField.wrapDeltaXZ(from: islXZ, to: nextXZ)
@@ -1456,9 +1951,8 @@ public struct SkyFlightController: Sendable {
                 continue
             }
 
-            // General vertical-shelf guard: if the previous altitude was clear over this XZ (e.g. descending onto a
-            // companion grove / meadow rim, riding a dropping ceiling over a tall sanctuary, or climbing/rising into
-            // a tapered lower cliff spire) and vertical motion alone would enter a wider hull slice, stay clear smoothly!
+            // General vertical-shelf guard: if previous altitude was clear over this XZ and vertical motion alone
+            // would enter a wider hull slice (descending onto companion grove or climbing into overhanging spire), stay clear smoothly!
             if abs(nextWorldY - prevWorldY) > 1e-4 {
                 let prevLocalY = prevWorldY - island.worldPosition.y
                 let nextLocalY = nextWorldY - island.worldPosition.y
@@ -1467,36 +1961,11 @@ public struct SkyFlightController: Sendable {
                 let wasClear = (prevHullR <= 0.1) || (distXZ >= prevHullR + hardWingMargin - 0.15)
                 if wasClear && nextHullR > 0.1 && distXZ < nextHullR + hardWingMargin {
                     if nextWorldY < prevWorldY {
-                        // Descending or dropping cloud ceiling over an island: hold clear altitude above the shelf
                         nextWorldY = prevWorldY
-                        if prevWorldY > maxAllowedY {
-                            forcedCanopyLift = true
-                        }
                         verticalVelocity = max(0.0, verticalVelocity)
-                    } else if minAllowedY <= prevWorldY + 1e-3 {
-                        // Active climb under an overhanging spire with cloud room below: arrest climb cleanly
+                    } else {
                         nextWorldY = max(minAllowedY, prevWorldY)
                         verticalVelocity = min(0.0, verticalVelocity)
-                    } else {
-                        // Rising cloud floor squeezing aircraft up toward a low-hanging spire: avoid stepping deeper
-                        // onto the rising cloud crest beneath the spire; keep previous feasible XZ and curve outward.
-                        let prevRel = SkyIslandsField.wrapDeltaXZ(from: islXZ, to: prevXZ)
-                        let prevDist = simd_length(prevRel)
-                        let prevFloorY = field.renderedCloudSurfaceHeight(atWorldXZ: prevXZ) + SkyIslandsField.minCloudClearanceMeters
-                        let prevFloorHullR = island.maxHullRadius(
-                            inLocalYRange: (prevFloorY - island.worldPosition.y) - 1.5,
-                            (prevFloorY - island.worldPosition.y) + 5.2
-                        )
-                        if prevFloorHullR <= 0.1 || prevDist >= prevFloorHullR + hardWingMargin {
-                            let curRight3 = Self.rightVector(forHeading: headingRadians)
-                            let curRight2 = SIMD2<Float>(curRight3.x, curRight3.z)
-                            let outDir = prevDist > 1e-4 ? (prevRel / prevDist) : curRight2
-                            let pushSign: Float = simd_dot(outDir, curRight2) >= 0.0 ? 1.0 : -1.0
-                            nextXZ = SkyIslandsField.wrapXZ(prevXZ + outDir * min(1.2, (8.0 + effectiveSpeed) * clampedDt))
-                            let clampedCloudY = field.renderedCloudSurfaceHeight(atWorldXZ: nextXZ)
-                            nextWorldY = max(prevWorldY, clampedCloudY + SkyIslandsField.minCloudClearanceMeters)
-                            headingRadians = Self.normalizeAngle(headingRadians + pushSign * 0.95 * clampedDt)
-                        }
                     }
                     shearPeak = max(shearPeak, 0.35)
                 }
@@ -1512,8 +1981,6 @@ public struct SkyFlightController: Sendable {
             for island in field.islands {
                 let localY = nextWorldY - island.worldPosition.y
                 let hardHullR = island.maxHullRadius(inLocalYRange: localY - 1.5, localY + 5.2)
-                // On soft lookahead pass 0, widen the vertical probe slightly so approaching a low-hanging rock spire
-                // over rising clouds or a tapered canopy smoothly curves away 24 m before touching the hard envelope!
                 let softHullR = (pass == 0)
                     ? island.maxHullRadius(inLocalYRange: localY - 3.0, localY + 9.0)
                     : hardHullR
@@ -1540,13 +2007,11 @@ public struct SkyFlightController: Sendable {
                 }
 
                 if pass == 0 {
-                    // Gently deflect outward along island normal & subtly curve heading around cliff face
                     let radialSpeed = (12.0 + effectiveSpeed * 1.45) * smoothT
                     nextXZ = SkyIslandsField.wrapXZ(nextXZ + outDir * (radialSpeed * clampedDt))
 
                     let headOn = -simd_dot(curFwd2, outDir) // > 0 when flying toward island center
                     if headOn > 0.02 && effectiveSpeed > 0.5 {
-                        // Gently steer yaw toward the nearer tangential bypass side
                         let tangentTurnRate = pushSign * (0.48 + 0.55 * headOn) * smoothT
                         headingRadians = Self.normalizeAngle(headingRadians + tangentTurnRate * clampedDt)
                     }
@@ -1570,75 +2035,19 @@ public struct SkyFlightController: Sendable {
         resolveIslandShearPass(pass: 0)
         resolveIslandShearPass(pass: 1)
 
-        // Re-clamp floor & ceiling against exact rendered cloud triangles at final post-shear XZ;
-        // never lower altitude into an island hull on a dropping ceiling, and rate-limit ceiling descent smoothly!
-        let maxCeilingDescentStep = 18.0 * clampedDt
-        func isClearOfAllIslands(atXZ xz: SIMD2<Float>, worldY y: Float) -> Bool {
-            for island in field.islands {
-                let localY = y - island.worldPosition.y
-                let hullR = island.maxHullRadius(inLocalYRange: localY - 1.5, localY + 5.2)
-                guard hullR > 0.1 else { continue }
-                let hardR = hullR + hardWingMargin
-                let islXZ = SIMD2<Float>(island.worldPosition.x, island.worldPosition.z)
-                let rel = SkyIslandsField.wrapDeltaXZ(from: islXZ, to: xz)
-                if simd_length_squared(rel) < hardR * hardR {
-                    return false
-                }
-            }
-            return true
-        }
-
-        var finalCloudY = field.renderedCloudSurfaceHeight(atWorldXZ: nextXZ)
-        for _ in 0..<2 {
-            let finalMinY = finalCloudY + SkyIslandsField.minCloudClearanceMeters
-            let finalMaxY = finalCloudY + SkyIslandsField.maxAltitudeAboveCloudMeters
-            if nextWorldY < finalMinY {
-                nextWorldY = finalMinY
-            } else if !forcedCanopyLift && nextWorldY > finalMaxY {
-                let candidateY = min(nextWorldY, max(finalMaxY, prevWorldY - maxCeilingDescentStep))
-                if isClearOfAllIslands(atXZ: nextXZ, worldY: candidateY) {
-                    nextWorldY = candidateY
-                    verticalVelocity = min(verticalVelocity, 0.0)
-                } else {
-                    forcedCanopyLift = true
-                    verticalVelocity = min(verticalVelocity, 0.0)
-                }
-                break
-            } else {
-                break
-            }
-            resolveIslandShearPass(pass: 1)
-            finalCloudY = field.renderedCloudSurfaceHeight(atWorldXZ: nextXZ)
-        }
-        if nextWorldY < finalCloudY + SkyIslandsField.minCloudClearanceMeters {
-            nextWorldY = finalCloudY + SkyIslandsField.minCloudClearanceMeters
-            // Bounded vertical canopy fallback if raising onto a rising cloud crest enters an overhanging island lip
-            for island in field.islands {
-                let localY = nextWorldY - island.worldPosition.y
-                let hullR = island.maxHullRadius(inLocalYRange: localY - 1.5, localY + 5.2)
-                guard hullR > 0.1 else { continue }
-                let hardR = hullR + hardWingMargin
-                let islXZ = SIMD2<Float>(island.worldPosition.x, island.worldPosition.z)
-                let rel = SkyIslandsField.wrapDeltaXZ(from: islXZ, to: nextXZ)
-                if simd_length(rel) < hardR {
-                    nextWorldY = max(nextWorldY, island.worldPosition.y + island.canopyHeight + 6.6)
-                    forcedCanopyLift = true
-                }
-            }
-        } else if !forcedCanopyLift && nextWorldY > finalCloudY + SkyIslandsField.maxAltitudeAboveCloudMeters {
-            let finalMaxY = finalCloudY + SkyIslandsField.maxAltitudeAboveCloudMeters
-            let candidateY = min(nextWorldY, max(finalMaxY, prevWorldY - maxCeilingDescentStep))
-            if isClearOfAllIslands(atXZ: nextXZ, worldY: candidateY) {
-                nextWorldY = candidateY
-            } else {
-                forcedCanopyLift = true
-            }
-            verticalVelocity = min(verticalVelocity, 0.0)
+        // Final altitude bounds clamp (never drops into abyss or exceeds upper sky ceiling)
+        if nextWorldY < minAllowedY {
+            nextWorldY = minAllowedY
+            verticalVelocity = max(0.0, verticalVelocity)
+        } else if nextWorldY > maxAllowedY {
+            nextWorldY = maxAllowedY
+            verticalVelocity = min(0.0, verticalVelocity)
         }
 
         worldPosition = SIMD3<Float>(nextXZ.x, nextWorldY, nextXZ.y)
+        let finalDeckY = field.cloudSurfaceHeight(atWorldXZ: nextXZ)
         lastWorldY = nextWorldY
-        lastAltitudeAboveClouds = max(0.0, nextWorldY - finalCloudY)
+        lastAltitudeAboveClouds = nextWorldY - finalDeckY
 
         // 6. Smooth aerodynamic pitch & shear telemetry
         let targetPitch = max(-0.34, min(0.36, verticalVelocity * 0.030))

@@ -305,21 +305,22 @@ public struct SkyFlightVariometerHUD: View {
 
     public var body: some View {
         let flight = engine.skyFlightState
-        let altMeters = max(0, Int(flight.altitudeAboveClouds.rounded()))
+        let altMeters = Int(flight.altitudeAboveClouds.rounded())
         let vertRate = flight.verticalSpeedMS
         let isRising = vertRate > 0.55
         let isSinking = vertRate < -0.55
         let inJet = flight.jetStreamMultiplier > 1.06
         let inShear = flight.shearIntensity > 0.14
+        let inCloud = flight.isInsideCloud
         let isPanoramic = flight.altitudeAboveClouds >= 42.0
 
         HStack(spacing: 12) {
-            // Altitude above clouds
+            // Altitude relative to lower cloud deck (negative when diving deep into cloud rifts)
             HStack(spacing: 5) {
-                Image(systemName: isPanoramic ? "sparkles" : "cloud.sun.fill")
+                Image(systemName: inCloud ? "cloud.fill" : (isPanoramic ? "sparkles" : "cloud.sun.fill"))
                     .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(isPanoramic ? Color(red: 1.0, green: 0.84, blue: 0.42) : .white.opacity(0.82))
-                Text("+\(altMeters)m")
+                    .foregroundStyle(inCloud ? Color(red: 0.88, green: 0.95, blue: 1.0) : (isPanoramic ? Color(red: 1.0, green: 0.84, blue: 0.42) : .white.opacity(0.82)))
+                Text(altMeters >= 0 ? "+\(altMeters)m" : "\(altMeters)m")
                     .font(.system(size: 12, weight: .bold, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(.white)
