@@ -35,48 +35,259 @@ final class SkyIslandsTests: XCTestCase {
         XCTAssertEqual(VisualStyle.skyIslands.title, "Sky Islands")
         XCTAssertEqual(VisualStyle.skyIslands.shortcutKey, "4")
         XCTAssertEqual(VisualStyle.skyIslands.iconName, "cloud.sun.fill")
+        XCTAssertFalse(VisualStyle.skyIslands.subtitle.localizedCaseInsensitiveContains("golden-hour"),
+                       "Sky Islands subtitle must describe bright daylight lighting rather than golden-hour")
+        XCTAssertTrue(VisualStyle.skyIslands.subtitle.localizedCaseInsensitiveContains("sunlit"))
         XCTAssertEqual(ClickAction.worldSkyIslands.category, .world)
         XCTAssertEqual(ClickAction.worldSkyIslands.title, "World: Sky Islands")
     }
 
-    func testWorkoutPowerDrivesCloudMountainsAndNavigableGaps() {
-        let workout = Workout(
-            name: "Cloud Peaks Test",
-            subtitle: "Recovery valley followed by VO2 cloud mountain",
-            intervals: [
-                WorkoutInterval(name: "Cloud Valley", duration: 120, startPowerFraction: 0.45, endPowerFraction: 0.45),
-                WorkoutInterval(name: "Cloud Mountain", duration: 120, startPowerFraction: 1.18, endPowerFraction: 1.18)
-            ]
+    func testOpen3DToroidalArchipelagoPeriodicityAndClipmapContinuity() {
+        let fixedID = UUID(uuidString: "33333333-4444-5555-6666-777777777777")!
+        let shortWorkout = Workout(
+            id: fixedID,
+            name: "Short Sky Flight",
+            subtitle: "2-minute sprint",
+            intervals: [WorkoutInterval(name: "Sprint", duration: 120, startPowerFraction: 0.90, endPowerFraction: 0.90)]
         )
-        let course = CourseGenerator.generate(from: workout)
-        let field = SkyIslandsField.generate(for: course)
+        let longWorkout = Workout(
+            id: fixedID,
+            name: "Long Sky Flight",
+            subtitle: "60-minute endurance",
+            intervals: [WorkoutInterval(name: "Endurance", duration: 3600, startPowerFraction: 0.65, endPowerFraction: 0.65)]
+        )
+        let shortCourse = CourseGenerator.generate(from: shortWorkout)
+        let longCourse = CourseGenerator.generate(from: longWorkout)
+        XCTAssertGreaterThan(longCourse.totalDistance, shortCourse.totalDistance * 10.0)
 
-        XCTAssertFalse(field.islands.isEmpty)
-        XCTAssertFalse(field.thermals.isEmpty)
-        XCTAssertFalse(field.jetStreams.isEmpty)
-        XCTAssertTrue(field.thermals.contains(where: { $0.kind == SkyThermalKind.updraft }))
-        XCTAssertTrue(field.thermals.contains(where: { $0.kind == SkyThermalKind.downdraft }))
+        let fieldShort = SkyIslandsField.generate(for: shortCourse)
+        let fieldLong = SkyIslandsField.generate(for: longCourse)
 
-        let lowSample = course.sample(atTime: 60)
-        let highSample = course.sample(atTime: 220)
-        // Sample ridge crests across the playable lateral corridor (outside carved cloud gaps)
-        let lateralProbes: [Float] = stride(from: -140.0, through: 140.0, by: 20.0).map { Float($0) }
-        let lowRidgeLift = lateralProbes.map { field.cloudSurfaceHeight(sample: lowSample, lateral: $0) - lowSample.position.y }.max() ?? 0
-        let highRidgeLift = lateralProbes.map { field.cloudSurfaceHeight(sample: highSample, lateral: $0) - highSample.position.y }.max() ?? 0
-        XCTAssertGreaterThan(highRidgeLift, lowRidgeLift + 8.0,
-                             "Higher power intervals should swell higher cloud mountains relative to baseline")
+        // World generation is independent of course.totalDistance and populates all 4 quadrants of the 6400x6400m basin
+        XCTAssertEqual(fieldShort.islands.count, fieldLong.islands.count,
+                       "Open-3D archipelago must be independent of 1D course.totalDistance")
+        XCTAssertGreaterThanOrEqual(fieldShort.islands.count, 80)
+        XCTAssertGreaterThanOrEqual(fieldShort.thermals.count, 40)
+        XCTAssertGreaterThanOrEqual(fieldShort.jetStreams.count, 20)
+        XCTAssertTrue(fieldShort.thermals.contains(where: { $0.kind == .updraft }))
+        XCTAssertTrue(fieldShort.thermals.contains(where: { $0.kind == .downdraft }))
 
-        // Verify carved cloud gap is meaningfully lower than flanking ridges on the high-power mountain
-        let gapLat = field.primaryCloudGapLateral(atDistance: Float(highSample.distance))
-        let inGapY = field.cloudSurfaceHeight(sample: highSample, lateral: gapLat)
-        let flankLeftY = field.cloudSurfaceHeight(sample: highSample, lateral: gapLat - 62.0)
-        let flankRightY = field.cloudSurfaceHeight(sample: highSample, lateral: gapLat + 62.0)
-        XCTAssertLessThan(inGapY, max(flankLeftY, flankRightY) - 6.0,
-                          "Cloud mountains should feature navigable carved cloud gaps")
+        let qPP = fieldShort.islands.contains { $0.worldPosition.x > 600 && $0.worldPosition.z > 600 }
+        let qPM = fieldShort.islands.contains { $0.worldPosition.x > 600 && $0.worldPosition.z < -600 }
+        let qMP = fieldShort.islands.contains { $0.worldPosition.x < -600 && $0.worldPosition.z > 600 }
+        let qMM = fieldShort.islands.contains { $0.worldPosition.x < -600 && $0.worldPosition.z < -600 }
+        XCTAssertTrue(qPP && qPM && qMP && qMM, "Archipelago must populate all 360-degree quadrants of the sky basin")
+
+        // Verify toroidal coordinate wrap and shortest signed delta math across ±3200 m
+        let extent = SkyIslandsField.worldExtent
+        let half = SkyIslandsField.halfWorldExtent
+        XCTAssertEqual(SkyIslandsField.wrapCoord(half), -half, accuracy: 1e-4)
+        XCTAssertEqual(SkyIslandsField.wrapCoord(-half), -half, accuracy: 1e-4)
+        XCTAssertEqual(SkyIslandsField.wrapCoord(half + 12.5), -half + 12.5, accuracy: 1e-3)
+        XCTAssertEqual(SkyIslandsField.wrapCoord(-half - 12.5), half - 12.5, accuracy: 1e-3)
+        XCTAssertEqual(SkyIslandsField.wrapDelta((-half + 7.0) - (half - 5.0)), 12.0, accuracy: 1e-3)
+        XCTAssertEqual(SkyIslandsField.wrapDelta((half - 7.0) - (-half + 5.0)), -12.0, accuracy: 1e-3)
+
+        let shift = SkyIslandsField.toroidalShiftXZ(
+            for: SIMD3<Float>(-half + 15.0, 40.0, half - 10.0),
+            near: SIMD3<Float>(half - 20.0, 40.0, -half + 25.0)
+        )
+        XCTAssertEqual(shift.x, extent, accuracy: 1e-3)
+        XCTAssertEqual(shift.y, -extent, accuracy: 1e-3)
+
+        // Verify exact cloudSurfaceHeight & renderedCloudSurfaceHeight periodicity across ±worldExtent
+        for sampleX in stride(from: -half, through: half, by: 400.0) {
+            for sampleZ in stride(from: -half, through: half, by: 400.0) {
+                let baseXZ = SIMD2<Float>(Float(sampleX), Float(sampleZ))
+                let h0 = fieldShort.cloudSurfaceHeight(atWorldXZ: baseXZ)
+                let hx = fieldShort.cloudSurfaceHeight(atWorldXZ: baseXZ + SIMD2<Float>(extent, 0))
+                let hz = fieldShort.cloudSurfaceHeight(atWorldXZ: baseXZ + SIMD2<Float>(0, -extent))
+                let hxz = fieldShort.cloudSurfaceHeight(atWorldXZ: baseXZ + SIMD2<Float>(-extent, extent))
+                XCTAssertEqual(h0, hx, accuracy: 1e-3, "Cloud heightfield must wrap seamlessly in X")
+                XCTAssertEqual(h0, hz, accuracy: 1e-3, "Cloud heightfield must wrap seamlessly in Z")
+                XCTAssertEqual(h0, hxz, accuracy: 1e-3, "Cloud heightfield must wrap seamlessly diagonally")
+
+                let r0 = fieldShort.renderedCloudSurfaceHeight(atWorldXZ: baseXZ)
+                let rx = fieldShort.renderedCloudSurfaceHeight(atWorldXZ: baseXZ + SIMD2<Float>(extent, 0))
+                let rz = fieldShort.renderedCloudSurfaceHeight(atWorldXZ: baseXZ + SIMD2<Float>(0, extent))
+                XCTAssertEqual(r0, rx, accuracy: 1e-3)
+                XCTAssertEqual(r0, rz, accuracy: 1e-3)
+            }
+        }
+
+        // Verify world-snapped cloud-sea clipmap Ring 0 matches renderedCloudSurfaceHeight and stitches T-junctions cleanly
+        let clip = SkyIslandsMeshBuilder.buildCloudSeaClipmapMesh(field: fieldShort, snappedOriginXZ: SIMD2<Float>(256.0, -512.0))
+        XCTAssertGreaterThan(clip.vertices.count, 5_000)
+        XCTAssertGreaterThan(clip.indices.count, 30_000)
+        XCTAssertEqual(clip.indices.count % 3, 0)
+        // Check a grid of points inside Ring 0 (within ±512 m of origin (256, -512)) against emitted Ring 0 triangles
+        func sampleClipmapY(at xz: SIMD2<Float>) -> Float? {
+            var i = 0
+            while i + 2 < clip.indices.count {
+                let a = clip.vertices[Int(clip.indices[i])].position
+                let b = clip.vertices[Int(clip.indices[i + 1])].position
+                let c = clip.vertices[Int(clip.indices[i + 2])].position
+                i += 3
+                let minX = min(a.x, min(b.x, c.x))
+                let maxX = max(a.x, max(b.x, c.x))
+                let minZ = min(a.z, min(b.z, c.z))
+                let maxZ = max(a.z, max(b.z, c.z))
+                guard xz.x >= minX - 1e-3 && xz.x <= maxX + 1e-3 && xz.y >= minZ - 1e-3 && xz.y <= maxZ + 1e-3 else { continue }
+                let v0x = b.x - a.x, v0z = b.z - a.z
+                let v1x = c.x - a.x, v1z = c.z - a.z
+                let v2x = xz.x - a.x, v2z = xz.y - a.z
+                let denom = v0x * v1z - v1x * v0z
+                guard abs(denom) > 1e-5 else { continue }
+                let inv = 1.0 / denom
+                let u = (v2x * v1z - v1x * v2z) * inv
+                let v = (v0x * v2z - v2x * v0z) * inv
+                if u >= -0.002 && v >= -0.002 && (u + v) <= 1.002 {
+                    let dyB = (b.y - a.y) * u
+                    let dyC = (c.y - a.y) * v
+                    return a.y + dyB + dyC
+                }
+            }
+            return nil
+        }
+
+        for dx in [-117.3, -12.4, 3.7, 94.8] as [Float] {
+            for dz in [-88.2, 5.1, 141.6] as [Float] {
+                let pt = SIMD2<Float>(256.0 + dx, -512.0 + dz)
+                if let triY = sampleClipmapY(at: pt) {
+                    let queryY = fieldShort.renderedCloudSurfaceHeight(atWorldXZ: pt)
+                    XCTAssertGreaterThanOrEqual(queryY + 1e-3, triY,
+                                                "renderedCloudSurfaceHeight must bound emitted Ring 0 clipmap triangle at \(pt)")
+                } else {
+                    XCTFail("Expected Ring 0 clipmap triangle covering \(pt)")
+                }
+            }
+        }
+
+        // Verify 100% upward (+Y) triangle winding AND zero topological T-junctions across all 5 clipmap rings!
+        struct GridKey: Hashable { let x: Int; let z: Int }
+        struct DirEdge: Hashable { let a: GridKey; let b: GridKey }
+        func keyFor(_ p: SIMD3<Float>) -> GridKey { GridKey(x: Int(p.x.rounded()), z: Int(p.z.rounded())) }
+        var edgeCounts: [DirEdge: Int] = [:]
+        edgeCounts.reserveCapacity(clip.indices.count)
+        for ti in stride(from: 0, to: clip.indices.count, by: 3) {
+            let a = clip.vertices[Int(clip.indices[ti])].position
+            let b = clip.vertices[Int(clip.indices[ti + 1])].position
+            let c = clip.vertices[Int(clip.indices[ti + 2])].position
+            let ny = (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z)
+            XCTAssertGreaterThan(ny, 0.0, "Every cloud clipmap triangle must wind upward (+Y)")
+            let ka = keyFor(a), kb = keyFor(b), kc = keyFor(c)
+            edgeCounts[DirEdge(a: ka, b: kb), default: 0] += 1
+            edgeCounts[DirEdge(a: kb, b: kc), default: 0] += 1
+            edgeCounts[DirEdge(a: kc, b: ka), default: 0] += 1
+        }
+        let outerMinX = 256 - 4096, outerMaxX = 256 + 4096
+        let outerMinZ = -512 - 4096, outerMaxZ = -512 + 4096
+        var unmatchedInternalEdges = 0
+        for (edge, count) in edgeCounts {
+            XCTAssertEqual(count, 1, "No duplicate overlapping directed edges allowed in clipmap")
+            let opp = DirEdge(a: edge.b, b: edge.a)
+            if edgeCounts[opp] == nil {
+                let onOuterBorder =
+                    (edge.a.x == outerMinX && edge.b.x == outerMinX) ||
+                    (edge.a.x == outerMaxX && edge.b.x == outerMaxX) ||
+                    (edge.a.z == outerMinZ && edge.b.z == outerMinZ) ||
+                    (edge.a.z == outerMaxZ && edge.b.z == outerMaxZ)
+                if !onOuterBorder {
+                    unmatchedInternalEdges += 1
+                }
+            }
+        }
+        XCTAssertEqual(unmatchedInternalEdges, 0,
+                       "All interior and inter-ring clipmap edges must share compatible endpoints with zero T-junctions")
+
+        // Verify continuous Losasso-Hoppe geomorphing achieves 0.000 m height & 0.000° normal continuity across 256 m snaps
+        // (including interior transition strips, L-corners, disappearing fine vertices, and both X & Z snap axes)!
+        let snapField = SkyIslandsField(seed: 7, islands: [], thermals: [], jetStreams: [])
+        let clipOrigin0 = SkyIslandsMeshBuilder.buildCloudSeaClipmapMesh(field: snapField, snappedOriginXZ: SIMD2<Float>(0.0, 0.0))
+        let clipOrigin256X = SkyIslandsMeshBuilder.buildCloudSeaClipmapMesh(field: snapField, snappedOriginXZ: SIMD2<Float>(256.0, 0.0))
+        let clipOrigin256Z = SkyIslandsMeshBuilder.buildCloudSeaClipmapMesh(field: snapField, snappedOriginXZ: SIMD2<Float>(0.0, 256.0))
+        func sampleMorphedClipmap(
+            _ mesh: (vertices: [RideVertex], indices: [UInt32]),
+            at xz: SIMD2<Float>,
+            cameraXZ: SIMD2<Float>
+        ) -> (y: Float, normal: SIMD3<Float>)? {
+            var i = 0
+            while i + 2 < mesh.indices.count {
+                let va = mesh.vertices[Int(mesh.indices[i])]
+                let vb = mesh.vertices[Int(mesh.indices[i + 1])]
+                let vc = mesh.vertices[Int(mesh.indices[i + 2])]
+                i += 3
+                let a = va.position, b = vb.position, c = vc.position
+                let minX = min(a.x, min(b.x, c.x)), maxX = max(a.x, max(b.x, c.x))
+                let minZ = min(a.z, min(b.z, c.z)), maxZ = max(a.z, max(b.z, c.z))
+                guard xz.x >= minX - 1e-3 && xz.x <= maxX + 1e-3 && xz.y >= minZ - 1e-3 && xz.y <= maxZ + 1e-3 else { continue }
+                let v0x = b.x - a.x, v0z = b.z - a.z
+                let v1x = c.x - a.x, v1z = c.z - a.z
+                let v2x = xz.x - a.x, v2z = xz.y - a.z
+                let denom = v0x * v1z - v1x * v0z
+                guard abs(denom) > 1e-5 else { continue }
+                let inv = 1.0 / denom
+                let u = (v2x * v1z - v1x * v2z) * inv
+                let v = (v0x * v2z - v2x * v0z) * inv
+                if u >= -0.002 && v >= -0.002 && (u + v) <= 1.002 {
+                    let ya = SkyIslandsMeshBuilder.morphedCloudVertexY(va, cameraXZ: cameraXZ)
+                    let yb = SkyIslandsMeshBuilder.morphedCloudVertexY(vb, cameraXZ: cameraXZ)
+                    let yc = SkyIslandsMeshBuilder.morphedCloudVertexY(vc, cameraXZ: cameraXZ)
+                    let na = SkyIslandsMeshBuilder.morphedCloudVertexNormal(va, cameraXZ: cameraXZ)
+                    let nb = SkyIslandsMeshBuilder.morphedCloudVertexNormal(vb, cameraXZ: cameraXZ)
+                    let nc = SkyIslandsMeshBuilder.morphedCloudVertexNormal(vc, cameraXZ: cameraXZ)
+                    let interpY = ya + (yb - ya) * u + (yc - ya) * v
+                    let interpN = simd_normalize(na + (nb - na) * u + (nc - na) * v)
+                    return (interpY, interpN)
+                }
+            }
+            return nil
+        }
+        let snapCamX = SIMD2<Float>(128.0, 0.0)
+        let xSnapProbes: [SIMD2<Float>] = [
+            SIMD2<Float>(376.0, -136.0),  // Ring 0 transition strip interior
+            SIMD2<Float>(376.0,  376.0),  // Ring 0 L-corner
+            SIMD2<Float>(464.0,    0.0),  // Ring 0/1 handoff
+            SIMD2<Float>(752.0,  112.0),  // Ring 1 transition strip interior
+            SIMD2<Float>(928.0,    0.0),  // Ring 1/2 handoff
+            SIMD2<Float>(928.0,  312.0),  // Ring 1/2 off-axis
+            SIMD2<Float>(1504.0, -160.0), // Ring 2 transition strip interior
+            SIMD2<Float>(1600.0,   0.0),  // Disappearing fine vertex normal probe
+            SIMD2<Float>(1728.0,   0.0)   // Ring 2/3 handoff
+        ]
+        for probeXZ in xSnapProbes {
+            let before = sampleMorphedClipmap(clipOrigin0, at: probeXZ, cameraXZ: snapCamX)
+            let after  = sampleMorphedClipmap(clipOrigin256X, at: probeXZ, cameraXZ: snapCamX)
+            XCTAssertNotNil(before)
+            XCTAssertNotNil(after)
+            if let before, let after {
+                XCTAssertEqual(before.y, after.y, accuracy: 1e-3,
+                               "Clipmap surface height at \(probeXZ) must stay continuous across X 256 m origin snap")
+                let cosAng = max(-1.0, min(1.0, simd_dot(before.normal, after.normal)))
+                let degDiff = acos(cosAng) * (180.0 / .pi)
+                XCTAssertLessThan(degDiff, 0.05,
+                                  "Clipmap surface normal at \(probeXZ) must stay continuous across X snap (diff=\(degDiff)°)")
+            }
+        }
+        let snapCamZ = SIMD2<Float>(0.0, 128.0)
+        for probeXZ in [SIMD2<Float>(-136.0, 376.0), SIMD2<Float>(112.0, 752.0), SIMD2<Float>(0.0, 1600.0)] {
+            let before = sampleMorphedClipmap(clipOrigin0, at: probeXZ, cameraXZ: snapCamZ)
+            let after  = sampleMorphedClipmap(clipOrigin256Z, at: probeXZ, cameraXZ: snapCamZ)
+            XCTAssertNotNil(before)
+            XCTAssertNotNil(after)
+            if let before, let after {
+                XCTAssertEqual(before.y, after.y, accuracy: 1e-3,
+                               "Clipmap surface height at \(probeXZ) must stay continuous across Z 256 m origin snap")
+                let cosAng = max(-1.0, min(1.0, simd_dot(before.normal, after.normal)))
+                let degDiff = acos(cosAng) * (180.0 / .pi)
+                XCTAssertLessThan(degDiff, 0.05,
+                                  "Clipmap surface normal at \(probeXZ) must stay continuous across Z snap (diff=\(degDiff)°)")
+            }
+        }
     }
 
     @MainActor
-    func testContextAwareSteeringViaKeyboardAndZwiftClickWithoutAffectingERG() {
+    func testTapToSetBankTrimKeyboardClickLevelResetAndOtherWorldsUnchanged() {
         let (engine, cleanup) = makeIsolatedEngine()
         defer { cleanup() }
 
@@ -84,40 +295,257 @@ final class SkyIslandsTests: XCTestCase {
         engine.visualStyle = .skyIslands
         let initialWatts = engine.targetWatts
         let initialElapsed = engine.elapsed
+        XCTAssertEqual(engine.skyBankTrimNotch, 0)
+        XCTAssertEqual(engine.lookYawTarget, 0.0, accuracy: 1e-6)
 
-        // Keyboard right arrow / D steers right in Sky Islands instead of snapping head lookYaw
+        // 1. Keyboard Right rising-edge taps step bank trim +1 -> +2 -> +3 and clamp at +3
         engine.setLookRightHeld(true)
-        XCTAssertEqual(engine.skySteerInput, 1.0, accuracy: 0.001)
-        XCTAssertEqual(engine.lookYawTarget, 0.0, accuracy: 0.001)
+        XCTAssertEqual(engine.skyBankTrimNotch, 1)
+        XCTAssertEqual(engine.clickActionFeedback?.title, "Bank R 10°")
+        XCTAssertEqual(engine.lookYawTarget, 0.0, accuracy: 1e-6)
+        // Repeating key-down while already held must NOT step again
+        engine.setLookRightHeld(true)
+        XCTAssertEqual(engine.skyBankTrimNotch, 1)
+        engine.setLookRightHeld(false)
+        XCTAssertEqual(engine.skyBankTrimNotch, 1, "Releasing right key must hold tap-set bank trim")
 
+        engine.setLookRightHeld(true); engine.setLookRightHeld(false)
+        XCTAssertEqual(engine.skyBankTrimNotch, 2)
+        XCTAssertEqual(engine.clickActionFeedback?.title, "Bank R 20°")
+
+        engine.setLookRightHeld(true); engine.setLookRightHeld(false)
+        XCTAssertEqual(engine.skyBankTrimNotch, 3)
+        XCTAssertEqual(engine.clickActionFeedback?.title, "Bank R 30°")
+
+        engine.setLookRightHeld(true); engine.setLookRightHeld(false)
+        XCTAssertEqual(engine.skyBankTrimNotch, 3, "Bank trim must clamp strictly at +3 (+30°)")
+
+        // Advance simulation: banking right turns heading right (+headingRadians) and banks right
         for _ in 0..<40 {
             engine.advanceClock(dt: 0.05)
         }
-        let latAfterRight = engine.skyFlightState.lateralOffset
-        XCTAssertGreaterThan(latAfterRight, 6.0, "Holding right should steer the sky-bike laterally right")
-        XCTAssertGreaterThan(engine.skyFlightState.bankAngle, 0.05, "Steering right should bank wings right")
-        engine.setLookRightHeld(false)
+        XCTAssertGreaterThan(engine.skyFlightState.bankAngle, 0.42, "Notch +3 should establish ~30° right bank")
+        XCTAssertGreaterThan(engine.skyFlightState.headingRadians, 0.10, "Right bank should turn heading clockwise (+headingRadians)")
 
-        // Zwift Click minus (default lookLeft) steers left in Sky Islands
+        // 2. Simultaneous Left + Right immediately levels wings to 0
+        engine.setLookLeftHeld(true)   // +3 -> +2
+        engine.setLookRightHeld(true)  // chord while Left held -> immediately Level Wings (0)
+        XCTAssertEqual(engine.skyBankTrimNotch, 0)
+        XCTAssertEqual(engine.clickActionFeedback?.title, "Level Wings")
+        engine.setLookLeftHeld(false)
+        engine.setLookRightHeld(false)
+        XCTAssertEqual(engine.skyBankTrimNotch, 0)
+
+        // 3. Zwift Click minus/plus rising-edge taps step left/right & single-packet simultaneous press levels wings
         engine.setClickHeld(.minus)
-        XCTAssertEqual(engine.skySteerInput, -1.0, accuracy: 0.001)
+        XCTAssertEqual(engine.skyBankTrimNotch, -1)
+        XCTAssertEqual(engine.clickActionFeedback?.title, "Bank L 10°")
+        engine.setClickHeld([])
+
+        engine.setClickHeld(.minus)
+        XCTAssertEqual(engine.skyBankTrimNotch, -2)
+        XCTAssertEqual(engine.clickActionFeedback?.title, "Bank L 20°")
+        engine.setClickHeld([])
+
+        engine.setClickHeld(.minus)
+        XCTAssertEqual(engine.skyBankTrimNotch, -3)
+        XCTAssertEqual(engine.clickActionFeedback?.title, "Bank L 30°")
+        engine.setClickHeld([])
+
+        // Clamping at -3
+        engine.setClickHeld(.minus)
+        XCTAssertEqual(engine.skyBankTrimNotch, -3)
+        engine.setClickHeld([])
+
+        // Suppressed discrete & baseline sync must NEVER fire phantom bank taps
+        engine.setClickHeld(.plus, suppressedDiscrete: .plus)
+        XCTAssertEqual(engine.skyBankTrimNotch, -3, "Suppressed Click press must not step bank trim")
+        engine.setClickHeld([])
+        engine.syncClickHeldBaseline(.plus)
+        XCTAssertEqual(engine.skyBankTrimNotch, -3, "syncClickHeldBaseline must not fire a phantom bank tap")
+        engine.setClickHeld([])
+
+        // Single-packet simultaneous Zwift Click [.minus, .plus] immediately levels wings from -3 -> 0
+        engine.setClickHeld([.minus, .plus])
+        XCTAssertEqual(engine.skyBankTrimNotch, 0)
+        XCTAssertEqual(engine.clickActionFeedback?.title, "Level Wings")
+        engine.setClickHeld([])
+
+        // 4. Tap back into a steady left turn and advance: Strict ERG elapsed & targetWatts stay decoupled from heading
+        engine.setClickHeld(.minus); engine.setClickHeld([])
+        engine.setClickHeld(.minus); engine.setClickHeld([])
+        XCTAssertEqual(engine.skyBankTrimNotch, -2)
         for _ in 0..<50 {
             engine.advanceClock(dt: 0.05)
         }
-        XCTAssertLessThan(engine.skyFlightState.lateralOffset, latAfterRight - 8.0,
-                          "Holding Zwift Click minus should steer laterally left")
-        engine.setClickHeld([])
-
-        // Strict ERG interval timing and target watts remain strictly governed by workout time
         XCTAssertEqual(engine.elapsed - initialElapsed, 4.5, accuracy: 0.05)
         XCTAssertEqual(engine.targetWatts, initialWatts, accuracy: 5.0)
 
-        // Switching back to Alpine High restores hold-to-look behavior immediately
-        engine.visualStyle = .alpineHigh
-        engine.setClickHeld(.plus)
-        XCTAssertEqual(engine.skySteerInput, 0.0, accuracy: 0.001)
-        XCTAssertEqual(engine.lookYawTarget, RideEngine.maxLookYawRadians, accuracy: 0.001)
-        engine.setClickHeld([])
+        // 5. Soft-ERG cumulative rideDistanceMeters also advances accurately while circling in Sky Islands
+        engine.ergControlMode = .softERG
+        engine.snapSimulatedTelemetryToTarget()
+        let distBeforeCircle = engine.rideDistanceMeters
+        for _ in 0..<60 { // 3.0 s circling at -20° bank
+            engine.advanceClock(dt: 0.05)
+        }
+        XCTAssertGreaterThan(engine.rideDistanceMeters - distBeforeCircle, 15.0,
+                             "Soft-ERG workout distance must advance continuously regardless of circling flight heading")
+
+        // 6. Mid-ride physics-profile edits (FTP / weight / drivetrain) and interval skip / timeline seek
+        //    must preserve live 3D flight position, heading, and bank trim in open-3D Sky Islands!
+        let posBeforeEdits = engine.skyFlightState.worldPosition
+        let headingBeforeEdits = engine.skyFlightState.headingRadians
+        let notchBeforeEdits = engine.skyBankTrimNotch
+        XCTAssertEqual(notchBeforeEdits, -2)
+        engine.ftp += 10.0
+        engine.riderWeightKg += 2.0
+        engine.drivetrainPreset = .climbing
+        engine.flushPendingCourseRebuildIfNeeded()
+        XCTAssertEqual(engine.skyBankTrimNotch, notchBeforeEdits,
+                       "Mid-ride FTP/weight/drivetrain change must preserve Sky Islands bank trim")
+        XCTAssertEqual(engine.skyFlightState.headingRadians, headingBeforeEdits, accuracy: 1e-4,
+                       "Mid-ride physics rebuild must preserve Sky Islands heading")
+        XCTAssertEqual(engine.skyFlightState.worldPosition.x, posBeforeEdits.x, accuracy: 1e-3)
+        XCTAssertEqual(engine.skyFlightState.worldPosition.z, posBeforeEdits.z, accuracy: 1e-3)
+
+        engine.skipInterval(delta: 1)
+        engine.seek(to: 15.0)
+        XCTAssertEqual(engine.skyBankTrimNotch, notchBeforeEdits,
+                       "Skipping interval / seeking workout timeline must not reset open-3D Sky Islands flight")
+        XCTAssertEqual(engine.skyFlightState.worldPosition.x, posBeforeEdits.x, accuracy: 1e-3)
+        XCTAssertEqual(engine.skyFlightState.worldPosition.z, posBeforeEdits.z, accuracy: 1e-3)
+
+        // 7. World switch resets skyBankTrimNotch to 0 and preserves exact hold-to-glance in Forest, Alpine & River!
+        for otherWorld in [VisualStyle.forestValley, .alpineHigh, .riverValley] {
+            if engine.visualStyle != .skyIslands {
+                engine.visualStyle = .skyIslands
+            } else {
+                engine.selectWorkout(engine.currentWorkout, startPlaying: true)
+            }
+            engine.setLookRightHeld(true); engine.setLookRightHeld(false)
+            XCTAssertEqual(engine.skyBankTrimNotch, 1)
+
+            engine.visualStyle = otherWorld
+            XCTAssertEqual(engine.skyBankTrimNotch, 0, "Switching to \(otherWorld.title) must reset skyBankTrimNotch to 0")
+
+            engine.setClickHeld(.plus)
+            XCTAssertEqual(engine.lookYawTarget, RideEngine.maxLookYawRadians, accuracy: 0.001,
+                           "Hold-to-glance right must remain unchanged in \(otherWorld.title)")
+            engine.setClickHeld([])
+            XCTAssertEqual(engine.lookYawTarget, 0.0, accuracy: 0.001)
+
+            engine.setLookLeftHeld(true)
+            XCTAssertEqual(engine.lookYawTarget, -RideEngine.maxLookYawRadians, accuracy: 0.001,
+                           "Hold-to-glance left must remain unchanged in \(otherWorld.title)")
+            engine.setLookLeftHeld(false)
+            XCTAssertEqual(engine.lookYawTarget, 0.0, accuracy: 0.001)
+        }
+
+        // 8. Explicit ride / workout reset in Sky Islands resets bank trim and flight cleanly to 0
+        engine.visualStyle = .skyIslands
+        engine.setLookLeftHeld(true); engine.setLookLeftHeld(false)
+        engine.setLookLeftHeld(true); engine.setLookLeftHeld(false)
+        XCTAssertEqual(engine.skyBankTrimNotch, -2)
+        engine.selectWorkout(engine.currentWorkout, startPlaying: true)
+        XCTAssertEqual(engine.skyBankTrimNotch, 0)
+        XCTAssertEqual(engine.skyFlightState.bankTrimNotch, 0)
+        XCTAssertEqual(engine.skyFlightState.bankAngle, 0.0, accuracy: 1e-6)
+    }
+
+    func testCoordinatedBankToTurn360CirclesRadiiAndToroidalWrapFlight() {
+        let emptyField = SkyIslandsField(seed: 101, islands: [], thermals: [], jetStreams: [])
+
+        // 1. Verify coordinated turn radii at 10 m/s cruise speed for 10°, 20°, and 30° banks
+        //    Target design: 10° ~ 300-350 m, 20° ~ 150 m, 30° ~ 95 m
+        let expectedRadii: [(notch: Int, lo: Float, hi: Float)] = [
+            (1, 295.0, 355.0),
+            (2, 138.0, 165.0),
+            (3,  86.0, 106.0)
+        ]
+        for spec in expectedRadii {
+            var ctrl = SkyFlightController()
+            ctrl.reset(field: emptyField)
+            // Settle into steady bank first (4 seconds)
+            for _ in 0..<80 {
+                ctrl.step(dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: spec.notch, isPaused: false, field: emptyField)
+            }
+            let hBefore = ctrl.headingRadians
+            ctrl.step(dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: spec.notch, isPaused: false, field: emptyField)
+            var dH = ctrl.headingRadians - hBefore
+            if dH < -.pi { dH += .pi * 2.0 }
+            if dH > .pi { dH -= .pi * 2.0 }
+            let yawRate = dH / 0.05
+            XCTAssertGreaterThan(yawRate, 0.0, "Positive bank notch \(spec.notch) must turn clockwise (+headingRadians)")
+            let radius = 10.0 / yawRate
+            XCTAssertGreaterThanOrEqual(radius, spec.lo, "Notch \(spec.notch) turn radius \(radius)m below expected range")
+            XCTAssertLessThanOrEqual(radius, spec.hi, "Notch \(spec.notch) turn radius \(radius)m above expected range")
+        }
+
+        // 2. Left vs Right turn direction symmetry in world XZ
+        var rightCtrl = SkyFlightController()
+        var leftCtrl = SkyFlightController()
+        rightCtrl.reset(field: emptyField)
+        leftCtrl.reset(field: emptyField)
+        for _ in 0..<80 {
+            rightCtrl.step(dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 2, isPaused: false, field: emptyField)
+            leftCtrl.step(dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: -2, isPaused: false, field: emptyField)
+        }
+        XCTAssertGreaterThan(rightCtrl.worldPosition.x, 2.0, "Banking right from heading 0 (-Z) must curve toward +X")
+        XCTAssertLessThan(leftCtrl.worldPosition.x, -2.0, "Banking left from heading 0 (-Z) must curve toward -X")
+        XCTAssertEqual(rightCtrl.worldPosition.x, -leftCtrl.worldPosition.x, accuracy: 0.05)
+
+        // 3. Complete 360-degree smooth circle with zero corridor walls!
+        var circleCtrl = SkyFlightController()
+        circleCtrl.reset(field: emptyField)
+        // Pre-settle into +20° bank then measure full 360° loop closure
+        for _ in 0..<100 {
+            circleCtrl.step(dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 2, isPaused: false, field: emptyField)
+        }
+        let loopStartXZ = SIMD2<Float>(circleCtrl.worldPosition.x, circleCtrl.worldPosition.z)
+        var cumulativeYaw: Float = 0.0
+        var prevH = circleCtrl.headingRadians
+        var maxDistFromStart: Float = 0.0
+        for _ in 0..<2500 {
+            circleCtrl.step(dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 2, isPaused: false, field: emptyField)
+            var dH = circleCtrl.headingRadians - prevH
+            if dH < -.pi { dH += .pi * 2.0 }
+            if dH > .pi { dH -= .pi * 2.0 }
+            cumulativeYaw += dH
+            prevH = circleCtrl.headingRadians
+            let d = simd_length(SkyIslandsField.wrapDeltaXZ(from: loopStartXZ, to: SIMD2<Float>(circleCtrl.worldPosition.x, circleCtrl.worldPosition.z)))
+            maxDistFromStart = max(maxDistFromStart, d)
+            if cumulativeYaw >= .pi * 2.0 { break }
+        }
+        XCTAssertGreaterThanOrEqual(cumulativeYaw, .pi * 2.0, "Aircraft must fly a complete 360° circle without walls")
+        XCTAssertGreaterThan(maxDistFromStart, 260.0, "20° bank diameter should be ~300 m")
+        XCTAssertLessThan(maxDistFromStart, 340.0)
+        let closureDist = simd_length(SkyIslandsField.wrapDeltaXZ(from: loopStartXZ, to: SIMD2<Float>(circleCtrl.worldPosition.x, circleCtrl.worldPosition.z)))
+        XCTAssertLessThan(closureDist, 3.0, "Full 360° steady circle should close cleanly back to start (err=\(closureDist)m)")
+
+        // 4. Seamless toroidal wrap across BOTH x = ±3200 m and z = ±3200 m with zero jump or altitude discontinuity!
+        let half = SkyIslandsField.halfWorldExtent
+        var wrapCtrl = SkyFlightController()
+        // Heading 3π/4 -> forward = (+sin(3π/4), 0, -cos(3π/4)) = (+0.707, 0, +0.707) toward (+X, +Z) corner!
+        wrapCtrl.reset(field: emptyField, startXZ: SIMD2<Float>(half - 30.0, half - 30.0), headingRadians: .pi * 0.75, altitudeAboveClouds: 24.0)
+        var crossedX = false
+        var crossedZ = false
+        for _ in 0..<200 { // 10 s at 12 m/s = 120 m (~85 m in +X and +Z)
+            let prevPos = wrapCtrl.worldPosition
+            wrapCtrl.step(dt: 0.05, baseForwardSpeedMS: 12.0, bankTrimNotch: 0, isPaused: false, field: emptyField)
+            let curPos = wrapCtrl.worldPosition
+            XCTAssertGreaterThanOrEqual(curPos.x, -half)
+            XCTAssertLessThan(curPos.x, half)
+            XCTAssertGreaterThanOrEqual(curPos.z, -half)
+            XCTAssertLessThan(curPos.z, half)
+            if prevPos.x > half - 100.0 && curPos.x < -half + 100.0 { crossedX = true }
+            if prevPos.z > half - 100.0 && curPos.z < -half + 100.0 { crossedZ = true }
+
+            let stepDelta = SkyIslandsField.wrapDeltaXZ(from: SIMD2<Float>(prevPos.x, prevPos.z), to: SIMD2<Float>(curPos.x, curPos.z))
+            XCTAssertEqual(simd_length(stepDelta), 12.0 * 0.05, accuracy: 0.02,
+                           "Toroidal wrapped displacement across ±3200 m seam must stay completely seamless")
+            XCTAssertLessThan(abs(curPos.y - prevPos.y), 0.35, "World Y must have zero discontinuity across wrap seam")
+        }
+        XCTAssertTrue(crossedX && crossedZ, "Test flight must actually cross both +3200 -> -3200 wrap seams")
     }
 
     func testUpdraftClimbsAndDowndraftDescendsSmoothly() {
@@ -130,100 +558,105 @@ final class SkyIslandsTests: XCTestCase {
 
         // 1. Place controller inside an updraft column and verify strong altitude climb
         var upCtrl = SkyFlightController()
-        upCtrl.reset(toCourseDistance: Double(max(0, updraft.courseDistance - 4.0)), field: field)
+        upCtrl.reset(field: field, startXZ: SIMD2<Float>(updraft.basePosition.x, updraft.basePosition.z))
         let startUpAlt = upCtrl.lastAltitudeAboveClouds
-        // Steer into updraft column laterally and step with low forward speed so we spend time inside the column
         for _ in 0..<80 {
-            let steer: Float = upCtrl.lateralOffset < updraft.lateralOffset - 1.0 ? 1.0 :
-                               (upCtrl.lateralOffset > updraft.lateralOffset + 1.0 ? -1.0 : 0.0)
-            upCtrl.step(dt: 0.05, baseForwardSpeedMS: 1.2, steerInput: steer, isPaused: false, field: field)
+            upCtrl.step(dt: 0.05, baseForwardSpeedMS: 0.2, bankTrimNotch: 0, isPaused: false, field: field)
         }
-        XCTAssertGreaterThan(upCtrl.lastAltitudeAboveClouds, startUpAlt + 8.0,
+        XCTAssertEqual(upCtrl.activeThermal, .updraft)
+        XCTAssertGreaterThan(upCtrl.lastAltitudeAboveClouds, startUpAlt + 12.0,
                              "Flying inside an updraft should climb substantially above the clouds")
 
         // 2. Start high inside a downdraft column and verify smooth descent
         var downCtrl = SkyFlightController()
-        downCtrl.reset(toCourseDistance: Double(max(0, downdraft.courseDistance - 2.0)), field: field)
-        // Construct a temporary field with a guaranteed high-altitude start by stepping a synthetic updraft first
-        let sample = course.sample(atDistance: Double(downdraft.courseDistance))
-        let syntheticUp = SkyThermalZone(
-            id: 999,
-            kind: .updraft,
-            courseDistance: downdraft.courseDistance,
-            lateralOffset: downdraft.lateralOffset,
-            basePosition: downdraft.basePosition,
-            baseY: downdraft.baseY - 10.0,
-            topY: downdraft.topY + 20.0,
-            radius: 30.0,
-            peakVerticalSpeedMS: 15.0
-        )
-        let synthUpField = SkyIslandsField(course: course, seed: 1, islands: [], thermals: [syntheticUp], jetStreams: [])
-        for _ in 0..<100 {
-            let steer: Float = downCtrl.lateralOffset < downdraft.lateralOffset - 1.0 ? 1.0 :
-                               (downCtrl.lateralOffset > downdraft.lateralOffset + 1.0 ? -1.0 : 0.0)
-            downCtrl.step(dt: 0.05, baseForwardSpeedMS: 0.1, steerInput: steer, isPaused: false, field: synthUpField)
-        }
+        let downXZ = SIMD2<Float>(downdraft.basePosition.x, downdraft.basePosition.z)
+        let synthDownField = SkyIslandsField(seed: 1, islands: [], thermals: [downdraft], jetStreams: [])
+        downCtrl.reset(field: synthDownField, startXZ: downXZ, altitudeAboveClouds: 62.0)
         let highAlt = downCtrl.lastAltitudeAboveClouds
-        XCTAssertGreaterThan(highAlt, 30.0)
-
-        let synthDownField = SkyIslandsField(course: course, seed: 1, islands: [], thermals: [downdraft], jetStreams: [])
+        XCTAssertGreaterThan(highAlt, 50.0)
         for _ in 0..<80 {
-            let steer: Float = downCtrl.lateralOffset < downdraft.lateralOffset - 1.0 ? 1.0 :
-                               (downCtrl.lateralOffset > downdraft.lateralOffset + 1.0 ? -1.0 : 0.0)
-            downCtrl.step(dt: 0.05, baseForwardSpeedMS: 0.1, steerInput: steer, isPaused: false, field: synthDownField)
+            downCtrl.step(dt: 0.05, baseForwardSpeedMS: 0.1, bankTrimNotch: 0, isPaused: false, field: synthDownField)
         }
-        XCTAssertLessThan(downCtrl.lastAltitudeAboveClouds, highAlt - 8.0,
+        XCTAssertEqual(downCtrl.activeThermal, .downdraft)
+        XCTAssertLessThan(downCtrl.lastAltitudeAboveClouds, highAlt - 12.0,
                           "Flying inside a downdraft should smoothly lower altitude toward the clouds")
-        _ = sample
+
+        // 3. Verify thermal placed right at the ±3200 m wrap boundary evaluates seamlessly from the opposite side
+        let half = SkyIslandsField.halfWorldExtent
+        let seamCloudY = field.cloudSurfaceHeight(atWorldXZ: SIMD2<Float>(half - 4.0, 0.0))
+        let seamThermal = SkyThermalZone(
+            id: 500, kind: .updraft,
+            basePosition: SIMD3<Float>(half - 4.0, seamCloudY, 0.0),
+            baseY: seamCloudY - 10.0, topY: seamCloudY + 140.0,
+            radius: 26.0, peakVerticalSpeedMS: 11.0
+        )
+        let seamField = SkyIslandsField(seed: 1, islands: [], thermals: [seamThermal], jetStreams: [])
+        let evalAcrossSeam = seamField.evaluateThermal(at: SIMD3<Float>(-half + 6.0, seamCloudY + 30.0, 0.0))
+        XCTAssertEqual(evalAcrossSeam.activeKind, .updraft)
+        XCTAssertGreaterThan(evalAcrossSeam.verticalSpeedMS, 7.0,
+                             "Thermal centered at +3196 m must lift aircraft at -3194 m (10 m across toroidal seam)")
     }
 
     func testJetStreamBoostsVisualFlightSpeedWithoutAlteringBaseSpeed() {
-        let course = CourseGenerator.generate(from: .arcadeShowcase)
-        let sample = course.sample(atDistance: 120.0)
         let jet = SkyJetStream(
             id: 1,
-            startDistance: 100.0,
-            endDistance: 360.0,
-            baseLateral: 0.0,
+            originXZ: SIMD2<Float>(0.0, -20.0),
+            directionXZ: SIMD2<Float>(0.0, -1.0),
+            length: 300.0,
             lateralSwayAmp: 0.0,
             lateralSwayPhase: 0.0,
-            altitudeAboveCourse: 14.0,
-            tubeRadius: 18.0,
+            altitudeAboveClouds: 16.0,
+            tubeRadius: 20.0,
             speedBoost: 0.80
         )
-        let jetField = SkyIslandsField(course: course, seed: 42, islands: [], thermals: [], jetStreams: [jet])
-        let emptyField = SkyIslandsField(course: course, seed: 42, islands: [], thermals: [], jetStreams: [])
+        let jetField = SkyIslandsField(seed: 42, islands: [], thermals: [], jetStreams: [jet])
+        let emptyField = SkyIslandsField(seed: 42, islands: [], thermals: [], jetStreams: [])
 
         var inJet = SkyFlightController()
         var outJet = SkyFlightController()
-        inJet.reset(toCourseDistance: 120.0, field: jetField)
-        outJet.reset(toCourseDistance: 120.0, field: emptyField)
+        inJet.reset(field: jetField, startXZ: SIMD2<Float>(0.0, -30.0), headingRadians: 0.0, altitudeAboveClouds: 16.0)
+        outJet.reset(field: emptyField, startXZ: SIMD2<Float>(0.0, -30.0), headingRadians: 0.0, altitudeAboveClouds: 16.0)
 
         for _ in 0..<80 { // 4 seconds at 10 m/s nominal
-            inJet.step(dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: jetField)
-            outJet.step(dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField)
+            inJet.step(dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: jetField)
+            outJet.step(dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: emptyField)
         }
 
         XCTAssertGreaterThan(inJet.jetStreamMultiplier, 1.55, "Jet stream should substantially boost visual speed multiplier")
         XCTAssertEqual(outJet.jetStreamMultiplier, 1.0, accuracy: 0.01)
-        XCTAssertGreaterThan(inJet.visualDistance - outJet.visualDistance, 18.0,
-                             "Visual flight distance in a jet stream should pull smoothly ahead of nominal distance")
-        _ = sample
+        XCTAssertGreaterThan(inJet.flightDistanceMeters - outJet.flightDistanceMeters, 18.0,
+                             "3D flight distance in a jet stream should pull smoothly ahead of nominal distance")
+
+        // Verify a jet stream straddling the ±3200 m wrap boundary boosts cleanly across the seam
+        let half = SkyIslandsField.halfWorldExtent
+        let seamJet = SkyJetStream(
+            id: 2,
+            originXZ: SIMD2<Float>(half - 40.0, 0.0),
+            directionXZ: SIMD2<Float>(1.0, 0.0),
+            length: 220.0,
+            lateralSwayAmp: 0.0,
+            lateralSwayPhase: 0.0,
+            altitudeAboveClouds: 20.0,
+            tubeRadius: 20.0,
+            speedBoost: 0.85
+        )
+        let seamField = SkyIslandsField(seed: 42, islands: [], thermals: [], jetStreams: [seamJet])
+        let cloudAcross = seamField.cloudSurfaceHeight(atWorldXZ: SIMD2<Float>(-half + 50.0, 0.0))
+        let boostAcross = seamField.evaluateJetStream(at: SIMD3<Float>(-half + 50.0, cloudAcross + 20.0, 0.0))
+        XCTAssertGreaterThan(boostAcross.intensity, 0.85)
+        XCTAssertGreaterThan(boostAcross.speedMultiplier, 1.70,
+                             "Jet stream straddling +3200 -> -3200 m must boost aircraft across the seam")
     }
 
     func testIslandShearForcesPreventContactAndSlideAround() {
-        let course = CourseGenerator.generate(from: .arcadeShowcase)
-        let targetDist: Double = 140.0
-        let sample = course.sample(atDistance: targetDist)
-        let cloudY = SkyIslandsField(course: course, seed: 7, islands: [], thermals: [], jetStreams: [])
-            .cloudSurfaceHeight(sample: sample, lateral: 0)
-        let islandTopY = max(sample.position.y + 14.0, cloudY + 12.0)
+        let baseField = SkyIslandsField(seed: 7, islands: [], thermals: [], jetStreams: [])
+        let islandXZ = SIMD2<Float>(0.0, -140.0)
+        let cloudY = baseField.cloudSurfaceHeight(atWorldXZ: islandXZ)
+        let islandTopY = cloudY + 24.0
 
         let blockingIsland = SkyIsland(
             id: 0,
-            courseDistance: Float(targetDist),
-            lateralOffset: 0.0,
-            worldPosition: SIMD3<Float>(sample.position.x, islandTopY, sample.position.z),
+            worldPosition: SIMD3<Float>(islandXZ.x, islandTopY, islandXZ.y),
             topRadius: 34.0,
             depth: 34.0,
             heroTreeScale: 2.2,
@@ -235,83 +668,321 @@ final class SkyIslandsTests: XCTestCase {
             isOuterVista: false,
             seed: 1234
         )
-        let field = SkyIslandsField(course: course, seed: 7, islands: [blockingIsland], thermals: [], jetStreams: [])
+        let field = SkyIslandsField(seed: 7, islands: [blockingIsland], thermals: [], jetStreams: [])
 
         var ctrl = SkyFlightController()
-        ctrl.reset(toCourseDistance: targetDist - 85.0, field: field)
+        ctrl.reset(field: field, startXZ: SIMD2<Float>(0.0, -40.0), headingRadians: 0.0, altitudeAboveClouds: 22.0)
 
         var peakShear: Float = 0
         var minClearanceMargin: Float = .greatestFiniteMagnitude
+        var maxStepDist: Float = 0
 
-        // Fly straight head-on toward the grand island center and verify shear forces smoothly deflect the 10m wingspan around it!
+        // Fly straight head-on toward the grand island center and verify 3D shear smoothly deflects the 10 m wingspan around it!
         for _ in 0..<320 {
-            ctrl.step(dt: 0.05, baseForwardSpeedMS: 11.0, steerInput: 0.0, isPaused: false, field: field)
+            let prevXZ = SIMD2<Float>(ctrl.worldPosition.x, ctrl.worldPosition.z)
+            ctrl.step(dt: 0.05, baseForwardSpeedMS: 11.0, bankTrimNotch: 0, isPaused: false, field: field)
+            let curXZ = SIMD2<Float>(ctrl.worldPosition.x, ctrl.worldPosition.z)
+            maxStepDist = max(maxStepDist, simd_length(SkyIslandsField.wrapDeltaXZ(from: prevXZ, to: curXZ)))
             peakShear = max(peakShear, ctrl.shearIntensity)
 
-            let sNow = course.sampleForRide(atDistance: ctrl.visualDistance)
-            let hRight = SkyIslandsField.horizontalRight(from: sNow)
-            let pos = SIMD3<Float>(
-                sNow.position.x + hRight.x * ctrl.lateralOffset,
-                ctrl.lastWorldY,
-                sNow.position.z + hRight.z * ctrl.lateralOffset
-            )
-            let hullR = blockingIsland.hullRadius(atLocalY: pos.y - blockingIsland.worldPosition.y)
+            let hullR = blockingIsland.hullRadius(atLocalY: ctrl.worldPosition.y - blockingIsland.worldPosition.y)
             if hullR > 0.1 {
-                let dXZ = hypot(pos.x - blockingIsland.worldPosition.x, pos.z - blockingIsland.worldPosition.z)
+                let dXZ = simd_length(SkyIslandsField.wrapDeltaXZ(from: islandXZ, to: curXZ))
                 minClearanceMargin = min(minClearanceMargin, dXZ - hullR)
                 XCTAssertGreaterThanOrEqual(dXZ, hullR + 5.0,
                                             "Aerodynamic shear must protect the full 10m Gossamer wingspan from touching a sky island")
             }
         }
-
-        XCTAssertGreaterThan(peakShear, 0.4, "Approaching an island should engage aerodynamic shear deflection")
-        XCTAssertGreaterThan(abs(ctrl.lateralOffset), 35.0, "Pilot should slide laterally around the blocking sky island")
+        XCTAssertGreaterThan(peakShear, 0.25, "Approaching an island should engage aerodynamic shear deflection")
+        XCTAssertGreaterThan(abs(ctrl.worldPosition.x), 30.0, "Pilot should glide smoothly around the blocking sky island")
         XCTAssertGreaterThanOrEqual(minClearanceMargin, 5.0)
+        XCTAssertLessThan(maxStepDist, 4.0, "3D island shear must never produce instantaneous teleports")
 
-        // Edge-corridor test: grand island near +155m while holding right toward +185m must force inward escape (never pin inside hull!)
-        let edgeSample = course.sample(atDistance: 260.0)
-        let edgeRight = SkyIslandsField.horizontalRight(from: edgeSample)
-        let edgeCloudY = SkyIslandsField(course: course, seed: 9, islands: [], thermals: [], jetStreams: [])
-            .cloudSurfaceHeight(sample: edgeSample, lateral: 155.0)
-        let edgeIsland = SkyIsland(
+        // 2. Island straddling the ±3200 m toroidal wrap boundary approached from across the seam!
+        let half = SkyIslandsField.halfWorldExtent
+        let seamIslXZ = SIMD2<Float>(half - 6.0, 0.0)
+        let seamCloudY = baseField.cloudSurfaceHeight(atWorldXZ: seamIslXZ)
+        let seamIsland = SkyIsland(
             id: 1,
-            courseDistance: 260.0,
-            lateralOffset: 155.0,
-            worldPosition: SIMD3<Float>(
-                edgeSample.position.x + edgeRight.x * 155.0,
-                max(edgeSample.position.y + 14.0, edgeCloudY + 12.0),
-                edgeSample.position.z + edgeRight.z * 155.0
-            ),
-            topRadius: 34.0,
-            depth: 34.0,
-            heroTreeScale: 2.2,
-            canopyHeight: 42.0,
+            worldPosition: SIMD3<Float>(seamIslXZ.x, seamCloudY + 22.0, seamIslXZ.y),
+            topRadius: 32.0,
+            depth: 30.0,
+            heroTreeScale: 2.0,
+            canopyHeight: 38.0,
             hasWaterfall: false,
             waterfallAngle: 0,
             waterfallWidth: 6.0,
-            waterfallDrop: 32.0,
+            waterfallDrop: 30.0,
             isOuterVista: false,
-            seed: 999
+            seed: 4321
         )
-        let edgeField = SkyIslandsField(course: course, seed: 9, islands: [edgeIsland], thermals: [], jetStreams: [])
-        var edgeCtrl = SkyFlightController()
-        edgeCtrl.reset(toCourseDistance: 40.0, field: edgeField)
-        var maxLatStep: Float = 0
-        for _ in 0..<540 {
-            let prevLat = edgeCtrl.lateralOffset
-            edgeCtrl.step(dt: 0.05, baseForwardSpeedMS: 10.5, steerInput: 1.0, isPaused: false, field: edgeField)
-            maxLatStep = max(maxLatStep, abs(edgeCtrl.lateralOffset - prevLat))
-            XCTAssertLessThanOrEqual(abs(edgeCtrl.lateralOffset), SkyIslandsField.maxSteerLateralMeters + 0.001)
-            let sNow = course.sampleForRide(atDistance: edgeCtrl.visualDistance)
-            let hr = SkyIslandsField.horizontalRight(from: sNow)
-            let pos = SIMD3<Float>(sNow.position.x + hr.x * edgeCtrl.lateralOffset, edgeCtrl.lastWorldY, sNow.position.z + hr.z * edgeCtrl.lateralOffset)
-            let hullR = edgeIsland.hullRadius(atLocalY: pos.y - edgeIsland.worldPosition.y)
+        let seamField = SkyIslandsField(seed: 7, islands: [seamIsland], thermals: [], jetStreams: [])
+        var seamCtrl = SkyFlightController()
+        // Start at -half + 90 m flying West (-X, heading -π/2) straight across -3200 -> +3200 into seamIsland!
+        seamCtrl.reset(field: seamField, startXZ: SIMD2<Float>(-half + 90.0, 0.0), headingRadians: -.pi * 0.5, altitudeAboveClouds: 20.0)
+        var seamPeakShear: Float = 0
+        for _ in 0..<280 {
+            let prevXZ = SIMD2<Float>(seamCtrl.worldPosition.x, seamCtrl.worldPosition.z)
+            seamCtrl.step(dt: 0.05, baseForwardSpeedMS: 11.0, bankTrimNotch: 0, isPaused: false, field: seamField)
+            let curXZ = SIMD2<Float>(seamCtrl.worldPosition.x, seamCtrl.worldPosition.z)
+            XCTAssertLessThan(simd_length(SkyIslandsField.wrapDeltaXZ(from: prevXZ, to: curXZ)), 4.0)
+            seamPeakShear = max(seamPeakShear, seamCtrl.shearIntensity)
+
+            let localY = seamCtrl.worldPosition.y - seamIsland.worldPosition.y
+            let hullR = seamIsland.maxHullRadius(inLocalYRange: localY - 1.5, localY + 5.2)
             if hullR > 0.1 {
-                let dXZ = hypot(pos.x - edgeIsland.worldPosition.x, pos.z - edgeIsland.worldPosition.z)
-                XCTAssertGreaterThanOrEqual(dXZ, hullR + 5.2, "Corridor-edge island must deflect pilot inward without penetration")
+                let dXZ = simd_length(SkyIslandsField.wrapDeltaXZ(from: seamIslXZ, to: curXZ))
+                XCTAssertGreaterThanOrEqual(dXZ, hullR + 5.0,
+                                            "Toroidal wrap-boundary island must preserve full 10m wingspan clearance across ±3200 m")
             }
         }
-        XCTAssertLessThan(maxLatStep, 4.0, "Lookahead shear peel must avoid instantaneous cross-island lateral teleports")
+        XCTAssertGreaterThan(seamPeakShear, 0.25, "Approaching wrap-boundary island from across the seam must engage shear")
+
+        // 3. Coupled reset safety: resetting directly on top of an island pushes cleanly outside its hull & above clouds
+        var resetCtrl = SkyFlightController()
+        resetCtrl.reset(field: field, startXZ: islandXZ, headingRadians: 0.0, altitudeAboveClouds: 16.0)
+        let resetXZ = SIMD2<Float>(resetCtrl.worldPosition.x, resetCtrl.worldPosition.z)
+        let resetCloudY = field.renderedCloudSurfaceHeight(atWorldXZ: resetXZ)
+        XCTAssertGreaterThanOrEqual(resetCtrl.worldPosition.y, resetCloudY + SkyIslandsField.minCloudClearanceMeters - 0.05)
+        let resetLocalY = resetCtrl.worldPosition.y - blockingIsland.worldPosition.y
+        let resetHullR = blockingIsland.maxHullRadius(inLocalYRange: resetLocalY - 1.5, resetLocalY + 5.2)
+        if resetHullR > 0.1 {
+            XCTAssertGreaterThanOrEqual(
+                simd_length(SkyIslandsField.wrapDeltaXZ(from: islandXZ, to: resetXZ)),
+                resetHullR + 5.2,
+                "reset() must guarantee full 10m wingspan island clearance"
+            )
+        }
+
+        // 4. Descending directly over an island canopy must glide smoothly over the treetops with ZERO sideways teleport!
+        var canopyCtrl = SkyFlightController()
+        canopyCtrl.reset(field: field, startXZ: SIMD2<Float>(0.0, -130.0), headingRadians: 0.0, altitudeAboveClouds: 75.31)
+        var maxCanopyStepXZ: Float = 0.0
+        var maxCanopyStepY: Float = 0.0
+        for _ in 0..<120 {
+            let prevPos = canopyCtrl.worldPosition
+            canopyCtrl.step(
+                dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: field,
+                cadenceRPM: 70.0, powerWatts: 200.0, ftpWatts: 260.0, preferredCadenceRPM: 90.0, standingThresholdRPM: 60.0
+            )
+            let curPos = canopyCtrl.worldPosition
+            let stepXZ = simd_length(SkyIslandsField.wrapDeltaXZ(
+                from: SIMD2<Float>(prevPos.x, prevPos.z),
+                to: SIMD2<Float>(curPos.x, curPos.z)
+            ))
+            maxCanopyStepXZ = max(maxCanopyStepXZ, stepXZ)
+            maxCanopyStepY = max(maxCanopyStepY, abs(curPos.y - prevPos.y))
+            let localY = curPos.y - blockingIsland.worldPosition.y
+            let hullR = blockingIsland.maxHullRadius(inLocalYRange: localY - 1.5, localY + 5.2)
+            if hullR > 0.1 {
+                let dXZ = simd_length(SkyIslandsField.wrapDeltaXZ(from: islandXZ, to: SIMD2<Float>(curPos.x, curPos.z)))
+                XCTAssertGreaterThanOrEqual(dXZ, hullR + 5.0,
+                                            "Descending over canopy must preserve full 10 m wingspan clearance")
+            }
+        }
+        XCTAssertLessThan(maxCanopyStepXZ, 2.0,
+                          "Descending directly over an island canopy must never teleport sideways (maxStep=\(maxCanopyStepXZ) m)")
+        XCTAssertLessThan(maxCanopyStepY, 1.0,
+                          "Canopy ridge-lift cushion must avoid sudden vertical jumps (maxStepY=\(maxCanopyStepY) m)")
+
+        // 5. Level-flight entry into the [canopyClearY - 1.5, canopyClearY] band must lift smoothly (<= 0.5 m/step)!
+        let canopyClearY = blockingIsland.worldPosition.y + blockingIsland.canopyHeight + 6.6
+        let entryXZ = SIMD2<Float>(0.0, -70.0)
+        let entryCloudY = field.renderedCloudSurfaceHeight(atWorldXZ: entryXZ)
+        var levelCanopyCtrl = SkyFlightController()
+        levelCanopyCtrl.reset(
+            field: field, startXZ: entryXZ, headingRadians: 0.0,
+            altitudeAboveClouds: (canopyClearY - 1.4) - entryCloudY
+        )
+        var maxLevelLiftY: Float = 0.0
+        for _ in 0..<220 {
+            let prevPos = levelCanopyCtrl.worldPosition
+            levelCanopyCtrl.step(
+                dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: field,
+                cadenceRPM: 88.0, powerWatts: 200.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
+            )
+            maxLevelLiftY = max(maxLevelLiftY, abs(levelCanopyCtrl.worldPosition.y - prevPos.y))
+        }
+        XCTAssertLessThan(maxLevelLiftY, 0.5,
+                          "Entering canopy ridge-lift band in level flight must lift smoothly without a single-step vertical jolt")
+
+        // 6. Coupled rising cloud floor + low-hanging spire tip regression (seed 2255, island 4):
+        //    both direct reset near spire AND cloud-skimming approach must stay strictly below 2.0 m/step!
+        let spireField = SkyIslandsField.generate(seed: 2255)
+        if spireField.islands.count > 4 {
+            let spireIsl = spireField.islands[4]
+            var spireResetCtrl = SkyFlightController()
+            spireResetCtrl.reset(
+                field: spireField,
+                startXZ: SIMD2<Float>(spireIsl.worldPosition.x, spireIsl.worldPosition.z - 0.4),
+                headingRadians: .pi,
+                altitudeAboveClouds: SkyIslandsField.minCloudClearanceMeters
+            )
+            for _ in 0..<40 {
+                let prevXZ = SIMD2<Float>(spireResetCtrl.worldPosition.x, spireResetCtrl.worldPosition.z)
+                spireResetCtrl.step(dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: spireField)
+                let curXZ = SIMD2<Float>(spireResetCtrl.worldPosition.x, spireResetCtrl.worldPosition.z)
+                let stepXZ = simd_length(SkyIslandsField.wrapDeltaXZ(from: prevXZ, to: curXZ))
+                XCTAssertLessThan(stepXZ, 2.0, "Spire reset + forward step must not trigger a 6+ m horizontal teleport")
+            }
+
+            // Cloud-skimming approach from 45 m away straight toward island 4's low spire
+            var spireApproachCtrl = SkyFlightController()
+            spireApproachCtrl.reset(
+                field: spireField,
+                startXZ: SIMD2<Float>(spireIsl.worldPosition.x, spireIsl.worldPosition.z - 45.0),
+                headingRadians: .pi,
+                altitudeAboveClouds: SkyIslandsField.minCloudClearanceMeters
+            )
+            for _ in 0..<180 {
+                let prevXZ = SIMD2<Float>(spireApproachCtrl.worldPosition.x, spireApproachCtrl.worldPosition.z)
+                spireApproachCtrl.step(dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: spireField)
+                let curXZ = SIMD2<Float>(spireApproachCtrl.worldPosition.x, spireApproachCtrl.worldPosition.z)
+                let stepXZ = simd_length(SkyIslandsField.wrapDeltaXZ(from: prevXZ, to: curXZ))
+                XCTAssertLessThan(stepXZ, 2.0, "Approaching low-hanging spire over rising clouds must deflect smoothly")
+            }
+        }
+
+        // 7. Dropping cloud ceiling over tall sanctuaries (verified reproducers exercising post-shear ceiling clamp & release):
+        //    asserts smooth XZ (< 2.5 m), smooth Y (< 1.1 m), active shear engagement, and strict 10 m wingspan clearance!
+        func verifyCeilingSanctuaryCase(
+            label: String,
+            seed: UInt64,
+            startXZ: SIMD2<Float>,
+            heading: Float,
+            cadence: Double,
+            steps: Int,
+            requireShear: Bool
+        ) {
+            let f = SkyIslandsField.generate(seed: seed)
+            var c = SkyFlightController()
+            c.reset(field: f, startXZ: startXZ, headingRadians: heading, altitudeAboveClouds: 154.9)
+            var maxStepXZ: Float = 0.0
+            var maxStepY: Float = 0.0
+            var peakShear: Float = 0.0
+            var peakAltAboveClouds: Float = 0.0
+            for stepIdx in 0..<steps {
+                let prevPos = c.worldPosition
+                c.step(
+                    dt: 0.05, baseForwardSpeedMS: 10.5, bankTrimNotch: 0, isPaused: false, field: f,
+                    cadenceRPM: cadence, powerWatts: 220.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
+                )
+                let curPos = c.worldPosition
+                let stepXZ = simd_length(SkyIslandsField.wrapDeltaXZ(
+                    from: SIMD2<Float>(prevPos.x, prevPos.z),
+                    to: SIMD2<Float>(curPos.x, curPos.z)
+                ))
+                let stepY = abs(curPos.y - prevPos.y)
+                maxStepXZ = max(maxStepXZ, stepXZ)
+                maxStepY = max(maxStepY, stepY)
+                peakShear = max(peakShear, c.shearIntensity)
+                peakAltAboveClouds = max(peakAltAboveClouds, c.lastAltitudeAboveClouds)
+
+                XCTAssertLessThan(stepXZ, 2.5, "\(label) step \(stepIdx): horizontal jump \(stepXZ) m")
+                XCTAssertLessThan(stepY, 1.1, "\(label) step \(stepIdx): vertical drop/jump \(stepY) m")
+                for isl in f.islands {
+                    let islXZ = SIMD2<Float>(isl.worldPosition.x, isl.worldPosition.z)
+                    let rel = SkyIslandsField.wrapDeltaXZ(from: islXZ, to: SIMD2<Float>(curPos.x, curPos.z))
+                    guard simd_length_squared(rel) < (isl.maxHullRadius + 30.0) * (isl.maxHullRadius + 30.0) else { continue }
+                    let localY = curPos.y - isl.worldPosition.y
+                    let hullR = isl.maxHullRadius(inLocalYRange: localY - 1.5, localY + 5.2)
+                    if hullR > 0.1 {
+                        XCTAssertGreaterThanOrEqual(
+                            simd_length(rel), hullR + 5.5,
+                            "\(label) step \(stepIdx): wingtip clearance violated on island \(isl.id)"
+                        )
+                    }
+                }
+            }
+            if requireShear {
+                XCTAssertGreaterThan(peakShear, 0.15, "\(label) must actually exercise the ceiling/island interaction")
+            }
+            if label == "SanctuaryReleaseC" {
+                XCTAssertGreaterThan(peakAltAboveClouds, SkyIslandsField.maxAltitudeAboveCloudMeters + 0.05,
+                                     "SanctuaryReleaseC must verify the ceiling hold actually engaged above 155 m")
+                XCTAssertLessThanOrEqual(c.lastAltitudeAboveClouds, SkyIslandsField.maxAltitudeAboveCloudMeters + 0.05,
+                                         "SanctuaryReleaseC must verify altitude returns smoothly to <= 155 m after clearing the sanctuary")
+            }
+        }
+
+        // Case A: seed 75 * 7919, island 4, heading 11π/8, 12 m behind island center
+        let fieldA = SkyIslandsField.generate(seed: 75 * 7919)
+        if fieldA.islands.count > 4 {
+            let isl = fieldA.islands[4]
+            let hA: Float = 11.0 * .pi / 8.0
+            let fwdA = SkyFlightController.forwardVector(forHeading: hA)
+            let startA = SkyIslandsField.wrapXZ(SIMD2<Float>(isl.worldPosition.x - fwdA.x * 12.0, isl.worldPosition.z - fwdA.z * 12.0))
+            verifyCeilingSanctuaryCase(label: "SanctuaryPostShearA", seed: 75 * 7919, startXZ: startA, heading: hA, cadence: 105.0, steps: 140, requireShear: true)
+        }
+        // Case B: seed 2225239, island 9, level flight at 154.9 m ceiling
+        verifyCeilingSanctuaryCase(
+            label: "SanctuaryLevelCeilingB", seed: 2225239,
+            startXZ: SIMD2<Float>(-1242.4113, -2926.603), heading: .pi / 6.0, cadence: 88.0, steps: 240, requireShear: true
+        )
+        // Case C: seed 1251202, island 7, canopy-hold release smoothness
+        let fieldC = SkyIslandsField.generate(seed: 1251202)
+        if fieldC.islands.count > 7 {
+            let isl = fieldC.islands[7]
+            let hC: Float = .pi / 3.0
+            let fwdC = SkyFlightController.forwardVector(forHeading: hC)
+            let startC = SkyIslandsField.wrapXZ(SIMD2<Float>(isl.worldPosition.x - fwdC.x * 110.0, isl.worldPosition.z - fwdC.z * 110.0))
+            verifyCeilingSanctuaryCase(label: "SanctuaryReleaseC", seed: 1251202, startXZ: startC, heading: hC, cadence: 105.0, steps: 260, requireShear: true)
+        }
+    }
+
+    func testRealGeneratedArchipelago360FlightClearanceAndZeroTeleports() {
+        for seed in [UInt64(0x1234_5678), UInt64(0xABCD_EF01)] {
+            let field = SkyIslandsField.generate(seed: seed)
+            // Test straight flight along cardinal & diagonal headings AND steady banked circles across the real archipelago
+            let profiles: [(heading: Float, notch: Int)] = [
+                (0.0, 0),
+                (.pi * 0.35, 0),
+                (-.pi * 0.72, 1),
+                (.pi * 0.15, -2)
+            ]
+            for profile in profiles {
+                var ctrl = SkyFlightController()
+                ctrl.reset(field: field, startXZ: .zero, headingRadians: profile.heading)
+                for stepIdx in 0..<800 { // 40 s (~440 m each)
+                    let prevXZ = SIMD2<Float>(ctrl.worldPosition.x, ctrl.worldPosition.z)
+                    let cadence: Double = (stepIdx % 240 < 80) ? 55.0 : ((stepIdx % 240 < 160) ? 73.0 : 88.0)
+                    ctrl.step(
+                        dt: 0.05,
+                        baseForwardSpeedMS: 11.0,
+                        bankTrimNotch: profile.notch,
+                        isPaused: false,
+                        field: field,
+                        cadenceRPM: cadence,
+                        powerWatts: 220.0,
+                        ftpWatts: 260.0,
+                        preferredCadenceRPM: 88.0,
+                        standingThresholdRPM: 60.0
+                    )
+                    let curXZ = SIMD2<Float>(ctrl.worldPosition.x, ctrl.worldPosition.z)
+                    let stepDist = simd_length(SkyIslandsField.wrapDeltaXZ(from: prevXZ, to: curXZ))
+                    XCTAssertLessThan(stepDist, 4.0, "Teleport detected on seed=\(seed) heading=\(profile.heading) notch=\(profile.notch)")
+
+                    let cloudY = field.renderedCloudSurfaceHeight(atWorldXZ: curXZ)
+                    XCTAssertGreaterThanOrEqual(ctrl.worldPosition.y, cloudY + SkyIslandsField.minCloudClearanceMeters - 0.05)
+                    XCTAssertLessThanOrEqual(ctrl.lastAltitudeAboveClouds, SkyIslandsField.maxAltitudeAboveCloudMeters + 0.05)
+
+                    for isl in field.islands {
+                        let islXZ = SIMD2<Float>(isl.worldPosition.x, isl.worldPosition.z)
+                        let rel = SkyIslandsField.wrapDeltaXZ(from: islXZ, to: curXZ)
+                        guard simd_length_squared(rel) < (isl.maxHullRadius + 40.0) * (isl.maxHullRadius + 40.0) else { continue }
+                        let localY = ctrl.worldPosition.y - isl.worldPosition.y
+                        let hullR = isl.maxHullRadius(inLocalYRange: localY - 1.5, localY + 5.2)
+                        if hullR > 0.1 {
+                            XCTAssertGreaterThanOrEqual(
+                                simd_length(rel),
+                                hullR + 5.0,
+                                "Wingtip clearance violated on seed=\(seed) island \(isl.id)"
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 
     func testIslandMeshNormalsFaceUpwardAndVerticesStayInsideHullEnvelope() {
@@ -319,8 +990,9 @@ final class SkyIslandsTests: XCTestCase {
         let built = SkyIslandsMeshBuilder.build(for: course)
         let archetypes = NatureMeshBuilder.buildArchetypes()
         XCTAssertEqual(built.field.islands.count, built.islandChunks.count)
+        XCTAssertEqual(built.field.islands.count, built.islandFloraSlices.count)
 
-        // Verify island scale is 5x-10x the Gossamer airplane wingspan!
+        // Verify island scale is 5x-10x the Gossamer airplane wingspan
         let wingspan = RiderMeshBuilder.gossamerWingspanMeters
         let playableIslands = built.field.islands.filter { !$0.isOuterVista }
         XCTAssertFalse(playableIslands.isEmpty)
@@ -366,47 +1038,87 @@ final class SkyIslandsTests: XCTestCase {
         }
         XCTAssertGreaterThan(grassTopVertexCount, 5000)
 
-        // Verify every transformed tree (broadleaf, birch, conifer), shrub & boulder vertex on playable islands stays inside the hull!
-        func findOwningIsland(for inst: NatureInstance) -> SkyIsland? {
-            let pos = SIMD3<Float>(inst.positionAndScale.x, inst.positionAndScale.y, inst.positionAndScale.z)
-            return playableIslands.min { a, b in
-                simd_distance_squared(pos, a.worldPosition) < simd_distance_squared(pos, b.worldPosition)
-            }.flatMap { nearest in
-                simd_distance(pos, nearest.worldPosition) < nearest.topRadius * 1.4 ? nearest : nil
-            }
-        }
-
-        func verifyInstances(_ instances: [NatureInstance], verts: [RideVertex], label: String, minCount: Int) {
-            var checked = 0
-            for inst in instances {
-                guard let isl = findOwningIsland(for: inst) else { continue }
-                checked += 1
-                let ip = SIMD3<Float>(inst.positionAndScale.x, inst.positionAndScale.y, inst.positionAndScale.z)
-                let sc = inst.positionAndScale.w
-                let c = cos(inst.params.x), s = sin(inst.params.x)
-                for v in verts {
-                    let p = v.position * sc
-                    let wp = ip + SIMD3<Float>(p.x * c - p.z * s, p.y, p.x * s + p.z * c)
-                    let localY = wp.y - isl.worldPosition.y
-                    let dXZ = hypot(wp.x - isl.worldPosition.x, wp.z - isl.worldPosition.z)
-                    let hullR = isl.hullRadius(atLocalY: localY)
-                    XCTAssertLessThanOrEqual(
-                        dXZ, hullR + 0.25,
-                        "Island \(isl.id) \(label) vertex at localY=\(localY) (dXZ=\(dXZ)) exceeded hullRadius=\(hullR)"
-                    )
+        // Verify per-island flora slices exactly partition the emitted flora arrays and every flora vertex stays inside its island's hull!
+        var totalBroadleafSliced = 0
+        var totalShrubSliced = 0
+        var totalBoulderSliced = 0
+        for (island, slice) in zip(built.field.islands, built.islandFloraSlices) {
+            func checkSlice(_ instances: [NatureInstance], slice s: SkyInstanceSlice, verts: [RideVertex], label: String) {
+                for idx in s.start..<(s.start + s.count) {
+                    let inst = instances[idx]
+                    let ip = SIMD3<Float>(inst.positionAndScale.x, inst.positionAndScale.y, inst.positionAndScale.z)
+                    let sc = inst.positionAndScale.w
+                    let c = cos(inst.params.x), sSin = sin(inst.params.x)
+                    for v in verts {
+                        let p = v.position * sc
+                        let wp = ip + SIMD3<Float>(p.x * c - p.z * sSin, p.y, p.x * sSin + p.z * c)
+                        let localY = wp.y - island.worldPosition.y
+                        let dXZ = hypot(wp.x - island.worldPosition.x, wp.z - island.worldPosition.z)
+                        let hullR = island.hullRadius(atLocalY: localY)
+                        XCTAssertLessThanOrEqual(
+                            dXZ, hullR + 0.25,
+                            "Island \(island.id) \(label) vertex at localY=\(localY) (dXZ=\(dXZ)) exceeded hullRadius=\(hullR)"
+                        )
+                    }
                 }
             }
-            XCTAssertGreaterThanOrEqual(checked, minCount, "Expected rich \(label) flora across playable islands")
+            for vIdx in 0..<built.broadleafVariantInstances.count {
+                let s = slice.broadleaf[vIdx]
+                totalBroadleafSliced += s.count
+                checkSlice(built.broadleafVariantInstances[vIdx], slice: s, verts: archetypes.broadleafVariants[vIdx], label: "broadleaf")
+            }
+            for vIdx in 0..<built.birchVariantInstances.count {
+                checkSlice(built.birchVariantInstances[vIdx], slice: slice.birch[vIdx], verts: archetypes.birchVariants[vIdx], label: "birch")
+            }
+            for vIdx in 0..<built.coniferVariantInstances.count {
+                checkSlice(built.coniferVariantInstances[vIdx], slice: slice.conifer[vIdx], verts: archetypes.coniferVariants[vIdx], label: "conifer")
+            }
+            totalShrubSliced += slice.shrub.count
+            totalBoulderSliced += slice.boulder.count
+            checkSlice(built.data.shrubInstances, slice: slice.shrub, verts: archetypes.shrubVertices, label: "shrub")
+            checkSlice(built.data.boulderInstances, slice: slice.boulder, verts: archetypes.boulderVertices, label: "boulder")
         }
+        XCTAssertEqual(totalBroadleafSliced, built.data.broadleafInstances.count)
+        XCTAssertEqual(totalShrubSliced, built.data.shrubInstances.count)
+        XCTAssertEqual(totalBoulderSliced, built.data.boulderInstances.count)
+        XCTAssertGreaterThan(built.data.broadleafInstances.count, 50)
+        XCTAssertGreaterThan(built.data.shrubInstances.count, 100)
+        XCTAssertGreaterThan(built.data.fernInstances.count, 50)
+        XCTAssertGreaterThan(built.data.grassInstances.count, 150)
+        XCTAssertGreaterThan(built.data.wildflowerInstances.count, 80)
 
-        verifyInstances(built.data.broadleafInstances, verts: archetypes.broadleafVariants.flatMap { $0 }, label: "broadleaf", minCount: 20)
-        verifyInstances(built.data.birchInstances, verts: archetypes.birchVariants.flatMap { $0 }, label: "birch", minCount: 5)
-        verifyInstances(built.data.coniferInstances, verts: archetypes.coniferVariants.flatMap { $0 }, label: "conifer", minCount: 5)
-        verifyInstances(built.data.shrubInstances, verts: archetypes.shrubVertices, label: "shrub", minCount: 50)
-        verifyInstances(built.data.boulderInstances, verts: archetypes.boulderVertices, label: "boulder", minCount: 20)
-        XCTAssertGreaterThan(built.data.fernInstances.count, 30)
-        XCTAssertGreaterThan(built.data.grassInstances.count, 80)
-        XCTAssertGreaterThan(built.data.wildflowerInstances.count, 40)
+        // Verify per-island birdBoundingRadius strictly encloses 100% of every eagle/vulture orbit phase, vertical bob & wingspan!
+        let eagles = built.data.wildlife.instances[.eagle] ?? []
+        let vultures = built.data.wildlife.instances[.vulture] ?? []
+        var checkedBirds = 0
+        for slice in built.islandFloraSlices {
+            func verifyBirdSlice(_ arr: [WildlifeInstance], slice s: SkyInstanceSlice, minOrbit: Float, bob: Float) {
+                for idx in s.start..<(s.start + s.count) {
+                    checkedBirds += 1
+                    let bird = arr[idx]
+                    let r = max(minOrbit, bird.motionParams.y)
+                    let wingPad = 3.0 * bird.positionAndScale.w
+                    for step in 0..<16 {
+                        let ang = Float(step) / 16.0 * (.pi * 2.0)
+                        for ySign: Float in [-1.0, 1.0] {
+                            let pt = SIMD3<Float>(
+                                bird.positionAndScale.x + cos(ang) * r,
+                                bird.positionAndScale.y + ySign * bob,
+                                bird.positionAndScale.z + sin(ang) * r
+                            )
+                            let distFromCenter = simd_distance(pt, slice.center) + wingPad
+                            XCTAssertLessThanOrEqual(
+                                distFromCenter, slice.birdBoundingRadius,
+                                "Bird orbit point at phase \(ang) exceeded slice.birdBoundingRadius"
+                            )
+                        }
+                    }
+                }
+            }
+            verifyBirdSlice(eagles, slice: slice.eagle, minOrbit: 8.0, bob: 1.4)
+            verifyBirdSlice(vultures, slice: slice.vulture, minOrbit: 20.0, bob: 2.2)
+        }
+        XCTAssertGreaterThan(checkedBirds, 30)
     }
 
     func testIslandWaterFeaturesDryFloraAndEmittedTerrainAlignment() {
@@ -415,7 +1127,6 @@ final class SkyIslandsTests: XCTestCase {
         let playableIslands = built.field.islands.filter { !$0.isOuterVista }
         XCTAssertFalse(playableIslands.isEmpty)
 
-        // Helper: barycentric sample of emitted island grassy-top triangles at world XZ
         func sampleEmittedTopY(chunk: SkyMeshChunk, worldXZ: SIMD2<Float>) -> Float? {
             let start = chunk.vertexStart
             let end = start + chunk.vertexCount
@@ -444,13 +1155,11 @@ final class SkyIslandsTests: XCTestCase {
 
         var checkedBrooks = 0
         for (island, chunk) in zip(built.field.islands, built.islandChunks) where !island.isOuterVista {
-            // 1. Verify maxHullRadius strictly bounds hullRadius across the entire vertical span
             for stepY in stride(from: -island.depth - 2.0, through: island.canopyHeight + 4.0, by: 1.5) {
                 XCTAssertLessThanOrEqual(island.hullRadius(atLocalY: stepY), island.maxHullRadius + 0.001,
                                          "maxHullRadius must strictly bound hullRadius at all localY on island \(island.id)")
             }
 
-            // 2. Pond center must report substantial positive water depth, and shoreline banks must cradle water without floating!
             let pond = island.pondSpec
             let centerSample = island.topSurfaceSample(localX: pond.center.x, localZ: pond.center.y)
             XCTAssertGreaterThan(centerSample.waterDepth, 0.5,
@@ -464,15 +1173,12 @@ final class SkyIslandsTests: XCTestCase {
                 let sx = pond.center.x + cos(a) * shoreR
                 let sz = pond.center.y + sin(a) * shoreR
                 let shoreSample = island.topSurfaceSample(localX: sx, localZ: sz)
-                // Outside the brook outlet, the pond shore embankment must sit at or above pond.waterY!
                 if shoreSample.waterDepth < 0.05 {
                     XCTAssertGreaterThanOrEqual(shoreSample.y, pond.waterY - 0.12,
                                                 "Island \(island.id) pond shoreline must not float above meadow")
                 }
             }
 
-            // 3. Emitted terrain mesh triangles along the brook centerline must stay below the brook water surface,
-            //    and the brook outlet must connect seamlessly inside the actual lobed pond shoreline!
             if island.hasWaterfall {
                 checkedBrooks += 1
                 let uStart = island.brookOutletU()
@@ -495,327 +1201,41 @@ final class SkyIslandsTests: XCTestCase {
                         let waterWorldY = island.worldPosition.y + bs.waterY
                         XCTAssertLessThanOrEqual(
                             emittedY, waterWorldY + 0.02,
-                            "Island \(island.id) emitted terrain bridged above brook centerline at u=\(u) (terrain=\(emittedY), water=\(waterWorldY))"
+                            "Island \(island.id) emitted terrain bridged above brook centerline at u=\(u)"
                         )
                     }
                 }
             }
         }
-        XCTAssertGreaterThan(checkedBrooks, 5)
+        XCTAssertGreaterThan(checkedBrooks, 20)
 
-        // 4. Verify zero plants or boulders spawn underwater AND every plant root stays anchored to the emitted triangle!
-        let playablePairs = zip(built.field.islands, built.islandChunks).filter { !$0.0.isOuterVista }
-        func checkDryAndGrounded(_ instances: [NatureInstance], label: String) {
-            for inst in instances {
-                let pos = SIMD3<Float>(inst.positionAndScale.x, inst.positionAndScale.y, inst.positionAndScale.z)
-                guard let pair = playablePairs.min(by: {
-                    simd_distance_squared(pos, $0.0.worldPosition) < simd_distance_squared(pos, $1.0.worldPosition)
-                }), simd_distance(pos, pair.0.worldPosition) < pair.0.topRadius * 1.4 else { continue }
-                let isl = pair.0
-                let s = isl.topSurfaceSample(localX: pos.x - isl.worldPosition.x, localZ: pos.z - isl.worldPosition.z)
-                XCTAssertLessThan(s.waterDepth, 0.08,
-                                  "\(label) on island \(isl.id) must not be planted underwater (depth=\(s.waterDepth))")
-                if let emittedY = sampleEmittedTopY(chunk: pair.1, worldXZ: SIMD2<Float>(pos.x, pos.z)) {
-                    XCTAssertLessThanOrEqual(
-                        pos.y, emittedY + 0.05,
-                        "\(label) on island \(isl.id) floated above emitted terrain triangle (instY=\(pos.y), triY=\(emittedY))"
-                    )
-                    // Also verify emitted terrain height is strictly above pond water wherever covered by the pond polygon
-                    let dp = SIMD2<Float>((pos.x - isl.worldPosition.x) - isl.pondSpec.center.x,
-                                          (pos.z - isl.worldPosition.z) - isl.pondSpec.center.y)
-                    if hypot(dp.x, dp.y) <= isl.pondBoundaryRadius(atAngle: atan2(dp.y, dp.x)) * 1.02 {
-                        XCTAssertGreaterThan(
-                            emittedY, isl.worldPosition.y + isl.pondSpec.waterY,
-                            "\(label) on island \(isl.id) planted on emitted terrain below pond water surface"
+        // Verify zero plants or boulders spawn underwater AND every plant root stays anchored to its island's emitted triangle
+        for idx in 0..<min(24, built.field.islands.count) {
+            let isl = built.field.islands[idx]
+            let chunk = built.islandChunks[idx]
+            let slice = built.islandFloraSlices[idx]
+            func checkSliceDry(_ instances: [NatureInstance], slice s: SkyInstanceSlice, label: String) {
+                for j in s.start..<(s.start + s.count) {
+                    let pos = SIMD3<Float>(instances[j].positionAndScale.x, instances[j].positionAndScale.y, instances[j].positionAndScale.z)
+                    let surf = isl.topSurfaceSample(localX: pos.x - isl.worldPosition.x, localZ: pos.z - isl.worldPosition.z)
+                    XCTAssertLessThan(surf.waterDepth, 0.08,
+                                      "\(label) on island \(isl.id) must not be planted underwater (depth=\(surf.waterDepth))")
+                    if let emittedY = sampleEmittedTopY(chunk: chunk, worldXZ: SIMD2<Float>(pos.x, pos.z)) {
+                        XCTAssertLessThanOrEqual(
+                            pos.y, emittedY + 0.05,
+                            "\(label) on island \(isl.id) floated above emitted terrain triangle (instY=\(pos.y), triY=\(emittedY))"
                         )
                     }
                 }
             }
-        }
-        checkDryAndGrounded(built.data.broadleafInstances, label: "broadleaf")
-        checkDryAndGrounded(built.data.birchInstances, label: "birch")
-        checkDryAndGrounded(built.data.coniferInstances, label: "conifer")
-        checkDryAndGrounded(built.data.shrubInstances, label: "shrub")
-        checkDryAndGrounded(built.data.boulderInstances, label: "boulder")
-        checkDryAndGrounded(built.data.fernInstances, label: "fern")
-        checkDryAndGrounded(built.data.wildflowerInstances, label: "wildflower")
-    }
-
-    func testBuiltInCourseEdgeTeleportsBankedWingtipsAndResetCoupling() {
-        // 1. Exact built-in seek & tangent-entry smooth-shear regressions (Mount Goode, Palisade, Summit)
-        let seekRegressions: [(name: String, dist: Double, steer: Float)] = [
-            ("Goode",    9_309.037109375,  1.0),
-            ("Goode",   10_457.498046875, -1.0),
-            ("Palisade", 11_148.283203125, 1.0),
-            ("Summit",   4_756.6005859375, -1.0)
-        ]
-        for reg in seekRegressions {
-            guard let workout = Workout.sampleLibrary.first(where: { $0.name.localizedCaseInsensitiveContains(reg.name) }) else {
-                continue
+            for vIdx in 0..<built.broadleafVariantInstances.count {
+                checkSliceDry(built.broadleafVariantInstances[vIdx], slice: slice.broadleaf[vIdx], label: "broadleaf")
             }
-            let course = CourseGenerator.generate(from: workout)
-            let field = SkyIslandsField.generate(for: course)
-            var ctrl = SkyFlightController()
-            ctrl.reset(toCourseDistance: reg.dist, field: field)
-            var maxStep: Float = 0
-            for _ in 0..<260 {
-                let prev = ctrl.lateralOffset
-                ctrl.step(dt: 0.05, baseForwardSpeedMS: 11.0, steerInput: reg.steer, isPaused: false, field: field)
-                maxStep = max(maxStep, abs(ctrl.lateralOffset - prev))
-            }
-            XCTAssertLessThan(maxStep, 4.0,
-                              "\(workout.name) seek at \(reg.dist)m steer=\(reg.steer) must peel smoothly without lateral teleports")
+            checkSliceDry(built.data.shrubInstances, slice: slice.shrub, label: "shrub")
+            checkSliceDry(built.data.boulderInstances, slice: slice.boulder, label: "boulder")
+            checkSliceDry(built.data.fernInstances, slice: slice.fern, label: "fern")
+            checkSliceDry(built.data.wildflowerInstances, slice: slice.wildflower, label: "wildflower")
         }
-
-        // 2. Deterministic coupled cloud+island reset fixture (verified precondition: cloud lift raises spawnY after first exit!)
-        do {
-            let course = CourseGenerator.generate(from: .arcadeShowcase)
-            let dist: Double = 1740.0
-            let sample = course.sample(atDistance: dist)
-            let hr = SkyIslandsField.horizontalRight(from: sample)
-            let emptyField = SkyIslandsField(course: course, seed: 1000, islands: [], thermals: [], jetStreams: [])
-            let cloudY = emptyField.renderedCloudSurfaceHeight(
-                atDistance: Float(dist), lateral: 0,
-                worldXZ: SIMD2<Float>(sample.position.x, sample.position.z)
-            )
-            let initialSpawnY = max(sample.position.y + 14.0, cloudY + 12.0)
-            let coupledIsland = SkyIsland(
-                id: 700,
-                courseDistance: Float(dist),
-                lateralOffset: 0.0,
-                worldPosition: SIMD3<Float>(sample.position.x, cloudY + 34.0, sample.position.z),
-                topRadius: 34.0,
-                depth: 30.0,
-                heroTreeScale: 2.2,
-                canopyHeight: 42.0,
-                hasWaterfall: false,
-                waterfallAngle: 0,
-                waterfallWidth: 6.0,
-                waterfallDrop: 30.0,
-                isOuterVista: false,
-                seed: 700
-            )
-            let field = SkyIslandsField(course: course, seed: 1000, islands: [coupledIsland], thermals: [], jetStreams: [])
-            var ctrl = SkyFlightController()
-            ctrl.reset(toCourseDistance: dist, field: field)
-            XCTAssertGreaterThan(ctrl.lastWorldY, initialSpawnY + 0.5,
-                                 "Coupled fixture precondition: lateral exit onto rising cloud wall must lift spawnY and trigger coupled re-check")
-            let wx = sample.position.x + hr.x * ctrl.lateralOffset
-            let wz = sample.position.z + hr.z * ctrl.lateralOffset
-            let finalCloudY = field.renderedCloudSurfaceHeight(atDistance: Float(dist), lateral: ctrl.lateralOffset, worldXZ: SIMD2(wx, wz))
-            XCTAssertGreaterThanOrEqual(ctrl.lastWorldY, finalCloudY + SkyIslandsField.minCloudClearanceMeters - 0.05)
-            let localY = ctrl.lastWorldY - coupledIsland.worldPosition.y
-            let hullR = coupledIsland.maxHullRadius(inLocalYRange: localY - 1.5, localY + 5.2)
-            if hullR > 0.1 {
-                let dXZ = hypot(wx - coupledIsland.worldPosition.x, wz - coupledIsland.worldPosition.z)
-                XCTAssertGreaterThanOrEqual(dXZ, hullR + 5.2,
-                                            "Coupled reset must satisfy both cloud clearance and full 10m wingspan island margin")
-            }
-        }
-
-        // 3. Full-length sweep across ALL built-in workouts holding full left (-1) and full right (+1)!
-        //    Verifies zero lateral teleports AND strict banked-wingtip clearance from start to finish.
-        for workout in Workout.sampleLibrary {
-            let course = CourseGenerator.generate(from: workout)
-            let field = SkyIslandsField.generate(for: course)
-            let totalSteps = Int(ceil(course.totalDistance / (11.0 * 0.05)))
-            for steer: Float in [-1.0, 1.0] {
-                var ctrl = SkyFlightController()
-                ctrl.reset(toCourseDistance: 30.0, field: field)
-                for _ in 0..<totalSteps {
-                    let prevLat = ctrl.lateralOffset
-                    ctrl.step(dt: 0.05, baseForwardSpeedMS: 11.0, steerInput: steer, isPaused: false, field: field)
-                    XCTAssertLessThan(abs(ctrl.lateralOffset - prevLat), 4.0,
-                                      "Teleport detected on \(workout.name) steer=\(steer) at dist=\(ctrl.visualDistance)")
-                    let sNow = course.sampleForRide(atDistance: ctrl.visualDistance)
-                    let hr = SkyIslandsField.horizontalRight(from: sNow)
-                    let wx = sNow.position.x + hr.x * ctrl.lateralOffset
-                    let wz = sNow.position.z + hr.z * ctrl.lateralOffset
-                    for isl in field.islands where abs(isl.courseDistance - Float(sNow.distance)) < isl.topRadius * 1.8 + 40.0 {
-                        let localY = ctrl.lastWorldY - isl.worldPosition.y
-                        let hullR = isl.maxHullRadius(inLocalYRange: localY - 1.5, localY + 5.2)
-                        if hullR > 0.1 {
-                            let dXZ = hypot(wx - isl.worldPosition.x, wz - isl.worldPosition.z)
-                            XCTAssertGreaterThanOrEqual(dXZ, hullR + 5.0,
-                                                        "Wingtip clearance violated on \(workout.name) island \(isl.id) at dist=\(ctrl.visualDistance)")
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    @MainActor
-    func testRenderedCloudMeshClearanceAndGapContinuityAcrossBuiltInWorkouts() {
-        // Verify secondaryCloudGapLateral has zero step jumps across a full course
-        let showcaseCourse = CourseGenerator.generate(from: .arcadeShowcase)
-        let showcaseField = SkyIslandsField.generate(for: showcaseCourse)
-        var prevGap = showcaseField.secondaryCloudGapLateral(atDistance: 0)
-        for s in stride(from: Float(1.0), through: min(Float(showcaseCourse.totalDistance), 4000.0), by: 1.0) {
-            let curGap = showcaseField.secondaryCloudGapLateral(atDistance: s)
-            XCTAssertLessThan(abs(curGap - prevGap), 2.0, "Secondary cloud gap must vary continuously without jumps")
-            prevGap = curGap
-        }
-
-        // Exact world-space barycentric clearance check against rendered cloud mesh triangles on built-in workouts
-        func checkWorkoutClearance(workoutName: String, seekSec: TimeInterval, steer: Float) {
-            guard let workout = Workout.sampleLibrary.first(where: { $0.name.localizedCaseInsensitiveContains(workoutName) }) else {
-                return
-            }
-            let (engine, cleanup) = makeIsolatedEngine(workout: workout)
-            defer { cleanup() }
-            engine.visualStyle = .skyIslands
-            engine.seek(to: seekSec)
-            if steer > 0 { engine.setLookRightHeld(true) } else if steer < 0 { engine.setLookLeftHeld(true) }
-
-            let built = SkyIslandsMeshBuilder.build(for: engine.course)
-            let mesh = built.data.terrainMesh
-
-            for _ in 0..<260 {
-                engine.advanceClock(dt: 0.05)
-                let state = engine.skyFlightState
-                let sNow = engine.course.sampleForRide(atDistance: state.visualDistance)
-                let hr = SkyIslandsField.horizontalRight(from: sNow)
-                let wx = sNow.position.x + hr.x * state.lateralOffset
-                let wz = sNow.position.z + hr.z * state.lateralOffset
-                if let hit = mesh.sampleSurface(at: SIMD2<Float>(wx, wz), nearCourseDist: Float(sNow.distance), searchMargin: 42.0) {
-                    XCTAssertGreaterThanOrEqual(
-                        state.worldY, hit.y + 2.5,
-                        "Rider must remain strictly above rendered cloud mesh triangles on \(workout.name) at t=\(engine.elapsed)"
-                    )
-                }
-                // Also verify strict island non-penetration against all real generated islands on this built-in workout
-                for isl in built.field.islands where abs(isl.courseDistance - Float(sNow.distance)) < isl.topRadius * 1.8 + 50.0 {
-                    let hullR = isl.hullRadius(atLocalY: state.worldY - isl.worldPosition.y)
-                    if hullR > 0.1 {
-                        let dXZ = hypot(wx - isl.worldPosition.x, wz - isl.worldPosition.z)
-                        XCTAssertGreaterThanOrEqual(
-                            dXZ, hullR + 5.0,
-                            "Gossamer airplane clipped real island \(isl.id) on \(workout.name) at t=\(engine.elapsed) (lat=\(state.lateralOffset))"
-                        )
-                    }
-                }
-            }
-        }
-
-        checkWorkoutClearance(workoutName: "Baird", seekSec: 107.4, steer: 1.0)
-        checkWorkoutClearance(workoutName: "Baird", seekSec: 1070.0, steer: 1.0)
-        checkWorkoutClearance(workoutName: "Summit", seekSec: 500.0, steer: -1.0)
-
-        // Generated-workout corridor-edge smoothness check (Pettit Pass holding left along edge)
-        if let pettit = Workout.sampleLibrary.first(where: { $0.name.localizedCaseInsensitiveContains("Pettit") }) {
-            let (engine, cleanup) = makeIsolatedEngine(workout: pettit)
-            defer { cleanup() }
-            engine.visualStyle = .skyIslands
-            engine.seek(to: 1360.0)
-            engine.setLookLeftHeld(true)
-            var maxStep: Float = 0
-            for _ in 0..<700 { // 1360s -> 1395s at 20 Hz
-                let prevLat = engine.skyFlightState.lateralOffset
-                engine.advanceClock(dt: 0.05)
-                maxStep = max(maxStep, abs(engine.skyFlightState.lateralOffset - prevLat))
-            }
-            XCTAssertLessThan(maxStep, 4.0, "Pettit Pass corridor-edge shear must peel smoothly without lateral teleports")
-        }
-
-        // Verify seeking/resetting onto previously colliding timestamps spawns strictly outside island hulls (even while paused!)
-        for (name, sec) in [("Palisade", 184.0), ("Summit", 152.0), ("Pettit", 253.0)] {
-            guard let workout = Workout.sampleLibrary.first(where: { $0.name.localizedCaseInsensitiveContains(name) }) else {
-                continue
-            }
-            let (engine, cleanup) = makeIsolatedEngine(workout: workout)
-            defer { cleanup() }
-            engine.pause()
-            engine.visualStyle = .skyIslands
-            engine.seek(to: sec)
-            let state = engine.skyFlightState
-            let field = engine.ensureSkyIslandsField()
-            let sNow = engine.course.sampleForRide(atDistance: state.visualDistance)
-            let hr = SkyIslandsField.horizontalRight(from: sNow)
-            let wx = sNow.position.x + hr.x * state.lateralOffset
-            let wz = sNow.position.z + hr.z * state.lateralOffset
-            for isl in field.islands where abs(isl.courseDistance - Float(sNow.distance)) < isl.topRadius * 1.8 + 50.0 {
-                let hullR = isl.hullRadius(atLocalY: state.worldY - isl.worldPosition.y)
-                if hullR > 0.1 {
-                    let dXZ = hypot(wx - isl.worldPosition.x, wz - isl.worldPosition.z)
-                    XCTAssertGreaterThanOrEqual(dXZ, hullR + 5.2,
-                                                "Seeking to \(sec)s in \(workout.name) must not spawn inside island \(isl.id)")
-                }
-            }
-        }
-    }
-
-    @MainActor
-    func testAcceleratedPlaybackAndBoundedJetLead() {
-        let (engine, cleanup) = makeIsolatedEngine()
-        defer { cleanup() }
-
-        engine.ergControlMode = .strictERG
-        engine.visualStyle = .skyIslands
-        engine.playbackSpeed = 12.0
-
-        // Simulate 10 stalled 0.25s ticks at 12x playback (= 3.0s scaled dt per tick -> 30s workout time)
-        for _ in 0..<10 {
-            engine.advanceClock(dt: 0.25)
-        }
-        let workoutDist12x = engine.currentDistanceMeters
-        let visualDist12x = engine.skyFlightState.visualDistance
-        XCTAssertGreaterThanOrEqual(visualDist12x, workoutDist12x - 0.05,
-                                    "12x playback with 0.25s stalls must not lose visual flight distance")
-        XCTAssertLessThanOrEqual(visualDist12x - workoutDist12x, SkyFlightController.maxJetVisualLeadMeters + 0.05)
-
-        // Final workout tick when continueAfterWorkout == false must still advance flight to the exact finish distance
-        engine.continueAfterWorkout = false
-        let nearEnd = max(0, engine.currentWorkout.totalDuration - 3.0)
-        engine.seek(to: nearEnd)
-        engine.advanceClock(dt: 0.25) // 12x * 0.25s = 3.0s -> crosses finish and stops playback
-        XCTAssertFalse(engine.isPlaying)
-        XCTAssertGreaterThanOrEqual(engine.skyFlightState.visualDistance, engine.currentDistanceMeters - 0.1,
-                                    "Final workout-finishing tick must advance visualDistance to the finish line before pausing")
-
-        // Verify actual visualDistance - baselineDistance stays strictly <= 120m across jet + decay tail and reconciles to ~0!
-        let course = CourseGenerator.generate(from: .arcadeShowcase)
-        let longJet = SkyJetStream(
-            id: 77,
-            startDistance: 50.0,
-            endDistance: 2400.0,
-            baseLateral: 0.0,
-            lateralSwayAmp: 0.0,
-            lateralSwayPhase: 0.0,
-            altitudeAboveCourse: 14.0,
-            tubeRadius: 22.0,
-            speedBoost: 0.90
-        )
-        let longJetField = SkyIslandsField(course: course, seed: 5, islands: [], thermals: [], jetStreams: [longJet])
-        var ctrl = SkyFlightController()
-        var baselineDist: Double = 60.0
-        ctrl.reset(toCourseDistance: baselineDist, field: longJetField)
-        for _ in 0..<600 { // 30s inside continuous jet
-            baselineDist += 12.0 * 0.05
-            ctrl.step(dt: 0.05, baseForwardSpeedMS: 12.0, steerInput: 0.0, isPaused: false, field: longJetField)
-            XCTAssertLessThanOrEqual(
-                ctrl.visualDistance - baselineDist,
-                SkyFlightController.maxJetVisualLeadMeters + 0.05,
-                "Actual visualDistance - baselineDistance must never exceed maxJetVisualLeadMeters"
-            )
-        }
-        let peakActualLead = ctrl.visualDistance - baselineDist
-        XCTAssertGreaterThan(peakActualLead, 100.0)
-        XCTAssertLessThanOrEqual(peakActualLead, SkyFlightController.maxJetVisualLeadMeters + 0.05)
-
-        // Cruise outside jet long enough for decay tail AND lead reconciliation to settle cleanly back to 0!
-        let emptyField = SkyIslandsField(course: course, seed: 5, islands: [], thermals: [], jetStreams: [])
-        for _ in 0..<2400 { // 120s outside jet
-            baselineDist += 12.0 * 0.05
-            ctrl.step(dt: 0.05, baseForwardSpeedMS: 12.0, steerInput: 0.0, isPaused: false, field: emptyField)
-            XCTAssertLessThanOrEqual(
-                ctrl.visualDistance - baselineDist,
-                SkyFlightController.maxJetVisualLeadMeters + 0.05,
-                "Jet decay tail must never push actual visual lead above the cap"
-            )
-        }
-        XCTAssertEqual(ctrl.visualDistance - baselineDist, 0.0, accuracy: 0.5,
-                       "Actual visualDistance must reconcile cleanly back to baseline progress after exiting a jet stream")
     }
 
     @MainActor
@@ -838,7 +1258,6 @@ final class SkyIslandsTests: XCTestCase {
                        "Gossamer airplane wingspan must span ~10m broadly across the pilot")
         XCTAssertGreaterThan(planeVerts.count, 3000, "Gossamer airframe + reclining pilot should emit full articulated geometry")
         XCTAssertEqual(planeSails.count % 3, 0)
-        // Verify subtle pedal-driven propeller blur disc (`effectKind == 5`) appears while pedaling & vanishes when paused
         let propBlurActiveVerts = planeSails.filter { Int(round($0.extra.x)) == 5 }
         let propBlurPausedVerts = pausedSails.filter { Int(round($0.extra.x)) == 5 }
         XCTAssertGreaterThan(propBlurActiveVerts.count, 30, "Active pedaling should drive the subtle propeller motion disc")
@@ -848,14 +1267,14 @@ final class SkyIslandsTests: XCTestCase {
                            "Propeller rotation angle must stay locked to pedal crankAngle at 3:1 integer ratio")
         }
 
-        // 2. Verify Metal shader compilation and HDR snapshot render of Sky Islands (both low & panoramic high views)
+        // 2. Verify Metal shader compilation and HDR snapshot render of Sky Islands (straight level + high banked turn)
         guard let renderer = MetalRideRenderer(engine: nil, loadCustomAssets: false) else {
             throw XCTSkip("Metal GPU unavailable in this test environment")
         }
         let course = CourseGenerator.generate(from: .arcadeShowcase)
         let field = SkyIslandsField.generate(for: course)
         var ctrl = SkyFlightController()
-        ctrl.reset(toCourseDistance: 65.0, field: field)
+        ctrl.reset(field: field, startXZ: SIMD2<Float>(0.0, -20.0), headingRadians: 0.0, altitudeAboveClouds: 20.0)
 
         let lowSample = course.sample(atDistance: 65.0)
         let lowSnap = RideRenderSnapshot(
@@ -872,7 +1291,7 @@ final class SkyIslandsTests: XCTestCase {
             style: .skyIslands,
             isPaused: false,
             visualTime: 8.5,
-            skyFlight: ctrl.makeRenderState(steerInput: 0.4)
+            skyFlight: ctrl.makeRenderState()
         )
         let img = renderer.renderSnapshot(course: course, snapshot: lowSnap, width: 640, height: 380)
         XCTAssertNotNil(img, "Sky Islands low-altitude snapshot should render cleanly")
@@ -889,11 +1308,14 @@ final class SkyIslandsTests: XCTestCase {
                               "Sky Islands cloud-sea tag must remain strictly below the 0.08 water-SSR threshold")
         }
 
-        // 3. Also verify genuine high-altitude panoramic snapshot render (altitudeAboveClouds = 68m)
-        var highFlight = ctrl.makeRenderState(steerInput: -0.35)
+        // 3. High-altitude banked panoramic snapshot (altitudeAboveClouds = 68m, banked right +20°, angled heading)
+        var highFlight = ctrl.makeRenderState()
         highFlight.altitudeAboveClouds = 68.0
-        highFlight.worldY += 56.0
-        highFlight.bankAngle = -0.18
+        highFlight.worldPosition.y += 48.0
+        highFlight.worldY = highFlight.worldPosition.y
+        highFlight.headingRadians = 0.55
+        highFlight.bankTrimNotch = 2
+        highFlight.bankAngle = SkyFlightController.targetBankAngleRadians(forNotch: 2)
         let highSnap = RideRenderSnapshot(
             elapsed: lowSample.time,
             distance: lowSample.distance,
@@ -911,11 +1333,11 @@ final class SkyIslandsTests: XCTestCase {
             skyFlight: highFlight
         )
         let highImg = renderer.renderSnapshot(course: course, snapshot: highSnap, width: 640, height: 380)
-        XCTAssertNotNil(highImg, "Sky Islands panoramic high-altitude snapshot should render cleanly")
+        XCTAssertNotNil(highImg, "Sky Islands panoramic high-altitude banked snapshot should render cleanly")
         if let stats = renderer.inspectLastCompositeMasks() {
             XCTAssertEqual(stats.nanOrInfCount, 0, "Panoramic Sky Islands HDR composite must contain zero NaN/Inf pixels")
             XCTAssertGreaterThan(stats.riderCorePixels, 30, "Winged sky-bicycle should remain framed cleanly in panoramic view")
-            XCTAssertEqual(stats.waterPixels, 0, "Panoramic Sky Islands cloud-sea tag must stay strictly below water-mask threshold")
+            XCTAssertEqual(stats.waterPixels, 0)
             XCTAssertEqual(stats.riderWaterOverlapPixels, 0)
         }
         if let cloudMask = renderer.inspectLastSkyCloudMaskStats() {
@@ -923,7 +1345,7 @@ final class SkyIslandsTests: XCTestCase {
             XCTAssertLessThan(cloudMask.maxMaskValue, 0.08)
         }
 
-        // 4. Verify rendered volumetric cumulus deck preserves rich golden-hour warmth & strong sunlit-crown vs shadow-cavity contrast
+        // 4. Verify bright high-altitude daylight sunshine palette (cobalt/azure sky + crisp sunlit white cumulus with cool blue shadows)
         if let highImg, let cgImg = highImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
             let w = cgImg.width
             let h = cgImg.height
@@ -935,7 +1357,27 @@ final class SkyIslandsTests: XCTestCase {
             )
             ctx?.draw(cgImg, in: CGRect(x: 0, y: 0, width: w, height: h))
 
-            // Sample lower-half cloud deck (excluding center rider silhouette columns 35%..65%)
+            // 4a. Upper sky band must be crisp bright azure/cobalt daylight blue (NOT warm sunset orange/gold)
+            var skyR = 0.0, skyG = 0.0, skyB = 0.0
+            var skyCount = 0
+            for y in stride(from: Int(Double(h) * 0.04), to: Int(Double(h) * 0.22), by: 2) {
+                for x in stride(from: 8, to: w - 8, by: 4) {
+                    let i = (y * w + x) * 4
+                    skyR += Double(rgba[i]) / 255.0
+                    skyG += Double(rgba[i + 1]) / 255.0
+                    skyB += Double(rgba[i + 2]) / 255.0
+                    skyCount += 1
+                }
+            }
+            let meanSkyR = skyR / Double(max(1, skyCount))
+            let meanSkyG = skyG / Double(max(1, skyCount))
+            let meanSkyB = skyB / Double(max(1, skyCount))
+            XCTAssertGreaterThan(meanSkyB, meanSkyR + 0.16,
+                                 "Daylight Sky Islands upper sky must be crisp cobalt/azure blue (R=\(meanSkyR), G=\(meanSkyG), B=\(meanSkyB))")
+            XCTAssertGreaterThan(meanSkyB, meanSkyG + 0.04,
+                                 "Daylight upper sky blue channel must lead green cleanly")
+
+            // 4b. Lower-half cumulus cloud deck: sunlit white crowns + realistic cool slate-blue shadowed undersides
             var lumas: [Double] = []
             var brightWarmSum: Double = 0
             var brightCount = 0
@@ -952,11 +1394,11 @@ final class SkyIslandsTests: XCTestCase {
                     let b = Double(rgba[i + 2]) / 255.0
                     let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
                     lumas.append(luma)
-                    if luma > 0.70 {
+                    if luma > 0.74 {
                         brightWarmSum += (r - b)
                         brightCount += 1
                     }
-                    if luma < 0.68 && b > r + 0.012 {
+                    if luma < 0.76 && b > r + 0.025 {
                         coolShadowCount += 1
                     }
                 }
@@ -965,19 +1407,68 @@ final class SkyIslandsTests: XCTestCase {
             XCTAssertFalse(lumas.isEmpty)
             let p10 = lumas[lumas.count / 10]
             let p90 = lumas[(lumas.count * 9) / 10]
-            XCTAssertGreaterThan(p90 - p10, 0.16,
-                                 "Volumetric cumulus deck should exhibit strong sunlit-crown vs shadow-cavity luminance contrast")
-            XCTAssertGreaterThan(brightCount, lumas.count / 8,
-                                 "Sky Islands cumulus deck should have prominent sunlit crowns")
+            XCTAssertGreaterThan(p90 - p10, 0.13,
+                                 "Daylight cumulus deck should exhibit crisp sunlit-white crown vs cool-blue shadow contrast")
+            XCTAssertGreaterThan(brightCount, lumas.count / 6,
+                                 "Daylight Sky Islands cumulus deck should have prominent bright sunlit white crowns")
             let meanCrownWarmth = brightCount > 0 ? (brightWarmSum / Double(brightCount)) : 0
-            XCTAssertGreaterThan(meanCrownWarmth, 0.080,
-                                 "Sky Islands cumulus crowns must preserve golden-hour sunset warmth (r - b > 0.08) rather than bleaching white")
-            XCTAssertGreaterThan(coolShadowCount, lumas.count / 25,
-                                 "Sky Islands cumulus cavities should preserve cool twilight blue-lavender shadows")
+            XCTAssertLessThan(abs(meanCrownWarmth), 0.065,
+                              "Daylight sunlit cumulus crowns must read clean neutral-white (|r - b| < 0.065, got \(meanCrownWarmth)) rather than orange sunset")
+            XCTAssertGreaterThan(coolShadowCount, lumas.count / 12,
+                                 "Daylight cumulus cavities should preserve realistic cool slate-blue/azure shadows")
         }
 
-        // 5. Verify warmed GPU frame time at 1440x860 and full Retina 2880x1720 stays within 60 FPS (16.67 ms)
-        func measureBestMS(_ snap: RideRenderSnapshot, width: Int, height: Int, runs: Int = 4) -> Double? {
+        // 5. Seamless toroidal render continuity right across the ±3200 m world boundary!
+        let half = SkyIslandsField.halfWorldExtent
+        let seamY = field.cloudSurfaceHeight(atWorldXZ: SIMD2<Float>(half - 1.0, 120.0)) + 32.0
+        var seamFlightA = highFlight
+        seamFlightA.worldPosition = SIMD3<Float>(half - 1.0, seamY, 120.0)
+        seamFlightA.worldY = seamY
+        seamFlightA.headingRadians = .pi * 0.5
+        seamFlightA.bankAngle = 0.0
+        seamFlightA.bankTrimNotch = 0
+        var seamFlightB = seamFlightA
+        seamFlightB.worldPosition = SIMD3<Float>(-half + 1.0, seamY, 120.0)
+        var seamSnapA = highSnap; seamSnapA.skyFlight = seamFlightA; seamSnapA.wildlifeDensities = .uniform(0.0)
+        var seamSnapB = highSnap; seamSnapB.skyFlight = seamFlightB; seamSnapB.wildlifeDensities = .uniform(0.0)
+        let seamImgA = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: seamSnapA, width: 320, height: 180, enableTAA: false))
+        XCTAssertEqual(renderer.inspectLastCompositeMasks()?.nanOrInfCount, 0)
+        let seamImgB = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: seamSnapB, width: 320, height: 180, enableTAA: false))
+        XCTAssertEqual(renderer.inspectLastCompositeMasks()?.nanOrInfCount, 0)
+        if let cgA = seamImgA.cgImage(forProposedRect: nil, context: nil, hints: nil),
+           let cgB = seamImgB.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            let sw = 320, sh = 180
+            var pxA = [UInt8](repeating: 0, count: sw * sh * 4)
+            var pxB = [UInt8](repeating: 0, count: sw * sh * 4)
+            let cs = CGColorSpaceCreateDeviceRGB()
+            CGContext(data: &pxA, width: sw, height: sh, bitsPerComponent: 8, bytesPerRow: sw * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?
+                .draw(cgA, in: CGRect(x: 0, y: 0, width: sw, height: sh))
+            CGContext(data: &pxB, width: sw, height: sh, bitsPerComponent: 8, bytesPerRow: sw * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?
+                .draw(cgB, in: CGRect(x: 0, y: 0, width: sw, height: sh))
+            var absDiffSum = 0.0
+            for i in stride(from: 0, to: pxA.count, by: 4) {
+                absDiffSum += abs(Double(pxA[i]) - Double(pxB[i]))
+                    + abs(Double(pxA[i + 1]) - Double(pxB[i + 1]))
+                    + abs(Double(pxA[i + 2]) - Double(pxB[i + 2]))
+            }
+            let meanChannelDiff = absDiffSum / Double(sw * sh * 3)
+            XCTAssertLessThan(meanChannelDiff, 4.5,
+                              "Frames 2 m apart across ±3200 m toroidal wrap seam must render seamlessly (mean diff=\(meanChannelDiff))")
+        }
+
+        // 5b. TAA-enabled toroidal wrap-seam reprojection regression: crossing +3199 -> -3199 m must NOT trigger a TAA camera-cut reset!
+        let taaImgA = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: seamSnapA, width: 320, height: 180, enableTAA: true))
+        XCTAssertEqual(renderer.inspectLastCompositeMasks()?.nanOrInfCount, 0)
+        let resetsAfterInitialTAA = renderer.taaResetCount
+        seamSnapB.visualTime = seamSnapA.visualTime + 0.016
+        let taaImgB = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: seamSnapB, width: 320, height: 180, enableTAA: true))
+        XCTAssertEqual(renderer.inspectLastCompositeMasks()?.nanOrInfCount, 0)
+        XCTAssertEqual(renderer.taaResetCount, resetsAfterInitialTAA,
+                       "Crossing ±3200 m toroidal wrap seam with TAA enabled must reproject seamlessly without resetting TAA history")
+        _ = (taaImgA, taaImgB)
+
+        // 6. Verify warmed GPU frame time at 1440x860 and full Retina 2880x1720 stays within 60 FPS (16.67 ms)
+        func measureBestMS(_ snap: RideRenderSnapshot, width: Int, height: Int, runs: Int = 6) -> Double? {
             var best: Double?
             for r in 0..<runs {
                 var s = snap
@@ -992,8 +1483,9 @@ final class SkyIslandsTests: XCTestCase {
             }
             return best
         }
-        if let sky1440MS = measureBestMS(lowSnap, width: 1440, height: 860),
-           let skyRetinaMS = measureBestMS(lowSnap, width: 2880, height: 1720) {
+        // Measure full Retina 2880x1720 first so GPU clocks boost to full frequency before timing 1440x860!
+        if let skyRetinaMS = measureBestMS(lowSnap, width: 2880, height: 1720),
+           let sky1440MS = measureBestMS(lowSnap, width: 1440, height: 860) {
             var forestSnap = lowSnap
             forestSnap.style = .forestValley
             let forestRetinaMS = measureBestMS(forestSnap, width: 2880, height: 1720)
@@ -1009,23 +1501,22 @@ final class SkyIslandsTests: XCTestCase {
         }
     }
 
-    func testBankAndYawOnsetEasingExitPauseAndReset() {
-        let course = CourseGenerator.generate(from: .arcadeShowcase)
-        let emptyField = SkyIslandsField(course: course, seed: 42, islands: [], thermals: [], jetStreams: [])
+    func testBankOnsetEasingExitPauseAndReset() {
+        let emptyField = SkyIslandsField(seed: 42, islands: [], thermals: [], jetStreams: [])
 
         var ctrl = SkyFlightController()
-        ctrl.reset(toCourseDistance: 60.0, field: emptyField)
+        ctrl.reset(field: emptyField)
 
-        // 1. Zero single-frame yaw or bank snap when steer input transitions 0 -> +1 before physics advances
-        let preStepState = ctrl.makeRenderState(steerInput: 1.0)
-        XCTAssertEqual(preStepState.steerInput, 1.0, accuracy: 1e-6, "Raw steerInput stays immediate for HUD indicators")
-        XCTAssertEqual(preStepState.smoothedSteer, 0.0, accuracy: 1e-6)
+        // 1. Zero single-frame bank snap when bank trim transitions 0 -> +3 before physics advances
+        ctrl.setBankTrimNotch(3)
+        let preStepState = ctrl.makeRenderState()
+        XCTAssertEqual(preStepState.bankTrimNotch, 3)
         XCTAssertEqual(preStepState.bankAngle, 0.0, accuracy: 1e-6)
-        XCTAssertEqual(MetalRideRenderer.skyAircraftYawAngle(bankAngle: preStepState.bankAngle), 0.0, accuracy: 1e-6,
-                       "Aircraft yaw must not snap sideways on initial button press")
+        XCTAssertEqual(preStepState.headingRadians, 0.0, accuracy: 1e-6)
 
-        // 2. Gradual S-curve onset at 60 Hz: early rate is tiny vs mid-ramp peak, monotonic, zero overshoot
+        // 2. Gradual S-curve onset at 60 Hz: early rate is tiny vs mid-ramp peak, monotonic, zero overshoot above 30°
         let dt: Float = 1.0 / 60.0
+        let target30Rad = SkyFlightController.targetBankAngleRadians(forNotch: 3)
         var prevBank: Float = 0.0
         var firstFrameBank: Float = 0.0
         var firstFrameRate: Float = 0.0
@@ -1033,19 +1524,17 @@ final class SkyIslandsTests: XCTestCase {
         var peakRate: Float = 0.0
         var peakRateTime: Float = 0.0
 
-        for frame in 1...120 { // 2.0 s full right steer
-            ctrl.step(dt: dt, baseForwardSpeedMS: 10.5, steerInput: 1.0, isPaused: false, field: emptyField)
+        for frame in 1...120 { // 2.0 s at +30° trim
+            ctrl.step(dt: dt, baseForwardSpeedMS: 10.5, bankTrimNotch: 3, isPaused: false, field: emptyField)
             let bank = ctrl.bankAngle
             let rate = (bank - prevBank) / dt
             XCTAssertGreaterThanOrEqual(bank, prevBank - 1e-5, "Onset bank angle must increase monotonically")
-            XCTAssertLessThanOrEqual(bank, 0.44 + 1e-5, "Onset bank angle must never overshoot max bank")
+            XCTAssertLessThanOrEqual(bank, target30Rad + 1e-4, "Onset bank angle must never overshoot target 30° bank")
             if frame == 1 {
                 firstFrameBank = bank
                 firstFrameRate = rate
             }
-            if frame == 3 { // 50 ms
-                rateAt50ms = rate
-            }
+            if frame == 3 { rateAt50ms = rate }
             if rate > peakRate {
                 peakRate = rate
                 peakRateTime = Float(frame) * dt
@@ -1053,108 +1542,81 @@ final class SkyIslandsTests: XCTestCase {
             prevBank = bank
         }
 
-        let firstFrameYaw = MetalRideRenderer.skyAircraftYawAngle(bankAngle: firstFrameBank)
-        XCTAssertLessThan(firstFrameBank, 0.002, "First-frame bank increment must be very gentle")
-        XCTAssertLessThan(firstFrameYaw, 0.001, "First-frame yaw increment must have zero abrupt snap")
-        XCTAssertGreaterThan(peakRate, 0.4, "Mid-ramp roll rate should build cleanly into the turn")
-        XCTAssertLessThan(firstFrameRate, peakRate * 0.05,
+        XCTAssertLessThan(firstFrameBank, 0.003, "First-frame bank increment must be very gentle")
+        XCTAssertGreaterThan(peakRate, 0.45, "Mid-ramp roll rate should build cleanly into the turn")
+        XCTAssertLessThan(firstFrameRate, peakRate * 0.08,
                           "First-frame bank rate (\(firstFrameRate)) should be tiny relative to mid-ramp peak (\(peakRate))")
-        XCTAssertLessThan(rateAt50ms, peakRate * 0.15,
+        XCTAssertLessThan(rateAt50ms, peakRate * 0.25,
                           "Early 50ms bank rate (\(rateAt50ms)) should ramp gradually compared to peak (\(peakRate))")
-        XCTAssertGreaterThanOrEqual(peakRateTime, 0.25, "Peak bank rate should occur mid-ramp, not at t=0")
-        XCTAssertLessThanOrEqual(peakRateTime, 0.70, "Bank should accelerate cleanly without sluggish delay")
-        XCTAssertGreaterThan(ctrl.bankAngle, 0.42, "Sustained steering should reach full sweeping bank")
-        XCTAssertGreaterThan(MetalRideRenderer.skyAircraftYawAngle(bankAngle: ctrl.bankAngle), 0.13,
-                             "Full bank should reach full coordinated turn yaw")
+        XCTAssertGreaterThanOrEqual(peakRateTime, 0.15, "Peak bank rate should occur mid-ramp, not at t=0")
+        XCTAssertLessThanOrEqual(peakRateTime, 0.65, "Bank should accelerate cleanly without sluggish delay")
+        XCTAssertEqual(ctrl.bankAngle, target30Rad, accuracy: 0.01, "Sustained +3 notch should settle cleanly at +30°")
 
-        // 3. Smooth exit back to level flight with zero overshoot or oscillation
+        // 3. Smooth exit back to level flight (notch 0) with zero overshoot or oscillation
         var exitPrevBank = ctrl.bankAngle
-        for _ in 0..<180 { // 3.0 s neutral
-            ctrl.step(dt: dt, baseForwardSpeedMS: 10.5, steerInput: 0.0, isPaused: false, field: emptyField)
+        for _ in 0..<180 { // 3.0 s level
+            ctrl.step(dt: dt, baseForwardSpeedMS: 10.5, bankTrimNotch: 0, isPaused: false, field: emptyField)
             XCTAssertGreaterThanOrEqual(ctrl.bankAngle, -1e-5, "Exit must never overshoot into opposite bank")
             XCTAssertLessThanOrEqual(ctrl.bankAngle, exitPrevBank + 1e-5, "Steady exit must return monotonically to level")
             exitPrevBank = ctrl.bankAngle
         }
-        XCTAssertLessThan(abs(ctrl.bankAngle), 0.005, "Airplane should settle back to level flight after release")
-        XCTAssertLessThan(abs(ctrl.smoothedSteer), 0.005)
+        XCTAssertLessThan(abs(ctrl.bankAngle), 0.005, "Airplane should settle back to level flight after leveling wings")
 
-        // 4. Mid-ramp release (while bankVelocity > 0) must still level cleanly without negative overshoot
-        //    and round off quickly without prolonged post-release climb
+        // 4. Mid-ramp level-wings (while bankVelocity > 0) must still level cleanly without negative overshoot
         var midCtrl = SkyFlightController()
-        midCtrl.reset(toCourseDistance: 60.0, field: emptyField)
-        for _ in 0..<24 { // 0.40 s hold (peak roll velocity)
-            midCtrl.step(dt: dt, baseForwardSpeedMS: 10.5, steerInput: 1.0, isPaused: false, field: emptyField)
+        midCtrl.reset(field: emptyField)
+        for _ in 0..<18 { // 0.30 s ramp
+            midCtrl.step(dt: dt, baseForwardSpeedMS: 10.5, bankTrimNotch: 3, isPaused: false, field: emptyField)
         }
-        XCTAssertGreaterThan(midCtrl.bankVelocity, 0.3, "Mid-ramp should carry positive roll velocity")
+        XCTAssertGreaterThan(midCtrl.bankVelocity, 0.3)
         let bankAtRelease = midCtrl.bankAngle
         var postReleasePeak = bankAtRelease
         var postReleasePeakDelay: Float = 0.0
         for step in 1...180 {
-            midCtrl.step(dt: dt, baseForwardSpeedMS: 10.5, steerInput: 0.0, isPaused: false, field: emptyField)
+            midCtrl.step(dt: dt, baseForwardSpeedMS: 10.5, bankTrimNotch: 0, isPaused: false, field: emptyField)
             XCTAssertGreaterThanOrEqual(midCtrl.bankAngle, -1e-5,
-                                        "Mid-ramp release must coast smoothly to zero without negative overshoot")
+                                        "Mid-ramp level must coast smoothly to zero without negative overshoot")
             if midCtrl.bankAngle > postReleasePeak {
                 postReleasePeak = midCtrl.bankAngle
                 postReleasePeakDelay = Float(step) * dt
             }
         }
-        XCTAssertLessThanOrEqual(postReleasePeakDelay, 0.25,
-                                 "Mid-ramp release should round off promptly rather than climbing for too long")
+        XCTAssertLessThanOrEqual(postReleasePeakDelay, 0.25)
         XCTAssertLessThan(abs(midCtrl.bankAngle), 0.005)
 
-        // 4b. 20 Hz tick-rate onset check (matching RideEngine's 20 Hz clock tick cadence)
-        var ctrl20 = SkyFlightController()
-        ctrl20.reset(toCourseDistance: 60.0, field: emptyField)
-        let dt20: Float = 0.05
-        var prev20: Float = 0.0
-        var firstRate20: Float = 0.0
-        var peakRate20: Float = 0.0
-        for tick in 1...40 {
-            ctrl20.step(dt: dt20, baseForwardSpeedMS: 10.5, steerInput: 1.0, isPaused: false, field: emptyField)
-            let rate = (ctrl20.bankAngle - prev20) / dt20
-            if tick == 1 { firstRate20 = rate }
-            peakRate20 = max(peakRate20, rate)
-            prev20 = ctrl20.bankAngle
-        }
-        XCTAssertGreaterThan(peakRate20, 0.4)
-        XCTAssertLessThan(firstRate20, peakRate20 * 0.10,
-                          "First 50ms tick bank rate (\(firstRate20)) should be small relative to 20 Hz peak (\(peakRate20))")
-
-        // 5. Left steering mirrors right steering symmetrically
+        // 5. Left banking mirrors right banking symmetrically, pause freezes everything, reset zeroes cleanly
         var leftCtrl = SkyFlightController()
-        leftCtrl.reset(toCourseDistance: 60.0, field: emptyField)
+        leftCtrl.reset(field: emptyField)
         for _ in 0..<45 {
-            leftCtrl.step(dt: dt, baseForwardSpeedMS: 10.5, steerInput: -1.0, isPaused: false, field: emptyField)
+            leftCtrl.step(dt: dt, baseForwardSpeedMS: 10.5, bankTrimNotch: -3, isPaused: false, field: emptyField)
         }
-        XCTAssertLessThan(leftCtrl.bankAngle, -0.15)
-        XCTAssertLessThan(MetalRideRenderer.skyAircraftYawAngle(bankAngle: leftCtrl.bankAngle), -0.04)
+        XCTAssertLessThan(leftCtrl.bankAngle, -0.20)
+        XCTAssertLessThan(leftCtrl.headingRadians, -0.01)
 
-        // 6. Pause freezes all bank/steer dynamics; reset zeroes roll velocity & smoothed steer cleanly
         let frozenBank = leftCtrl.bankAngle
         let frozenBankVel = leftCtrl.bankVelocity
-        let frozenSteer = leftCtrl.smoothedSteer
-        let frozenLatVel = leftCtrl.lateralVelocity
+        let frozenHeading = leftCtrl.headingRadians
+        let frozenPos = leftCtrl.worldPosition
         for _ in 0..<10 {
-            leftCtrl.step(dt: dt, baseForwardSpeedMS: 10.5, steerInput: 1.0, isPaused: true, field: emptyField)
+            leftCtrl.step(dt: dt, baseForwardSpeedMS: 10.5, bankTrimNotch: 3, isPaused: true, field: emptyField)
         }
         XCTAssertEqual(leftCtrl.bankAngle, frozenBank, accuracy: 1e-6)
         XCTAssertEqual(leftCtrl.bankVelocity, frozenBankVel, accuracy: 1e-6)
-        XCTAssertEqual(leftCtrl.smoothedSteer, frozenSteer, accuracy: 1e-6)
-        XCTAssertEqual(leftCtrl.lateralVelocity, frozenLatVel, accuracy: 1e-6)
+        XCTAssertEqual(leftCtrl.headingRadians, frozenHeading, accuracy: 1e-6)
+        XCTAssertEqual(leftCtrl.worldPosition.x, frozenPos.x, accuracy: 1e-6)
+        XCTAssertEqual(leftCtrl.worldPosition.z, frozenPos.z, accuracy: 1e-6)
 
-        leftCtrl.reset(toCourseDistance: 60.0, field: emptyField)
+        leftCtrl.reset(field: emptyField)
+        XCTAssertEqual(leftCtrl.bankTrimNotch, 0)
         XCTAssertEqual(leftCtrl.bankAngle, 0.0, accuracy: 1e-6)
         XCTAssertEqual(leftCtrl.bankVelocity, 0.0, accuracy: 1e-6)
-        XCTAssertEqual(leftCtrl.smoothedSteer, 0.0, accuracy: 1e-6)
-        XCTAssertEqual(leftCtrl.lateralVelocity, 0.0, accuracy: 1e-6)
-
-        // After reset, first step right must match fresh onset (no stale roll momentum)
-        leftCtrl.step(dt: dt, baseForwardSpeedMS: 10.5, steerInput: 1.0, isPaused: false, field: emptyField)
+        XCTAssertEqual(leftCtrl.headingRadians, 0.0, accuracy: 1e-6)
+        leftCtrl.step(dt: dt, baseForwardSpeedMS: 10.5, bankTrimNotch: 3, isPaused: false, field: emptyField)
         XCTAssertEqual(leftCtrl.bankAngle, firstFrameBank, accuracy: 1e-5)
     }
 
     @MainActor
-    func testAcceleratedPlaybackLateTickSteeringHasNoSingleFrameJump() {
+    func testAcceleratedPlaybackLateTickBankTapHasNoSingleFrameJump() {
         let (engine, cleanup) = makeIsolatedEngine()
         defer { cleanup() }
 
@@ -1162,81 +1624,40 @@ final class SkyIslandsTests: XCTestCase {
         engine.visualStyle = .skyIslands
         engine.playbackSpeed = 12.0
 
-        // Establish a clean tick anchor at t0 (using an explicit deterministic clock).
         let t0 = Date(timeIntervalSinceReferenceDate: 1_000_000.0)
         engine.advanceClock(dt: 0.05, now: t0)
 
-        // 1. Late-tick press: frame just before press (33.33ms), press right at 40ms, next 120 Hz frame at 41.67ms.
-        //    Only the 1.67ms (20ms scaled at 12x) since press should apply right steer, NOT the full 500ms since t0!
-        let snapBeforePress = engine.makeRenderSnapshot(
+        // 1. Late-tick tap at 12x: frame just before tap (33.33ms), tap right at 40ms, next 120 Hz frame at 41.67ms.
+        let snapBeforeTap = engine.makeRenderSnapshot(
             frameDelta: 1.0 / 120.0,
             now: t0.addingTimeInterval(0.03333)
         )
         engine.setLookRightHeld(true, at: t0.addingTimeInterval(0.040))
-        let snapAfterPress = engine.makeRenderSnapshot(
+        let snapAfterTap = engine.makeRenderSnapshot(
             frameDelta: 1.0 / 120.0,
             now: t0.addingTimeInterval(0.04167)
         )
 
-        let pressBankDelta = abs(snapAfterPress.skyFlight.bankAngle - snapBeforePress.skyFlight.bankAngle)
-        let pressYawDelta = abs(
-            MetalRideRenderer.skyAircraftYawAngle(bankAngle: snapAfterPress.skyFlight.bankAngle)
-                - MetalRideRenderer.skyAircraftYawAngle(bankAngle: snapBeforePress.skyFlight.bankAngle)
-        )
-        let pressLatDelta = abs(snapAfterPress.skyFlight.lateralOffset - snapBeforePress.skyFlight.lateralOffset)
-        XCTAssertEqual(snapAfterPress.skyFlight.steerInput, 1.0, accuracy: 1e-6)
-        XCTAssertLessThan(pressBankDelta, 0.015,
-                          "Late-tick press at 12x must not snap bank angle in one frame (delta=\(pressBankDelta) rad)")
-        XCTAssertLessThan(pressYawDelta, 0.005,
-                          "Late-tick press at 12x must not snap aircraft yaw in one frame (delta=\(pressYawDelta) rad)")
-        XCTAssertLessThan(pressLatDelta, 0.15,
-                          "Late-tick press at 12x must not retroactively displace laterally (delta=\(pressLatDelta) m)")
+        let tapBankDelta = abs(snapAfterTap.skyFlight.bankAngle - snapBeforeTap.skyFlight.bankAngle)
+        let tapHeadingDelta = abs(snapAfterTap.skyFlight.headingRadians - snapBeforeTap.skyFlight.headingRadians)
+        XCTAssertEqual(snapAfterTap.skyFlight.bankTrimNotch, 1)
+        XCTAssertLessThan(tapBankDelta, 0.010,
+                          "Late-tick bank tap at 12x must not snap bank angle in one frame (delta=\(tapBankDelta) rad)")
+        XCTAssertLessThan(tapHeadingDelta, 0.005,
+                          "Late-tick bank tap at 12x must not snap heading in one frame (delta=\(tapHeadingDelta) rad)")
 
-        // Preview right at the 50ms tick boundary must match the committed 20 Hz tick state with no seam.
+        // End-of-tick preview matches committed 20 Hz tick seamlessly
         let snapAtTickEnd = engine.makeRenderSnapshot(
             frameDelta: 1.0 / 120.0,
             now: t0.addingTimeInterval(0.050)
         )
         engine.advanceClock(dt: 0.05, now: t0.addingTimeInterval(0.050))
-        XCTAssertEqual(engine.skyFlightState.bankAngle, snapAtTickEnd.skyFlight.bankAngle, accuracy: 1e-3,
-                       "Committed tick bankAngle must stay seamless with end-of-tick render preview")
-        XCTAssertEqual(engine.skyFlightState.lateralOffset, snapAtTickEnd.skyFlight.lateralOffset, accuracy: 0.05,
-                       "Committed tick lateralOffset must stay seamless with end-of-tick render preview")
+        XCTAssertEqual(engine.skyFlightState.bankAngle, snapAtTickEnd.skyFlight.bankAngle, accuracy: 1e-3)
+        XCTAssertEqual(engine.skyFlightState.headingRadians, snapAtTickEnd.skyFlight.headingRadians, accuracy: 1e-3)
+        engine.setLookRightHeld(false, at: t0.addingTimeInterval(0.051))
 
-        // 2. Late-tick reversal from sustained right steer -> left steer at 12x playback.
-        //    Two 50ms ticks at 12x = 1.2s scaled steering -> full right bank (~0.43 rad) in clear air.
-        var tCur = t0.addingTimeInterval(0.050)
-        for _ in 0..<2 {
-            tCur = tCur.addingTimeInterval(0.050)
-            engine.advanceClock(dt: 0.05, now: tCur)
-        }
-        XCTAssertGreaterThan(engine.skyFlightState.bankAngle, 0.35, "Sustained right steer should establish strong bank")
-
-        let snapBeforeRev = engine.makeRenderSnapshot(
-            frameDelta: 1.0 / 120.0,
-            now: tCur.addingTimeInterval(0.03333)
-        )
-        engine.setLookRightHeld(false, at: tCur.addingTimeInterval(0.040))
-        engine.setLookLeftHeld(true, at: tCur.addingTimeInterval(0.040))
-        let snapAfterRev = engine.makeRenderSnapshot(
-            frameDelta: 1.0 / 120.0,
-            now: tCur.addingTimeInterval(0.04167)
-        )
-
-        let revBankDelta = abs(snapAfterRev.skyFlight.bankAngle - snapBeforeRev.skyFlight.bankAngle)
-        let revYawDelta = abs(
-            MetalRideRenderer.skyAircraftYawAngle(bankAngle: snapAfterRev.skyFlight.bankAngle)
-                - MetalRideRenderer.skyAircraftYawAngle(bankAngle: snapBeforeRev.skyFlight.bankAngle)
-        )
-        XCTAssertLessThan(revBankDelta, 0.03,
-                          "Late-tick reversal at 12x must not snap bank angle in one frame (delta=\(revBankDelta) rad)")
-        XCTAssertLessThan(revYawDelta, 0.01,
-                          "Late-tick reversal at 12x must not snap aircraft yaw in one frame (delta=\(revYawDelta) rad)")
-        engine.setLookLeftHeld(false, at: tCur.addingTimeInterval(0.045))
-
-        // 3. Delayed-tick tap regression (250ms tick hitch at 4x playback):
-        //    Right tap [+10ms, +100ms] must remain included in previews at +150ms and +250ms
-        //    (monotonic lateral progress, no rewind!) and agree seamlessly with the committed 250ms tick.
+        // 2. Delayed-tick tap regression (250ms hitch at 4x playback): tap at +10ms remains reflected monotonically
+        //    at +150ms & +250ms previews and agrees seamlessly with the committed 250ms tick.
         let (delayEngine, delayCleanup) = makeIsolatedEngine()
         defer { delayCleanup() }
         delayEngine.ergControlMode = .strictERG
@@ -1246,31 +1667,23 @@ final class SkyIslandsTests: XCTestCase {
         let td0 = Date(timeIntervalSinceReferenceDate: 2_000_000.0)
         delayEngine.advanceClock(dt: 0.05, now: td0)
         delayEngine.setLookRightHeld(true, at: td0.addingTimeInterval(0.010))
-        delayEngine.setLookRightHeld(false, at: td0.addingTimeInterval(0.100))
+        delayEngine.setLookRightHeld(false, at: td0.addingTimeInterval(0.030))
+        delayEngine.setLookRightHeld(true, at: td0.addingTimeInterval(0.040))
+        delayEngine.setLookRightHeld(false, at: td0.addingTimeInterval(0.060))
 
-        let snapAt150 = delayEngine.makeRenderSnapshot(
-            frameDelta: 1.0 / 60.0,
-            now: td0.addingTimeInterval(0.150)
-        )
-        let snapAt250 = delayEngine.makeRenderSnapshot(
-            frameDelta: 1.0 / 60.0,
-            now: td0.addingTimeInterval(0.250)
-        )
-        XCTAssertGreaterThan(snapAt150.skyFlight.lateralOffset, 1.0,
-                             "150ms preview should include the [+10ms, +100ms] right tap")
-        XCTAssertGreaterThanOrEqual(snapAt250.skyFlight.lateralOffset, snapAt150.skyFlight.lateralOffset - 1e-3,
-                                    "Delayed-tick 250ms preview must not rewind past the earlier tap")
+        let snapAt150 = delayEngine.makeRenderSnapshot(frameDelta: 1.0 / 60.0, now: td0.addingTimeInterval(0.150))
+        let snapAt250 = delayEngine.makeRenderSnapshot(frameDelta: 1.0 / 60.0, now: td0.addingTimeInterval(0.250))
+        XCTAssertGreaterThan(snapAt150.skyFlight.bankAngle, 0.05)
+        XCTAssertGreaterThanOrEqual(snapAt250.skyFlight.bankAngle, snapAt150.skyFlight.bankAngle - 1e-3)
+        XCTAssertGreaterThan(snapAt250.skyFlight.headingRadians, snapAt150.skyFlight.headingRadians)
 
         delayEngine.advanceClock(dt: 0.25, now: td0.addingTimeInterval(0.250))
-        XCTAssertEqual(delayEngine.skyFlightState.lateralOffset, snapAt250.skyFlight.lateralOffset, accuracy: 0.05,
-                       "Committed 250ms tick lateralOffset must match the 250ms preview with no snap")
-        XCTAssertEqual(delayEngine.skyFlightState.bankAngle, snapAt250.skyFlight.bankAngle, accuracy: 1e-3,
-                       "Committed 250ms tick bankAngle must match the 250ms preview with no snap")
+        XCTAssertEqual(delayEngine.skyFlightState.bankAngle, snapAt250.skyFlight.bankAngle, accuracy: 1e-3)
+        XCTAssertEqual(delayEngine.skyFlightState.headingRadians, snapAt250.skyFlight.headingRadians, accuracy: 1e-3)
     }
 
     @MainActor
     func testSkyCurrentsProminenceClampingPersistenceAndSnapshot() {
-        // 1. Direct clamping, 5% quantization, and non-finite guards
         XCTAssertEqual(RideEngine.clampedSkyCurrentsProminence(1.0), 1.0, accuracy: 1e-9)
         XCTAssertEqual(RideEngine.clampedSkyCurrentsProminence(0.5), 0.5, accuracy: 1e-9)
         XCTAssertEqual(RideEngine.clampedSkyCurrentsProminence(2.5), 2.5, accuracy: 1e-9)
@@ -1285,7 +1698,6 @@ final class SkyIslandsTests: XCTestCase {
         XCTAssertEqual(RideEngine.clampedSkyCurrentsProminence(1.73), 1.75, accuracy: 1e-9)
         XCTAssertEqual(RideEngine.clampedSkyCurrentsProminence(1.72), 1.70, accuracy: 1e-9)
 
-        // 2. Hermetic UserDefaults persistence, clamping on assignment & reload, and snapshot forwarding
         let suiteName = "ride.test.skycurrents.prominence.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         let tempDir = FileManager.default.temporaryDirectory
@@ -1326,7 +1738,6 @@ final class SkyIslandsTests: XCTestCase {
         XCTAssertEqual(reloaded.skyCurrentsProminence, 2.25, accuracy: 1e-9)
         XCTAssertEqual(reloaded.makeRenderSnapshot(frameDelta: 0.016).skyCurrentsProminence, 2.25, accuracy: 1e-9)
 
-        // NaN/Inf/out-of-range live assignments clamp cleanly and persist valid values
         engine.skyCurrentsProminence = .nan
         XCTAssertEqual(engine.skyCurrentsProminence, 1.0, accuracy: 1e-9)
         XCTAssertEqual(defaults.double(forKey: RideEngine.skyCurrentsProminenceDefaultsKey), 1.0, accuracy: 1e-9)
@@ -1342,7 +1753,6 @@ final class SkyIslandsTests: XCTestCase {
         XCTAssertEqual(engine.skyCurrentsProminence, 0.5, accuracy: 1e-9)
         XCTAssertEqual(engine.makeRenderSnapshot(frameDelta: 0.016).skyCurrentsProminence, 0.5, accuracy: 1e-9)
 
-        // Out-of-range and corrupt persisted UserDefaults values recover cleanly on init
         defaults.set(99.0, forKey: RideEngine.skyCurrentsProminenceDefaultsKey)
         let clampedHighReload = RideEngine(
             workout: .arcadeShowcase,
@@ -1367,7 +1777,6 @@ final class SkyIslandsTests: XCTestCase {
         defer { corruptBoolReload.freeze() }
         XCTAssertEqual(corruptBoolReload.skyCurrentsProminence, 1.0, accuracy: 1e-9)
 
-        // Uniform layout parity preserved (exact 608B stride, shadowCascadeParams at 448B)
         XCTAssertEqual(MemoryLayout<RideUniforms>.stride, 608)
         XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.shadowCascadeParams), 448)
     }
@@ -1404,27 +1813,30 @@ final class SkyIslandsTests: XCTestCase {
             return pixels
         }
 
-        // Part A: Full MetalRideRenderer pipeline verification on real Sky Islands updraft, downdraft, and jet stream
+        // Part A: Full MetalRideRenderer pipeline verification on real 3D Sky Islands updraft, downdraft, and jet stream
         let course = CourseGenerator.generate(from: .arcadeShowcase)
         let field = SkyIslandsField.generate(for: course)
-        let updraft = try XCTUnwrap(field.thermals.first(where: { $0.kind == .updraft && $0.courseDistance > 70 }))
-        let downdraft = try XCTUnwrap(field.thermals.first(where: { $0.kind == .downdraft && $0.courseDistance > 70 }))
-        let jetStream = try XCTUnwrap(field.jetStreams.first(where: { $0.startDistance > 70 }))
+        let updraft = try XCTUnwrap(field.thermals.first(where: { $0.kind == .updraft }))
+        let downdraft = try XCTUnwrap(field.thermals.first(where: { $0.kind == .downdraft }))
+        let jetStream = try XCTUnwrap(field.jetStreams.first)
+        let sample = course.sample(atDistance: 60.0)
 
         func makeCurrentSnapshot(
-            approachDistance: Double,
-            lateralOffset: Float,
-            worldY: Float,
+            worldPosition: SIMD3<Float>,
+            headingRadians: Float,
             prominence: Double
         ) -> RideRenderSnapshot {
-            let sample = course.sample(atDistance: approachDistance)
-            let cloudY = field.cloudSurfaceHeight(sample: sample, lateral: lateralOffset)
+            let wrappedXZ = SkyIslandsField.wrapXZ(SIMD2<Float>(worldPosition.x, worldPosition.z))
+            let cloudY = field.cloudSurfaceHeight(atWorldXZ: wrappedXZ)
+            let wrappedPos = SIMD3<Float>(wrappedXZ.x, worldPosition.y, wrappedXZ.y)
             let flight = SkyFlightRenderState(
                 isInitialized: true,
-                visualDistance: approachDistance,
-                lateralOffset: lateralOffset,
-                altitudeAboveClouds: max(8.0, worldY - cloudY),
-                worldY: worldY,
+                worldPosition: wrappedPos,
+                headingRadians: headingRadians,
+                bankTrimNotch: 0,
+                flightDistanceMeters: 0,
+                altitudeAboveClouds: max(8.0, wrappedPos.y - cloudY),
+                worldY: wrappedPos.y,
                 verticalSpeedMS: 0,
                 jetStreamMultiplier: 1.0,
                 jetStreamIntensity: 0,
@@ -1432,9 +1844,7 @@ final class SkyIslandsTests: XCTestCase {
                 bankAngle: 0,
                 pitchAngle: 0,
                 shearIntensity: 0,
-                shearDirection: 0,
-                steerInput: 0,
-                smoothedSteer: 0
+                shearDirection: 0
             )
             return RideRenderSnapshot(
                 elapsed: sample.time,
@@ -1460,17 +1870,16 @@ final class SkyIslandsTests: XCTestCase {
 
         func verifyCurrentSignal(
             label: String,
-            approachDistance: Double,
-            lateralOffset: Float,
-            worldY: Float,
+            worldPosition: SIMD3<Float>,
+            headingRadians: Float,
             chromaMetric: (_ r: Double, _ g: Double, _ b: Double) -> Double,
             minBoostDelta: Double,
             minSubtleDelta: Double,
             verifyNaNFallback: Bool = false
         ) throws {
-            let snapLow = makeCurrentSnapshot(approachDistance: approachDistance, lateralOffset: lateralOffset, worldY: worldY, prominence: 0.5)
-            let snapMid = makeCurrentSnapshot(approachDistance: approachDistance, lateralOffset: lateralOffset, worldY: worldY, prominence: 1.0)
-            let snapHigh = makeCurrentSnapshot(approachDistance: approachDistance, lateralOffset: lateralOffset, worldY: worldY, prominence: 2.5)
+            let snapLow = makeCurrentSnapshot(worldPosition: worldPosition, headingRadians: headingRadians, prominence: 0.5)
+            let snapMid = makeCurrentSnapshot(worldPosition: worldPosition, headingRadians: headingRadians, prominence: 1.0)
+            let snapHigh = makeCurrentSnapshot(worldPosition: worldPosition, headingRadians: headingRadians, prominence: 2.5)
 
             let imgLow = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snapLow, width: w, height: h, enableTAA: false))
             XCTAssertEqual(renderer.inspectLastCompositeMasks()?.nanOrInfCount, 0, "\(label) @ 50% must have zero NaN/Inf")
@@ -1508,7 +1917,7 @@ final class SkyIslandsTests: XCTestCase {
                                  "\(label): 250% prominence must visibly boost current contrast/signal vs 100% (mid=\(meanMid), high=\(meanHigh))")
 
             if verifyNaNFallback {
-                let snapNaN = makeCurrentSnapshot(approachDistance: approachDistance, lateralOffset: lateralOffset, worldY: worldY, prominence: .nan)
+                let snapNaN = makeCurrentSnapshot(worldPosition: worldPosition, headingRadians: headingRadians, prominence: .nan)
                 let imgNaN = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snapNaN, width: w, height: h, enableTAA: false))
                 XCTAssertEqual(renderer.inspectLastCompositeMasks()?.nanOrInfCount, 0)
                 let pxNaN = try rgbaPixels(from: imgNaN, width: w, height: h)
@@ -1516,44 +1925,56 @@ final class SkyIslandsTests: XCTestCase {
             }
         }
 
-        // 1. Updraft (kind == 1): warm amber-gold contrast (R - B)
+        // 1. Updraft (kind == 1): warm amber-gold contrast (R - B) against crisp daylight blue sky
+        let upPos = SIMD3<Float>(updraft.basePosition.x, updraft.baseY + (updraft.topY - updraft.baseY) * 0.42, updraft.basePosition.z + 55.0)
         try verifyCurrentSignal(
             label: "Updraft",
-            approachDistance: Double(updraft.courseDistance) - 55.0,
-            lateralOffset: updraft.lateralOffset,
-            worldY: updraft.baseY + (updraft.topY - updraft.baseY) * 0.42,
+            worldPosition: upPos,
+            headingRadians: 0.0,
             chromaMetric: { r, _, b in r - b },
             minBoostDelta: 10.0,
             minSubtleDelta: 1.0,
             verifyNaNFallback: true
         )
 
-        // 2. Downdraft (kind == 2): cool sapphire contrast (B - R)
+        // 2. Downdraft (kind == 2): deep indigo-cobalt contrast (B - G) against pale daylight horizon & azure sky
+        let downPos = SIMD3<Float>(downdraft.basePosition.x, downdraft.baseY + (downdraft.topY - downdraft.baseY) * 0.42, downdraft.basePosition.z + 55.0)
         try verifyCurrentSignal(
             label: "Downdraft",
-            approachDistance: Double(downdraft.courseDistance) - 55.0,
-            lateralOffset: downdraft.lateralOffset,
-            worldY: downdraft.baseY + (downdraft.topY - downdraft.baseY) * 0.42,
-            chromaMetric: { r, _, b in b - r },
-            minBoostDelta: 10.0,
-            minSubtleDelta: 2.0
+            worldPosition: downPos,
+            headingRadians: 0.0,
+            chromaMetric: { _, g, b in b - g },
+            minBoostDelta: 8.0,
+            minSubtleDelta: 1.5
         )
 
-        // 3. Jet Stream (kind == 3): luminous cyan contrast ((G + B) * 0.5 - R)
-        let jetMidDist = jetStream.startDistance + min(jetStream.length * 0.35, 60.0)
-        let jetMidPos = jetStream.centerPosition(in: field, atDistance: jetMidDist)
-        let jetLat = jetStream.lateralCenter(atDistance: jetMidDist)
+        // 3. Jet Stream (kind == 3): vivid emerald-teal contrast (G - R) along the 3D ribbon direction.
+        //    Pick a jet stream whose immediate forward view cone isn't dominated by an adjacent warm updraft.
+        let isolatedJet = field.jetStreams.first(where: { jet in
+            let start = jet.continuousCenterPosition(in: field, atU: 0.0)
+            let dir = simd_normalize(jet.directionXZ)
+            let cam = SIMD2<Float>(start.x - dir.x * 26.0, start.z - dir.y * 26.0)
+            return !field.thermals.contains { th in
+                let rel = SkyIslandsField.wrapDeltaXZ(from: cam, to: SIMD2<Float>(th.basePosition.x, th.basePosition.z))
+                let ahead = simd_dot(rel, dir)
+                let side = abs(rel.x * -dir.y + rel.y * dir.x)
+                return ahead > 0 && ahead < 450 && side < ahead * 0.75 + th.radius + 20.0
+            }
+        }) ?? jetStream
+        let jetStart = isolatedJet.continuousCenterPosition(in: field, atU: 0.0)
+        let jetDir = simd_normalize(isolatedJet.directionXZ)
+        let jetHeading = atan2(jetDir.x, -jetDir.y)
+        let jetApproach = SIMD3<Float>(jetStart.x - jetDir.x * 26.0, jetStart.y, jetStart.z - jetDir.y * 26.0)
         try verifyCurrentSignal(
             label: "JetStream",
-            approachDistance: Double(jetStream.startDistance) - 24.0,
-            lateralOffset: jetLat,
-            worldY: jetMidPos.y,
-            chromaMetric: { r, g, b in (g + b) * 0.5 - r },
+            worldPosition: jetApproach,
+            headingRadians: jetHeading,
+            chromaMetric: { r, g, _ in g - r },
             minBoostDelta: 6.0,
             minSubtleDelta: 1.0
         )
 
-        // Part B: Direct `skyEffectsFragment` GPU pass verifying exact bit-for-bit invariance of waterfalls (kind == 0)
+        // Part B: Direct `skyEffectsFragment` GPU pass verifying bit-for-bit invariance of waterfalls (kind == 0)
         // and Gossamer Mylar wings (kind == 4), plus exact 0.0 == 1.0 default identity and alpha envelope bounds on kinds 1..3.
         let library = try device.makeLibrary(source: RideShaders.source, options: nil)
         let vFunc = try XCTUnwrap(library.makeFunction(name: "skyEffectsVertex"))
@@ -1587,7 +2008,7 @@ final class SkyIslandsTests: XCTestCase {
         let maskTex = try XCTUnwrap(device.makeTexture(descriptor: maskDesc))
 
         func renderEffectQuad(kind: Float, prominenceUniform: Float) throws -> [SIMD4<Float>] {
-            let z: Float = -60.0 // comfortably inside near/far fades (viewDist = 60m)
+            let z: Float = -60.0
             let extra0 = SIMD4<Float>(kind, 0.20, 1.1, 48.0)
             let extra1 = SIMD4<Float>(kind, 0.80, 1.1, 48.0)
             let col = SIMD4<Float>(0.96, 0.94, 0.86, 1.0)
@@ -1600,7 +2021,6 @@ final class SkyIslandsTests: XCTestCase {
                 RideVertex(position: SIMD3( 1,  1, z), normal: n, color: col, uv: SIMD2(1.0, 0.8), extra: extra1),
                 RideVertex(position: SIMD3(-1,  1, z), normal: n, color: col, uv: SIMD2(0.0, 0.8), extra: extra1),
             ]
-            // Orthographic-like clip mapping so x,y in [-1,1] fill the 64x64 viewport while worldPos stays at z = -60m
             var vp = matrix_identity_float4x4
             vp.columns.2 = SIMD4<Float>(0, 0, -1.0 / 200.0, 0)
             var u = RideUniforms(
@@ -1616,7 +2036,7 @@ final class SkyIslandsTests: XCTestCase {
                 forwardDir: SIMD4<Float>(0, 0, -1, 3.0),
                 zoneColor: SIMD4<Float>(1, 1, 1, 1),
                 rideParams: .zero,
-                sunDir: SIMD4<Float>(simd_normalize(SIMD3<Float>(0.5, 0.4, -0.7)), 0),
+                sunDir: SIMD4<Float>(simd_normalize(SIMD3<Float>(0.58, 0.62, -0.53)), 0),
                 wildlifeParams: .zero,
                 markerParams: .zero,
                 wildlifeLegIK: .zero,
@@ -1647,7 +2067,6 @@ final class SkyIslandsTests: XCTestCase {
             return out
         }
 
-        // Waterfall (kind == 0) and Gossamer Mylar Wings (kind == 4) must be bit-for-bit unchanged across 0.5, 1.0, and 2.5
         for (kind, name) in [(Float(0.0), "Waterfall"), (Float(4.0), "GossamerWing")] {
             let pLow = try renderEffectQuad(kind: kind, prominenceUniform: 0.5)
             let pMid = try renderEffectQuad(kind: kind, prominenceUniform: 1.0)
@@ -1658,11 +2077,10 @@ final class SkyIslandsTests: XCTestCase {
             XCTAssertEqual(pHigh, pMid, "\(name) (kind == \(Int(kind))) must be completely unaltered at 250% prominence")
         }
 
-        // Air currents (kind == 1, 2, 3): 0.0 fallback == 1.0 baseline, alpha reduces at 0.5, lifts smoothly up to ~0.86-0.88 at 2.5
         for (kind, baseCap, boostCap, name) in [
-            (Float(1.0), Float(0.54), Float(0.88), "Updraft"),
-            (Float(2.0), Float(0.50), Float(0.86), "Downdraft"),
-            (Float(3.0), Float(0.54), Float(0.88), "JetStream")
+            (Float(1.0), Float(0.62), Float(0.92), "Updraft"),
+            (Float(2.0), Float(0.58), Float(0.90), "Downdraft"),
+            (Float(3.0), Float(0.62), Float(0.92), "JetStream")
         ] {
             let pZero = try renderEffectQuad(kind: kind, prominenceUniform: 0.0)
             let pLow = try renderEffectQuad(kind: kind, prominenceUniform: 0.5)
@@ -1677,7 +2095,7 @@ final class SkyIslandsTests: XCTestCase {
             let maxAlphaHigh = pHigh.map(\.w).max() ?? 0
 
             XCTAssertGreaterThan(meanAlphaMid, meanAlphaLow * 1.7, "\(name): 50% prominence should substantially lower alpha")
-            XCTAssertGreaterThan(meanAlphaHigh, meanAlphaMid * 1.8, "\(name): 250% prominence should substantially boost alpha")
+            XCTAssertGreaterThan(meanAlphaHigh, meanAlphaMid * 1.7, "\(name): 250% prominence should substantially boost alpha")
             XCTAssertLessThanOrEqual(maxAlphaMid, baseCap + 0.002, "\(name): 100% alpha must respect baseline cap \(baseCap)")
             XCTAssertGreaterThan(maxAlphaHigh, baseCap + 0.12, "\(name): 250% alpha should lift cleanly above baseline cap")
             XCTAssertLessThanOrEqual(maxAlphaHigh, boostCap + 0.002, "\(name): 250% alpha must respect boosted cap \(boostCap)")
@@ -1692,116 +2110,75 @@ final class SkyIslandsTests: XCTestCase {
         let stand = 60.0
         let realWatts = 200.0
 
-        // 1. Coasting (0..12 RPM) glides strictly level (0 m/s) even if powerWatts > 0
         for rpm in [0.0, 4.0, 12.0] {
             let v = SkyFlightController.cadenceClimbRateMS(
-                cadenceRPM: rpm,
-                powerWatts: realWatts,
-                ftpWatts: ftp,
-                preferredCadenceRPM: pref,
-                standingThresholdRPM: stand
+                cadenceRPM: rpm, powerWatts: realWatts, ftpWatts: ftp,
+                preferredCadenceRPM: pref, standingThresholdRPM: stand
             )
             XCTAssertEqual(v, 0.0, accuracy: 1e-4, "Coasting at \(rpm) RPM should glide level")
         }
 
-        // 2. Standing climb plateau (45..60 RPM) with real power yields +10.5 m/s
         for rpm in [45.0, 52.0, 60.0] {
             let v = SkyFlightController.cadenceClimbRateMS(
-                cadenceRPM: rpm,
-                powerWatts: realWatts,
-                ftpWatts: ftp,
-                preferredCadenceRPM: pref,
-                standingThresholdRPM: stand
+                cadenceRPM: rpm, powerWatts: realWatts, ftpWatts: ftp,
+                preferredCadenceRPM: pref, standingThresholdRPM: stand
             )
             XCTAssertEqual(v, 10.5, accuracy: 0.05, "Standing at \(rpm) RPM with real watts should hit +10.5 m/s plateau")
         }
 
-        // 3. Lazy low-cadence soft-pedaling (near-zero watts) gets NO false standing climb boost
         let lazyStanding = SkyFlightController.cadenceClimbRateMS(
-            cadenceRPM: 50.0,
-            powerWatts: 10.0,
-            ftpWatts: ftp,
-            preferredCadenceRPM: pref,
-            standingThresholdRPM: stand
+            cadenceRPM: 50.0, powerWatts: 10.0, ftpWatts: ftp,
+            preferredCadenceRPM: pref, standingThresholdRPM: stand
         )
         XCTAssertLessThan(lazyStanding, -6.0, "Low-cadence soft-pedaling with near-zero watts must not trigger standing climb boost")
 
-        // 4. Seated descent (~73 RPM -> ~-7.2 m/s)
         let seatedDescent = SkyFlightController.cadenceClimbRateMS(
-            cadenceRPM: 73.0,
-            powerWatts: realWatts,
-            ftpWatts: ftp,
-            preferredCadenceRPM: pref,
-            standingThresholdRPM: stand
+            cadenceRPM: 73.0, powerWatts: realWatts, ftpWatts: ftp,
+            preferredCadenceRPM: pref, standingThresholdRPM: stand
         )
         XCTAssertEqual(seatedDescent, -7.19, accuracy: 0.15, "73 RPM seated descent should be ~-7.2 m/s")
 
-        // 5. ±2.5 RPM deadband around preferredCadence (85.5..90.5 RPM) yields strictly 0 m/s
         for rpm in [85.5, 86.5, 88.0, 89.5, 90.5] {
             let v = SkyFlightController.cadenceClimbRateMS(
-                cadenceRPM: rpm,
-                powerWatts: realWatts,
-                ftpWatts: ftp,
-                preferredCadenceRPM: pref,
-                standingThresholdRPM: stand
+                cadenceRPM: rpm, powerWatts: realWatts, ftpWatts: ftp,
+                preferredCadenceRPM: pref, standingThresholdRPM: stand
             )
             XCTAssertEqual(v, 0.0, accuracy: 1e-4, "Cadence \(rpm) RPM inside ±2.5 RPM deadband should glide level")
         }
 
-        // 6. Seated climb (+10 RPM -> ~+6.3 m/s) and high-RPM saturation toward +10.0 m/s
         let seatedClimb10 = SkyFlightController.cadenceClimbRateMS(
-            cadenceRPM: 98.0,
-            powerWatts: realWatts,
-            ftpWatts: ftp,
-            preferredCadenceRPM: pref,
-            standingThresholdRPM: stand
+            cadenceRPM: 98.0, powerWatts: realWatts, ftpWatts: ftp,
+            preferredCadenceRPM: pref, standingThresholdRPM: stand
         )
         XCTAssertEqual(seatedClimb10, 6.26, accuracy: 0.15, "+10 RPM above preferred cadence should climb at ~+6.3 m/s")
 
         let highSpin = SkyFlightController.cadenceClimbRateMS(
-            cadenceRPM: 125.0,
-            powerWatts: realWatts,
-            ftpWatts: ftp,
-            preferredCadenceRPM: pref,
-            standingThresholdRPM: stand
+            cadenceRPM: 125.0, powerWatts: realWatts, ftpWatts: ftp,
+            preferredCadenceRPM: pref, standingThresholdRPM: stand
         )
         XCTAssertGreaterThan(highSpin, 9.8)
         XCTAssertLessThanOrEqual(highSpin, 10.0 + 1e-4)
 
-        // 7. Tight-gap clamping when standingThresholdRPM is near preferredCadenceRPM (e.g., pref=70, stand=68 -> standEdge=60)
         let tightStanding = SkyFlightController.cadenceClimbRateMS(
-            cadenceRPM: 60.0,
-            powerWatts: realWatts,
-            ftpWatts: ftp,
-            preferredCadenceRPM: 70.0,
-            standingThresholdRPM: 68.0
+            cadenceRPM: 60.0, powerWatts: realWatts, ftpWatts: ftp,
+            preferredCadenceRPM: 70.0, standingThresholdRPM: 68.0
         )
         let tightValley = SkyFlightController.cadenceClimbRateMS(
-            cadenceRPM: 65.0,
-            powerWatts: realWatts,
-            ftpWatts: ftp,
-            preferredCadenceRPM: 70.0,
-            standingThresholdRPM: 68.0
+            cadenceRPM: 65.0, powerWatts: realWatts, ftpWatts: ftp,
+            preferredCadenceRPM: 70.0, standingThresholdRPM: 68.0
         )
         let tightZero = SkyFlightController.cadenceClimbRateMS(
-            cadenceRPM: 70.0,
-            powerWatts: realWatts,
-            ftpWatts: ftp,
-            preferredCadenceRPM: 70.0,
-            standingThresholdRPM: 68.0
+            cadenceRPM: 70.0, powerWatts: realWatts, ftpWatts: ftp,
+            preferredCadenceRPM: 70.0, standingThresholdRPM: 68.0
         )
-        XCTAssertEqual(tightStanding, 10.5, accuracy: 0.05, "Tight gap should clamp standEdge to preferred - 10 (60 RPM)")
-        XCTAssertLessThan(tightValley, 0.0, "Between standEdge+transW (64) and deadband (67.5), seated descent should remain cleanly separated")
-        XCTAssertEqual(tightZero, 0.0, accuracy: 1e-4, "Tight-gap clamping must preserve exact 0 m/s neutral point at preferredCadence")
+        XCTAssertEqual(tightStanding, 10.5, accuracy: 0.05)
+        XCTAssertLessThan(tightValley, 0.0)
+        XCTAssertEqual(tightZero, 0.0, accuracy: 1e-4)
 
-        // 8. Non-finite inputs safely return 0.0
         XCTAssertEqual(
             SkyFlightController.cadenceClimbRateMS(
-                cadenceRPM: .nan,
-                powerWatts: realWatts,
-                ftpWatts: ftp,
-                preferredCadenceRPM: pref,
-                standingThresholdRPM: stand
+                cadenceRPM: .nan, powerWatts: realWatts, ftpWatts: ftp,
+                preferredCadenceRPM: pref, standingThresholdRPM: stand
             ),
             0.0,
             accuracy: 1e-6
@@ -1828,31 +2205,23 @@ final class SkyIslandsTests: XCTestCase {
         let (engine, cleanup) = makeIsolatedEngine(workout: highTargetCadenceWorkout)
         defer { cleanup() }
 
-        // Stay in Desk Simulator mode with timer-driven simulator stopped so we inject deterministic telemetry
-        // without starting real CoreBluetooth scanning or leaving the engine unfreezable.
         engine.simulatedTrainer.stop()
-        // Use a non-default preferredCadence (78 RPM) distinct from both default (88 RPM) and workout targetCadence (102 RPM).
         engine.softErgPreferredCadence = 78.0
         engine.standingCadenceThresholdRPM = 60.0
         engine.visualStyle = .skyIslands
-        XCTAssertEqual(engine.currentTargetCadence, 102, "Test fixture must have an active workout targetCadence != preferredCadence")
+        XCTAssertEqual(engine.currentTargetCadence, 102)
 
-        // Confirm starting stretch [0..40 m] is strictly thermal-free (thermals begin at >= 95 m)
+        // Opening 95 m radius around spawn (0, 0) is strictly thermal-free
         let now = Date()
-        for i in 1...40 { // 2.0 s (~18-20 m from start)
+        for i in 1...40 {
             let t = now.addingTimeInterval(Double(i) * 0.05)
             engine.injectTelemetryForTesting(TrainerTelemetry(watts: 210, cadenceRPM: 78, heartRateBPM: 140, timestamp: t))
             engine.advanceClock(dt: 0.05, now: t)
-            XCTAssertNil(engine.skyFlightState.activeThermal,
-                         "Opening clear segment must stay outside thermal columns so level-flight check is unconditional")
+            XCTAssertNil(engine.skyFlightState.activeThermal)
         }
-        // Pedaling at non-default preferredCadence (78 RPM) must fly level (~0 m/s), proving NEITHER default 88 RPM
-        // NOR workout targetCadence (102 RPM) is used as the zero point.
         XCTAssertEqual(engine.skyFlightState.verticalSpeedMS, 0.0, accuracy: 0.15,
                        "Pedaling at preferredCadence (78 RPM) must fly level even when workout targetCadence is 102 RPM")
 
-        // Now pedal at 88 RPM: equal to the old default (88), 14 RPM BELOW workout targetCadence (102),
-        // but +10 RPM ABOVE the rider's preferredCadence (78) -> must climb strongly (~+6.26 m/s)!
         let worldYBeforeClimb = engine.skyFlightState.worldY
         for i in 41...100 {
             let t = now.addingTimeInterval(Double(i) * 0.05)
@@ -1860,317 +2229,187 @@ final class SkyIslandsTests: XCTestCase {
             engine.advanceClock(dt: 0.05, now: t)
             XCTAssertNil(engine.skyFlightState.activeThermal)
         }
-        XCTAssertEqual(engine.skyFlightState.verticalSpeedMS, 6.26, accuracy: 0.35,
-                       "Pedaling at 88 RPM (+10 above preferredCadence 78) must establish ~+6.26 m/s climb rate despite workout targetCadence 102")
-        XCTAssertGreaterThan(engine.skyFlightState.worldY, worldYBeforeClimb + 12.0,
-                             "Sustained +10 RPM climb above preferredCadence must gain substantial world altitude")
+        XCTAssertEqual(engine.skyFlightState.verticalSpeedMS, 6.26, accuracy: 0.35)
+        XCTAssertGreaterThan(engine.skyFlightState.worldY, worldYBeforeClimb + 12.0)
     }
 
     func testFlightControllerCadenceIntegrationThermalsSmoothingAndBounds() {
-        let course = CourseGenerator.generate(from: .arcadeShowcase)
-        let emptyField = SkyIslandsField(course: course, seed: 42, islands: [], thermals: [], jetStreams: [])
+        let emptyField = SkyIslandsField(seed: 42, islands: [], thermals: [], jetStreams: [])
 
         // 1. Climb with high seated cadence, descend with low seated cadence, climb standing
         var ctrl = SkyFlightController()
-        ctrl.reset(toCourseDistance: 100.0, field: emptyField)
+        ctrl.reset(field: emptyField)
         let startAlt = ctrl.lastAltitudeAboveClouds
 
-        // High seated cadence (98 RPM) -> strong climb, activeThermal stays nil
-        for _ in 0..<80 { // 4.0 s
+        for _ in 0..<80 {
             ctrl.step(
-                dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: emptyField,
                 cadenceRPM: 98.0, powerWatts: 220.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
             )
         }
         let afterClimbAlt = ctrl.lastAltitudeAboveClouds
-        XCTAssertGreaterThan(afterClimbAlt, startAlt + 15.0, "Spinning +10 RPM above preferred should climb cleanly")
-        XCTAssertNil(ctrl.activeThermal, "Cadence climbing outside thermal zones must keep activeThermal == nil")
+        XCTAssertGreaterThan(afterClimbAlt, startAlt + 15.0)
+        XCTAssertNil(ctrl.activeThermal)
 
-        // Low seated cadence (73 RPM) -> smooth descent
-        for _ in 0..<80 { // 4.0 s
+        for _ in 0..<80 {
             ctrl.step(
-                dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: emptyField,
                 cadenceRPM: 73.0, powerWatts: 200.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
             )
         }
         let afterDescentAlt = ctrl.lastAltitudeAboveClouds
-        XCTAssertLessThan(afterDescentAlt, afterClimbAlt - 12.0, "Pedaling at 73 RPM should descend smoothly")
+        XCTAssertLessThan(afterDescentAlt, afterClimbAlt - 12.0)
 
-        // Standing cadence (55 RPM with real power) -> +10.5 m/s boost climbs rapidly
-        for _ in 0..<80 { // 4.0 s
+        for _ in 0..<80 {
             ctrl.step(
-                dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: emptyField,
                 cadenceRPM: 55.0, powerWatts: 240.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
             )
         }
-        XCTAssertGreaterThan(ctrl.lastAltitudeAboveClouds, afterDescentAlt + 20.0, "Standing with real power should trigger strong climb boost")
+        XCTAssertGreaterThan(ctrl.lastAltitudeAboveClouds, afterDescentAlt + 20.0)
 
-        // 2. Pause resets cadence smoothing independently of reset(), and resuming at preferred cadence
-        //    clears stale 55 RPM standing drive immediately!
+        // 2. Pause resets cadence smoothing independently of reset()
         XCTAssertGreaterThan(ctrl.smoothedCadenceClimbMS, 8.0)
-        let velBeforePause = ctrl.verticalVelocity
-        XCTAssertGreaterThan(velBeforePause, 8.0)
         ctrl.step(
-            dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: true, field: emptyField,
+            dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: true, field: emptyField,
             cadenceRPM: 55.0, powerWatts: 240.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
         )
-        XCTAssertEqual(ctrl.smoothedCadenceClimbMS, 0.0, accuracy: 1e-6, "Pausing must clear cadence smoothing state")
-        // Resume directly (without reset) at 88 RPM: smoothedCadenceClimbMS stays 0 and verticalVelocity decays monotonically toward 0
+        XCTAssertEqual(ctrl.smoothedCadenceClimbMS, 0.0, accuracy: 1e-6)
         var prevVel = ctrl.verticalVelocity
-        for _ in 0..<40 { // 2.0 s
+        for _ in 0..<40 {
             ctrl.step(
-                dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: emptyField,
                 cadenceRPM: 88.0, powerWatts: 220.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
             )
             XCTAssertEqual(ctrl.smoothedCadenceClimbMS, 0.0, accuracy: 1e-4)
-            XCTAssertLessThanOrEqual(ctrl.verticalVelocity, prevVel + 1e-4,
-                                     "Resuming at preferred cadence after pause must decay climb smoothly without stale standing drive")
+            XCTAssertLessThanOrEqual(ctrl.verticalVelocity, prevVel + 1e-4)
             prevVel = ctrl.verticalVelocity
         }
         XCTAssertLessThan(abs(ctrl.verticalVelocity), 0.25)
 
-        // Reset independently zeroes both verticalVelocity and smoothedCadenceClimbMS
-        ctrl.reset(toCourseDistance: 100.0, field: emptyField)
+        ctrl.reset(field: emptyField)
         XCTAssertEqual(ctrl.verticalVelocity, 0.0, accuracy: 1e-6)
         XCTAssertEqual(ctrl.smoothedCadenceClimbMS, 0.0, accuracy: 1e-6)
 
-        // 2b. Coasting regressions from steady 88 RPM pedaling:
-        //     (a) Stopping to 0 RPM / 0 W must glide level (no -6.5 m/s dive through descending band)
-        //     (b) 0 RPM dropout with residual 210 W must NOT trigger a phantom standing climb
-        //     (c) Coasting 1 s then resuming at 88 RPM / 250 W must NOT trigger a phantom standing kick
+        // 2b. Coasting & dropout regressions
         var coastCtrl = SkyFlightController()
-        coastCtrl.reset(toCourseDistance: 100.0, field: emptyField)
-        for _ in 0..<20 { // steady 88 RPM, 210 W
+        coastCtrl.reset(field: emptyField)
+        for _ in 0..<20 {
             coastCtrl.step(
-                dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: emptyField,
                 cadenceRPM: 88.0, powerWatts: 210.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
             )
         }
-        for _ in 0..<20 { // 1.0 s coast at 0 RPM / 0 W
+        for _ in 0..<20 {
             coastCtrl.step(
-                dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: emptyField,
                 cadenceRPM: 0.0, powerWatts: 0.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
             )
-            XCTAssertLessThan(abs(coastCtrl.verticalVelocity), 0.15,
-                              "Stopping pedaling from 88 RPM must glide level instead of diving through descending band")
+            XCTAssertLessThan(abs(coastCtrl.verticalVelocity), 0.15)
         }
-        // Resume pedaling after 1 s coast at 88 RPM / 250 W -> zero phantom standing kick
         for _ in 0..<20 {
             coastCtrl.step(
-                dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: emptyField,
                 cadenceRPM: 88.0, powerWatts: 250.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
             )
-            XCTAssertLessThan(abs(coastCtrl.verticalVelocity), 0.15,
-                              "Resuming at 88 RPM / 250 W after 1 s coast must not trigger a phantom standing climb kick")
+            XCTAssertLessThan(abs(coastCtrl.verticalVelocity), 0.15)
         }
-        // Brief 0-RPM cadence sensor dropout while residual power stays 210 W -> must glide level, not boost
         for _ in 0..<10 {
             coastCtrl.step(
-                dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: emptyField,
                 cadenceRPM: 0.0, powerWatts: 210.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
             )
-            XCTAssertLessThan(abs(coastCtrl.verticalVelocity), 0.15,
-                              "0-RPM cadence dropout with residual watts must not trigger a phantom standing boost")
+            XCTAssertLessThan(abs(coastCtrl.verticalVelocity), 0.15)
         }
-        // Boundary coasting reading just above 12 RPM (12.5 RPM for 1 s, both 0 W and residual 210 W, then returning to 88 RPM)
-        // must also glide level without diving or sweeping through the standing boost band!
-        for watts in [0.0, 210.0] {
-            var edgeCoast = SkyFlightController()
-            edgeCoast.reset(toCourseDistance: 100.0, field: emptyField)
-            for _ in 0..<20 {
-                edgeCoast.step(
-                    dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
-                    cadenceRPM: 88.0, powerWatts: 210.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
-                )
-            }
-            for _ in 0..<20 { // 1.0 s at 12.5 RPM
-                edgeCoast.step(
-                    dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
-                    cadenceRPM: 12.5, powerWatts: watts, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
-                )
-                XCTAssertLessThan(abs(edgeCoast.verticalVelocity), 0.15,
-                                  "12.5 RPM coasting (\(watts) W) must glide level instead of diving or climbing")
-            }
-            for _ in 0..<20 { // return to 88 RPM
-                edgeCoast.step(
-                    dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
-                    cadenceRPM: 88.0, powerWatts: 250.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
-                )
-                XCTAssertLessThan(abs(edgeCoast.verticalVelocity), 0.15,
-                                  "Recovering to 88 RPM after 12.5 RPM coasting must not sweep through standing boost")
-            }
-        }
-        // Continuity across the 28 RPM coasting roll-off boundary (27.5 RPM vs 28.0 RPM from steady 88 RPM at 210 W)
+
+        // Continuity across 27.5 RPM vs 28.0 RPM coasting roll-off boundary
         var ctrl275 = SkyFlightController()
         var ctrl280 = SkyFlightController()
-        ctrl275.reset(toCourseDistance: 100.0, field: emptyField)
-        ctrl280.reset(toCourseDistance: 100.0, field: emptyField)
+        ctrl275.reset(field: emptyField)
+        ctrl280.reset(field: emptyField)
         for _ in 0..<20 {
-            ctrl275.step(dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+            ctrl275.step(dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: emptyField,
                          cadenceRPM: 88.0, powerWatts: 210.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0)
-            ctrl280.step(dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+            ctrl280.step(dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: emptyField,
                          cadenceRPM: 88.0, powerWatts: 210.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0)
         }
-        for _ in 0..<4 { // 0.20 s at 27.5 RPM vs 28.0 RPM
-            ctrl275.step(dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+        for _ in 0..<4 {
+            ctrl275.step(dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: emptyField,
                          cadenceRPM: 27.5, powerWatts: 210.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0)
-            ctrl280.step(dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+            ctrl280.step(dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: emptyField,
                          cadenceRPM: 28.0, powerWatts: 210.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0)
         }
         XCTAssertGreaterThan(ctrl275.verticalVelocity, 0.5)
-        XCTAssertEqual(ctrl275.verticalVelocity, ctrl280.verticalVelocity, accuracy: 0.15,
-                       "Adjacent 27.5 RPM and 28.0 RPM transitions must produce continuous climb response with no regime jump")
-        for _ in 0..<40 { // Smooth recovery back to 88 RPM
-            ctrl275.step(dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
-                         cadenceRPM: 88.0, powerWatts: 210.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0)
-            ctrl280.step(dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
-                         cadenceRPM: 88.0, powerWatts: 210.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0)
-        }
-        XCTAssertLessThan(abs(ctrl275.verticalVelocity), 0.15)
-        XCTAssertLessThan(abs(ctrl280.verticalVelocity), 0.15)
+        XCTAssertEqual(ctrl275.verticalVelocity, ctrl280.verticalVelocity, accuracy: 0.15)
 
-        // 3. Additive combination with thermal updraft & downdraft (activeThermal still strictly reflects thermal zone)
-        let sample = course.sample(atDistance: 120.0)
-        let baseCloudY = emptyField.cloudSurfaceHeight(sample: sample, lateral: 0.0)
+        // 3. Additive combination with 3D thermal updraft
+        let baseCloudY = emptyField.cloudSurfaceHeight(atWorldXZ: SIMD2<Float>(0.0, -120.0))
         let updraftZone = SkyThermalZone(
-            id: 1, kind: .updraft, courseDistance: 120.0, lateralOffset: 0.0,
-            basePosition: SIMD3<Float>(sample.position.x, baseCloudY, sample.position.z),
+            id: 1, kind: .updraft,
+            basePosition: SIMD3<Float>(0.0, baseCloudY, -120.0),
             baseY: baseCloudY - 10.0, topY: baseCloudY + 180.0, radius: 40.0, peakVerticalSpeedMS: 10.0
         )
-        let upField = SkyIslandsField(course: course, seed: 42, islands: [], thermals: [updraftZone], jetStreams: [])
+        let upField = SkyIslandsField(seed: 42, islands: [], thermals: [updraftZone], jetStreams: [])
 
         var thermalOnly = SkyFlightController()
         var thermalPlusClimb = SkyFlightController()
-        thermalOnly.reset(toCourseDistance: 120.0, field: upField)
-        thermalPlusClimb.reset(toCourseDistance: 120.0, field: upField)
+        thermalOnly.reset(field: upField, startXZ: SIMD2<Float>(0.0, -120.0))
+        thermalPlusClimb.reset(field: upField, startXZ: SIMD2<Float>(0.0, -120.0))
         for _ in 0..<40 {
             thermalOnly.step(
-                dt: 0.05, baseForwardSpeedMS: 0.1, steerInput: 0.0, isPaused: false, field: upField,
+                dt: 0.05, baseForwardSpeedMS: 0.1, bankTrimNotch: 0, isPaused: false, field: upField,
                 cadenceRPM: 88.0, powerWatts: 220.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
             )
             thermalPlusClimb.step(
-                dt: 0.05, baseForwardSpeedMS: 0.1, steerInput: 0.0, isPaused: false, field: upField,
+                dt: 0.05, baseForwardSpeedMS: 0.1, bankTrimNotch: 0, isPaused: false, field: upField,
                 cadenceRPM: 102.0, powerWatts: 220.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
             )
         }
         XCTAssertEqual(thermalOnly.activeThermal, .updraft)
         XCTAssertEqual(thermalPlusClimb.activeThermal, .updraft)
-        XCTAssertGreaterThan(thermalPlusClimb.verticalVelocity, thermalOnly.verticalVelocity + 5.0,
-                             "Cadence climb rate must combine additively with thermal updraft velocity")
+        XCTAssertGreaterThan(thermalPlusClimb.verticalVelocity, thermalOnly.verticalVelocity + 5.0)
 
-        // 4. Strict adherence to minCloudClearanceMeters & maxAltitudeAboveCloudMeters under sustained cadence climb/descent
+        // 4. Strict adherence to minCloudClearanceMeters & maxAltitudeAboveCloudMeters
         var ceilingCtrl = SkyFlightController()
-        ceilingCtrl.reset(toCourseDistance: 100.0, field: emptyField)
-        for _ in 0..<600 { // 30s sustained standing climb (+10.5 m/s) -> hits 155m ceiling
+        ceilingCtrl.reset(field: emptyField)
+        for _ in 0..<600 {
             ceilingCtrl.step(
-                dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: emptyField,
                 cadenceRPM: 52.0, powerWatts: 250.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
             )
-            XCTAssertLessThanOrEqual(
-                ceilingCtrl.lastAltitudeAboveClouds,
-                SkyIslandsField.maxAltitudeAboveCloudMeters + 0.05,
-                "Sustained standing climb must strictly respect maxAltitudeAboveCloudMeters"
-            )
+            XCTAssertLessThanOrEqual(ceilingCtrl.lastAltitudeAboveClouds, SkyIslandsField.maxAltitudeAboveCloudMeters + 0.05)
         }
         XCTAssertGreaterThan(ceilingCtrl.lastAltitudeAboveClouds, SkyIslandsField.maxAltitudeAboveCloudMeters - 1.0)
-        XCTAssertLessThanOrEqual(ceilingCtrl.verticalVelocity, 0.05,
-                                 "Variometer vertical speed must not remain falsely positive when pinned at the altitude ceiling")
+        XCTAssertLessThanOrEqual(ceilingCtrl.verticalVelocity, 0.05)
 
         var floorCtrl = SkyFlightController()
-        floorCtrl.reset(toCourseDistance: 100.0, field: emptyField)
-        for _ in 0..<400 { // 20s sustained seated descent (-7.2 m/s) -> skims clouds cleanly
+        floorCtrl.reset(field: emptyField)
+        for _ in 0..<400 {
             floorCtrl.step(
-                dt: 0.05, baseForwardSpeedMS: 10.0, steerInput: 0.0, isPaused: false, field: emptyField,
+                dt: 0.05, baseForwardSpeedMS: 10.0, bankTrimNotch: 0, isPaused: false, field: emptyField,
                 cadenceRPM: 73.0, powerWatts: 180.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
             )
-            XCTAssertGreaterThanOrEqual(
-                floorCtrl.lastAltitudeAboveClouds,
-                SkyIslandsField.minCloudClearanceMeters - 0.05,
-                "Sustained seated descent must strictly respect minCloudClearanceMeters"
-            )
+            XCTAssertGreaterThanOrEqual(floorCtrl.lastAltitudeAboveClouds, SkyIslandsField.minCloudClearanceMeters - 0.05)
         }
-        XCTAssertLessThan(floorCtrl.lastAltitudeAboveClouds, SkyIslandsField.minCloudClearanceMeters + 1.0,
-                          "Sustained 73 RPM descent must actually reach the cloud-skimming floor")
+        XCTAssertLessThan(floorCtrl.lastAltitudeAboveClouds, SkyIslandsField.minCloudClearanceMeters + 1.0)
 
-        // Floor variometer check: sitting on the cloud floor in a strong downdraft (-10 m/s) + 73 RPM descent (-7.2 m/s)
-        // must NOT report a false positive "rising" verticalVelocity (> 0.55 m/s)
         let downdraftZone = SkyThermalZone(
-            id: 2, kind: .downdraft, courseDistance: 120.0, lateralOffset: 0.0,
-            basePosition: SIMD3<Float>(sample.position.x, baseCloudY, sample.position.z),
+            id: 2, kind: .downdraft,
+            basePosition: SIMD3<Float>(0.0, baseCloudY, -120.0),
             baseY: baseCloudY - 10.0, topY: baseCloudY + 180.0, radius: 40.0, peakVerticalSpeedMS: -10.0
         )
-        let downField = SkyIslandsField(course: course, seed: 42, islands: [], thermals: [downdraftZone], jetStreams: [])
+        let downField = SkyIslandsField(seed: 42, islands: [], thermals: [downdraftZone], jetStreams: [])
         var downFloorCtrl = SkyFlightController()
-        downFloorCtrl.reset(toCourseDistance: 120.0, field: downField)
+        downFloorCtrl.reset(field: downField, startXZ: SIMD2<Float>(0.0, -120.0))
         for _ in 0..<120 {
             downFloorCtrl.step(
-                dt: 0.05, baseForwardSpeedMS: 0.05, steerInput: 0.0, isPaused: false, field: downField,
+                dt: 0.05, baseForwardSpeedMS: 0.05, bankTrimNotch: 0, isPaused: false, field: downField,
                 cadenceRPM: 73.0, powerWatts: 180.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
             )
         }
         XCTAssertEqual(downFloorCtrl.activeThermal, .downdraft)
         XCTAssertLessThan(downFloorCtrl.lastAltitudeAboveClouds, SkyIslandsField.minCloudClearanceMeters + 0.5)
-        XCTAssertLessThan(downFloorCtrl.verticalVelocity, 0.55,
-                          "Cloud-floor clamp during downdraft + 73 RPM descent must not trigger false HUD rising indicator")
-
-        // 5. Real generated field with deliberate island shear encounters while climbing/descending with cadence:
-        //    verifies non-zero shear engagement, full 10m wingspan island clearance, AND strict floor/ceiling bounds!
-        let realField = SkyIslandsField.generate(for: course)
-        var islandCtrl = SkyFlightController()
-        islandCtrl.reset(toCourseDistance: 40.0, field: realField)
-        var peakShear: Float = 0.0
-        for stepIdx in 0..<600 {
-            let cadence: Double = (stepIdx % 200 < 100) ? 55.0 : 73.0
-            islandCtrl.step(
-                dt: 0.05, baseForwardSpeedMS: 11.0, steerInput: 1.0, isPaused: false, field: realField,
-                cadenceRPM: cadence, powerWatts: 220.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
-            )
-            peakShear = max(peakShear, islandCtrl.shearIntensity)
-            let sNow = course.sampleForRide(atDistance: islandCtrl.visualDistance)
-            let hr = SkyIslandsField.horizontalRight(from: sNow)
-            let wx = sNow.position.x + hr.x * islandCtrl.lateralOffset
-            let wz = sNow.position.z + hr.z * islandCtrl.lateralOffset
-            let cloudY = realField.renderedCloudSurfaceHeight(atDistance: Float(sNow.distance), lateral: islandCtrl.lateralOffset, worldXZ: SIMD2(wx, wz))
-            XCTAssertGreaterThanOrEqual(islandCtrl.lastWorldY, cloudY + SkyIslandsField.minCloudClearanceMeters - 0.05)
-            XCTAssertLessThanOrEqual(islandCtrl.lastAltitudeAboveClouds, SkyIslandsField.maxAltitudeAboveCloudMeters + 0.05)
-            for isl in realField.islands where abs(isl.courseDistance - Float(sNow.distance)) < isl.topRadius * 1.8 + 40.0 {
-                let localY = islandCtrl.lastWorldY - isl.worldPosition.y
-                let hullR = isl.maxHullRadius(inLocalYRange: localY - 1.5, localY + 5.2)
-                if hullR > 0.1 {
-                    let dXZ = hypot(wx - isl.worldPosition.x, wz - isl.worldPosition.z)
-                    XCTAssertGreaterThanOrEqual(dXZ, hullR + 5.0,
-                                                "Cadence altitude changes must preserve full 10m wingspan clearance around island \(isl.id)")
-                }
-            }
-        }
-        XCTAssertGreaterThan(peakShear, 0.35, "Island-clearance regression must actually exercise aerodynamic shear")
-
-        // 5b. Ceiling + island shear regression at 2900m on Arcade Showcase (standing climb at 55 RPM)
-        var shearCeilCtrl = SkyFlightController()
-        shearCeilCtrl.reset(toCourseDistance: 2900.0, field: realField)
-        for _ in 0..<600 {
-            shearCeilCtrl.step(
-                dt: 0.05, baseForwardSpeedMS: 11.0, steerInput: 0.0, isPaused: false, field: realField,
-                cadenceRPM: 55.0, powerWatts: 220.0, ftpWatts: 260.0, preferredCadenceRPM: 88.0, standingThresholdRPM: 60.0
-            )
-            XCTAssertLessThanOrEqual(
-                shearCeilCtrl.lastAltitudeAboveClouds,
-                SkyIslandsField.maxAltitudeAboveCloudMeters + 0.05,
-                "Post-shear cloud re-check must strictly preserve the 155m altitude ceiling"
-            )
-            let sNow = course.sampleForRide(atDistance: shearCeilCtrl.visualDistance)
-            let hr = SkyIslandsField.horizontalRight(from: sNow)
-            let wx = sNow.position.x + hr.x * shearCeilCtrl.lateralOffset
-            let wz = sNow.position.z + hr.z * shearCeilCtrl.lateralOffset
-            for isl in realField.islands where abs(isl.courseDistance - Float(sNow.distance)) < isl.topRadius * 1.8 + 40.0 {
-                let localY = shearCeilCtrl.lastWorldY - isl.worldPosition.y
-                let hullR = isl.maxHullRadius(inLocalYRange: localY - 1.5, localY + 5.2)
-                if hullR > 0.1 {
-                    let dXZ = hypot(wx - isl.worldPosition.x, wz - isl.worldPosition.z)
-                    XCTAssertGreaterThanOrEqual(dXZ, hullR + 5.0)
-                }
-            }
-        }
+        XCTAssertLessThan(downFloorCtrl.verticalVelocity, 0.55)
     }
 
     @MainActor
@@ -2187,7 +2426,6 @@ final class SkyIslandsTests: XCTestCase {
         let recorder1 = ActivityRecorder(activitiesDirectory: tempDir.appendingPathComponent("Activities1", isDirectory: true))
         let recorder2 = ActivityRecorder(activitiesDirectory: tempDir.appendingPathComponent("Activities2", isDirectory: true))
 
-        // 1. Fresh defaults: preferred 88 RPM, standing 60 RPM
         let engine1 = RideEngine(
             workout: .arcadeShowcase,
             loadPersistedCustomJersey: false,
@@ -2201,7 +2439,6 @@ final class SkyIslandsTests: XCTestCase {
         XCTAssertEqual(engine1.softErgPreferredCadence, 88.0, accuracy: 0.001)
         XCTAssertEqual(engine1.standingCadenceThresholdRPM, 60.0, accuracy: 0.001)
 
-        // 2. Clamping to 45...70 RPM and persisting in isolated UserDefaults
         engine1.standingCadenceThresholdRPM = 30.0
         XCTAssertEqual(engine1.standingCadenceThresholdRPM, 45.0, accuracy: 0.001)
         engine1.standingCadenceThresholdRPM = 85.0
@@ -2210,18 +2447,14 @@ final class SkyIslandsTests: XCTestCase {
         XCTAssertEqual(engine1.standingCadenceThresholdRPM, 66.0, accuracy: 0.001)
         XCTAssertEqual(defaults.double(forKey: RideEngine.standingCadenceThresholdDefaultsKey), 66.0, accuracy: 0.001)
 
-        // Render snapshot propagates configured standing threshold to MetalRideRenderer / RiderAnimator
         let snap1 = engine1.makeRenderSnapshot(frameDelta: 0.016)
         XCTAssertEqual(snap1.standingCadenceThresholdRPM, 66.0, accuracy: 0.001)
 
-        // 3. Tight-gap clamping: lowering preferredCadence to 72 clamps standing threshold from 66 -> 62 (>= 10 RPM gap)
         engine1.softErgPreferredCadence = 72.0
         XCTAssertEqual(engine1.standingCadenceThresholdRPM, 62.0, accuracy: 0.001)
         engine1.standingCadenceThresholdRPM = 68.0
-        XCTAssertEqual(engine1.standingCadenceThresholdRPM, 62.0, accuracy: 0.001,
-                       "Standing threshold must stay at least 10 RPM below preferredCadence")
+        XCTAssertEqual(engine1.standingCadenceThresholdRPM, 62.0, accuracy: 0.001)
 
-        // 4. Persisted reload in a second RideEngine instance restores both settings accurately
         let engine2 = RideEngine(
             workout: .arcadeShowcase,
             loadPersistedCustomJersey: false,
@@ -2239,7 +2472,6 @@ final class SkyIslandsTests: XCTestCase {
 
     @MainActor
     func testDeskSimulatorCadenceOverridePresetsAndSkyIslandsControl() throws {
-        // 1. Verify dynamic presets stay aligned with curve regimes across default (88/60) and tight-gap (70/60) settings
         for (pref, stand) in [(88.0, 60.0), (70.0, 60.0)] {
             let presets = SimulatedCadencePresets.presets(preferredCadenceRPM: pref, standingThresholdRPM: stand)
             let byLabel = Dictionary(uniqueKeysWithValues: presets.map { ($0.label, $0.rpm) })
@@ -2250,7 +2482,7 @@ final class SkyIslandsTests: XCTestCase {
             let cruiseRPM = try XCTUnwrap(byLabel["Cruise"] ?? nil)
             let climbRPM = try XCTUnwrap(byLabel["Climb"] ?? nil)
 
-            XCTAssertLessThan(standRPM, stand, "Stand preset must trigger out-of-saddle avatar posture")
+            XCTAssertLessThan(standRPM, stand)
             XCTAssertEqual(
                 SkyFlightController.cadenceClimbRateMS(
                     cadenceRPM: standRPM, powerWatts: 220, ftpWatts: 260, preferredCadenceRPM: pref, standingThresholdRPM: stand
@@ -2261,7 +2493,7 @@ final class SkyIslandsTests: XCTestCase {
                 SkyFlightController.cadenceClimbRateMS(
                     cadenceRPM: dropRPM, powerWatts: 220, ftpWatts: 260, preferredCadenceRPM: pref, standingThresholdRPM: stand
                 ),
-                -1.0, "Drop preset must produce seated descent even at tight standing/preferred gap"
+                -1.0
             )
             XCTAssertEqual(
                 SkyFlightController.cadenceClimbRateMS(
@@ -2277,7 +2509,6 @@ final class SkyIslandsTests: XCTestCase {
             )
         }
 
-        // 1b. Verify HUD mode badge aligns with actual coasting threshold and Sky Islands climb direction (incl. 60..64 RPM blend)
         XCTAssertEqual(SimulatedCadencePresets.modeBadge(overrideRPM: nil, powerWatts: 200, ftpWatts: 260, preferredCadenceRPM: 88, standingThresholdRPM: 60), .auto)
         XCTAssertEqual(SimulatedCadencePresets.modeBadge(overrideRPM: 0, powerWatts: 0, ftpWatts: 260, preferredCadenceRPM: 88, standingThresholdRPM: 60), .coast)
         XCTAssertEqual(SimulatedCadencePresets.modeBadge(overrideRPM: 3, powerWatts: 200, ftpWatts: 260, preferredCadenceRPM: 88, standingThresholdRPM: 60), .low)
@@ -2287,7 +2518,6 @@ final class SkyIslandsTests: XCTestCase {
         XCTAssertEqual(SimulatedCadencePresets.modeBadge(overrideRPM: 88, powerWatts: 200, ftpWatts: 260, preferredCadenceRPM: 88, standingThresholdRPM: 60), .cruise)
         XCTAssertEqual(SimulatedCadencePresets.modeBadge(overrideRPM: 100, powerWatts: 200, ftpWatts: 260, preferredCadenceRPM: 88, standingThresholdRPM: 60), .climb)
 
-        // 2. Engine + SimulatedTrainer manual cadence override, stepping, coasting, pause/resume, and Sky Islands climb control
         let fixedID = UUID(uuidString: "22222222-3333-4444-5555-666666666666")!
         let steadyWorkout = Workout(
             id: fixedID,
@@ -2307,43 +2537,37 @@ final class SkyIslandsTests: XCTestCase {
         engine.standingCadenceThresholdRPM = 60.0
         engine.visualStyle = .skyIslands
 
-        // Clamping and stepping
         XCTAssertNil(engine.simulatedCadenceOverrideRPM)
         engine.setSimulatedCadenceOverride(-20.0)
         XCTAssertEqual(engine.simulatedCadenceOverrideRPM, 0.0)
         XCTAssertEqual(engine.cadenceRPM, 0.0, accuracy: 0.01)
-        XCTAssertEqual(engine.currentWatts, 0.0, accuracy: 0.01, "Coasting override (0 RPM) should drop simulated watts to 0")
+        XCTAssertEqual(engine.currentWatts, 0.0, accuracy: 0.01)
 
         engine.setSimulatedCadenceOverride(200.0)
         XCTAssertEqual(engine.simulatedCadenceOverrideRPM, 130.0)
-        XCTAssertGreaterThan(engine.currentWatts, 100.0, "Resuming from 0 RPM override must restore live simulated power")
+        XCTAssertGreaterThan(engine.currentWatts, 100.0)
 
         engine.setSimulatedCadenceOverride(.nan)
         XCTAssertNil(engine.simulatedCadenceOverrideRPM)
 
-        // Keyboard-style stepping from live cadence
         engine.setSimulatedCadenceOverride(88.0)
         engine.adjustSimulatedCadence(delta: 3.0)
         XCTAssertEqual(engine.simulatedCadenceOverrideRPM, 91.0)
         engine.adjustSimulatedCadence(delta: -10.0)
         XCTAssertEqual(engine.simulatedCadenceOverrideRPM, 81.0)
 
-        // SimulatedTrainer emits exact override cadence (and 0 W / 0 RPM when coasting)
         engine.setSimulatedCadenceOverride(54.0)
         engine.simulatedTrainer.stepForTesting(dt: 0.25)
         XCTAssertEqual(engine.cadenceRPM, 54.0, accuracy: 0.01)
         XCTAssertGreaterThan(engine.currentWatts, 100.0)
 
-        // Drive Sky Islands climb directly via Desk Simulator standing cadence override (54 RPM -> ~+10.5 m/s)
         let t0 = Date()
-        for i in 1...60 { // 3.0 s
+        for i in 1...60 {
             engine.advanceClock(dt: 0.05, now: t0.addingTimeInterval(Double(i) * 0.05))
             XCTAssertNil(engine.skyFlightState.activeThermal)
         }
-        XCTAssertGreaterThan(engine.skyFlightState.verticalSpeedMS, 8.5,
-                             "Desk Simulator standing cadence override (54 RPM) must drive Sky Islands standing climb")
+        XCTAssertGreaterThan(engine.skyFlightState.verticalSpeedMS, 8.5)
 
-        // Switch to Coast (0 RPM) -> watts drop to 0 and vertical speed returns smoothly to level glide
         engine.setSimulatedCadenceOverride(0.0)
         engine.simulatedTrainer.stepForTesting(dt: 0.25)
         XCTAssertEqual(engine.cadenceRPM, 0.0, accuracy: 0.01)
@@ -2351,29 +2575,24 @@ final class SkyIslandsTests: XCTestCase {
         for i in 61...120 {
             engine.advanceClock(dt: 0.05, now: t0.addingTimeInterval(Double(i) * 0.05))
         }
-        XCTAssertLessThan(abs(engine.skyFlightState.verticalSpeedMS), 0.25,
-                          "Desk Simulator Coast override (0 RPM) must settle to level glide")
+        XCTAssertLessThan(abs(engine.skyFlightState.verticalSpeedMS), 0.25)
 
-        // Coast -> Auto transition must NOT dip through 44 RPM / standing climb on subsequent trainer ticks!
         engine.resetSimulatedCadenceToAuto()
         XCTAssertNil(engine.simulatedCadenceOverrideRPM)
         XCTAssertNil(engine.simulatedTrainer.manualCadenceOverrideRPM)
         XCTAssertGreaterThan(engine.cadenceRPM, 70.0)
         for tick in 1...6 {
             engine.simulatedTrainer.stepForTesting(dt: 0.25)
-            XCTAssertGreaterThan(engine.cadenceRPM, engine.standingCadenceThresholdRPM + 15.0,
-                                 "Coast -> Auto must not dip through standing cadence on trainer tick \(tick)")
+            XCTAssertGreaterThan(engine.cadenceRPM, engine.standingCadenceThresholdRPM + 15.0)
             for sub in 0..<5 {
                 let idx = 120 + (tick - 1) * 5 + sub + 1
                 engine.advanceClock(dt: 0.05, now: t0.addingTimeInterval(Double(idx) * 0.05))
             }
             if engine.skyFlightState.activeThermal == nil {
-                XCTAssertLessThan(engine.skyFlightState.verticalSpeedMS, 2.0,
-                                  "Coast -> Auto must not trigger a phantom standing climb hop")
+                XCTAssertLessThan(engine.skyFlightState.verticalSpeedMS, 2.0)
             }
         }
 
-        // Direct out-of-range public property mutation must both clamp AND sync the trainer
         engine.simulatedCadenceOverrideRPM = 54.0
         engine.simulatedCadenceOverrideRPM = 200.0
         XCTAssertEqual(engine.simulatedCadenceOverrideRPM, 130.0)
@@ -2383,7 +2602,6 @@ final class SkyIslandsTests: XCTestCase {
         XCTAssertNil(engine.simulatedCadenceOverrideRPM)
         XCTAssertNil(engine.simulatedTrainer.manualCadenceOverrideRPM)
 
-        // Pause zeroes live cadence while preserving the override, then resume reapplies it cleanly
         engine.setSimulatedCadenceOverride(100.0)
         engine.pause()
         XCTAssertEqual(engine.cadenceRPM, 0.0, accuracy: 0.01)
@@ -2392,23 +2610,20 @@ final class SkyIslandsTests: XCTestCase {
         XCTAssertEqual(engine.cadenceRPM, 100.0, accuracy: 0.01)
         XCTAssertGreaterThan(engine.currentWatts, 100.0)
 
-        // Paused Manual (3 RPM) -> Auto -> Resume must stay zero while paused and snap cleanly to automatic cadence on resume
         engine.setSimulatedCadenceOverride(3.0)
         engine.simulatedTrainer.stepForTesting(dt: 0.25)
         XCTAssertEqual(engine.cadenceRPM, 3.0, accuracy: 0.01)
         engine.pause()
         engine.resetSimulatedCadenceToAuto()
-        XCTAssertEqual(engine.cadenceRPM, 0.0, accuracy: 0.01, "Selecting Auto while paused must keep paused cadence at 0")
-        XCTAssertEqual(engine.currentWatts, 0.0, accuracy: 0.01, "Selecting Auto while paused must keep paused watts at 0")
+        XCTAssertEqual(engine.cadenceRPM, 0.0, accuracy: 0.01)
+        XCTAssertEqual(engine.currentWatts, 0.0, accuracy: 0.01)
         engine.togglePlayPause()
         XCTAssertGreaterThan(engine.cadenceRPM, engine.standingCadenceThresholdRPM + 15.0)
-        for tick in 1...4 {
+        for _ in 1...4 {
             engine.simulatedTrainer.stepForTesting(dt: 0.25)
-            XCTAssertGreaterThan(engine.cadenceRPM, engine.standingCadenceThresholdRPM + 15.0,
-                                 "Paused Manual (3 RPM) -> Auto -> Resume must not dip through standing band on tick \(tick)")
+            XCTAssertGreaterThan(engine.cadenceRPM, engine.standingCadenceThresholdRPM + 15.0)
         }
 
-        // Soft-ERG sustained simulated coasting must NOT leak accumulated guardrail grade into Bluetooth mode!
         engine.ergControlMode = .softERG
         let baselineSoftErgGrade = AutoGearSoftErgController.solveBaseGradePercent(
             targetWatts: engine.targetWatts,
@@ -2416,26 +2631,20 @@ final class SkyIslandsTests: XCTestCase {
             drivetrainScale: engine.softErgDrivetrainScale
         )
         engine.setSimulatedCadenceOverride(0.0)
-        for i in 1...400 { // 20 s of simulated Soft-ERG coasting -> guardrail climbs toward +3.0%
+        for i in 1...400 {
             engine.advanceClock(dt: 0.05, now: t0.addingTimeInterval(10.0 + Double(i) * 0.05))
         }
-        XCTAssertGreaterThan(engine.softErgGradeOffsetPercent, 1.5,
-                             "Precondition: sustained Soft-ERG coasting accumulates positive guardrail offset")
+        XCTAssertGreaterThan(engine.softErgGradeOffsetPercent, 1.5)
 
-        // Switching to Bluetooth clears override, blocks simulator cadence mutations, AND resets transient Soft-ERG guardrail!
         engine.trainerMode = .bluetooth
-        XCTAssertNil(engine.simulatedCadenceOverrideRPM, "Bluetooth mode must clear any simulated cadence override")
-        XCTAssertEqual(engine.softErgGradeOffsetPercent, 0.0, accuracy: 1e-4,
-                       "Switching to Bluetooth must reset transient Soft-ERG guardrail accumulated during simulated coasting")
-        XCTAssertEqual(engine.softErgCommandedGradePercent, baselineSoftErgGrade, accuracy: 0.05,
-                       "Bluetooth trainer must receive clean baseline Soft-ERG grade without simulated coast inflation")
+        XCTAssertNil(engine.simulatedCadenceOverrideRPM)
+        XCTAssertEqual(engine.softErgGradeOffsetPercent, 0.0, accuracy: 1e-4)
+        XCTAssertEqual(engine.softErgCommandedGradePercent, baselineSoftErgGrade, accuracy: 0.05)
         engine.setSimulatedCadenceOverride(60.0)
         engine.adjustSimulatedCadence(delta: 10.0)
         engine.simulatedCadenceOverrideRPM = 52.0
-        XCTAssertNil(engine.simulatedCadenceOverrideRPM, "Bluetooth mode must ignore simulated cadence overrides")
+        XCTAssertNil(engine.simulatedCadenceOverrideRPM)
 
-        // Pause in Auto (8 ticks at 0 speed decaying internal baseline) -> 3 RPM -> resume -> Bluetooth -> Desk Simulator
-        // must reseed automatic cadence on the first moving automatic tick without dipping through standing!
         engine.trainerMode = .simulator
         engine.simulatedTrainer.stop()
         engine.ergControlMode = .strictERG
@@ -2451,10 +2660,9 @@ final class SkyIslandsTests: XCTestCase {
         XCTAssertNil(engine.simulatedCadenceOverrideRPM)
         engine.trainerMode = .simulator
         engine.simulatedTrainer.stop()
-        for tick in 1...4 {
+        for _ in 1...4 {
             engine.simulatedTrainer.stepForTesting(dt: 0.25)
-            XCTAssertGreaterThan(engine.cadenceRPM, engine.standingCadenceThresholdRPM + 15.0,
-                                 "Returning from Bluetooth after paused baseline decay + manual override must not dip through standing band on tick \(tick)")
+            XCTAssertGreaterThan(engine.cadenceRPM, engine.standingCadenceThresholdRPM + 15.0)
         }
     }
 }

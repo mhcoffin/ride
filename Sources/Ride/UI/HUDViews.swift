@@ -384,18 +384,20 @@ public struct SkyFlightVariometerHUD: View {
 
             Divider().frame(height: 12).overlay(.white.opacity(0.22))
 
-            // Compact live steering indicator (← / → or Zwift Click − / +)
+            // Compact live bank trim indicator (← / → or Zwift Click − / +, both to level)
+            let bankNotch = flight.bankTrimNotch
+            let bankDeg = abs(bankNotch) * Int(SkyFlightController.bankDegreesPerNotch)
             HStack(spacing: 4) {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 10, weight: .black))
-                    .foregroundStyle(flight.steerInput < -0.1 ? Color(red: 1.0, green: 0.78, blue: 0.34) : .white.opacity(0.35))
-                Text("STEER")
-                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                    .tracking(0.6)
-                    .foregroundStyle(.white.opacity(0.56))
+                    .foregroundStyle(bankNotch < 0 ? Color(red: 0.48, green: 0.88, blue: 1.0) : .white.opacity(0.32))
+                Text(bankNotch == 0 ? "LEVEL" : (bankNotch < 0 ? "L \(bankDeg)°" : "R \(bankDeg)°"))
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(bankNotch == 0 ? .white.opacity(0.68) : Color(red: 0.72, green: 0.94, blue: 1.0))
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .black))
-                    .foregroundStyle(flight.steerInput > 0.1 ? Color(red: 1.0, green: 0.78, blue: 0.34) : .white.opacity(0.35))
+                    .foregroundStyle(bankNotch > 0 ? Color(red: 0.48, green: 0.88, blue: 1.0) : .white.opacity(0.32))
             }
         }
         .padding(.horizontal, 13)

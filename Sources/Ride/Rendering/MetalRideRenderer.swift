@@ -528,10 +528,23 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private var alpineHighBuffers = NatureWorldBuffers()
     private var riverValleyBuffers = NatureWorldBuffers()
     private var skyIslandsBuffers = NatureWorldBuffers()
+    private var skyIslandsField: SkyIslandsField?
     private var skyIslandVertexBuffer: MTLBuffer?
     private var skyIslandChunks: [SkyMeshChunk] = []
     private var skyEffectsVertexBuffer: MTLBuffer?
     private var skyEffectsChunks: [SkyMeshChunk] = []
+    private var skyIslandFloraSlices: [SkyIslandFloraSlices] = []
+    private struct SkyCloudClipmapSlot {
+        let vertexBuffer: MTLBuffer
+        let indexBuffer: MTLBuffer
+        let vertexCapacity: Int
+        let indexCapacity: Int
+    }
+    private var skyCloudClipmapSlots: [SkyCloudClipmapSlot] = []
+    private var skyCloudClipmapRingIndex: Int = 0
+    private var skyCloudClipmapOriginXZ: SIMD2<Float>?
+    private var skyCloudClipmapFieldSeed: UInt64?
+    private var skyCloudClipmapActive: (vertexBuffer: MTLBuffer, indexBuffer: MTLBuffer, indexCount: Int)?
 
     private weak var engine: RideEngine?
     private var lastFrameDate: Date = Date()
@@ -1317,10 +1330,40 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     }
 
     private func uploadSkyIslandsCourse(_ course: Course, version: Int, snapshotKey: String? = nil) {
-        let built = SkyIslandsMeshBuilder.build(for: course)
+        let coniferVarCount = max(1, coniferVariantMeshes.count)
+        let broadleafVarCount = max(1, broadleafVariantMeshes.count)
+        let birchVarCount = max(1, birchVariantMeshes.count)
+        let built = SkyIslandsMeshBuilder.build(
+            for: course,
+            coniferVariantCount: coniferVarCount,
+            broadleafVariantCount: broadleafVarCount,
+            birchVariantCount: birchVarCount
+        )
         var buffers = makeNatureWorldBuffers(from: built.data, version: version)
         buffers.snapshotCourseKey = snapshotKey
+
+        func makeOrderedVariantBufs(_ buckets: [[NatureInstance]]) -> [(MTLBuffer?, [Float])] {
+            buckets.map { instances in
+                guard !instances.isEmpty else { return (nil, []) }
+                let buf = device.makeBuffer(
+                    bytes: instances,
+                    length: instances.count * MemoryLayout<NatureInstance>.stride,
+                    options: .storageModeShared
+                )
+                return (buf, instances.map { $0.params.w })
+            }
+        }
+        buffers.coniferVariantBuffers = makeOrderedVariantBufs(built.coniferVariantInstances)
+        buffers.broadleafVariantBuffers = makeOrderedVariantBufs(built.broadleafVariantInstances)
+        buffers.birchVariantBuffers = makeOrderedVariantBufs(built.birchVariantInstances)
+
         skyIslandsBuffers = buffers
+        skyIslandsField = built.field
+        skyIslandFloraSlices = built.islandFloraSlices
+        skyCloudClipmapActive = nil
+        skyCloudClipmapOriginXZ = nil
+        skyCloudClipmapFieldSeed = nil
+
         if !built.islandVertices.isEmpty {
             skyIslandVertexBuffer = device.makeBuffer(
                 bytes: built.islandVertices,
@@ -1344,6 +1387,56 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         skyEffectsChunks = built.effectsChunks
         skyIslandsFlockSimulator.reset()
         skyIslandsGroundSimulator.reset()
+    }
+
+    private func ensureSkyCloudClipmap(for camPos: SIMD3<Float>) -> (vertexBuffer: MTLBuffer, indexBuffer: MTLBuffer, indexCount: Int)? {
+        guard let field = skyIslandsField else { return nil }
+        let snapped = SkyIslandsMeshBuilder.snapCloudClipmapOrigin(SIMD2<Float>(camPos.x, camPos.z))
+        if let active = skyCloudClipmapActive,
+           skyCloudClipmapOriginXZ == snapped,
+           skyCloudClipmapFieldSeed == field.seed {
+            return active
+        }
+
+        let built = SkyIslandsMeshBuilder.buildCloudSeaClipmapMesh(field: field, snappedOriginXZ: snapped)
+        guard !built.vertices.isEmpty, !built.indices.isEmpty else { return nil }
+
+        let neededVerts = built.vertices.count
+        let neededIndices = built.indices.count
+        if skyCloudClipmapSlots.count < 3
+            || skyCloudClipmapSlots[0].vertexCapacity < neededVerts
+            || skyCloudClipmapSlots[0].indexCapacity < neededIndices {
+            let vCap = Int(Double(neededVerts) * 1.15)
+            let iCap = Int(Double(neededIndices) * 1.15)
+            var slots: [SkyCloudClipmapSlot] = []
+            for _ in 0..<3 {
+                guard let vb = device.makeBuffer(length: vCap * MemoryLayout<RideVertex>.stride, options: .storageModeShared),
+                      let ib = device.makeBuffer(length: iCap * MemoryLayout<UInt32>.stride, options: .storageModeShared) else {
+                    return nil
+                }
+                slots.append(SkyCloudClipmapSlot(vertexBuffer: vb, indexBuffer: ib, vertexCapacity: vCap, indexCapacity: iCap))
+            }
+            skyCloudClipmapSlots = slots
+            skyCloudClipmapRingIndex = 0
+        }
+
+        let slot = skyCloudClipmapSlots[skyCloudClipmapRingIndex % skyCloudClipmapSlots.count]
+        skyCloudClipmapRingIndex = (skyCloudClipmapRingIndex + 1) % skyCloudClipmapSlots.count
+        built.vertices.withUnsafeBytes { raw in
+            if let src = raw.baseAddress {
+                memcpy(slot.vertexBuffer.contents(), src, raw.count)
+            }
+        }
+        built.indices.withUnsafeBytes { raw in
+            if let src = raw.baseAddress {
+                memcpy(slot.indexBuffer.contents(), src, raw.count)
+            }
+        }
+        let active = (slot.vertexBuffer, slot.indexBuffer, neededIndices)
+        skyCloudClipmapActive = active
+        skyCloudClipmapOriginXZ = snapped
+        skyCloudClipmapFieldSeed = field.seed
+        return active
     }
 
     private static func snapshotCourseKey(for course: Course) -> String {
@@ -1960,30 +2053,381 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         return buf
     }
 
-    private func drawSkyMeshChunks(
-        encoder: MTLRenderCommandEncoder,
-        vertexBuffer: MTLBuffer?,
-        chunks: [SkyMeshChunk],
-        minDist: Float,
-        maxDist: Float
-    ) {
-        guard let vb = vertexBuffer, !chunks.isEmpty else { return }
-        encoder.setVertexBuffer(vb, offset: 0, index: 0)
-        for chunk in chunks {
-            if chunk.maxDist < minDist || chunk.minDist > maxDist { continue }
-            if chunk.vertexCount > 0 {
-                encoder.drawPrimitives(type: .triangle, vertexStart: chunk.vertexStart, vertexCount: chunk.vertexCount)
+    private struct SkyFrustumPlanes {
+        let planes: [SIMD4<Float>]
+
+        init(viewProjection vp: simd_float4x4) {
+            let r0 = SIMD4<Float>(vp.columns.0.x, vp.columns.1.x, vp.columns.2.x, vp.columns.3.x)
+            let r1 = SIMD4<Float>(vp.columns.0.y, vp.columns.1.y, vp.columns.2.y, vp.columns.3.y)
+            let r2 = SIMD4<Float>(vp.columns.0.z, vp.columns.1.z, vp.columns.2.z, vp.columns.3.z)
+            let r3 = SIMD4<Float>(vp.columns.0.w, vp.columns.1.w, vp.columns.2.w, vp.columns.3.w)
+            let raw = [
+                r3 + r0, // Left:   x >= -w
+                r3 - r0, // Right:  x <= +w
+                r3 + r1, // Bottom: y >= -w
+                r3 - r1, // Top:    y <= +w
+                r2,      // Far:    z >= 0 (Reversed-Z)
+                r3 - r2  // Near:   z <= w (Reversed-Z)
+            ]
+            self.planes = raw.map { p in
+                let len = simd_length(SIMD3<Float>(p.x, p.y, p.z))
+                return len > 1e-6 ? (p / len) : SIMD4<Float>(0, 1, 0, 1e6)
             }
+        }
+
+        @inline(__always)
+        func intersectsSphere(center: SIMD3<Float>, radius: Float) -> Bool {
+            for p in planes {
+                if p.x * center.x + p.y * center.y + p.z * center.z + p.w < -radius {
+                    return false
+                }
+            }
+            return true
         }
     }
 
-    /// Computes smooth coordinated-turn aircraft yaw from the eased wing bank angle (zero single-frame snap).
+    private struct VisibleSkyIsland {
+        let index: Int
+        let shiftXZ: SIMD2<Float>
+        let dist: Float
+    }
+
+    private func collectVisibleSkyIslands(
+        referencePos: SIMD3<Float>,
+        maxDist: Float,
+        frustum: SkyFrustumPlanes? = nil,
+        useBirdBounds: Bool = false
+    ) -> [VisibleSkyIsland] {
+        var visible: [VisibleSkyIsland] = []
+        visible.reserveCapacity(36)
+        for (idx, slice) in skyIslandFloraSlices.enumerated() {
+            let boundR = useBirdBounds ? slice.birdBoundingRadius : slice.boundingRadius
+            let shiftXZ = SkyIslandsField.toroidalShiftXZ(for: slice.center, near: referencePos)
+            let shiftedCenter = SIMD3<Float>(slice.center.x + shiftXZ.x, slice.center.y, slice.center.z + shiftXZ.y)
+            let dist = simd_distance(shiftedCenter, referencePos)
+            guard dist <= maxDist + boundR else { continue }
+            if let frustum, !frustum.intersectsSphere(center: shiftedCenter, radius: boundR) {
+                continue
+            }
+            visible.append(VisibleSkyIsland(index: idx, shiftXZ: shiftXZ, dist: dist))
+        }
+        visible.sort {
+            if $0.shiftXZ.x != $1.shiftXZ.x { return $0.shiftXZ.x < $1.shiftXZ.x }
+            if $0.shiftXZ.y != $1.shiftXZ.y { return $0.shiftXZ.y < $1.shiftXZ.y }
+            return $0.index < $1.index
+        }
+        return visible
+    }
+
+    private func drawSkyMeshChunks3D(
+        encoder: MTLRenderCommandEncoder,
+        vertexBuffer: MTLBuffer?,
+        chunks: [SkyMeshChunk],
+        baseUniforms: RideUniforms,
+        referencePos: SIMD3<Float>,
+        maxDist: Float,
+        frustum: SkyFrustumPlanes? = nil
+    ) {
+        guard let vb = vertexBuffer, !chunks.isEmpty else { return }
+        encoder.setVertexBuffer(vb, offset: 0, index: 0)
+        var lastShift = SIMD2<Float>(Float.nan, Float.nan)
+        var didModifyUniforms = false
+        for chunk in chunks where chunk.vertexCount > 0 {
+            let shiftXZ = SkyIslandsField.toroidalShiftXZ(for: chunk.center, near: referencePos)
+            let shiftedCenter = SIMD3<Float>(chunk.center.x + shiftXZ.x, chunk.center.y, chunk.center.z + shiftXZ.y)
+            let dist = simd_distance(shiftedCenter, referencePos)
+            guard dist <= maxDist + chunk.boundingRadius else { continue }
+            if let frustum, !frustum.intersectsSphere(center: shiftedCenter, radius: chunk.boundingRadius) {
+                continue
+            }
+            if shiftXZ != lastShift {
+                var chunkUniforms = baseUniforms
+                chunkUniforms.modelMatrix.columns.3 = SIMD4<Float>(shiftXZ.x, 0, shiftXZ.y, 1)
+                encoder.setVertexBytes(&chunkUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                lastShift = shiftXZ
+                didModifyUniforms = true
+            }
+            encoder.drawPrimitives(type: .triangle, vertexStart: chunk.vertexStart, vertexCount: chunk.vertexCount)
+        }
+        if didModifyUniforms {
+            var restored = baseUniforms
+            encoder.setVertexBytes(&restored, length: MemoryLayout<RideUniforms>.stride, index: 1)
+        }
+    }
+
+    private func drawSkyNatureSlot3D(
+        encoder: MTLRenderCommandEncoder,
+        slot: AssetSlot,
+        visibleIslands: [VisibleSkyIsland],
+        maxDist: Float,
+        fallbackMesh: MTLBuffer?,
+        fallbackCount: Int,
+        instanceBuffer: MTLBuffer?,
+        variantMeshes: [(buffer: MTLBuffer?, count: Int)] = [],
+        variantInstances: [(buffer: MTLBuffer?, distances: [Float])] = [],
+        sliceProvider: (SkyIslandFloraSlices) -> SkyInstanceSlice?,
+        variantSliceProvider: ((SkyIslandFloraSlices, Int) -> SkyInstanceSlice)? = nil,
+        baseUniforms: RideUniforms,
+        isShadowPass: Bool,
+        restorePipeline: MTLRenderPipelineState,
+        pbrScenePipeline: MTLRenderPipelineState? = nil,
+        skyPBRFade: (Float, Float)? = nil
+    ) {
+        let strideBytes = MemoryLayout<NatureInstance>.stride
+        var didModifyUniforms = false
+        var lastShift = SIMD2<Float>(Float.nan, Float.nan)
+
+        func bindShiftUniforms(_ shiftXZ: SIMD2<Float>, includeFade: Bool) {
+            guard shiftXZ != lastShift else { return }
+            var u = baseUniforms
+            u.modelMatrix.columns.3 = SIMD4<Float>(shiftXZ.x, 0, shiftXZ.y, 1)
+            if includeFade, let fade = skyPBRFade {
+                u.wildlifeGaitParams = SIMD4<Float>(fade.0, fade.1, 0, 0)
+            }
+            encoder.setVertexBytes(&u, length: MemoryLayout<RideUniforms>.stride, index: 1)
+            lastShift = shiftXZ
+            didModifyUniforms = true
+        }
+
+        if let pbrModel = pbrAssets[slot] {
+            let activePBRPipeline = pbrScenePipeline ?? scenePipelines4x.pbrNature
+            let useFade = (!isShadowPass && skyPBRFade != nil)
+            var drewAny = false
+            for vis in visibleIslands {
+                let flora = skyIslandFloraSlices[vis.index]
+                guard vis.dist <= maxDist + flora.boundingRadius else { continue }
+                if let instBuf = instanceBuffer, let sl = sliceProvider(flora), sl.count > 0 {
+                    bindShiftUniforms(vis.shiftXZ, includeFade: useFade)
+                    drawPBRGPUModelInstanced(
+                        encoder: encoder,
+                        model: pbrModel,
+                        instanceBuffer: instBuf,
+                        instanceOffsetBytes: sl.start * strideBytes,
+                        instanceCount: sl.count,
+                        isShadowPass: isShadowPass,
+                        scenePipeline: activePBRPipeline,
+                        shadowOpaquePipeline: shadowPBRNatureOpaquePipeline,
+                        shadowMaskPipeline: shadowPBRNatureMaskPipeline
+                    )
+                    drewAny = true
+                } else if let vProvider = variantSliceProvider, !variantInstances.isEmpty {
+                    for vIdx in 0..<variantInstances.count {
+                        guard let instBuf = variantInstances[vIdx].buffer else { continue }
+                        let sl = vProvider(flora, vIdx)
+                        guard sl.count > 0 else { continue }
+                        bindShiftUniforms(vis.shiftXZ, includeFade: useFade)
+                        drawPBRGPUModelInstanced(
+                            encoder: encoder,
+                            model: pbrModel,
+                            instanceBuffer: instBuf,
+                            instanceOffsetBytes: sl.start * strideBytes,
+                            instanceCount: sl.count,
+                            isShadowPass: isShadowPass,
+                            scenePipeline: activePBRPipeline,
+                            shadowOpaquePipeline: shadowPBRNatureOpaquePipeline,
+                            shadowMaskPipeline: shadowPBRNatureMaskPipeline
+                        )
+                        drewAny = true
+                    }
+                }
+            }
+            if drewAny {
+                encoder.setRenderPipelineState(restorePipeline)
+            }
+            if didModifyUniforms {
+                var restored = baseUniforms
+                encoder.setVertexBytes(&restored, length: MemoryLayout<RideUniforms>.stride, index: 1)
+            }
+            return
+        }
+
+        if let vProvider = variantSliceProvider, !variantMeshes.isEmpty, variantMeshes.count == variantInstances.count {
+            for vIdx in 0..<variantMeshes.count {
+                guard let meshBuf = variantMeshes[vIdx].buffer,
+                      variantMeshes[vIdx].count > 0,
+                      let instBuf = variantInstances[vIdx].buffer else { continue }
+                var boundMesh = false
+                for vis in visibleIslands {
+                    let flora = skyIslandFloraSlices[vis.index]
+                    guard vis.dist <= maxDist + flora.boundingRadius else { continue }
+                    let sl = vProvider(flora, vIdx)
+                    guard sl.count > 0 else { continue }
+                    if !boundMesh {
+                        encoder.setVertexBuffer(meshBuf, offset: 0, index: 0)
+                        boundMesh = true
+                    }
+                    bindShiftUniforms(vis.shiftXZ, includeFade: false)
+                    encoder.setVertexBuffer(instBuf, offset: sl.start * strideBytes, index: 2)
+                    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: variantMeshes[vIdx].count, instanceCount: sl.count)
+                }
+            }
+        } else if let meshBuf = fallbackMesh, fallbackCount > 0, let instBuf = instanceBuffer {
+            var boundMesh = false
+            for vis in visibleIslands {
+                let flora = skyIslandFloraSlices[vis.index]
+                guard vis.dist <= maxDist + flora.boundingRadius else { continue }
+                guard let sl = sliceProvider(flora), sl.count > 0 else { continue }
+                if !boundMesh {
+                    encoder.setVertexBuffer(meshBuf, offset: 0, index: 0)
+                    boundMesh = true
+                }
+                bindShiftUniforms(vis.shiftXZ, includeFade: false)
+                encoder.setVertexBuffer(instBuf, offset: sl.start * strideBytes, index: 2)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: fallbackCount, instanceCount: sl.count)
+            }
+        }
+
+        if didModifyUniforms {
+            var restored = baseUniforms
+            encoder.setVertexBytes(&restored, length: MemoryLayout<RideUniforms>.stride, index: 1)
+        }
+    }
+
+    private func drawSkyInstancedSlot3D(
+        encoder: MTLRenderCommandEncoder,
+        visibleIslands: [VisibleSkyIsland],
+        maxDist: Float,
+        meshBuffer: MTLBuffer?,
+        meshVertexCount: Int,
+        instanceBuffer: MTLBuffer?,
+        sliceProvider: (SkyIslandFloraSlices) -> SkyInstanceSlice,
+        baseUniforms: RideUniforms
+    ) {
+        guard let meshBuf = meshBuffer, meshVertexCount > 0, let instBuf = instanceBuffer else { return }
+        let strideBytes = MemoryLayout<NatureInstance>.stride
+        var boundMesh = false
+        var lastShift = SIMD2<Float>(Float.nan, Float.nan)
+        var didModifyUniforms = false
+        for vis in visibleIslands {
+            let flora = skyIslandFloraSlices[vis.index]
+            guard vis.dist <= maxDist + flora.boundingRadius else { continue }
+            let sl = sliceProvider(flora)
+            guard sl.count > 0 else { continue }
+            if !boundMesh {
+                encoder.setVertexBuffer(meshBuf, offset: 0, index: 0)
+                boundMesh = true
+            }
+            if vis.shiftXZ != lastShift {
+                var u = baseUniforms
+                u.modelMatrix.columns.3 = SIMD4<Float>(vis.shiftXZ.x, 0, vis.shiftXZ.y, 1)
+                encoder.setVertexBytes(&u, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                lastShift = vis.shiftXZ
+                didModifyUniforms = true
+            }
+            encoder.setVertexBuffer(instBuf, offset: sl.start * strideBytes, index: 2)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: meshVertexCount, instanceCount: sl.count)
+        }
+        if didModifyUniforms {
+            var restored = baseUniforms
+            encoder.setVertexBytes(&restored, length: MemoryLayout<RideUniforms>.stride, index: 1)
+        }
+    }
+
+    private func drawSkyIslandsBirds3D(
+        encoder: MTLRenderCommandEncoder,
+        buffers: NatureWorldBuffers,
+        referencePos: SIMD3<Float>,
+        maxDist: Float,
+        frustum: SkyFrustumPlanes? = nil,
+        uniforms: RideUniforms,
+        densities: WildlifeDensitySettings,
+        isShadowPass: Bool,
+        scenePipelines: ScenePipelineSet
+    ) {
+        let visibleIslands = collectVisibleSkyIslands(
+            referencePos: referencePos,
+            maxDist: maxDist,
+            frustum: frustum,
+            useBirdBounds: true
+        )
+        let strideBytes = MemoryLayout<WildlifeInstance>.stride
+        let restorePipeline = isShadowPass ? shadowWildlifePipeline : scenePipelines.wildlife
+        let skySpecies: [(WildlifeSpecies, (SkyIslandFloraSlices) -> SkyInstanceSlice)] = [
+            (.eagle, { $0.eagle }),
+            (.vulture, { $0.vulture })
+        ]
+        var spUniforms = uniforms
+        spUniforms.wildlifeParams.y = 1.0
+        spUniforms.wildlifeParams.z = 0.0
+        spUniforms.wildlifeParams.w = 0.0
+        spUniforms.wildlifeLegIK = .zero
+        spUniforms.wildlifeGaitParams = .zero
+
+        for (species, sliceOf) in skySpecies {
+            let density = densities[species]
+            guard density > 0.005, let bucket = buffers.wildlifeInstances[species] else { continue }
+            spUniforms.wildlifeParams.x = Float(density)
+
+            var lastShift = SIMD2<Float>(Float.nan, Float.nan)
+            if let slot = AssetSlot(wildlifeSpecies: species), let pbrModel = pbrAssets[slot] {
+                var drewAny = false
+                for vis in visibleIslands {
+                    let flora = skyIslandFloraSlices[vis.index]
+                    guard vis.dist <= maxDist + flora.birdBoundingRadius else { continue }
+                    let sl = sliceOf(flora)
+                    guard sl.count > 0 else { continue }
+                    if vis.shiftXZ != lastShift {
+                        spUniforms.modelMatrix.columns.3 = SIMD4<Float>(vis.shiftXZ.x, 0, vis.shiftXZ.y, 1)
+                        encoder.setVertexBytes(&spUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                        lastShift = vis.shiftXZ
+                    }
+                    drawPBRGPUModelInstanced(
+                        encoder: encoder,
+                        model: pbrModel,
+                        instanceBuffer: bucket.buffer,
+                        instanceOffsetBytes: sl.start * strideBytes,
+                        instanceCount: sl.count,
+                        isShadowPass: isShadowPass,
+                        scenePipeline: scenePipelines.pbrWildlife,
+                        shadowOpaquePipeline: shadowPBRWildlifeOpaquePipeline,
+                        shadowMaskPipeline: shadowPBRWildlifeMaskPipeline
+                    )
+                    drewAny = true
+                }
+                if drewAny {
+                    encoder.setRenderPipelineState(restorePipeline)
+                }
+                continue
+            }
+
+            guard let mesh = wildlifeMeshes[species], mesh.count > 0 else { continue }
+            var boundMesh = false
+            for vis in visibleIslands {
+                let flora = skyIslandFloraSlices[vis.index]
+                guard vis.dist <= maxDist + flora.birdBoundingRadius else { continue }
+                let sl = sliceOf(flora)
+                guard sl.count > 0 else { continue }
+                if !boundMesh {
+                    if !isShadowPass {
+                        encoder.setFrontFacing(.counterClockwise)
+                    }
+                    encoder.setVertexBuffer(mesh.buffer, offset: 0, index: 0)
+                    encoder.setVertexBuffer(identityRigBoneBuffer, offset: 0, index: 3)
+                    boundMesh = true
+                }
+                if vis.shiftXZ != lastShift {
+                    spUniforms.modelMatrix.columns.3 = SIMD4<Float>(vis.shiftXZ.x, 0, vis.shiftXZ.y, 1)
+                    encoder.setVertexBytes(&spUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                    lastShift = vis.shiftXZ
+                }
+                encoder.setVertexBuffer(bucket.buffer, offset: sl.start * strideBytes, index: 2)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.count, instanceCount: sl.count)
+            }
+        }
+        if !isShadowPass {
+            encoder.setFrontFacing(.clockwise)
+        }
+        var restored = uniforms
+        encoder.setVertexBytes(&restored, length: MemoryLayout<RideUniforms>.stride, index: 1)
+    }
+
+    /// Computes smooth coordinated-turn aircraft nose anticipation yaw from wing bank angle (zero single-frame snap).
     nonisolated static func skyAircraftYawAngle(bankAngle: Float) -> Float {
-        max(-0.14, min(0.14, bankAngle * (0.14 / 0.44)))
+        max(-0.08, min(0.08, bankAngle * (0.08 / 0.5236)))
     }
 
     /// Panoramic aerial chase camera for the Sky Islands world: frames the broad 10m Gossamer human-powered airplane
-    /// cleanly, anticipates turns gently, and tilts smoothly downward at panoramic altitudes over the grand islands below.
+    /// cleanly in 360° free flight, anticipates banked turns smoothly, and tilts gently downward at panoramic altitudes.
     static func computeSkyChaseCamera(
         riderPosition: SIMD3<Float>,
         riderForward: SIMD3<Float>,
@@ -1997,8 +2441,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         let panT = max(0.0, min(1.0, (altitudeAboveClouds - 32.0) / 88.0))
         let backDist: Float = 10.6 + panT * 2.2
         let heightOff: Float = 4.35 + panT * 1.25
-        let leadLat = bankAngle * 5.2
-        let camPos = riderPosition - horizFwd * backDist + riderRight * (-bankAngle * 2.0) + SIMD3<Float>(0, heightOff, 0)
+        let leadLat = bankAngle * 6.4
+        let camPos = riderPosition - horizFwd * backDist + riderRight * (-bankAngle * 2.3) + SIMD3<Float>(0, heightOff, 0)
         let lookDropY: Float = 1.35 - panT * 11.5
         let lookTarget = riderPosition + horizFwd * 52.0 + riderRight * leadLat + SIMD3<Float>(0, lookDropY, 0)
         let forward = simd_normalize(lookTarget - camPos)
@@ -2083,28 +2527,19 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
               let targets = ensureHDRTargets(width: targetWidth, height: targetHeight, sampleCount: scenePipelines.sampleCount),
               targets.bloomMips.count == 4 else { return false }
         let isSkyIslands = (snapshot.style == .skyIslands)
-        let riderSample: CourseSample
-        if isSkyIslands {
-            let skyDist = snapshot.skyFlight.isInitialized
-                ? snapshot.skyFlight.visualDistance
-                : (snapshot.ergControlMode == .softERG
-                    ? snapshot.distance
-                    : course.sampleForRide(atElapsed: snapshot.elapsed).distance)
-            riderSample = course.sampleForRide(atDistance: skyDist)
-        } else {
-            riderSample = snapshot.ergControlMode == .softERG
-                ? course.sampleForRide(atDistance: snapshot.distance)
-                : course.sampleForRide(atElapsed: snapshot.elapsed)
-        }
+        let riderSample: CourseSample = snapshot.ergControlMode == .softERG
+            ? course.sampleForRide(atDistance: snapshot.distance)
+            : course.sampleForRide(atElapsed: snapshot.elapsed)
         let lookSample = course.sample(atDistance: riderSample.distance + 34.0)
         let dBehind = max(0.0, riderSample.distance - 10.0)
         let dAhead = min(course.totalDistance, riderSample.distance + 10.0)
         let curveBehind = course.sample(atDistance: dBehind)
         let curveAhead = course.sample(atDistance: dAhead)
 
-        // Compute actual 3D rider world position & flight attitude (in Sky Islands, offset laterally & vertically above clouds!)
-        let skyHorizRight = SkyIslandsField.horizontalRight(from: riderSample)
-        let skyHorizFwd = SkyIslandsField.horizontalForward(from: riderSample)
+        // Compute actual 3D rider world position & flight attitude (in Sky Islands, true 3D toroidal position + heading!)
+        let skyHeading: Float = (isSkyIslands && snapshot.skyFlight.isInitialized) ? snapshot.skyFlight.headingRadians : 0.0
+        let skyHorizFwd = SkyFlightController.forwardVector(forHeading: skyHeading)
+        let skyHorizRight = SkyFlightController.rightVector(forHeading: skyHeading)
         let riderWorldPosition: SIMD3<Float>
         let skyAltAboveClouds: Float
         let skyBank: Float
@@ -2112,17 +2547,14 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         let skyJetMult: Float
         if isSkyIslands {
             if snapshot.skyFlight.isInitialized {
-                riderWorldPosition = SIMD3<Float>(
-                    riderSample.position.x + skyHorizRight.x * snapshot.skyFlight.lateralOffset,
-                    snapshot.skyFlight.worldY,
-                    riderSample.position.z + skyHorizRight.z * snapshot.skyFlight.lateralOffset
-                )
+                riderWorldPosition = snapshot.skyFlight.worldPosition
                 skyAltAboveClouds = snapshot.skyFlight.altitudeAboveClouds
                 skyBank = snapshot.skyFlight.bankAngle
                 skyPitch = snapshot.skyFlight.pitchAngle
                 skyJetMult = snapshot.skyFlight.jetStreamMultiplier
             } else {
-                riderWorldPosition = riderSample.position + SIMD3<Float>(0, 14.0, 0)
+                let defaultCloudY = skyIslandsField?.cloudSurfaceHeight(atWorldXZ: .zero) ?? SkyIslandsField.baseCloudDeckY
+                riderWorldPosition = SIMD3<Float>(0, defaultCloudY + 14.0, 0)
                 skyAltAboveClouds = 14.0
                 skyBank = 0.0
                 skyPitch = 0.0
@@ -2141,9 +2573,9 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         let tBehindH = simd_normalize(SIMD2<Float>(curveBehind.tangent.x, curveBehind.tangent.z))
         let tAheadH = simd_normalize(SIMD2<Float>(curveAhead.tangent.x, curveAhead.tangent.z))
         let rightH = simd_normalize(SIMD2<Float>(riderSample.right.x, riderSample.right.z))
-        let signedCurvature = simd_dot(tAheadH - tBehindH, rightH) / arcSpan
+        let signedCurvature = isSkyIslands ? 0.0 : (simd_dot(tAheadH - tBehindH, rightH) / arcSpan)
         let effectiveLookYaw: Float = isSkyIslands
-            ? (snapshot.skyFlight.isInitialized ? snapshot.skyFlight.smoothedSteer * 0.28 : 0.0)
+            ? max(-0.30, min(0.30, skyBank * 0.55))
             : snapshot.lookYaw
         let pose: RiderPoseState
         if let dt = frameDelta {
@@ -2203,7 +2635,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         let jetFOVBoost = isSkyIslands ? max(0.0, min(11.0, (skyJetMult - 1.0) * 12.5)) : 0.0
         let fovDeg: Float = (isSkyIslands ? 64.0 : 62.0) + speedBoost * 9.0 + jetFOVBoost
         let unjitteredProj = Self.perspectiveRightHandedReversedZ(
-            fovYRadians: fovDeg * .pi / 180.0, aspect: aspect, nearZ: 0.4, farZ: isSkyIslands ? 1650.0 : 1150.0
+            fovYRadians: fovDeg * .pi / 180.0, aspect: aspect, nearZ: 0.4, farZ: isSkyIslands ? 4500.0 : 1150.0
         )
         let view = lookAtRightHanded(eye: camPos, target: lookTarget, up: SIMD3<Float>(0, 1, 0))
         let proj: simd_float4x4
@@ -2228,8 +2660,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             // Warm golden afternoon cross-sun high enough to flood the broad valley floor, rivers & wooded hills with light
             sunDir = simd_normalize(SIMD3<Float>(0.62, 0.58, -0.52))
         case .skyIslands:
-            // Luminous golden-hour low sunset sun framing the floating sky islands with backlit trees & warm peach glow
-            sunDir = simd_normalize(SIMD3<Float>(0.72, 0.25, -0.65))
+            // Bright high-altitude midday/afternoon sunshine: crisp white cumulus tops, azure sky & vivid sunlit meadows
+            sunDir = simd_normalize(SIMD3<Float>(0.58, 0.62, -0.53))
         }
 
         // Build 3 texel-snapped orthographic directional shadow cascades (Near 2.15cm/tx, Mid 7.8cm/tx, Far 24.4cm/tx)
@@ -2335,11 +2767,9 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             let fwd: SIMD3<Float>
             let lean: Float
             if isSkyIslands {
-                // Pitch nose up in updrafts / down in downdrafts and yaw smoothly in coordination with wing bank
-                let yawAng = Self.skyAircraftYawAngle(bankAngle: skyBank)
-                let yawedH = simd_normalize(skyHorizFwd * cos(yawAng) + skyHorizRight * sin(yawAng))
-                fwd = simd_normalize(yawedH * cos(skyPitch) + worldUp * sin(skyPitch))
-                lean = skyBank + pose.cadenceLean * 0.08
+                // Pitch nose up in climbs / down in descents along the aircraft's true 3D heading with coordinated bank roll
+                fwd = simd_normalize(skyHorizFwd * cos(skyPitch) + worldUp * sin(skyPitch))
+                lean = skyBank + pose.cadenceLean * 0.06
             } else {
                 fwd = riderSample.tangent
                 lean = pose.totalBikeLean
@@ -2543,41 +2973,48 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             let minTreeDist = riderDist - spec.treeBehind
             let maxTreeDist = riderDist + spec.treeAhead
 
-            // World geometry (terrain mountains/ridges, stone bridges, gantry arches, road deck)
+            // World geometry (terrain mountains/ridges, stone bridges, gantry arches, road deck, or 3D Sky Islands)
             shadowEnc.setRenderPipelineState(shadowWorldPipeline)
             shadowEnc.setVertexBytes(&cascadeUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
             if let natBuf = buffers.worldVertexBuffer, buffers.worldVertexCount > 0 {
                 shadowEnc.setVertexBuffer(natBuf, offset: 0, index: 0)
                 shadowEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: buffers.worldVertexCount)
             }
+            let shadowFocus = riderWorldPosition + cam.gazeHorizFwd * spec.forwardOffset
+            let shadowSkyRadius = spec.halfExtent + 165.0
+            let shadowSkyIslands: [VisibleSkyIsland] = isSkyIslands
+                ? collectVisibleSkyIslands(referencePos: shadowFocus, maxDist: shadowSkyRadius, frustum: nil)
+                : []
             if isSkyIslands {
-                drawSkyMeshChunks(
+                drawSkyMeshChunks3D(
                     encoder: shadowEnc,
                     vertexBuffer: skyIslandVertexBuffer,
                     chunks: skyIslandChunks,
+                    baseUniforms: cascadeUniforms,
+                    referencePos: shadowFocus,
+                    maxDist: shadowSkyRadius
+                )
+            } else {
+                drawIndexedMeshWindow(
+                    encoder: shadowEnc,
+                    vertexBuffer: buffers.terrainVertexBuffer,
+                    indexBuffer: buffers.terrainIndexBuffer,
+                    ringDistances: buffers.terrainRingDistances,
+                    indicesPerRingStrip: buffers.terrainIndicesPerRingStrip,
                     minDist: minTerrainDist,
                     maxDist: maxTerrainDist
                 )
-            }
-            drawIndexedMeshWindow(
-                encoder: shadowEnc,
-                vertexBuffer: buffers.terrainVertexBuffer,
-                indexBuffer: buffers.terrainIndexBuffer,
-                ringDistances: buffers.terrainRingDistances,
-                indicesPerRingStrip: buffers.terrainIndicesPerRingStrip,
-                minDist: minTerrainDist,
-                maxDist: maxTerrainDist
-            )
-            if spec.includeMediumCasters {
-                drawIndexedMeshWindow(
-                    encoder: shadowEnc,
-                    vertexBuffer: buffers.roadVertexBuffer,
-                    indexBuffer: buffers.roadIndexBuffer,
-                    ringDistances: buffers.roadRingDistances,
-                    indicesPerRingStrip: buffers.roadIndicesPerRingStrip,
-                    minDist: minTreeDist,
-                    maxDist: maxTreeDist
-                )
+                if spec.includeMediumCasters {
+                    drawIndexedMeshWindow(
+                        encoder: shadowEnc,
+                        vertexBuffer: buffers.roadVertexBuffer,
+                        indexBuffer: buffers.roadIndexBuffer,
+                        ringDistances: buffers.roadRingDistances,
+                        indicesPerRingStrip: buffers.roadIndicesPerRingStrip,
+                        minDist: minTreeDist,
+                        maxDist: maxTreeDist
+                    )
+                }
             }
 
             // Instanced trees: feathered botanical alpha-cutout in Cascades 0 & 1; fast depth-only HSR in Cascade 2 (24 cm/tx)
@@ -2587,78 +3024,151 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             if spec.useAlphaCutoutTrees {
                 shadowEnc.setFragmentTexture(worldPBRTextures.foliageAlbedoArray, index: 0)
             }
-            drawNatureSlot(
-                encoder: shadowEnc, slot: .conifer,
-                fallbackMesh: coniferMeshBuffer, fallbackCount: coniferMeshCount,
-                instanceBuffer: nil, distances: [],
-                variantMeshes: coniferVariantMeshes, variantInstances: buffers.coniferVariantBuffers,
-                minDist: minTreeDist, maxDist: maxTreeDist,
-                isShadowPass: true,
-                restorePipeline: treeShadowPipeline
-            )
-            drawNatureSlot(
-                encoder: shadowEnc, slot: .broadleaf,
-                fallbackMesh: broadleafMeshBuffer, fallbackCount: broadleafMeshCount,
-                instanceBuffer: nil, distances: [],
-                variantMeshes: broadleafVariantMeshes, variantInstances: buffers.broadleafVariantBuffers,
-                minDist: minTreeDist, maxDist: maxTreeDist,
-                isShadowPass: true,
-                restorePipeline: treeShadowPipeline
-            )
-            drawNatureSlot(
-                encoder: shadowEnc, slot: .birch,
-                fallbackMesh: birchMeshBuffer, fallbackCount: birchMeshCount,
-                instanceBuffer: nil, distances: [],
-                variantMeshes: birchVariantMeshes, variantInstances: buffers.birchVariantBuffers,
-                minDist: minTreeDist, maxDist: maxTreeDist,
-                isShadowPass: true,
-                restorePipeline: treeShadowPipeline
-            )
-            if spec.includeFineCasters {
+            if isSkyIslands {
+                drawSkyNatureSlot3D(
+                    encoder: shadowEnc, slot: .conifer,
+                    visibleIslands: shadowSkyIslands, maxDist: shadowSkyRadius,
+                    fallbackMesh: coniferMeshBuffer, fallbackCount: coniferMeshCount,
+                    instanceBuffer: nil,
+                    variantMeshes: coniferVariantMeshes, variantInstances: buffers.coniferVariantBuffers,
+                    sliceProvider: { _ in nil }, variantSliceProvider: { $0.conifer[$1] },
+                    baseUniforms: cascadeUniforms, isShadowPass: true, restorePipeline: treeShadowPipeline
+                )
+                drawSkyNatureSlot3D(
+                    encoder: shadowEnc, slot: .broadleaf,
+                    visibleIslands: shadowSkyIslands, maxDist: shadowSkyRadius,
+                    fallbackMesh: broadleafMeshBuffer, fallbackCount: broadleafMeshCount,
+                    instanceBuffer: nil,
+                    variantMeshes: broadleafVariantMeshes, variantInstances: buffers.broadleafVariantBuffers,
+                    sliceProvider: { _ in nil }, variantSliceProvider: { $0.broadleaf[$1] },
+                    baseUniforms: cascadeUniforms, isShadowPass: true, restorePipeline: treeShadowPipeline
+                )
+                drawSkyNatureSlot3D(
+                    encoder: shadowEnc, slot: .birch,
+                    visibleIslands: shadowSkyIslands, maxDist: shadowSkyRadius,
+                    fallbackMesh: birchMeshBuffer, fallbackCount: birchMeshCount,
+                    instanceBuffer: nil,
+                    variantMeshes: birchVariantMeshes, variantInstances: buffers.birchVariantBuffers,
+                    sliceProvider: { _ in nil }, variantSliceProvider: { $0.birch[$1] },
+                    baseUniforms: cascadeUniforms, isShadowPass: true, restorePipeline: treeShadowPipeline
+                )
+                if spec.includeFineCasters {
+                    drawSkyNatureSlot3D(
+                        encoder: shadowEnc, slot: .fern,
+                        visibleIslands: shadowSkyIslands, maxDist: min(shadowSkyRadius, 100.0),
+                        fallbackMesh: fernMeshBuffer, fallbackCount: fernMeshCount,
+                        instanceBuffer: buffers.fernInstBuffer,
+                        sliceProvider: { $0.fern },
+                        baseUniforms: cascadeUniforms, isShadowPass: true, restorePipeline: treeShadowPipeline
+                    )
+                }
+                if spec.includeMediumCasters {
+                    drawSkyNatureSlot3D(
+                        encoder: shadowEnc, slot: .shrub,
+                        visibleIslands: shadowSkyIslands, maxDist: min(shadowSkyRadius, 195.0),
+                        fallbackMesh: shrubMeshBuffer, fallbackCount: shrubMeshCount,
+                        instanceBuffer: buffers.shrubInstBuffer,
+                        sliceProvider: { $0.shrub },
+                        baseUniforms: cascadeUniforms, isShadowPass: true, restorePipeline: treeShadowPipeline
+                    )
+                }
+                shadowEnc.setRenderPipelineState(shadowNatureOpaquePipeline)
+                drawSkyNatureSlot3D(
+                    encoder: shadowEnc, slot: .boulder,
+                    visibleIslands: shadowSkyIslands, maxDist: shadowSkyRadius,
+                    fallbackMesh: boulderMeshBuffer, fallbackCount: boulderMeshCount,
+                    instanceBuffer: buffers.boulderInstBuffer,
+                    sliceProvider: { $0.boulder },
+                    baseUniforms: cascadeUniforms, isShadowPass: true, restorePipeline: shadowNatureOpaquePipeline
+                )
+            } else {
                 drawNatureSlot(
-                    encoder: shadowEnc, slot: .fern,
-                    fallbackMesh: fernMeshBuffer, fallbackCount: fernMeshCount,
-                    instanceBuffer: buffers.fernInstBuffer, distances: buffers.fernDistances,
-                    minDist: riderDist - 25, maxDist: riderDist + 65,
+                    encoder: shadowEnc, slot: .conifer,
+                    fallbackMesh: coniferMeshBuffer, fallbackCount: coniferMeshCount,
+                    instanceBuffer: nil, distances: [],
+                    variantMeshes: coniferVariantMeshes, variantInstances: buffers.coniferVariantBuffers,
+                    minDist: minTreeDist, maxDist: maxTreeDist,
                     isShadowPass: true,
                     restorePipeline: treeShadowPipeline
                 )
-            }
-            if spec.includeMediumCasters {
                 drawNatureSlot(
-                    encoder: shadowEnc, slot: .shrub,
-                    fallbackMesh: shrubMeshBuffer, fallbackCount: shrubMeshCount,
-                    instanceBuffer: buffers.shrubInstBuffer, distances: buffers.shrubDistances,
-                    minDist: minTreeDist, maxDist: min(maxTreeDist, riderDist + 165),
+                    encoder: shadowEnc, slot: .broadleaf,
+                    fallbackMesh: broadleafMeshBuffer, fallbackCount: broadleafMeshCount,
+                    instanceBuffer: nil, distances: [],
+                    variantMeshes: broadleafVariantMeshes, variantInstances: buffers.broadleafVariantBuffers,
+                    minDist: minTreeDist, maxDist: maxTreeDist,
                     isShadowPass: true,
                     restorePipeline: treeShadowPipeline
                 )
+                drawNatureSlot(
+                    encoder: shadowEnc, slot: .birch,
+                    fallbackMesh: birchMeshBuffer, fallbackCount: birchMeshCount,
+                    instanceBuffer: nil, distances: [],
+                    variantMeshes: birchVariantMeshes, variantInstances: buffers.birchVariantBuffers,
+                    minDist: minTreeDist, maxDist: maxTreeDist,
+                    isShadowPass: true,
+                    restorePipeline: treeShadowPipeline
+                )
+                if spec.includeFineCasters {
+                    drawNatureSlot(
+                        encoder: shadowEnc, slot: .fern,
+                        fallbackMesh: fernMeshBuffer, fallbackCount: fernMeshCount,
+                        instanceBuffer: buffers.fernInstBuffer, distances: buffers.fernDistances,
+                        minDist: riderDist - 25, maxDist: riderDist + 65,
+                        isShadowPass: true,
+                        restorePipeline: treeShadowPipeline
+                    )
+                }
+                if spec.includeMediumCasters {
+                    drawNatureSlot(
+                        encoder: shadowEnc, slot: .shrub,
+                        fallbackMesh: shrubMeshBuffer, fallbackCount: shrubMeshCount,
+                        instanceBuffer: buffers.shrubInstBuffer, distances: buffers.shrubDistances,
+                        minDist: minTreeDist, maxDist: min(maxTreeDist, riderDist + 165),
+                        isShadowPass: true,
+                        restorePipeline: treeShadowPipeline
+                    )
+                }
+                // River & shoreline boulders are opaque solid rock -> always use zero-fragment HSR pipeline across all 3 cascades!
+                shadowEnc.setRenderPipelineState(shadowNatureOpaquePipeline)
+                drawNatureSlot(
+                    encoder: shadowEnc, slot: .boulder,
+                    fallbackMesh: boulderMeshBuffer, fallbackCount: boulderMeshCount,
+                    instanceBuffer: buffers.boulderInstBuffer, distances: buffers.boulderDistances,
+                    minDist: minTreeDist, maxDist: min(maxTreeDist, riderDist + 480),
+                    isShadowPass: true,
+                    restorePipeline: shadowNatureOpaquePipeline
+                )
             }
-            // River & shoreline boulders are opaque solid rock -> always use zero-fragment HSR pipeline across all 3 cascades!
-            shadowEnc.setRenderPipelineState(shadowNatureOpaquePipeline)
-            drawNatureSlot(
-                encoder: shadowEnc, slot: .boulder,
-                fallbackMesh: boulderMeshBuffer, fallbackCount: boulderMeshCount,
-                instanceBuffer: buffers.boulderInstBuffer, distances: buffers.boulderDistances,
-                minDist: minTreeDist, maxDist: min(maxTreeDist, riderDist + 480),
-                isShadowPass: true,
-                restorePipeline: shadowNatureOpaquePipeline
-            )
 
             // Animated wildlife, dinosaurs & soaring flyers cast real directional sun shadows across all cascades!
             if snapshot.wildlifeDensities.anyEnabled {
                 shadowEnc.setRenderPipelineState(shadowWildlifePipeline)
-                drawWildlifeWindow(
-                    encoder: shadowEnc,
-                    buffers: buffers,
-                    dynamicFlocks: dynamicFlocksForFrame,
-                    uniforms: cascadeUniforms,
-                    densities: snapshot.wildlifeDensities,
-                    minDist: minTreeDist,
-                    maxDist: maxTreeDist,
-                    isShadowPass: true,
-                    scenePipelines: scenePipelines
-                )
+                if isSkyIslands {
+                    drawSkyIslandsBirds3D(
+                        encoder: shadowEnc,
+                        buffers: buffers,
+                        referencePos: riderWorldPosition,
+                        maxDist: shadowSkyRadius,
+                        frustum: nil,
+                        uniforms: cascadeUniforms,
+                        densities: snapshot.wildlifeDensities,
+                        isShadowPass: true,
+                        scenePipelines: scenePipelines
+                    )
+                } else {
+                    drawWildlifeWindow(
+                        encoder: shadowEnc,
+                        buffers: buffers,
+                        dynamicFlocks: dynamicFlocksForFrame,
+                        uniforms: cascadeUniforms,
+                        densities: snapshot.wildlifeDensities,
+                        minDist: minTreeDist,
+                        maxDist: maxTreeDist,
+                        isShadowPass: true,
+                        scenePipelines: scenePipelines
+                    )
+                }
             }
 
             // Compact 3D roadside section signs cast crisp shadows in near & mid cascades
@@ -2731,45 +3241,61 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         }
         // When glancing sideways, expand behind-rider course draw windows so side-edge trees/shrubs/terrain stay lush!
         let glanceBackExtra: Float = min(1.0, abs(camYaw) / 0.75) * 95.0
+        let skyFrustum: SkyFrustumPlanes? = isSkyIslands ? SkyFrustumPlanes(viewProjection: vp) : nil
+        let visibleSkyIslands: [VisibleSkyIsland] = isSkyIslands
+            ? collectVisibleSkyIslands(referencePos: camPos, maxDist: 3080.0, frustum: skyFrustum)
+            : []
 
         if isSkyIslands {
-            drawSkyMeshChunks(
+            drawSkyMeshChunks3D(
                 encoder: encoder,
                 vertexBuffer: skyIslandVertexBuffer,
                 chunks: skyIslandChunks,
-                minDist: riderDist - 220 - glanceBackExtra,
-                maxDist: riderDist + 1450
+                baseUniforms: uniforms,
+                referencePos: camPos,
+                maxDist: 3080.0,
+                frustum: skyFrustum
+            )
+            if let clipmap = ensureSkyCloudClipmap(for: camPos) {
+                encoder.setVertexBuffer(clipmap.vertexBuffer, offset: 0, index: 0)
+                encoder.drawIndexedPrimitives(
+                    type: .triangle,
+                    indexCount: clipmap.indexCount,
+                    indexType: .uint32,
+                    indexBuffer: clipmap.indexBuffer,
+                    indexBufferOffset: 0
+                )
+            }
+        } else {
+            drawIndexedMeshWindow(
+                encoder: encoder,
+                vertexBuffer: buffers.roadVertexBuffer,
+                indexBuffer: buffers.roadIndexBuffer,
+                ringDistances: buffers.roadRingDistances,
+                indicesPerRingStrip: buffers.roadIndicesPerRingStrip,
+                minDist: riderDist - 110 - glanceBackExtra,
+                maxDist: riderDist + 1240
+            )
+            drawIndexedMeshWindow(
+                encoder: encoder,
+                vertexBuffer: buffers.terrainVertexBuffer,
+                indexBuffer: buffers.terrainIndexBuffer,
+                ringDistances: buffers.terrainRingDistances,
+                indicesPerRingStrip: buffers.terrainIndicesPerRingStrip,
+                minDist: riderDist - 110 - glanceBackExtra,
+                maxDist: riderDist + 1240
+            )
+            drawWaterChunksWindow(
+                encoder: encoder,
+                vertexBuffer: buffers.waterVertexBuffer,
+                indexBuffer: buffers.waterIndexBuffer,
+                obstacleBuffer: buffers.waterObstacleBuffer,
+                dynamicWaders: dynamicWaderScratch,
+                chunks: buffers.waterChunks,
+                minDist: riderDist - 140 - glanceBackExtra,
+                maxDist: riderDist + 1240
             )
         }
-
-        drawIndexedMeshWindow(
-            encoder: encoder,
-            vertexBuffer: buffers.roadVertexBuffer,
-            indexBuffer: buffers.roadIndexBuffer,
-            ringDistances: buffers.roadRingDistances,
-            indicesPerRingStrip: buffers.roadIndicesPerRingStrip,
-            minDist: riderDist - 110 - glanceBackExtra,
-            maxDist: riderDist + 1240
-        )
-        drawIndexedMeshWindow(
-            encoder: encoder,
-            vertexBuffer: buffers.terrainVertexBuffer,
-            indexBuffer: buffers.terrainIndexBuffer,
-            ringDistances: buffers.terrainRingDistances,
-            indicesPerRingStrip: buffers.terrainIndicesPerRingStrip,
-            minDist: riderDist - (isSkyIslands ? 160 : 110) - glanceBackExtra,
-            maxDist: riderDist + (isSkyIslands ? 1500 : 1240)
-        )
-        drawWaterChunksWindow(
-            encoder: encoder,
-            vertexBuffer: buffers.waterVertexBuffer,
-            indexBuffer: buffers.waterIndexBuffer,
-            obstacleBuffer: buffers.waterObstacleBuffer,
-            dynamicWaders: dynamicWaderScratch,
-            chunks: buffers.waterChunks,
-            minDist: riderDist - 140 - glanceBackExtra,
-            maxDist: riderDist + 1240
-        )
         encoder.setFragmentBuffer(emptyWaterObstacleBuffer, offset: 0, index: 1)
         encoder.setFragmentBytes(&zeroObsRange, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 2)
         encoder.setFragmentBuffer(emptyWaterObstacleBuffer, offset: 0, index: 3)
@@ -2783,106 +3309,195 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         encoder.setFragmentTexture(activeShadowTex, index: 0)
         bindWorldPBRTextures(to: encoder)
 
-        let skyBackExtra: Float = isSkyIslands ? 95.0 : 0.0
-        drawNatureSlot(
-            encoder: encoder, slot: .conifer,
-            fallbackMesh: coniferMeshBuffer, fallbackCount: coniferMeshCount,
-            instanceBuffer: nil, distances: [],
-            variantMeshes: coniferVariantMeshes, variantInstances: buffers.coniferVariantBuffers,
-            minDist: riderDist - 35 - skyBackExtra - glanceBackExtra, maxDist: riderDist + (isSkyIslands ? 1350 : 700),
-            isShadowPass: false,
-            restorePipeline: scenePipelines.nature,
-            pbrScenePipeline: scenePipelines.pbrNature
-        )
-        drawNatureSlot(
-            encoder: encoder, slot: .broadleaf,
-            fallbackMesh: broadleafMeshBuffer, fallbackCount: broadleafMeshCount,
-            instanceBuffer: nil, distances: [],
-            variantMeshes: broadleafVariantMeshes, variantInstances: buffers.broadleafVariantBuffers,
-            minDist: riderDist - 35 - skyBackExtra - glanceBackExtra, maxDist: riderDist + (isSkyIslands ? 1350 : 700),
-            isShadowPass: false,
-            restorePipeline: scenePipelines.nature,
-            pbrScenePipeline: scenePipelines.pbrNature
-        )
-        drawNatureSlot(
-            encoder: encoder, slot: .birch,
-            fallbackMesh: birchMeshBuffer, fallbackCount: birchMeshCount,
-            instanceBuffer: nil, distances: [],
-            variantMeshes: birchVariantMeshes, variantInstances: buffers.birchVariantBuffers,
-            minDist: riderDist - 35 - skyBackExtra - glanceBackExtra, maxDist: riderDist + (isSkyIslands ? 1350 : 685),
-            isShadowPass: false,
-            restorePipeline: scenePipelines.nature,
-            pbrScenePipeline: scenePipelines.pbrNature
-        )
-        drawNatureSlot(
-            encoder: encoder, slot: .boulder,
-            fallbackMesh: boulderMeshBuffer, fallbackCount: boulderMeshCount,
-            instanceBuffer: buffers.boulderInstBuffer, distances: buffers.boulderDistances,
-            minDist: riderDist - 30 - skyBackExtra - glanceBackExtra, maxDist: riderDist + (isSkyIslands ? 760 : 480),
-            isShadowPass: false,
-            restorePipeline: scenePipelines.nature,
-            pbrScenePipeline: scenePipelines.pbrNature,
-            skyPBRFade: isSkyIslands ? (560, 735) : nil,
-            baseUniforms: uniforms
-        )
-        drawNatureSlot(
-            encoder: encoder, slot: .shrub,
-            fallbackMesh: shrubMeshBuffer, fallbackCount: shrubMeshCount,
-            instanceBuffer: buffers.shrubInstBuffer, distances: buffers.shrubDistances,
-            minDist: riderDist - 24 - skyBackExtra - glanceBackExtra * 0.65, maxDist: riderDist + (isSkyIslands ? 700 : 360),
-            isShadowPass: false,
-            restorePipeline: scenePipelines.nature,
-            pbrScenePipeline: scenePipelines.pbrNature,
-            skyPBRFade: isSkyIslands ? (500, 675) : nil,
-            baseUniforms: uniforms
-        )
-        drawInstancedWindow(
-            encoder: encoder,
-            meshBuffer: groundCoverMeshBuffer,
-            meshVertexCount: groundCoverMeshCount,
-            instanceBuffer: buffers.groundCoverInstBuffer,
-            distances: buffers.groundCoverDistances,
-            minDist: riderDist - 18 - skyBackExtra * 0.8 - glanceBackExtra * 0.45,
-            maxDist: riderDist + (isSkyIslands ? 440 : 270)
-        )
-        drawNatureSlot(
-            encoder: encoder, slot: .fern,
-            fallbackMesh: fernMeshBuffer, fallbackCount: fernMeshCount,
-            instanceBuffer: buffers.fernInstBuffer, distances: buffers.fernDistances,
-            minDist: riderDist - 20 - skyBackExtra * 0.8 - glanceBackExtra * 0.45, maxDist: riderDist + (isSkyIslands ? 440 : 245),
-            isShadowPass: false,
-            restorePipeline: scenePipelines.nature,
-            pbrScenePipeline: scenePipelines.pbrNature,
-            skyPBRFade: isSkyIslands ? (285, 420) : nil,
-            baseUniforms: uniforms
-        )
-        drawInstancedWindow(
-            encoder: encoder,
-            meshBuffer: grassMeshBuffer,
-            meshVertexCount: grassMeshCount,
-            instanceBuffer: buffers.grassInstBuffer,
-            distances: buffers.grassDistances,
-            minDist: riderDist - 14 - skyBackExtra * 0.7 - glanceBackExtra * 0.35,
-            maxDist: riderDist + (isSkyIslands ? 360 : 178)
-        )
-        drawInstancedWindow(
-            encoder: encoder,
-            meshBuffer: lupineMeshBuffer,
-            meshVertexCount: lupineMeshCount,
-            instanceBuffer: buffers.lupineInstBuffer,
-            distances: buffers.lupineDistances,
-            minDist: riderDist - 18 - skyBackExtra * 0.8 - glanceBackExtra * 0.45,
-            maxDist: riderDist + (isSkyIslands ? 430 : 258)
-        )
-        drawInstancedWindow(
-            encoder: encoder,
-            meshBuffer: wildflowerMeshBuffer,
-            meshVertexCount: wildflowerMeshCount,
-            instanceBuffer: buffers.wildflowerInstBuffer,
-            distances: buffers.wildflowerDistances,
-            minDist: riderDist - 18 - skyBackExtra * 0.8 - glanceBackExtra * 0.45,
-            maxDist: riderDist + (isSkyIslands ? 430 : 258)
-        )
+        if isSkyIslands {
+            drawSkyNatureSlot3D(
+                encoder: encoder, slot: .conifer,
+                visibleIslands: visibleSkyIslands, maxDist: 2200.0,
+                fallbackMesh: coniferMeshBuffer, fallbackCount: coniferMeshCount,
+                instanceBuffer: nil,
+                variantMeshes: coniferVariantMeshes, variantInstances: buffers.coniferVariantBuffers,
+                sliceProvider: { _ in nil }, variantSliceProvider: { $0.conifer[$1] },
+                baseUniforms: uniforms, isShadowPass: false,
+                restorePipeline: scenePipelines.nature, pbrScenePipeline: scenePipelines.pbrNature,
+                skyPBRFade: (1800.0, 2150.0)
+            )
+            drawSkyNatureSlot3D(
+                encoder: encoder, slot: .broadleaf,
+                visibleIslands: visibleSkyIslands, maxDist: 2200.0,
+                fallbackMesh: broadleafMeshBuffer, fallbackCount: broadleafMeshCount,
+                instanceBuffer: nil,
+                variantMeshes: broadleafVariantMeshes, variantInstances: buffers.broadleafVariantBuffers,
+                sliceProvider: { _ in nil }, variantSliceProvider: { $0.broadleaf[$1] },
+                baseUniforms: uniforms, isShadowPass: false,
+                restorePipeline: scenePipelines.nature, pbrScenePipeline: scenePipelines.pbrNature,
+                skyPBRFade: (1800.0, 2150.0)
+            )
+            drawSkyNatureSlot3D(
+                encoder: encoder, slot: .birch,
+                visibleIslands: visibleSkyIslands, maxDist: 2200.0,
+                fallbackMesh: birchMeshBuffer, fallbackCount: birchMeshCount,
+                instanceBuffer: nil,
+                variantMeshes: birchVariantMeshes, variantInstances: buffers.birchVariantBuffers,
+                sliceProvider: { _ in nil }, variantSliceProvider: { $0.birch[$1] },
+                baseUniforms: uniforms, isShadowPass: false,
+                restorePipeline: scenePipelines.nature, pbrScenePipeline: scenePipelines.pbrNature,
+                skyPBRFade: (1800.0, 2150.0)
+            )
+            drawSkyNatureSlot3D(
+                encoder: encoder, slot: .boulder,
+                visibleIslands: visibleSkyIslands, maxDist: 960.0,
+                fallbackMesh: boulderMeshBuffer, fallbackCount: boulderMeshCount,
+                instanceBuffer: buffers.boulderInstBuffer,
+                sliceProvider: { $0.boulder },
+                baseUniforms: uniforms, isShadowPass: false,
+                restorePipeline: scenePipelines.nature, pbrScenePipeline: scenePipelines.pbrNature,
+                skyPBRFade: (720.0, 920.0)
+            )
+            drawSkyNatureSlot3D(
+                encoder: encoder, slot: .shrub,
+                visibleIslands: visibleSkyIslands, maxDist: 920.0,
+                fallbackMesh: shrubMeshBuffer, fallbackCount: shrubMeshCount,
+                instanceBuffer: buffers.shrubInstBuffer,
+                sliceProvider: { $0.shrub },
+                baseUniforms: uniforms, isShadowPass: false,
+                restorePipeline: scenePipelines.nature, pbrScenePipeline: scenePipelines.pbrNature,
+                skyPBRFade: (680.0, 880.0)
+            )
+            drawSkyInstancedSlot3D(
+                encoder: encoder, visibleIslands: visibleSkyIslands, maxDist: 560.0,
+                meshBuffer: groundCoverMeshBuffer, meshVertexCount: groundCoverMeshCount,
+                instanceBuffer: buffers.groundCoverInstBuffer,
+                sliceProvider: { $0.groundCover }, baseUniforms: uniforms
+            )
+            drawSkyNatureSlot3D(
+                encoder: encoder, slot: .fern,
+                visibleIslands: visibleSkyIslands, maxDist: 560.0,
+                fallbackMesh: fernMeshBuffer, fallbackCount: fernMeshCount,
+                instanceBuffer: buffers.fernInstBuffer,
+                sliceProvider: { $0.fern },
+                baseUniforms: uniforms, isShadowPass: false,
+                restorePipeline: scenePipelines.nature, pbrScenePipeline: scenePipelines.pbrNature,
+                skyPBRFade: (380.0, 530.0)
+            )
+            drawSkyInstancedSlot3D(
+                encoder: encoder, visibleIslands: visibleSkyIslands, maxDist: 420.0,
+                meshBuffer: grassMeshBuffer, meshVertexCount: grassMeshCount,
+                instanceBuffer: buffers.grassInstBuffer,
+                sliceProvider: { $0.grass }, baseUniforms: uniforms
+            )
+            drawSkyInstancedSlot3D(
+                encoder: encoder, visibleIslands: visibleSkyIslands, maxDist: 560.0,
+                meshBuffer: lupineMeshBuffer, meshVertexCount: lupineMeshCount,
+                instanceBuffer: buffers.lupineInstBuffer,
+                sliceProvider: { $0.lupine }, baseUniforms: uniforms
+            )
+            drawSkyInstancedSlot3D(
+                encoder: encoder, visibleIslands: visibleSkyIslands, maxDist: 560.0,
+                meshBuffer: wildflowerMeshBuffer, meshVertexCount: wildflowerMeshCount,
+                instanceBuffer: buffers.wildflowerInstBuffer,
+                sliceProvider: { $0.wildflower }, baseUniforms: uniforms
+            )
+        } else {
+            drawNatureSlot(
+                encoder: encoder, slot: .conifer,
+                fallbackMesh: coniferMeshBuffer, fallbackCount: coniferMeshCount,
+                instanceBuffer: nil, distances: [],
+                variantMeshes: coniferVariantMeshes, variantInstances: buffers.coniferVariantBuffers,
+                minDist: riderDist - 35 - glanceBackExtra, maxDist: riderDist + 700,
+                isShadowPass: false,
+                restorePipeline: scenePipelines.nature,
+                pbrScenePipeline: scenePipelines.pbrNature
+            )
+            drawNatureSlot(
+                encoder: encoder, slot: .broadleaf,
+                fallbackMesh: broadleafMeshBuffer, fallbackCount: broadleafMeshCount,
+                instanceBuffer: nil, distances: [],
+                variantMeshes: broadleafVariantMeshes, variantInstances: buffers.broadleafVariantBuffers,
+                minDist: riderDist - 35 - glanceBackExtra, maxDist: riderDist + 700,
+                isShadowPass: false,
+                restorePipeline: scenePipelines.nature,
+                pbrScenePipeline: scenePipelines.pbrNature
+            )
+            drawNatureSlot(
+                encoder: encoder, slot: .birch,
+                fallbackMesh: birchMeshBuffer, fallbackCount: birchMeshCount,
+                instanceBuffer: nil, distances: [],
+                variantMeshes: birchVariantMeshes, variantInstances: buffers.birchVariantBuffers,
+                minDist: riderDist - 35 - glanceBackExtra, maxDist: riderDist + 685,
+                isShadowPass: false,
+                restorePipeline: scenePipelines.nature,
+                pbrScenePipeline: scenePipelines.pbrNature
+            )
+            drawNatureSlot(
+                encoder: encoder, slot: .boulder,
+                fallbackMesh: boulderMeshBuffer, fallbackCount: boulderMeshCount,
+                instanceBuffer: buffers.boulderInstBuffer, distances: buffers.boulderDistances,
+                minDist: riderDist - 30 - glanceBackExtra, maxDist: riderDist + 480,
+                isShadowPass: false,
+                restorePipeline: scenePipelines.nature,
+                pbrScenePipeline: scenePipelines.pbrNature,
+                skyPBRFade: nil,
+                baseUniforms: uniforms
+            )
+            drawNatureSlot(
+                encoder: encoder, slot: .shrub,
+                fallbackMesh: shrubMeshBuffer, fallbackCount: shrubMeshCount,
+                instanceBuffer: buffers.shrubInstBuffer, distances: buffers.shrubDistances,
+                minDist: riderDist - 24 - glanceBackExtra * 0.65, maxDist: riderDist + 360,
+                isShadowPass: false,
+                restorePipeline: scenePipelines.nature,
+                pbrScenePipeline: scenePipelines.pbrNature,
+                skyPBRFade: nil,
+                baseUniforms: uniforms
+            )
+            drawInstancedWindow(
+                encoder: encoder,
+                meshBuffer: groundCoverMeshBuffer,
+                meshVertexCount: groundCoverMeshCount,
+                instanceBuffer: buffers.groundCoverInstBuffer,
+                distances: buffers.groundCoverDistances,
+                minDist: riderDist - 18 - glanceBackExtra * 0.45,
+                maxDist: riderDist + 270
+            )
+            drawNatureSlot(
+                encoder: encoder, slot: .fern,
+                fallbackMesh: fernMeshBuffer, fallbackCount: fernMeshCount,
+                instanceBuffer: buffers.fernInstBuffer, distances: buffers.fernDistances,
+                minDist: riderDist - 20 - glanceBackExtra * 0.45, maxDist: riderDist + 245,
+                isShadowPass: false,
+                restorePipeline: scenePipelines.nature,
+                pbrScenePipeline: scenePipelines.pbrNature,
+                skyPBRFade: nil,
+                baseUniforms: uniforms
+            )
+            drawInstancedWindow(
+                encoder: encoder,
+                meshBuffer: grassMeshBuffer,
+                meshVertexCount: grassMeshCount,
+                instanceBuffer: buffers.grassInstBuffer,
+                distances: buffers.grassDistances,
+                minDist: riderDist - 14 - glanceBackExtra * 0.35,
+                maxDist: riderDist + 178
+            )
+            drawInstancedWindow(
+                encoder: encoder,
+                meshBuffer: lupineMeshBuffer,
+                meshVertexCount: lupineMeshCount,
+                instanceBuffer: buffers.lupineInstBuffer,
+                distances: buffers.lupineDistances,
+                minDist: riderDist - 18 - glanceBackExtra * 0.45,
+                maxDist: riderDist + 258
+            )
+            drawInstancedWindow(
+                encoder: encoder,
+                meshBuffer: wildflowerMeshBuffer,
+                meshVertexCount: wildflowerMeshCount,
+                instanceBuffer: buffers.wildflowerInstBuffer,
+                distances: buffers.wildflowerDistances,
+                minDist: riderDist - 18 - glanceBackExtra * 0.45,
+                maxDist: riderDist + 258
+            )
+        }
 
         // 2c. Animated Wildlife, Birds, Dinosaurs & Pterodactyls Pass (with automatic USDZ / glTF PBR slot overrides!)
         if snapshot.wildlifeDensities.anyEnabled {
@@ -2891,17 +3506,31 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             encoder.setCullMode(.none)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
             encoder.setFragmentTexture(activeShadowTex, index: 0)
-            drawWildlifeWindow(
-                encoder: encoder,
-                buffers: buffers,
-                dynamicFlocks: dynamicFlocksForFrame,
-                uniforms: uniforms,
-                densities: snapshot.wildlifeDensities,
-                minDist: riderDist - 90 - glanceBackExtra * 0.5,
-                maxDist: riderDist + 680,
-                isShadowPass: false,
-                scenePipelines: scenePipelines
-            )
+            if isSkyIslands {
+                drawSkyIslandsBirds3D(
+                    encoder: encoder,
+                    buffers: buffers,
+                    referencePos: camPos,
+                    maxDist: 980.0,
+                    frustum: skyFrustum,
+                    uniforms: uniforms,
+                    densities: snapshot.wildlifeDensities,
+                    isShadowPass: false,
+                    scenePipelines: scenePipelines
+                )
+            } else {
+                drawWildlifeWindow(
+                    encoder: encoder,
+                    buffers: buffers,
+                    dynamicFlocks: dynamicFlocksForFrame,
+                    uniforms: uniforms,
+                    densities: snapshot.wildlifeDensities,
+                    minDist: riderDist - 90 - glanceBackExtra * 0.5,
+                    maxDist: riderDist + 680,
+                    isShadowPass: false,
+                    scenePipelines: scenePipelines
+                )
+            }
         }
 
         // Restore worldPipeline for cyclist avatar
@@ -2960,12 +3589,14 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             encoder.setCullMode(.none)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
-            drawSkyMeshChunks(
+            drawSkyMeshChunks3D(
                 encoder: encoder,
                 vertexBuffer: skyEffectsVertexBuffer,
                 chunks: skyEffectsChunks,
-                minDist: riderDist - 220 - glanceBackExtra,
-                maxDist: riderDist + 1350
+                baseUniforms: uniforms,
+                referencePos: camPos,
+                maxDist: 3100.0,
+                frustum: skyFrustum
             )
             if riderBufForFrame != nil, let wingBuf = riderWingsBufForFrame, !riderWingsScratchVerts.isEmpty {
                 encoder.setRenderPipelineState(scenePipelines.skyWings)
@@ -3000,7 +3631,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 projAndStyle: SIMD4<Float>(
                     proj.columns.0.x,
                     proj.columns.1.y,
-                    1150.0,
+                    isSkyIslands ? 4500.0 : 1150.0,
                     Float(snapshot.style.rawValue)
                 )
             )
@@ -3053,7 +3684,21 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         var resolvedHDRTex: MTLTexture = postLightingHDRTex
         if enableTAA, targets.taaHistoryTextures.count == 2 {
             let currentCourseVer = engine?.courseVersion ?? -999
-            let cameraCut = simd_length(camPos - prevCameraPos) > 8.0 || simd_dot(forward, prevCameraForward) < 0.85
+            // Adjust previous camera/rider world coords across the ±3200 m toroidal wrap so TAA stays seamless!
+            var adjPrevCameraPos = prevCameraPos
+            var adjPrevLookTarget = prevCameraLookTarget
+            var adjPrevRiderMatrix = prevRiderModelMatrix
+            if isSkyIslands && prevTAAStyle == .skyIslands {
+                let wrapShift = SkyIslandsField.toroidalShiftXZ(for: prevCameraPos, near: camPos)
+                if abs(wrapShift.x) > 1.0 || abs(wrapShift.y) > 1.0 {
+                    let delta = SIMD3<Float>(wrapShift.x, 0, wrapShift.y)
+                    adjPrevCameraPos += delta
+                    adjPrevLookTarget += delta
+                    adjPrevRiderMatrix.columns.3.x += wrapShift.x
+                    adjPrevRiderMatrix.columns.3.z += wrapShift.y
+                }
+            }
+            let cameraCut = simd_length(camPos - adjPrevCameraPos) > 8.0 || simd_dot(forward, prevCameraForward) < 0.85
             let appearanceChanged = (prevTAARiderAppearance != nil && prevTAARiderAppearance != snapshot.riderAppearance)
                 || (prevTAAJerseyMode != nil && prevTAAJerseyMode != riderUniforms.markerParams.w)
             let shouldResetTAA = !taaHistoryValid || ssLightingChanged || prevTAAStyle != snapshot.style || prevTAACourseVersion != currentCourseVer || cameraCut || appearanceChanged
@@ -3074,8 +3719,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 let currVPRel = unjitteredProj * viewRel
                 let invCurrVPRel = simd_inverse(currVPRel)
                 let prevViewRel = lookAtRightHanded(
-                    eye: prevCameraPos - camPos,
-                    target: prevCameraLookTarget - camPos,
+                    eye: adjPrevCameraPos - camPos,
+                    target: adjPrevLookTarget - camPos,
                     up: SIMD3<Float>(0, 1, 0)
                 )
                 let prevVPRel = prevUnjitteredProj * prevViewRel
@@ -3088,11 +3733,11 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                     riderUniforms.modelMatrix.columns.3.z - camPos.z,
                     1.0
                 )
-                var prevRiderRel = prevRiderModelMatrix
+                var prevRiderRel = adjPrevRiderMatrix
                 prevRiderRel.columns.3 = SIMD4<Float>(
-                    prevRiderModelMatrix.columns.3.x - camPos.x,
-                    prevRiderModelMatrix.columns.3.y - camPos.y,
-                    prevRiderModelMatrix.columns.3.z - camPos.z,
+                    adjPrevRiderMatrix.columns.3.x - camPos.x,
+                    adjPrevRiderMatrix.columns.3.y - camPos.y,
+                    adjPrevRiderMatrix.columns.3.z - camPos.z,
                     1.0
                 )
                 riderReprojMatrix = prevVPRel * prevRiderRel * simd_inverse(currRiderRel) * invCurrVPRel
