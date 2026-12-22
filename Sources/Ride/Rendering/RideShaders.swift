@@ -1810,7 +1810,8 @@ public enum RideShaders {
         return max(col, float3(0.0));
     }
 
-    // Crisp bright daylight aerial perspective for Sky Islands (expanded visibility & seamless 3050 m dissolve inside 3200 m half-world!)
+    // Crisp bright daylight aerial perspective for Sky Islands (colossal mega-islands visible 3–4 km across the sky,
+    // dissolving seamlessly into exact physical sky before 4200 m maxDist / 4500 m farZ -> ZERO pop-in!)
     float3 skyIslandsAtmosphericFog(float3 col, float viewDist, float3 worldPos, float3 cameraPos, float3 sunDir) {
         float3 rayDir = normalize(worldPos - cameraPos);
         float sunAmt = max(0.0, dot(rayDir, sunDir));
@@ -1818,11 +1819,11 @@ public enum RideShaders {
         float3 sunHaze  = float3(0.840, 0.920, 1.000);
         float3 fogColor = mix(coolHaze, sunHaze, 0.34 + pow(sunAmt, 3.0) * 0.56);
 
-        float fogDensity = 0.00052;
-        float fog = 1.0 - exp(-pow(viewDist * fogDensity, 1.32));
+        float fogDensity = 0.00040;
+        float fog = 1.0 - exp(-pow(viewDist * fogDensity, 1.30));
         float3 fogged = mix(col, fogColor, clamp(fog, 0.0, 0.78));
 
-        float horizonDissolve = smoothstep(2100.0, 3050.0, viewDist);
+        float horizonDissolve = smoothstep(2950.0, 4150.0, viewDist);
         if (horizonDissolve > 0.001) {
             float3 exactSky = evalSkyIslandsSkyBase(rayDir, sunDir);
             return mix(fogged, exactSky, horizonDissolve);
@@ -3782,64 +3783,232 @@ public enum RideShaders {
                 float rawShadow = sampleShadow(in.worldPos, n, sunD, in.viewDist, u, shadowMap, 0.055);
                 // Skip 3D cloud-shadow volume taps on already-shadowed surfaces and downward-facing cliff undersides
                 bool canReceiveSun = (rawShadow > 0.015) && (isCliff < 0.5 ? (dot(n, sunD) > -0.18) : (dot(n, sunD) > -0.45));
-                float shadow = rawShadow * (canReceiveSun ? evalSkyIslandsCloudShadow(in.worldPos, sunD, t) : 1.0);
-                // Floating Sky Island: use wrap-invariant canonical `in.localPos` for procedural detail noise & triplanar rock!
-                float mossSkirt = clamp(in.extra.y, 0.0, 1.0);
+                float cloudShadow = canReceiveSun ? evalSkyIslandsCloudShadow(in.worldPos, sunD, t) : 1.0;
+                float shadow = rawShadow * cloudShadow;
+                // Floating Sky Island: use wrap-invariant canonical `in.localPos` for all procedural detail & PBR UVs!
                 float2 wp = in.localPos.xz;
 
                 if (isCliff < 0.5) {
-                    // Sunlit vivid emerald-meadow highland plateau with moist streambanks & pebble brook beds
-                    float macroPatch = fbm2(wp * 0.065);
-                    float fineTuft = vnoise2(wp * 1.45);
-                    float moistMask = clamp(in.extra.y, 0.0, 1.0);
-                    float3 vColSrgb = in.color.rgb;
-                    float3 lushGreen = float3(0.16, 0.46, 0.13);
-                    float3 sunlitMeadow = float3(0.32, 0.56, 0.16);
-                    float3 wetBankCol = float3(0.11, 0.36, 0.14);
-                    float3 pebbleBed = float3(0.22, 0.25, 0.24);
-                    float3 deepShade = float3(0.09, 0.30, 0.11);
+                    // Alpine High & Forest Valley Biome-Aware Elevation + Slope PBR Shading:
+                    //   in.color = (wetness, gully, talus, ridge)
+                    //   in.extra = (matID=7, localY, snowlineLocalY, 0.0)
+                    float wetness = clamp(in.color.r, 0.0, 1.0);
+                    float gully   = clamp(in.color.g, 0.0, 1.0);
+                    float talus   = clamp(in.color.b, 0.0, 1.0);
+                    float ridge   = clamp(in.color.a, 0.0, 1.0);
+                    float localY  = in.extra.y;
+                    float snowlineY = max(24.0, in.extra.z);
 
-                    float3 turf = mix(lushGreen, sunlitMeadow, smoothstep(0.24, 0.78, macroPatch));
-                    turf = mix(turf, vColSrgb * 1.15, 0.42);
-                    turf = mix(turf, wetBankCol, smoothstep(0.18, 0.72, moistMask) * 0.55);
-                    turf = mix(turf, pebbleBed, smoothstep(0.75, 0.98, moistMask) * 0.65);
-                    turf = mix(turf, deepShade, smoothstep(0.65, 1.0, in.extra.z) * 0.42);
-                    turf *= (0.86 + 0.28 * fineTuft);
+                    float macroPatch = fbm2(wp * 0.032);
+                    float fineTuft = vnoise2(wp * 0.95);
+                    float fw3 = max(0.004, length(fwidth(in.localPos)));
+                    float detailFade = 1.0 - smoothstep(0.65, 3.2, fw3);
 
-                    float grassScale = 0.22;
-                    WorldPBRSample pbrG = sampleWorldPBRNoTile(
-                        worldAlbedoArray, worldNormalArray, worldArmArray, W_MAT_GRASS,
-                        wp * grassScale, dPdxW.xz * grassScale, dPdyW.xz * grassScale, macroPatch
-                    );
-                    float3 grassN = perturbHorizontalNormal(n, pbrG.normalTS, 0.58);
-                    float3 turfLin = mix(srgbToLinear(turf), pbrG.albedo * float3(0.94, 1.14, 0.86), 0.42 * (1.0 - smoothstep(0.70, 0.98, moistMask) * 0.65));
-                    float ndl = max(0.0, dot(grassN, sunD)) * shadow;
-                    float ndv = clamp(dot(grassN, viewDir), 0.0, 1.0);
-                    float3 velvetRim = float3(0.18, 0.32, 0.08) * pow(1.0 - ndv, 2.8) * (0.35 + 0.65 * ndl) * (1.0 - moistMask * 0.6);
-                    col = turfLin * (dayAmb * 1.08 + sunLight * ndl) * mix(1.0, pbrG.ao, 0.45) + velvetRim;
+                    // 1. Lower Valleys & Wooded Forest Valley Meadows (vibrant emerald grass, mossy glades, streambanks & organic blossoms!)
+                    float3 lushGreen    = float3(0.14, 0.43, 0.11);
+                    float3 sunlitMeadow = float3(0.30, 0.53, 0.14);
+                    float3 forestFloor  = float3(0.08, 0.24, 0.09);
+                    float3 alpineTundra = float3(0.30, 0.34, 0.17);
+                    float3 wetBankCol   = float3(0.10, 0.31, 0.12);
+                    float3 pebbleBed    = float3(0.24, 0.26, 0.25);
+
+                    float3 meadow = mix(lushGreen, sunlitMeadow, smoothstep(0.24, 0.78, macroPatch));
+                    // Deeper mottled conifer woodland floor on mid-elevation forested foothill slopes
+                    float forestMix = smoothstep(12.0, 44.0, localY) * (1.0 - wetness * 0.85) * step(snowlineY, 500.0);
+                    meadow = mix(meadow, forestFloor * (0.85 + 0.30 * macroPatch), forestMix * 0.64);
+                    // Subalpine olive-gold tundra band approaching treeline/rockline (organic Alpine High transition!)
+                    if (snowlineY < 500.0) {
+                        float tundraMix = smoothstep(snowlineY - 46.0, snowlineY - 18.0, localY + (macroPatch - 0.5) * 14.0);
+                        meadow = mix(meadow, alpineTundra * (0.86 + 0.28 * fineTuft), tundraMix * 0.72);
+                    }
+                    // Organic soft circular wildflower clusters (jittered non-grid blossoms, anti-aliased with fw3!)
+                    if (in.viewDist < 90.0 && localY < 24.0 && wetness < 0.22 && n.y > 0.88) {
+                        float2 fGrid = wp * 1.45;
+                        float2 fCell = floor(fGrid);
+                        float2 fLoc  = fract(fGrid);
+                        float h1 = hash12(fCell);
+                        float h2 = hash12(fCell + float2(37.2, 19.8));
+                        float2 fPos = float2(0.22 + 0.56 * h1, 0.22 + 0.56 * h2);
+                        float fDist = length(fLoc - fPos);
+                        float patchCluster = smoothstep(0.54, 0.82, macroPatch);
+                        float bloom = (1.0 - smoothstep(0.06, 0.16, fDist)) * step(0.86, h1) * patchCluster;
+                        float3 petal = (h2 > 0.52) ? float3(0.95, 0.84, 0.26) : float3(0.94, 0.94, 0.90);
+                        meadow = mix(meadow, petal, bloom * 0.55 * (1.0 - smoothstep(25.0, 90.0, in.viewDist)));
+                    }
+                    // Organic broken riparian banks & damp pebble tarn/stream beds
+                    float bankBreak = (fbm2(wp * 0.24 + float2(3.1, -5.7)) - 0.5) * 0.30;
+                    float wetEff = clamp(wetness + bankBreak * (1.0 - smoothstep(0.68, 0.96, wetness)), 0.0, 1.0);
+                    meadow = mix(meadow, wetBankCol, smoothstep(0.18, 0.68, wetEff) * 0.58);
+                    meadow = mix(meadow, pebbleBed, smoothstep(0.72, 0.96, wetEff) * 0.76);
+                    meadow *= (0.86 + 0.26 * fineTuft) * (1.0 - gully * 0.18);
+
+                    // 2. Mid-Slopes, Steep Alpine Granite Cliffs & Talus Scree Aprons
+                    float3 albedo = meadow;
+                    float rockMask = 0.0;
+                    float snowMask = 0.0;
+                    float rockAO = 1.0;
+                    float strataShelf = 0.0;
+                    float3 rockNormalBoost = float3(0.0);
+
+                    if (localY > 5.0 || n.y < 0.90 || ridge > 0.12) {
+                        float rockVar = fbm2(wp * 0.026 + float2(7.4, -2.9));
+                        float rockGrain = (detailFade > 0.02) ? fbm3Fast2(in.localPos * 0.16) : 0.5;
+                        float strataPhase = (in.localPos.y + wp.x * 0.045 - wp.y * 0.035 + (macroPatch - 0.5) * 16.0) * 0.34;
+                        strataShelf = sin(strataPhase) * smoothstep(0.26, 0.72, rockVar) * (1.0 - smoothstep(1.8, 6.2, fw3));
+
+                        float rockBreak = (rockVar - 0.5) * 0.15 + strataShelf * 0.055;
+                        // Expose dramatic Alpine granite on steep slopes (~27°+), upper ridges, and above treeline!
+                        float cliffSlope = 1.0 - smoothstep(0.68, 0.88, n.y + rockBreak);
+                        float elevRock = (snowlineY < 500.0)
+                            ? smoothstep(snowlineY - 42.0, snowlineY - 6.0, localY + (macroPatch - 0.5) * 18.0 - gully * 12.0) * 0.96
+                            : 0.0;
+                        float ridgeRock = ridge * smoothstep(10.0, 32.0, localY) * 0.96;
+                        rockMask = clamp(max(cliffSlope * 0.98, max(elevRock, ridgeRock)), 0.0, 0.98) * (1.0 - smoothstep(0.65, 0.92, wetEff) * 0.65);
+
+                        float3 darkCrevice = float3(0.14, 0.16, 0.19);
+                        float3 coolGranite = float3(0.34, 0.36, 0.40);
+                        float3 paleQuartz  = float3(0.58, 0.58, 0.56);
+                        float3 warmOchre   = float3(0.50, 0.43, 0.35);
+
+                        float slabMix = clamp(rockVar * 0.45 + rockGrain * 0.40 + strataShelf * 0.15, 0.0, 1.0);
+                        float3 rockCol = mix(coolGranite, paleQuartz, smoothstep(0.22, 0.78, slabMix));
+                        rockCol = mix(rockCol, warmOchre, smoothstep(0.52, 0.86, rockVar + strataShelf * 0.3) * 0.36);
+                        float crackShade = smoothstep(0.16, 0.58, rockGrain);
+                        rockCol = mix(darkCrevice, rockCol, 0.64 + 0.36 * crackShade);
+                        albedo = mix(albedo, rockCol, rockMask);
+
+                        // Coarse angular talus / scree aprons below steep alpine walls
+                        float screeMask = talus * (1.0 - smoothstep(0.64, 0.91, n.y)) * (1.0 - wetEff) * 0.64;
+                        float3 screeCol = mix(float3(0.36, 0.38, 0.38), paleQuartz * 0.84, 0.42 + 0.34 * fineTuft);
+                        albedo = mix(albedo, screeCol, screeMask);
+
+                        rockAO = 1.0 - (1.0 - crackShade) * 0.30 * rockMask;
+                        if (detailFade > 0.02 && rockMask > 0.05) {
+                            float gC = rockGrain;
+                            float gX = fbm3Fast2((in.localPos + float3(1.1, 0.0, 0.0)) * 0.16);
+                            float gZ = fbm3Fast2((in.localPos + float3(0.0, 0.0, 1.1)) * 0.16);
+                            rockNormalBoost = float3(gC - gX, strataShelf * 0.28, gC - gZ) * (1.75 * rockMask * detailFade);
+                        }
+
+                        // 3. High Alpine Summits: Crisp sunlit snowfields, sweeping couloir tongues & bold dark granite poke-through!
+                        if (snowlineY < 500.0 && localY > snowlineY - 36.0) {
+                            float couloirGate = smoothstep(snowlineY - 34.0, snowlineY - 4.0, localY);
+                            float couloirTrap = gully * 24.0 * couloirGate;
+                            float ridgeScour  = ridge * 19.0;
+                            float driftBreak  = (macroPatch - 0.5) * 20.0 + (rockVar - 0.5) * 14.0 + (rockGrain - 0.5) * 7.5 * detailFade;
+                            float elevExcess  = (localY + couloirTrap - ridgeScour + driftBreak - snowlineY) / 16.0;
+
+                            // Steep fractured granite faces & wind-scoured arêtes slice crisply through white snowfields!
+                            float criticalSlopeY = mix(0.76, 0.62, clamp(elevExcess * 0.45, 0.0, 1.0));
+                            float slopeMargin = (n.y + strataShelf * 0.075 + (rockGrain - 0.5) * 0.08 - criticalSlopeY) * 3.8;
+                            float snowDepth = min(elevExcess, slopeMargin)
+                                            + max(0.0, elevExcess - 0.85) * 0.16 * smoothstep(0.45, 0.70, n.y);
+                            float snowEdgeW = clamp(max(0.045, fwidth(snowDepth) * 1.20), 0.045, 0.34);
+                            snowMask = smoothstep(-snowEdgeW, snowEdgeW, snowDepth);
+
+                            float3 snowAlbedo = mix(float3(0.91, 0.95, 1.00), float3(0.99, 0.995, 1.00), smoothstep(0.28, 0.78, macroPatch));
+                            albedo = mix(albedo, snowAlbedo, snowMask * 0.97);
+                            rockAO = mix(rockAO, 1.0, snowMask * 0.82);
+                        }
+                    }
+
+                    // 4. Distance-Gated Photographic 1K PBR Texture Arrays (W_MAT_GRASS, W_MAT_ROCK, W_MAT_SNOW)
+                    float grassSurface = clamp((1.0 - rockMask) * (1.0 - snowMask), 0.0, 1.0);
+                    float3 shadeN = normalize(n + rockNormalBoost * (1.0 - snowMask * 0.80));
+                    float3 albedoLin = srgbToLinear(albedo);
+                    float pbrAO = 1.0;
+
+                    float grassPBRW = grassSurface * (1.0 - smoothstep(140.0, 340.0, in.viewDist));
+                    if (grassPBRW > 0.01) {
+                        float gScale = 0.22;
+                        WorldPBRSample pbrG = sampleWorldPBRNoTile(
+                            worldAlbedoArray, worldNormalArray, worldArmArray, W_MAT_GRASS,
+                            wp * gScale, dPdxW.xz * gScale, dPdyW.xz * gScale, macroPatch, in.viewDist < 85.0
+                        );
+                        float gBlend = grassPBRW * 0.44 * (1.0 - smoothstep(0.68, 0.96, wetEff) * 0.65);
+                        albedoLin = mix(albedoLin, pbrG.albedo * float3(0.92, 1.14, 0.84), gBlend);
+                        shadeN = perturbHorizontalNormal(shadeN, pbrG.normalTS, 0.58 * grassPBRW);
+                        pbrAO *= mix(1.0, pbrG.ao, 0.44 * grassPBRW);
+                    }
+                    float rockPBRW = rockMask * (1.0 - snowMask * 0.85) * (1.0 - smoothstep(380.0, 920.0, in.viewDist));
+                    if (rockPBRW > 0.01) {
+                        TriplanarPBRSample pbrRock = sampleWorldPBRTriplanar(
+                            worldAlbedoArray, worldNormalArray, worldArmArray, W_MAT_ROCK,
+                            in.localPos, dPdxW, dPdyW, n, 0.13
+                        );
+                        float rLuma = dot(pbrRock.albedo, float3(0.2126, 0.7152, 0.0722));
+                        float3 alpineRock = mix(float3(rLuma) * float3(0.88, 0.93, 1.02), pbrRock.albedo, 0.46);
+                        albedoLin = mix(albedoLin, alpineRock, rockPBRW * 0.62);
+                        shadeN = normalize(shadeN + pbrRock.worldNormalDelta * (0.85 * rockPBRW));
+                        pbrAO *= mix(1.0, pbrRock.ao, 0.58 * rockPBRW);
+                    }
+                    float snowPBRW = snowMask * (1.0 - smoothstep(130.0, 340.0, in.viewDist));
+                    if (snowPBRW > 0.01) {
+                        float sScale = 0.16;
+                        WorldPBRSample pbrSnow = sampleWorldPBRNoTile(
+                            worldAlbedoArray, worldNormalArray, worldArmArray, W_MAT_SNOW,
+                            wp * sScale, dPdxW.xz * sScale, dPdyW.xz * sScale, macroPatch, false
+                        );
+                        float sLuma = dot(pbrSnow.albedo, float3(0.2126, 0.7152, 0.0722));
+                        albedoLin *= mix(1.0, clamp(sLuma / 0.46, 0.88, 1.08), 0.46 * snowPBRW);
+                        shadeN = perturbHorizontalNormal(shadeN, pbrSnow.normalTS, 0.46 * snowPBRW);
+                    }
+
+                    // 5. Crisp High-Altitude Daylight Lighting + Cool Azure Snow Shadows + Velvet Grass Rim + 3D Cloud Shadows!
+                    float rawNdl = max(0.0, dot(shadeN, sunD));
+                    float snowNdl = clamp((dot(shadeN, sunD) + 0.10) / 1.10, 0.0, 1.0);
+                    float ndl = mix(rawNdl, snowNdl, snowMask) * shadow;
+                    float3 surfAmb = evalDiffuseIBL(shadeN, true) * float3(1.04, 1.08, 1.14);
+                    float3 snowAmb = surfAmb * float3(0.76, 1.02, 1.46);
+                    float3 finalAmb = mix(surfAmb * 1.06, snowAmb, snowMask);
+
+                    float ndv = clamp(dot(shadeN, viewDir), 0.0, 1.0);
+                    float3 halfVec = normalize(sunD + viewDir);
+                    float glintFade = 1.0 - smoothstep(0.02, 0.12, fw3);
+                    float snowGlint = pow(max(0.0, dot(shadeN, halfVec)), 52.0) * snowMask * (0.14 + 0.30 * fineTuft * glintFade) * shadow;
+                    float3 velvetRim = float3(0.16, 0.28, 0.06) * pow(1.0 - ndv, 3.0) * (0.30 + 0.70 * ndl) * grassSurface * (1.0 - wetEff * 0.6);
+
+                    col = albedoLin * (finalAmb + sunLight * ndl) * rockAO * pbrAO + sunLight * snowGlint + velvetRim;
                 } else {
-                    // Craggy tapered floating-island granite/basalt underside with thick draping emerald moss rim!
-                    TriplanarPBRSample pbrRock = sampleWorldPBRTriplanar(
-                        worldAlbedoArray, worldNormalArray, worldArmArray, W_MAT_ROCK,
-                        in.localPos, dPdxW, dPdyW, n, 0.24
-                    );
-                    float rockMacro = fbm3Fast2(in.localPos * 0.26);
-                    float cragNoise = fbm3Fast2(in.localPos * 0.68);
-                    float3 darkCliff = float3(0.16, 0.18, 0.20);
-                    float3 lightGranite = float3(0.40, 0.41, 0.40);
-                    float3 mossCol   = mix(float3(0.13, 0.38, 0.12), float3(0.26, 0.48, 0.15), cragNoise);
+                    // Multi-Keel Fractured Granite Underside & Stepped Cliff Overhangs with Organic Draping Emerald Moss!
+                    float mossSkirt = clamp(in.extra.y, 0.0, 1.0);
+                    float depthFrac = clamp(in.extra.z, 0.0, 1.0);
+                    float rockMacro = fbm3Fast2(in.localPos * 0.12);
+                    float cragNoise = fbm3Fast2(in.localPos * 0.38);
+                    float strataBand = 0.5 + 0.5 * sin(in.localPos.y * 0.24 + rockMacro * 4.2);
+                    float mossTendril = fbm2(wp * 0.16 + float2(2.3, -4.1));
 
-                    float3 rockSrgb = mix(darkCliff, lightGranite, clamp(rockMacro * 0.72 + cragNoise * 0.28, 0.0, 1.0));
-                    float mossMask = clamp(smoothstep(0.18, 0.82, mossSkirt + (rockMacro - 0.45) * 0.38), 0.0, 0.96);
+                    float3 darkCliff    = float3(0.13, 0.15, 0.18);
+                    float3 lightGranite = float3(0.42, 0.43, 0.44);
+                    float3 strataWarm   = float3(0.37, 0.34, 0.30);
+                    float3 mossCol      = mix(float3(0.12, 0.36, 0.11), float3(0.24, 0.46, 0.14), cragNoise);
+
+                    float3 rockSrgb = mix(darkCliff, lightGranite, clamp(rockMacro * 0.58 + cragNoise * 0.26 + strataBand * 0.16, 0.0, 1.0));
+                    rockSrgb = mix(rockSrgb, strataWarm, smoothstep(0.54, 0.88, strataBand) * 0.30);
+                    float mossMask = clamp(smoothstep(0.28, 0.84, mossSkirt + (mossTendril - 0.52) * 0.52), 0.0, 0.94);
                     rockSrgb = mix(rockSrgb, mossCol, mossMask);
 
-                    float3 rockLin = mix(srgbToLinear(rockSrgb), pbrRock.albedo * float3(0.86, 0.88, 0.90), 0.60 * (1.0 - mossMask * 0.75));
-                    float3 cliffN = normalize(n + pbrRock.worldNormalDelta * 0.92);
-                    float wrapNdl = clamp((dot(cliffN, sunD) + 0.18) / 1.18, 0.0, 1.0) * shadow;
-                    float depthAO = 0.58 + 0.42 * (1.0 - clamp(in.extra.z * 0.55, 0.0, 0.55));
-                    // Cool bright sunlit-white/azure upward bounce light reflected from the cloud sea beneath the floating island!
-                    float3 cloudBounce = float3(0.46, 0.60, 0.82) * smoothstep(0.15, -0.85, cliffN.y) * 0.82;
-                    col = rockLin * (dayAmb * 0.92 + cloudBounce + sunLight * wrapNdl) * depthAO * mix(1.0, pbrRock.ao, 0.58);
+                    float3 rockLin = srgbToLinear(rockSrgb);
+                    float3 cliffN = n;
+                    float cliffAO = 1.0;
+
+                    float cliffPBRW = (1.0 - smoothstep(480.0, 1150.0, in.viewDist));
+                    if (cliffPBRW > 0.01) {
+                        TriplanarPBRSample pbrRock = sampleWorldPBRTriplanar(
+                            worldAlbedoArray, worldNormalArray, worldArmArray, W_MAT_ROCK,
+                            in.localPos, dPdxW, dPdyW, n, 0.16
+                        );
+                        rockLin = mix(rockLin, pbrRock.albedo * float3(0.84, 0.87, 0.92), 0.60 * cliffPBRW * (1.0 - mossMask * 0.78));
+                        cliffN = normalize(n + pbrRock.worldNormalDelta * (0.95 * cliffPBRW));
+                        cliffAO = mix(1.0, pbrRock.ao, 0.62 * cliffPBRW);
+                    }
+
+                    float wrapNdl = clamp((dot(cliffN, sunD) + 0.16) / 1.16, 0.0, 1.0) * shadow;
+                    // Cohesive vaulted underside cavity AO + grounded atmospheric sky-cloud underlighting (zero pale white seam!)
+                    float depthAO = 0.52 + 0.48 * (1.0 - clamp(depthFrac * 0.46, 0.0, 0.46));
+                    float creviceAO = 0.78 + 0.22 * smoothstep(0.22, 0.74, cragNoise);
+                    float3 cloudBounce = float3(0.30, 0.44, 0.66) * (1.0 - smoothstep(-0.92, 0.22, cliffN.y)) * 0.42;
+                    col = rockLin * (dayAmb * 0.86 + cloudBounce + sunLight * wrapNdl) * depthAO * creviceAO * cliffAO;
                 }
             } else {
                 // Gossamer cyclist & aircraft PBR under crisp bright high-altitude daylight sunshine + real 3D cloud shadows!
@@ -8197,8 +8366,8 @@ public enum RideShaders {
         float effDist = avgDist / distWeightSum;
         float3 cloudUnpremult = accumLight / cloudAlpha;
         // Aerial perspective softens distant cloud walls smoothly into daylight azure haze & horizon sky
-        float3 fogPos = camPos + rayDir * min(effDist, 3040.0);
-        float3 foggedCloud = skyIslandsAtmosphericFog(cloudUnpremult, min(effDist, 3040.0), fogPos, camPos, sunD);
+        float3 fogPos = camPos + rayDir * min(effDist, 4100.0);
+        float3 foggedCloud = skyIslandsAtmosphericFog(cloudUnpremult, min(effDist, 4100.0), fogPos, camPos, sunD);
         float farHorizonFade = 1.0 - smoothstep(3200.0, 4350.0, effDist);
         float finalAlpha = clamp(cloudAlpha * farHorizonFade, 0.0, 1.0);
         float3 finalPremult = sanitizeHDR(foggedCloud * finalAlpha, 32.0);
@@ -8702,7 +8871,10 @@ public enum RideShaders {
             float3 waterBody = mix(deepTeal, shallowAqua, clamp(rip1 * 0.65 + (isStream ? 0.35 : in.uv.x * 0.45), 0.0, 1.0)) * mix(0.54, 1.0, cloudShadow);
             col = mix(waterBody, skyReflect, clamp(fresnel * 0.78, 0.0, 0.85)) + float3(1.65, 1.62, 1.54) * sunSparkle;
             col = mix(col, float3(1.38, 1.42, 1.46) * mix(0.55, 1.0, cloudShadow), shoreFoam * 0.65);
-            alpha = clamp((0.68 + 0.24 * fresnel + 0.18 * shoreFoam) * edgeSoft, 0.0, 0.92);
+            // Coordinate surface water fade strictly before the 2150 m Far LOD terrain transition (matching tree fade)
+            // so streams and tarns never float above coarser Far LOD triangles while waterfalls remain visible across the sky!
+            float waterDistFade = 1.0 - smoothstep(1750.0, 2150.0, in.viewDist);
+            alpha = clamp((0.68 + 0.24 * fresnel + 0.18 * shoreFoam) * edgeSoft * waterDistFade, 0.0, 0.92);
         }
 
         if (alpha <= 0.004) { return false; }

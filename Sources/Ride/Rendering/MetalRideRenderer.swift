@@ -655,6 +655,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private var skyIslandsField: SkyIslandsField?
     private var skyIslandVertexBuffer: MTLBuffer?
     private var skyIslandChunks: [SkyMeshChunk] = []
+    private var skyIslandFarLODVertexBuffer: MTLBuffer?
+    private var skyIslandFarLODChunks: [SkyMeshChunk] = []
     private var skyEffectsVertexBuffer: MTLBuffer?
     private var skyIslandWaterChunks: [SkyMeshChunk] = []
     private var skyEffectsChunks: [SkyMeshChunk] = []
@@ -1626,6 +1628,20 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         }
         skyIslandChunks = built.islandChunks
 
+        if !built.islandFarLODVertices.isEmpty {
+            skyIslandFarLODVertexBuffer = device.makeBuffer(
+                bytes: built.islandFarLODVertices,
+                length: built.islandFarLODVertices.count * MemoryLayout<RideVertex>.stride,
+                options: .storageModeShared
+            )
+        } else {
+            skyIslandFarLODVertexBuffer = nil
+        }
+        skyIslandFarLODChunks = built.islandFarLODChunks
+        skyIslandFarLODActiveIndices.removeAll(keepingCapacity: true)
+        lastSkyIslandNearDrawCount = 0
+        lastSkyIslandFarDrawCount = 0
+
         if !built.effectsVertices.isEmpty {
             skyEffectsVertexBuffer = device.makeBuffer(
                 bytes: built.effectsVertices,
@@ -2311,6 +2327,54 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         let dist: Float
     }
 
+    /// Visits all periodic 6400×6400 m toroidal shifts for `center` whose bounding sphere falls within `maxDist + boundR`
+    /// of `referencePos` (eliminates ±3200 m wrap pop when colossal mega-islands are visible 3–4 km across the sky!).
+    @inline(__always)
+    private func forEachToroidalImage(
+        center: SIMD3<Float>,
+        boundR: Float,
+        near referencePos: SIMD3<Float>,
+        maxDist: Float,
+        _ body: (_ shiftXZ: SIMD2<Float>, _ shiftedCenter: SIMD3<Float>, _ dist: Float) -> Void
+    ) {
+        let extent = SkyIslandsField.worldExtent
+        let baseShift = SkyIslandsField.toroidalShiftXZ(for: center, near: referencePos)
+        let baseCenter = SIMD3<Float>(center.x + baseShift.x, center.y, center.z + baseShift.y)
+        let reach = maxDist + boundR
+        let baseDist = simd_distance(baseCenter, referencePos)
+        if baseDist <= reach {
+            body(baseShift, baseCenter, baseDist)
+        }
+        // Only check adjacent periodic copies if reach can cross the ±3200 m half-world seam!
+        let seamMargin = extent - reach
+        let dx = baseCenter.x - referencePos.x
+        let dz = baseCenter.z - referencePos.z
+        let needX = abs(dx) > seamMargin
+        let needZ = abs(dz) > seamMargin
+        if !needX && !needZ { return }
+
+        let xStep: Float = dx >= 0 ? -extent : extent
+        let zStep: Float = dz >= 0 ? -extent : extent
+        if needX {
+            let sX = SIMD2<Float>(baseShift.x + xStep, baseShift.y)
+            let cX = SIMD3<Float>(center.x + sX.x, center.y, center.z + sX.y)
+            let dX = simd_distance(cX, referencePos)
+            if dX <= reach { body(sX, cX, dX) }
+        }
+        if needZ {
+            let sZ = SIMD2<Float>(baseShift.x, baseShift.y + zStep)
+            let cZ = SIMD3<Float>(center.x + sZ.x, center.y, center.z + sZ.y)
+            let dZ = simd_distance(cZ, referencePos)
+            if dZ <= reach { body(sZ, cZ, dZ) }
+        }
+        if needX && needZ {
+            let sXZ = SIMD2<Float>(baseShift.x + xStep, baseShift.y + zStep)
+            let cXZ = SIMD3<Float>(center.x + sXZ.x, center.y, center.z + sXZ.y)
+            let dXZ = simd_distance(cXZ, referencePos)
+            if dXZ <= reach { body(sXZ, cXZ, dXZ) }
+        }
+    }
+
     private func collectVisibleSkyIslands(
         referencePos: SIMD3<Float>,
         maxDist: Float,
@@ -2318,17 +2382,15 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         useBirdBounds: Bool = false
     ) -> [VisibleSkyIsland] {
         var visible: [VisibleSkyIsland] = []
-        visible.reserveCapacity(36)
+        visible.reserveCapacity(48)
         for (idx, slice) in skyIslandFloraSlices.enumerated() {
             let boundR = useBirdBounds ? slice.birdBoundingRadius : slice.boundingRadius
-            let shiftXZ = SkyIslandsField.toroidalShiftXZ(for: slice.center, near: referencePos)
-            let shiftedCenter = SIMD3<Float>(slice.center.x + shiftXZ.x, slice.center.y, slice.center.z + shiftXZ.y)
-            let dist = simd_distance(shiftedCenter, referencePos)
-            guard dist <= maxDist + boundR else { continue }
-            if let frustum, !frustum.intersectsSphere(center: shiftedCenter, radius: boundR) {
-                continue
+            forEachToroidalImage(center: slice.center, boundR: boundR, near: referencePos, maxDist: maxDist) { shiftXZ, shiftedCenter, dist in
+                if let frustum, !frustum.intersectsSphere(center: shiftedCenter, radius: boundR) {
+                    return
+                }
+                visible.append(VisibleSkyIsland(index: idx, shiftXZ: shiftXZ, dist: dist))
             }
-            visible.append(VisibleSkyIsland(index: idx, shiftXZ: shiftXZ, dist: dist))
         }
         visible.sort {
             if $0.shiftXZ.x != $1.shiftXZ.x { return $0.shiftXZ.x < $1.shiftXZ.x }
@@ -2336,6 +2398,117 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             return $0.index < $1.index
         }
         return visible
+    }
+
+    /// Far-LOD switch thresholds coordinated strictly beyond the `2150 m` tree alpha fade-out (with 100 m hysteresis)
+    /// so trees NEVER float above Far LOD terrain and boundary motion never oscillates!
+    nonisolated internal static let skyIslandFarLODExitDist: Float = 2150.0
+    nonisolated internal static let skyIslandFarLODEnterDist: Float = 2250.0
+    nonisolated internal static let skyIslandWaterMaxDist: Float = 2150.0
+    /// Toroidal-wrap-invariant hysteresis set keyed by canonical island index for each island's nearest periodic image.
+    /// (Any non-nearest periodic image across the 6400 m torus is >= 3250 m away, so always strictly in Far LOD!)
+    private var skyIslandFarLODActiveIndices: Set<Int> = []
+    private var lastSkyIslandNearDrawCount: Int = 0
+    private var lastSkyIslandFarDrawCount: Int = 0
+
+    /// Returns the number of Near LOD vs Far LOD island chunks drawn in the most recent Sky Islands scene pass.
+    internal func inspectLastSkyIslandLODCounts() -> (nearCount: Int, farCount: Int) {
+        (lastSkyIslandNearDrawCount, lastSkyIslandFarDrawCount)
+    }
+
+    /// Returns whether canonical island `index`'s nearest periodic image is currently latched in Far LOD hysteresis.
+    internal func isSkyIslandLatchedFarLOD(index: Int) -> Bool {
+        skyIslandFarLODActiveIndices.contains(index)
+    }
+
+    /// Renders Sky Islands using automatic 2-level LOD with wrap-invariant 100 m hysteresis coordinated beyond the `2150 m`
+    /// tree fade so trees never float on Far LOD terrain and camera wrap across ±3200 m never resets hysteresis!
+    private func drawSkyIslandLODChunks3D(
+        encoder: MTLRenderCommandEncoder,
+        nearBuffer: MTLBuffer?,
+        nearChunks: [SkyMeshChunk],
+        farBuffer: MTLBuffer?,
+        farChunks: [SkyMeshChunk],
+        baseUniforms: RideUniforms,
+        referencePos: SIMD3<Float>,
+        maxDist: Float,
+        farLODEnterDist: Float = MetalRideRenderer.skyIslandFarLODEnterDist,
+        farLODExitDist: Float = MetalRideRenderer.skyIslandFarLODExitDist,
+        frustum: SkyFrustumPlanes? = nil
+    ) {
+        guard let nearVB = nearBuffer, !nearChunks.isEmpty else {
+            lastSkyIslandNearDrawCount = 0
+            lastSkyIslandFarDrawCount = 0
+            return
+        }
+        let hasFar = (farBuffer != nil && farChunks.count == nearChunks.count)
+
+        var nearDraws: [(chunk: SkyMeshChunk, shiftXZ: SIMD2<Float>)] = []
+        var farDraws: [(chunk: SkyMeshChunk, shiftXZ: SIMD2<Float>)] = []
+        nearDraws.reserveCapacity(32)
+        farDraws.reserveCapacity(48)
+        var nextFarIndices: Set<Int> = []
+        nextFarIndices.reserveCapacity(max(16, skyIslandFarLODActiveIndices.count))
+
+        for idx in 0..<nearChunks.count {
+            let nearChunk = nearChunks[idx]
+            guard nearChunk.vertexCount > 0 else { continue }
+            // Wrap-invariant nearest periodic image distance (continuous across ±3200 m camera wrap!)
+            let nearestDelta = SkyIslandsField.wrapDelta3D(from: referencePos, to: nearChunk.center)
+            let nearestSurfaceDist = simd_length(nearestDelta) - nearChunk.boundingRadius
+            let wasFar = skyIslandFarLODActiveIndices.contains(idx)
+            let nearestIsFar = hasFar && farChunks[idx].vertexCount > 0
+                && (wasFar ? (nearestSurfaceDist > farLODExitDist) : (nearestSurfaceDist > farLODEnterDist))
+            if nearestIsFar {
+                nextFarIndices.insert(idx)
+            }
+
+            forEachToroidalImage(center: nearChunk.center, boundR: nearChunk.boundingRadius, near: referencePos, maxDist: maxDist) { shiftXZ, shiftedCenter, dist in
+                if let frustum, !frustum.intersectsSphere(center: shiftedCenter, radius: nearChunk.boundingRadius) {
+                    return
+                }
+                let surfaceDist = dist - nearChunk.boundingRadius
+                let isNearestCopy = abs(surfaceDist - nearestSurfaceDist) < 1.0
+                let useFar = hasFar && farChunks[idx].vertexCount > 0
+                    && (isNearestCopy ? nearestIsFar : (surfaceDist > farLODEnterDist))
+                if useFar {
+                    farDraws.append((farChunks[idx], shiftXZ))
+                } else {
+                    nearDraws.append((nearChunk, shiftXZ))
+                }
+            }
+        }
+        skyIslandFarLODActiveIndices = nextFarIndices
+        lastSkyIslandNearDrawCount = nearDraws.count
+        lastSkyIslandFarDrawCount = farDraws.count
+
+        var lastShift = SIMD2<Float>(Float.nan, Float.nan)
+        var didModifyUniforms = false
+
+        func emitDraws(_ draws: [(chunk: SkyMeshChunk, shiftXZ: SIMD2<Float>)], buffer: MTLBuffer) {
+            guard !draws.isEmpty else { return }
+            encoder.setVertexBuffer(buffer, offset: 0, index: 0)
+            for item in draws {
+                if item.shiftXZ != lastShift {
+                    var chunkUniforms = baseUniforms
+                    chunkUniforms.modelMatrix.columns.3 = SIMD4<Float>(item.shiftXZ.x, 0, item.shiftXZ.y, 1)
+                    encoder.setVertexBytes(&chunkUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                    lastShift = item.shiftXZ
+                    didModifyUniforms = true
+                }
+                encoder.drawPrimitives(type: .triangle, vertexStart: item.chunk.vertexStart, vertexCount: item.chunk.vertexCount)
+            }
+        }
+
+        emitDraws(nearDraws, buffer: nearVB)
+        if let farVB = farBuffer {
+            emitDraws(farDraws, buffer: farVB)
+        }
+
+        if didModifyUniforms {
+            var restored = baseUniforms
+            encoder.setVertexBytes(&restored, length: MemoryLayout<RideUniforms>.stride, index: 1)
+        }
     }
 
     private func drawSkyMeshChunks3D(
@@ -2352,21 +2525,19 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         var lastShift = SIMD2<Float>(Float.nan, Float.nan)
         var didModifyUniforms = false
         for chunk in chunks where chunk.vertexCount > 0 {
-            let shiftXZ = SkyIslandsField.toroidalShiftXZ(for: chunk.center, near: referencePos)
-            let shiftedCenter = SIMD3<Float>(chunk.center.x + shiftXZ.x, chunk.center.y, chunk.center.z + shiftXZ.y)
-            let dist = simd_distance(shiftedCenter, referencePos)
-            guard dist <= maxDist + chunk.boundingRadius else { continue }
-            if let frustum, !frustum.intersectsSphere(center: shiftedCenter, radius: chunk.boundingRadius) {
-                continue
+            forEachToroidalImage(center: chunk.center, boundR: chunk.boundingRadius, near: referencePos, maxDist: maxDist) { shiftXZ, shiftedCenter, _ in
+                if let frustum, !frustum.intersectsSphere(center: shiftedCenter, radius: chunk.boundingRadius) {
+                    return
+                }
+                if shiftXZ != lastShift {
+                    var chunkUniforms = baseUniforms
+                    chunkUniforms.modelMatrix.columns.3 = SIMD4<Float>(shiftXZ.x, 0, shiftXZ.y, 1)
+                    encoder.setVertexBytes(&chunkUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                    lastShift = shiftXZ
+                    didModifyUniforms = true
+                }
+                encoder.drawPrimitives(type: .triangle, vertexStart: chunk.vertexStart, vertexCount: chunk.vertexCount)
             }
-            if shiftXZ != lastShift {
-                var chunkUniforms = baseUniforms
-                chunkUniforms.modelMatrix.columns.3 = SIMD4<Float>(shiftXZ.x, 0, shiftXZ.y, 1)
-                encoder.setVertexBytes(&chunkUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
-                lastShift = shiftXZ
-                didModifyUniforms = true
-            }
-            encoder.drawPrimitives(type: .triangle, vertexStart: chunk.vertexStart, vertexCount: chunk.vertexCount)
         }
         if didModifyUniforms {
             var restored = baseUniforms
@@ -3208,6 +3379,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 ? collectVisibleSkyIslands(referencePos: shadowFocus, maxDist: shadowSkyRadius, frustum: nil)
                 : []
             if isSkyIslands {
+                // Shadow cascades cull strictly within `shadowSkyRadius <= 415 m`, so shadows always use crisp Near LOD geometry.
                 drawSkyMeshChunks3D(
                     encoder: shadowEnc,
                     vertexBuffer: skyIslandVertexBuffer,
@@ -3465,17 +3637,19 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         let glanceBackExtra: Float = min(1.0, abs(camYaw) / 0.75) * 95.0
         let skyFrustum: SkyFrustumPlanes? = isSkyIslands ? SkyFrustumPlanes(viewProjection: vp) : nil
         let visibleSkyIslands: [VisibleSkyIsland] = isSkyIslands
-            ? collectVisibleSkyIslands(referencePos: camPos, maxDist: 3080.0, frustum: skyFrustum)
+            ? collectVisibleSkyIslands(referencePos: camPos, maxDist: 2400.0, frustum: skyFrustum)
             : []
 
         if isSkyIslands {
-            drawSkyMeshChunks3D(
+            drawSkyIslandLODChunks3D(
                 encoder: encoder,
-                vertexBuffer: skyIslandVertexBuffer,
-                chunks: skyIslandChunks,
+                nearBuffer: skyIslandVertexBuffer,
+                nearChunks: skyIslandChunks,
+                farBuffer: skyIslandFarLODVertexBuffer,
+                farChunks: skyIslandFarLODChunks,
                 baseUniforms: uniforms,
                 referencePos: camPos,
-                maxDist: 3080.0,
+                maxDist: 4200.0,
                 frustum: skyFrustum
             )
         } else {
@@ -3807,7 +3981,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 chunks: skyIslandWaterChunks,
                 baseUniforms: uniforms,
                 referencePos: camPos,
-                maxDist: 3100.0,
+                maxDist: MetalRideRenderer.skyIslandWaterMaxDist,
                 frustum: skyFrustum
             )
         }
@@ -3988,7 +4162,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                     chunks: skyEffectsChunks,
                     baseUniforms: uniforms,
                     referencePos: camPos,
-                    maxDist: 3100.0,
+                    maxDist: 3800.0,
                     frustum: skyFrustum
                 )
                 if riderBufForFrame != nil, let wingBuf = riderWingsBufForFrame, !riderWingsScratchVerts.isEmpty {

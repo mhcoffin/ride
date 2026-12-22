@@ -7,18 +7,125 @@ public enum SkyThermalKind: Int, Codable, Sendable, Equatable {
     case downdraft = -1
 }
 
-/// A floating sky island suspended in the cloudscape with craggy underside, lush top meadow, trees & optional waterfall.
+/// Size tier classifying floating sky islands across the 10x archipelago scale spectrum.
+public enum SkyIslandTier: Int, Codable, Sendable, Equatable {
+    /// Small satellite islets & craggy rock spires (`topRadius` ~ 32–75 m, 64–150 m across).
+    case small = 0
+    /// Medium Forest Valley highland islands (`topRadius` ~ 110–220 m, 220–440 m across).
+    case medium = 1
+    /// Colossal Alpine + Forest mega-islands (`topRadius` ~ 320–560 m, 640–1,120 m across, 100–210 m vertical relief).
+    case mega = 2
+}
+
+/// Rich procedural geomorphology sample on a floating sky island's top terrain surface.
+public struct SkyIslandSurfaceSample: Sendable, Equatable {
+    /// Surface height in meters relative to `island.worldPosition.y`.
+    public let y: Float
+    /// Riparian/bank moisture mask `[0...1]` driving mossy banks & damp pebble streambeds.
+    public let moisture: Float
+    /// Positive water depth (meters) inside alpine tarns, spring ponds & meandering streams (`0` on dry ground).
+    public let waterDepth: Float
+    /// Concave drainage gully / couloir mask `[0...1]` (drives deeper shaded forest draws & alpine snow tongues).
+    public let gully: Float
+    /// Angular scree / talus apron mask `[0...1]` beneath steep granite cliff walls.
+    public let talus: Float
+    /// Wind-scoured exposed granite ridge / arête mask `[0...1]` poking sharply through upper slopes & snow.
+    public let ridge: Float
+    /// Carved wooded mountain valley corridor mask `[0...1]`.
+    public let valleyMask: Float
+    /// Approximate upward normal cosine (`n.y` in `[0.25...1.0]`, lower = steeper alpine cliff face).
+    public let normalY: Float
+}
+
+/// Result of evaluating 3D solid clearance of a banked 10 m wingspan aircraft against a `SkyIsland`.
+public struct SkyIslandClearanceSample: Sendable {
+    /// True when any point of the aircraft's horizontal wingspan disk overlaps the island's horizontal footprint.
+    public let overlapsFootprint: Bool
+    /// Conservative maximum solid ceiling (`terrain + local canopy`, island-local Y) across the aircraft's wingspan disk (if overlapping).
+    public let maxLocalTopY: Float
+    /// Conservative minimum solid underside rock floor (island-local Y) across the aircraft's wingspan disk (if overlapping).
+    public let minLocalUndersideY: Float
+    /// Minimum signed 3D clearance in meters (`> 0` strictly clear of terrain, flora & underside; `<= 0` penetrating).
+    public let signedClearance: Float
+    /// True when the aircraft lies above the rim clearance plane (`midLocalY >= -3.5`).
+    public let isAboveRimRegime: Bool
+}
+
+/// Internal precomputed geomorphology layout shared across terrain sampling, multi-keel undersides, water, flora & flight clearance.
+private struct SkyIslandLayout: Sendable {
+    struct PeakLobe: Sendable {
+        let center: SIMD2<Float>
+        let strikeCos: Float
+        let strikeSin: Float
+        let radiusAlong: Float
+        let radiusAcross: Float
+        let height: Float
+        let sharpness: Float
+    }
+
+    struct KeelLobe: Sendable {
+        let center: SIMD2<Float>
+        let radius: Float
+        let depthReach: Float
+        let phase: Float
+    }
+
+    let tier: SkyIslandTier
+    let peakRelief: Float
+    let snowlineLocalY: Float
+    let treelineLocalY: Float
+    let valleyDir: SIMD2<Float>
+    let valleyPerp: SIMD2<Float>
+    let valleyCurveAmp: Float
+    let valleyCurvePhase: Float
+    let valleyHalfWidth: Float
+    let valleyBackY: Float
+    let peaks: (PeakLobe, PeakLobe, PeakLobe)
+    let peakCount: Int
+    let keels: (KeelLobe, KeelLobe, KeelLobe, KeelLobe, KeelLobe)
+    let keelCount: Int
+    let pondCenter: SIMD2<Float>
+    let pondRadius: Float
+    let pondWaterY: Float
+    let s1: Float
+    let s2: Float
+    let s3: Float
+    let meanderSign: Float
+    let noiseSeed: UInt32
+    let chordMargin: Float
+    let maxCanopyTreeH: Float
+
+    @inline(__always)
+    func valleyCenterXZ(atAlong along: Float, topRadius: Float) -> SIMD2<Float> {
+        let u = max(-1.1, min(1.1, along / max(1.0, topRadius)))
+        // Smooth S-curve peaking mid-island and landing strictly on the waterfall rim notch at u = +1.0
+        let bend = sin((u - 1.0) * .pi * 0.5 + valleyCurvePhase * 0.15) * (1.0 - u * u) * valleyCurveAmp
+            + sin(u * .pi + valleyCurvePhase) * (1.0 - min(1.0, abs(u))) * valleyCurveAmp * 0.35
+        return valleyDir * along + valleyPerp * bend
+    }
+
+    @inline(__always)
+    func valleyFloorY(atAlong along: Float, topRadius: Float) -> Float {
+        let t = max(0.0, min(1.0, (along + topRadius) / max(1.0, 2.0 * topRadius))) // 0 = back pass rim, 1 = waterfall lip
+        // Gentle alpine pass profile: slightly elevated saddle at back entrance, cradling the tarn mid-island, sloping down to waterfall lip
+        let smoothSlope = (1.0 - t) * (1.0 - t * 0.35)
+        return max(-0.28, -0.28 + valleyBackY * smoothSlope)
+    }
+}
+
+/// A floating sky island suspended in the cloudscape with complex Alpine/Forest terrain, multi-keel craggy underside,
+/// alpine tarns/streams, treeline-grounded flora & plunging waterfalls.
 public struct SkyIsland: Identifiable, Sendable {
     public let id: Int
-    /// Canonical world-space center of the grassy plateau top surface (X and Z wrapped into `[-halfWorldExtent, +halfWorldExtent)`).
+    /// Canonical world-space center of the rim reference plane (X and Z wrapped into `[-halfWorldExtent, +halfWorldExtent)`).
     public let worldPosition: SIMD3<Float>
-    /// Horizontal radius of the lush grass rim (meters).
+    /// Horizontal radius of the island rim footprint (meters).
     public let topRadius: Float
-    /// Vertical depth of the tapered craggy underside below `worldPosition.y` (meters).
+    /// Vertical depth of the deepest multi-keel craggy underside below `worldPosition.y` (meters).
     public let depth: Float
-    /// Deterministic uniform scale of the crowning hero broadleaf tree (shared with `SkyIslandsMeshBuilder`).
+    /// Deterministic uniform scale of the hero tree archetype (shared with `SkyIslandsMeshBuilder`).
     public let heroTreeScale: Float
-    /// Height of the crowning hero tree canopy above `worldPosition.y` (meters).
+    /// Conservative vertical ceiling above `worldPosition.y` enclosing both mountain peaks and tree canopies (meters).
     public let canopyHeight: Float
     public let hasWaterfall: Bool
     /// Local azimuth angle (radians) around the rim where the waterfall plunges.
@@ -29,6 +136,8 @@ public struct SkyIsland: Identifiable, Sendable {
     /// True for simplified far-vista islands (false for full-detail playable islands).
     public let isOuterVista: Bool
     public let seed: UInt64
+
+    private let layout: SkyIslandLayout
 
     public init(
         id: Int,
@@ -49,14 +158,40 @@ public struct SkyIsland: Identifiable, Sendable {
         self.topRadius = topRadius
         self.depth = depth
         self.heroTreeScale = heroTreeScale
-        self.canopyHeight = canopyHeight
         self.hasWaterfall = hasWaterfall
         self.waterfallAngle = waterfallAngle
         self.waterfallWidth = waterfallWidth
         self.waterfallDrop = waterfallDrop
         self.isOuterVista = isOuterVista
         self.seed = seed
+
+        let computedLayout = Self.makeLayout(
+            topRadius: topRadius,
+            depth: depth,
+            heroTreeScale: heroTreeScale,
+            hasWaterfall: hasWaterfall,
+            waterfallAngle: waterfallAngle,
+            seed: seed
+        )
+        self.layout = computedLayout
+        let minRequiredCanopy = max(
+            computedLayout.peakRelief + 8.0,
+            (computedLayout.tier == .small ? (computedLayout.peakRelief + heroTreeScale * Self.broadleafUnitHeight + 2.0) : (computedLayout.treelineLocalY + computedLayout.maxCanopyTreeH + 4.0))
+        )
+        self.canopyHeight = max(canopyHeight, minRequiredCanopy)
     }
+
+    /// Size classification across the 10x archipelago hierarchy (`small` <= 85 m, `medium` 85–260 m, `mega` >= 260 m).
+    public var sizeTier: SkyIslandTier { layout.tier }
+
+    /// Maximum vertical mountain relief above `worldPosition.y` (meters).
+    public var peakReliefHeight: Float { layout.peakRelief }
+
+    /// Local elevation above `worldPosition.y` where Alpine snowfields begin on medium/mega islands (`999` on small islets).
+    public var snowlineLocalY: Float { layout.snowlineLocalY }
+
+    /// Local elevation above `worldPosition.y` where subalpine trees stop (strictly below `snowlineLocalY` on mega-islands).
+    public var treelineLocalY: Float { layout.treelineLocalY }
 
     /// Conservative tree archetype bounds at scale 1.0 covering broadleaf, birch, and conifer variants.
     public static let broadleafUnitHeight: Float = 14.8
@@ -64,6 +199,201 @@ public struct SkyIsland: Identifiable, Sendable {
     public static let maxCompanionScaleRatio: Float = 0.70
     public static let maxCompanionRadialFrac: Float = 0.64
     public static let maxHeroOffsetFrac: Float = 0.24
+
+    /// Local vertical threshold below which flight clearance switches to the multi-keel underside hull.
+    public static let rimClearanceSplitLocalY: Float = -3.5
+
+    private static func makeLayout(
+        topRadius: Float,
+        depth: Float,
+        heroTreeScale: Float,
+        hasWaterfall: Bool,
+        waterfallAngle: Float,
+        seed: UInt64
+    ) -> SkyIslandLayout {
+        let tier: SkyIslandTier = topRadius < 85.0 ? .small : (topRadius < 260.0 ? .medium : .mega)
+        let u0 = Float((seed >> 4) & 0xFF) / 255.0
+        let u1 = Float((seed >> 12) & 0xFF) / 255.0
+        let u2 = Float((seed >> 20) & 0xFF) / 255.0
+        let u3 = Float((seed >> 28) & 0xFF) / 255.0
+        let u4 = Float((seed >> 36) & 0xFF) / 255.0
+        let u5 = Float((seed >> 44) & 0xFF) / 255.0
+        let u6 = Float((seed >> 52) & 0xFF) / 255.0
+
+        let peakRelief: Float
+        let snowlineLocalY: Float
+        let treelineLocalY: Float
+        let chordMargin: Float
+        let maxCanopyTreeH: Float
+        switch tier {
+        case .small:
+            peakRelief = min(14.0, topRadius * (0.14 + 0.05 * u0))
+            snowlineLocalY = 999.0
+            treelineLocalY = 999.0
+            chordMargin = 1.4
+            maxCanopyTreeH = heroTreeScale * broadleafUnitHeight + 1.5
+        case .medium:
+            peakRelief = max(32.0, min(76.0, topRadius * (0.31 + 0.08 * u0)))
+            snowlineLocalY = max(58.0, peakRelief * 0.96 + 10.0)
+            treelineLocalY = max(30.0, peakRelief * 0.70)
+            chordMargin = 2.4
+            maxCanopyTreeH = min(38.0, heroTreeScale * broadleafUnitHeight + 2.0)
+        case .mega:
+            peakRelief = max(135.0, min(195.0, topRadius * (0.37 + 0.055 * u0)))
+            snowlineLocalY = max(68.0, peakRelief * (0.49 + 0.06 * u1))
+            treelineLocalY = max(44.0, snowlineLocalY - 22.0)
+            chordMargin = max(4.2, topRadius * 0.011)
+            maxCanopyTreeH = min(44.0, heroTreeScale * broadleafUnitHeight + 2.5)
+        }
+
+        let dir = SIMD2<Float>(cos(waterfallAngle), sin(waterfallAngle))
+        let perp = SIMD2<Float>(-dir.y, dir.x)
+        let meanderSign: Float = ((seed & 1) == 0) ? 1.0 : -1.0
+        let valleyCurveAmp: Float = (tier == .small) ? 0.0 : topRadius * (0.065 + 0.045 * u2) * meanderSign
+        let valleyCurvePhase: Float = (u3 - 0.5) * 1.1
+        let valleyHalfWidth: Float = (tier == .mega)
+            ? topRadius * (0.21 + 0.045 * u4)
+            : topRadius * (0.20 + 0.04 * u4)
+        let valleyBackY: Float = (tier == .mega)
+            ? (16.0 + 10.0 * u5)
+            : ((tier == .medium) ? (9.0 + 6.0 * u5) : 4.5)
+
+        // Asymmetric twin / triple alpine mountain massifs flanking the carved valley corridor!
+        let primarySide: Float = ((seed & 2) == 0) ? 1.0 : -1.0
+        let p0Along = topRadius * (-0.04 + 0.24 * u1)
+        let p0Perp = primarySide * topRadius * (0.42 + 0.07 * u2)
+        let p0Center = dir * p0Along + perp * p0Perp
+        let p0Strike = waterfallAngle + primarySide * (0.24 + 0.38 * u3)
+        let peak0 = SkyIslandLayout.PeakLobe(
+            center: p0Center,
+            strikeCos: cos(p0Strike),
+            strikeSin: sin(p0Strike),
+            radiusAlong: topRadius * (0.50 + 0.08 * u4),
+            radiusAcross: topRadius * (0.31 + 0.06 * u5),
+            height: peakRelief * (0.98 + 0.06 * u6),
+            sharpness: tier == .mega ? 1.62 : 1.38
+        )
+
+        let p1Along = topRadius * (-0.10 + 0.28 * u5)
+        let p1Perp = -primarySide * topRadius * (0.41 + 0.08 * u3)
+        let p1Center = dir * p1Along + perp * p1Perp
+        let p1Strike = waterfallAngle - primarySide * (0.22 + 0.44 * u4)
+        let peak1 = SkyIslandLayout.PeakLobe(
+            center: p1Center,
+            strikeCos: cos(p1Strike),
+            strikeSin: sin(p1Strike),
+            radiusAlong: topRadius * (0.46 + 0.09 * u2),
+            radiusAcross: topRadius * (0.29 + 0.06 * u6),
+            height: peakRelief * (0.82 + 0.12 * u2),
+            sharpness: tier == .mega ? 1.56 : 1.34
+        )
+
+        let p2Along = topRadius * (-0.38 + 0.16 * u6)
+        let p2Perp = primarySide * topRadius * (0.34 + 0.10 * u0)
+        let p2Center = dir * p2Along + perp * p2Perp
+        let p2Strike = waterfallAngle + primarySide * (0.72 + 0.35 * u1)
+        let peak2 = SkyIslandLayout.PeakLobe(
+            center: p2Center,
+            strikeCos: cos(p2Strike),
+            strikeSin: sin(p2Strike),
+            radiusAlong: topRadius * (0.36 + 0.08 * u3),
+            radiusAcross: topRadius * (0.25 + 0.05 * u1),
+            height: peakRelief * (0.68 + 0.14 * u4),
+            sharpness: 1.50
+        )
+        let peakCount = (tier == .mega) ? 3 : ((tier == .medium) ? 2 : 0)
+
+        // Asymmetric multi-keel hanging granite roots positioned isostatically beneath the mountain massifs
+        // (broad interlocking craggy rock roots — never a flat-bottomed pan with a narrow center spike!)
+        let keelCount = (tier == .mega) ? 5 : ((tier == .medium) ? 4 : 3)
+        let k0Pos = (tier == .small)
+            ? SIMD2<Float>(cos(u0 * .pi * 2.0) * topRadius * 0.15, sin(u0 * .pi * 2.0) * topRadius * 0.15)
+            : (p0Center * 0.66)
+        let k1Pos = (tier == .small)
+            ? SIMD2<Float>(cos(u0 * .pi * 2.0 + 2.15) * topRadius * 0.38, sin(u0 * .pi * 2.0 + 2.15) * topRadius * 0.38)
+            : (p1Center * 0.68)
+        let k2Pos = (tier == .small)
+            ? SIMD2<Float>(cos(u0 * .pi * 2.0 + 4.30) * topRadius * 0.42, sin(u0 * .pi * 2.0 + 4.30) * topRadius * 0.42)
+            : (tier == .mega
+                ? (p2Center * 0.72)
+                : (dir * (topRadius * (0.28 + 0.10 * u2)) - perp * (primarySide * topRadius * 0.18)))
+        let k3Pos = dir * (topRadius * (0.44 + 0.14 * u3)) + perp * (primarySide * topRadius * 0.42)
+        let k4Pos = dir * (-topRadius * (0.42 + 0.14 * u4)) - perp * (primarySide * topRadius * 0.38)
+
+        let keels = (
+            SkyIslandLayout.KeelLobe(center: k0Pos, radius: topRadius * (tier == .small ? 0.88 : 0.66), depthReach: depth * 1.00, phase: u0 * 6.28),
+            SkyIslandLayout.KeelLobe(center: k1Pos, radius: topRadius * (tier == .small ? 0.62 : 0.60), depthReach: depth * (tier == .small ? 0.76 : 0.90), phase: u1 * 6.28),
+            SkyIslandLayout.KeelLobe(center: k2Pos, radius: topRadius * (tier == .small ? 0.54 : 0.54), depthReach: depth * (tier == .small ? 0.64 : 0.80), phase: u2 * 6.28),
+            SkyIslandLayout.KeelLobe(center: k3Pos, radius: topRadius * 0.52, depthReach: depth * 0.72, phase: u3 * 6.28),
+            SkyIslandLayout.KeelLobe(center: k4Pos, radius: topRadius * 0.50, depthReach: depth * 0.66, phase: u4 * 6.28)
+        )
+
+        // Highland spring pond (small) or glacial alpine tarn cradled inside the carved mountain valley (medium/mega)!
+        let pondCenter: SIMD2<Float>
+        let pondRadius: Float
+        let pondWaterY: Float
+        if tier == .small {
+            let s0 = Float((seed >> 5) & 0xFF) / 255.0
+            let s1p = Float((seed >> 13) & 0xFF) / 255.0
+            let s2p = Float((seed >> 21) & 0xFF) / 255.0
+            let baseAng: Float = hasWaterfall
+                ? (waterfallAngle + .pi + (s0 - 0.5) * 0.85)
+                : (s0 * .pi * 2.0)
+            let offsetFrac: Float = hasWaterfall ? (0.16 + s1p * 0.14) : (0.06 + s1p * 0.14)
+            pondCenter = SIMD2<Float>(cos(baseAng) * topRadius * offsetFrac, sin(baseAng) * topRadius * offsetFrac)
+            pondRadius = topRadius * (0.20 + s2p * 0.08)
+            let baseDome = max(0.0, 1.0 - offsetFrac * offsetFrac) * min(6.2, topRadius * 0.15)
+            pondWaterY = max(0.55, baseDome - 0.50)
+        } else {
+            let tarnAlong = topRadius * (-0.14 + 0.16 * u2)
+            let u = max(-1.1, min(1.1, tarnAlong / max(1.0, topRadius)))
+            let bend = sin((u - 1.0) * .pi * 0.5 + valleyCurvePhase * 0.15) * (1.0 - u * u) * valleyCurveAmp
+                + sin(u * .pi + valleyCurvePhase) * (1.0 - min(1.0, abs(u))) * valleyCurveAmp * 0.35
+            pondCenter = dir * tarnAlong + perp * bend
+            pondRadius = (tier == .mega)
+                ? topRadius * (0.115 + 0.025 * u3)
+                : topRadius * (0.135 + 0.030 * u3)
+            let tFloor = max(0.0, min(1.0, (tarnAlong + topRadius) / max(1.0, 2.0 * topRadius)))
+            let floorY = max(1.2, -0.28 + valleyBackY * (1.0 - tFloor) * (1.0 - tFloor * 0.35))
+            pondWaterY = max(tier == .mega ? 4.8 : 2.2, floorY - 0.55)
+        }
+
+        return SkyIslandLayout(
+            tier: tier,
+            peakRelief: peakRelief,
+            snowlineLocalY: snowlineLocalY,
+            treelineLocalY: treelineLocalY,
+            valleyDir: dir,
+            valleyPerp: perp,
+            valleyCurveAmp: valleyCurveAmp,
+            valleyCurvePhase: valleyCurvePhase,
+            valleyHalfWidth: valleyHalfWidth,
+            valleyBackY: valleyBackY,
+            peaks: (peak0, peak1, peak2),
+            peakCount: peakCount,
+            keels: keels,
+            keelCount: keelCount,
+            pondCenter: pondCenter,
+            pondRadius: pondRadius,
+            pondWaterY: pondWaterY,
+            s1: Float(seed & 0x3FF) * 0.023,
+            s2: Float((seed >> 10) & 0x3FF) * 0.029,
+            s3: Float((seed >> 20) & 0x3FF) * 0.031,
+            meanderSign: meanderSign,
+            noiseSeed: UInt32(truncatingIfNeeded: seed ^ (seed >> 32)),
+            chordMargin: chordMargin,
+            maxCanopyTreeH: maxCanopyTreeH
+        )
+    }
+
+    /// Evaluates the centerline of the carved wooded valley pass (`frac in [-0.95...0.95]`, `-1` back saddle -> `+1` waterfall rim).
+    public func valleyPassCenter(atNormalizedAlong frac: Float) -> (localXZ: SIMD2<Float>, floorY: Float) {
+        let clamped = max(-0.98, min(0.98, frac))
+        let along = clamped * topRadius
+        let xz = layout.valleyCenterXZ(atAlong: along, topRadius: topRadius)
+        let y = topSurfaceSample(localX: xz.x, localZ: xz.y).y
+        return (xz, y)
+    }
 
     /// Deterministic radial outline noise shared by island plateau contours, cliff rock, waterfalls & flora.
     public static func radialNoise(angle: Float, ringFrac: Float, seed: UInt64) -> Float {
@@ -76,49 +406,36 @@ public struct SkyIsland: Identifiable, Sendable {
         return 1.0 + lobe1 + lobe2 + lobe3
     }
 
-    /// Deterministic highland pond center (island-local XZ), radius (meters) & water elevation feeding the island's brook/waterfall.
-    public var pondSpec: (center: SIMD2<Float>, radius: Float, waterY: Float) {
-        let s0 = Float((seed >> 5) & 0xFF) / 255.0
-        let s1 = Float((seed >> 13) & 0xFF) / 255.0
-        let s2 = Float((seed >> 21) & 0xFF) / 255.0
-        // Offset the spring pond opposite the waterfall lip so a meandering stream winds gracefully across the meadow!
-        let baseAng: Float = hasWaterfall
-            ? (waterfallAngle + .pi + (s0 - 0.5) * 0.85)
-            : (s0 * .pi * 2.0)
-        let offsetFrac: Float = hasWaterfall ? (0.16 + s1 * 0.14) : (0.06 + s1 * 0.14)
-        let c = SIMD2<Float>(cos(baseAng) * topRadius * offsetFrac, sin(baseAng) * topRadius * offsetFrac)
-        let r = topRadius * (0.20 + s2 * 0.08)
-        let baseDome = max(0.0, 1.0 - offsetFrac * offsetFrac) * min(6.2, topRadius * 0.15)
-        let waterY = max(0.55, baseDome - 0.50)
-        return (c, r, waterY)
+    /// Conservative horizontal rim radius enclosing the top outer ring and draping moss cushion at azimuth `angle`.
+    public func rimEnvelopeRadius(atAngle angle: Float) -> Float {
+        let rimN = max(0.70, Self.radialNoise(angle: angle, ringFrac: 0.0, seed: seed))
+        return topRadius * rimN * 1.08 + 0.6
     }
 
-    /// Shared meandering brook path geometry from the highland spring pond to the waterfall rim spillway.
-    /// Used identically by terrain carving (`topSurfaceSample`) and water mesh generation (`SkyIslandsMeshBuilder`).
+    /// Deterministic highland pond / glacial alpine tarn center (island-local XZ), radius (meters) & water elevation.
+    public var pondSpec: (center: SIMD2<Float>, radius: Float, waterY: Float) {
+        (layout.pondCenter, layout.pondRadius, layout.pondWaterY)
+    }
+
+    /// Shared meandering brook / mountain stream path geometry from the pond/tarn to the waterfall rim spillway.
     public func brookPathSpec() -> (origin: SIMD2<Float>, dir: SIMD2<Float>, perp: SIMD2<Float>, length: Float, pondWaterY: Float, s2: Float, meanderSign: Float) {
-        let pond = pondSpec
         let dir = SIMD2<Float>(cos(waterfallAngle), sin(waterfallAngle))
         let lipRim = topRadius * Self.radialNoise(angle: waterfallAngle, ringFrac: 0.0, seed: seed) * 1.03
         let lipPt = dir * lipRim
-        let seg = lipPt - pond.center
+        let seg = lipPt - layout.pondCenter
         let segLen = max(2.0, simd_length(seg))
         let segDir = seg / segLen
         let segPerp = SIMD2<Float>(-segDir.y, segDir.x)
-        let s2 = Float((seed >> 10) & 0x3FF) * 0.029
-        let meanderSign: Float = ((seed & 1) == 0) ? 1.0 : -1.0
-        return (pond.center, segDir, segPerp, segLen, pond.waterY, s2, meanderSign)
+        return (layout.pondCenter, segDir, segPerp, segLen, layout.pondWaterY, layout.s2, layout.meanderSign)
     }
 
-    /// Deterministic lobed shoreline radius of the highland spring pond at angle `ang` (radians) around `pondSpec.center`.
-    /// Shared by terrain carving, pond water disc generation, and the meandering brook outlet start `brookOutletU`.
+    /// Deterministic lobed shoreline radius of the highland pond / alpine tarn at angle `ang` around `pondSpec.center`.
     public func pondBoundaryRadius(atAngle ang: Float) -> Float {
-        let s1 = Float(seed & 0x3FF) * 0.023
-        let s2 = Float((seed >> 10) & 0x3FF) * 0.029
-        let lobe = 1.0 + sin(ang * 2.0 + s1) * 0.14 + cos(ang * 3.0 - s2) * 0.09
-        return max(2.2, pondSpec.radius * lobe)
+        let lobe = 1.0 + sin(ang * 2.0 + layout.s1) * 0.14 + cos(ang * 3.0 - layout.s2) * 0.09
+        return max(2.2, layout.pondRadius * lobe)
     }
 
-    /// Normalized brook coordinate `u` where the meandering brook leaves the actual lobed pond shoreline.
+    /// Normalized brook coordinate `u` where the meandering stream leaves the actual lobed pond/tarn shoreline.
     public func brookOutletU() -> Float {
         let spec = brookPathSpec()
         let outletAng = atan2(spec.dir.y, spec.dir.x)
@@ -126,47 +443,59 @@ public struct SkyIsland: Identifiable, Sendable {
         return max(0.05, min(0.62, (lobedR * 0.94) / max(2.0, spec.length)))
     }
 
-    /// Evaluates the shared brook centerline point, surface water elevation, and half-width at normalized `u in [0...1]`.
+    /// Evaluates the shared stream centerline point, surface water elevation, and half-width at normalized `u in [0...1]`.
     public func brookSample(atU uRaw: Float) -> (centerXZ: SIMD2<Float>, waterY: Float, halfWidth: Float, perp: SIMD2<Float>) {
         let u = max(0.0, min(1.0, uRaw))
         let spec = brookPathSpec()
         let uStart = brookOutletU()
         let tDown = max(0.0, min(1.0, (u - uStart) / max(0.1, 1.0 - uStart)))
-        let meanderAmp = topRadius * 0.085 * sin(tDown * .pi)
+        let meanderScale: Float = (layout.tier == .small) ? 0.085 : 0.055
+        let meanderAmp = topRadius * meanderScale * sin(tDown * .pi)
         let meander = sin(tDown * .pi * 2.0 + spec.s2 * 0.5) * meanderAmp * spec.meanderSign
         let centerXZ = spec.origin + spec.dir * (u * spec.length) + spec.perp * meander
-        // Stay level with the spring pond across the outlet (`u <= uStart`), then slope smoothly down to the waterfall lip!
-        let waterY = spec.pondWaterY * (1.0 - tDown * tDown) + (-0.28) * (tDown * tDown)
-        let halfWidth = max(2.8, waterfallWidth * (0.46 + 0.12 * tDown))
+        // Stay level with the tarn/pond across the outlet (`u <= uStart`), then descend smoothly to the waterfall lip!
+        let slopeProfile = (layout.tier == .small) ? (tDown * tDown) : (tDown * (0.45 + 0.55 * tDown))
+        let waterY = spec.pondWaterY * (1.0 - slopeProfile) + (-0.28) * slopeProfile
+        let minHalfW: Float = (layout.tier == .mega) ? max(12.5, topRadius * 0.032) : ((layout.tier == .medium) ? max(6.8, topRadius * 0.044) : 2.8)
+        let halfWidth = max(minHalfW, waterfallWidth * (0.46 + 0.14 * tDown))
         return (centerXZ, waterY, halfWidth, spec.perp)
     }
 
-    /// Conservative analytical upper bound of the smoothly contoured top ground elevation above `worldPosition.y`.
+    /// Conservative analytical upper bound of the top ground elevation above `worldPosition.y`.
     public var maxTopSurfaceHeight: Float {
-        min(6.2, topRadius * 0.15) + min(3.2, topRadius * 0.085) + min(1.3, topRadius * 0.036) + 0.65
+        switch layout.tier {
+        case .small:
+            return min(6.2, topRadius * 0.15) + min(3.2, topRadius * 0.085) + min(1.3, topRadius * 0.036) + 0.65
+        case .medium, .mega:
+            return layout.peakRelief + 6.0
+        }
     }
 
     /// Strict conservative maximum horizontal hull radius across all vertical levels `localY` of this island.
     public var maxHullRadius: Float {
-        let rockPeak = topRadius * 1.48 // strictly >= 1.05 * 1.40 = 1.47 cliff overhang bulge
-        let heroPeak = topRadius * Self.maxHeroOffsetFrac + heroTreeScale * Self.broadleafUnitCrownRadius
-        let compPeak = topRadius * Self.maxCompanionRadialFrac + heroTreeScale * Self.maxCompanionScaleRatio * Self.broadleafUnitCrownRadius
-        return max(rockPeak, max(heroPeak, compPeak)) + 0.15
+        let rockPeak = topRadius * 1.48
+        if layout.tier == .small {
+            let heroPeak = topRadius * Self.maxHeroOffsetFrac + heroTreeScale * Self.broadleafUnitCrownRadius
+            let compPeak = topRadius * Self.maxCompanionRadialFrac + heroTreeScale * Self.maxCompanionScaleRatio * Self.broadleafUnitCrownRadius
+            return max(rockPeak, max(heroPeak, compPeak)) + 0.15
+        }
+        // Medium & mega islands keep all trees well inside the rim so rock overhang (`<= 1.38 R`) bounds everything
+        return rockPeak + 0.5
     }
 
-    /// Conservative 3D bounding sphere enclosing the island cliff, plateau, and tree canopy (for frustum/distance culling).
+    /// Conservative 3D bounding sphere enclosing the island mountain summits, multi-keel cliff underside, and tree canopy.
     public var boundingSphere: (center: SIMD3<Float>, radius: Float) {
-        let midY = worldPosition.y + (canopyHeight - depth) * 0.5
-        let halfH = (canopyHeight + depth) * 0.5 + 4.0
-        let r = hypot(maxHullRadius + 4.0, halfH)
+        let topExtent = max(canopyHeight, maxTopSurfaceHeight + 6.0)
+        let midY = worldPosition.y + (topExtent - depth) * 0.5
+        let halfH = (topExtent + depth) * 0.5 + 6.0
+        let r = hypot(maxHullRadius + 6.0, halfH)
         return (SIMD3<Float>(worldPosition.x, midY, worldPosition.z), r)
     }
 
-    private var hullTopLimit: Float { canopyHeight + 5.0 }
+    private var hullTopLimit: Float { max(canopyHeight, maxTopSurfaceHeight + 4.0) + 5.0 }
     private var hullBotLimit: Float { -depth - 4.5 }
 
-    /// Evaluates the conservative maximum hull radius across a vertical interval `[minLocalY, maxLocalY]`
-    /// (e.g., spanning a banked 10m Gossamer airplane's fuselage & raised wingtips).
+    /// Evaluates the conservative maximum hull radius across a vertical interval `[minLocalY, maxLocalY]`.
     public func maxHullRadius(inLocalYRange minLocalY: Float, _ maxLocalY: Float) -> Float {
         let lo = min(minLocalY, maxLocalY)
         let hi = max(minLocalY, maxLocalY)
@@ -174,9 +503,8 @@ public struct SkyIsland: Identifiable, Sendable {
         var best = max(hullRadius(atLocalY: lo), hullRadius(atLocalY: hi))
         let mid = 0.5 * (lo + hi)
         best = max(best, hullRadius(atLocalY: mid))
-        // Always check critical cliff/rim inflection heights if they lie inside [lo, hi]
         let rimLipY: Float = 0.0
-        let mossBulgeY: Float = -0.07 * depth
+        let mossBulgeY: Float = -0.05 * depth
         if rimLipY >= lo && rimLipY <= hi {
             best = max(best, hullRadius(atLocalY: rimLipY))
         }
@@ -186,32 +514,27 @@ public struct SkyIsland: Identifiable, Sendable {
         return best
     }
 
-    /// Evaluates the smoothly contoured grassy plateau height, bank moisture `[0...1]`, and water depth (`>0` inside pond/stream)
-    /// at island-local `(localX, localZ)`. Shared 1:1 between terrain mesh, water mesh, waterfall lip, and flora placement!
-    public func topSurfaceSample(localX: Float, localZ: Float) -> (y: Float, moisture: Float, waterDepth: Float) {
+    /// Evaluates the multi-scale procedural landscape height, wetness, water depth, gully/talus/ridge masks & slope
+    /// at island-local `(localX, localZ)`. Shared 1:1 between terrain mesh, water mesh, flora placement & 3D flight clearance!
+    public func topSurfaceDetails(localX: Float, localZ: Float) -> SkyIslandSurfaceSample {
         let r = hypot(localX, localZ)
         let ang = atan2(localZ, localX)
         let rimScale = max(0.70, Self.radialNoise(angle: ang, ringFrac: 0.0, seed: seed))
         let rNorm = min(1.06, r / max(1.0, topRadius * rimScale))
 
-        let s1 = Float(seed & 0x3FF) * 0.023
-        let s2 = Float((seed >> 10) & 0x3FF) * 0.029
-        let s3 = Float((seed >> 20) & 0x3FF) * 0.031
-
-        // 1. Pond & brook proximity masks computed first so surrounding hills calm smoothly into water banks (zero floating water!)
-        let pond = pondSpec
-        let dp = SIMD2<Float>(localX - pond.center.x, localZ - pond.center.y)
+        // 1. Pond / Alpine Tarn & Meandering Stream proximity masks (computed first so hills calm cleanly into water banks!)
+        let dp = SIMD2<Float>(localX - layout.pondCenter.x, localZ - layout.pondCenter.y)
         let pondAng = atan2(dp.y, dp.x)
         let pondR = pondBoundaryRadius(atAngle: pondAng)
         let dPond = hypot(dp.x, dp.y)
         let pondBedMask = 1.0 - smoothstepFloat(pondR * 0.72, pondR * 0.96, dPond)
-        let pondEmbankMask = 1.0 - smoothstepFloat(pondR * 1.16, pondR * 1.78, dPond)
+        let pondEmbankMask = 1.0 - smoothstepFloat(pondR * 1.14, pondR * 1.85, dPond)
         let pondWaterMask = 1.0 - smoothstepFloat(pondR * 0.92, pondR * 1.06, dPond)
 
         var chBedMask: Float = 0.0
         var chEmbankMask: Float = 0.0
         var chWaterMask: Float = 0.0
-        var chWaterY: Float = pond.waterY
+        var chWaterY: Float = layout.pondWaterY
         if hasWaterfall {
             let spec = brookPathSpec()
             let rel = SIMD2<Float>(localX, localZ) - spec.origin
@@ -221,64 +544,484 @@ public struct SkyIsland: Identifiable, Sendable {
                 let bs = brookSample(atU: uClamped)
                 let across = abs(simd_dot(SIMD2<Float>(localX, localZ) - bs.centerXZ, bs.perp))
                 let endEnv = smoothstepFloat(-0.04, 0.08, u) * (1.0 - smoothstepFloat(1.03, 1.08, u))
-                chBedMask = (1.0 - smoothstepFloat(bs.halfWidth * 0.62, bs.halfWidth * 0.96, across)) * endEnv
-                chEmbankMask = (1.0 - smoothstepFloat(bs.halfWidth * 1.16, bs.halfWidth * 2.30, across)) * endEnv
-                chWaterMask = (1.0 - smoothstepFloat(bs.halfWidth * 0.88, bs.halfWidth * 1.08, across)) * endEnv
+                chBedMask = (1.0 - smoothstepFloat(bs.halfWidth * 0.68, bs.halfWidth * 1.00, across)) * endEnv
+                chEmbankMask = (1.0 - smoothstepFloat(bs.halfWidth * 1.24, bs.halfWidth * 2.55, across)) * endEnv
+                chWaterMask = (1.0 - smoothstepFloat(bs.halfWidth * 0.90, bs.halfWidth * 1.08, across)) * endEnv
                 chWaterY = bs.waterY
             }
         }
 
-        // 2. Gently domed highland meadow plateau with smooth terraced rolling hills (faded cleanly near water banks)
         let waterCalm = max(pondEmbankMask, chEmbankMask)
-        let domeAmp = min(6.2, topRadius * 0.15)
-        let dome = max(0.0, 1.0 - rNorm * rNorm) * domeAmp
-        let hillEnv = (1.0 - smoothstepFloat(0.58, 1.00, rNorm)) * (1.0 - waterCalm * 0.92)
-        let freq1 = 2.6 / max(12.0, topRadius)
-        let freq2 = 5.4 / max(12.0, topRadius)
-        let hill1 = sin(localX * freq1 + s1) * cos(localZ * freq1 - s2) * min(3.2, topRadius * 0.085)
-        let hill2 = sin((localX * 0.74 + localZ * 0.67) * freq2 + s3) * min(1.3, topRadius * 0.036)
-        let terraceWave = sin(rNorm * .pi * 2.5 + s1 * 0.4) * 0.30 * hillEnv
-        var y = dome + (hill1 + hill2) * hillEnv + terraceWave
 
-        // Frame pond & brook shorelines cleanly above their water surfaces so water NEVER floats above the meadow!
-        let pondBankFloor = pond.waterY + 0.34
+        if layout.tier == .small {
+            // Charming small satellite islet & rock knoll (preserves Phase 1/2 lush emerald meadow scale & character!)
+            let domeAmp = min(6.2, topRadius * 0.15)
+            let dome = max(0.0, 1.0 - rNorm * rNorm) * domeAmp
+            let hillEnv = (1.0 - smoothstepFloat(0.58, 1.00, rNorm)) * (1.0 - waterCalm * 0.92)
+            let freq1 = 2.6 / max(12.0, topRadius)
+            let freq2 = 5.4 / max(12.0, topRadius)
+            let hill1 = sin(localX * freq1 + layout.s1) * cos(localZ * freq1 - layout.s2) * min(3.2, topRadius * 0.085)
+            let hill2 = sin((localX * 0.74 + localZ * 0.67) * freq2 + layout.s3) * min(1.3, topRadius * 0.036)
+            let terraceWave = sin(rNorm * .pi * 2.5 + layout.s1 * 0.4) * 0.30 * hillEnv
+            var y = dome + (hill1 + hill2) * hillEnv + terraceWave
+
+            let pondBankFloor = layout.pondWaterY + 0.34
+            y = y * (1.0 - pondEmbankMask) + max(y, pondBankFloor) * pondEmbankMask
+            if chEmbankMask > 0.001 {
+                let brookBankFloor = chWaterY + 0.32
+                y = y * (1.0 - chEmbankMask) + max(y, brookBankFloor) * chEmbankMask
+            }
+            let pondBedTarget = layout.pondWaterY - (0.55 + 0.85 * (1.0 - smoothstepFloat(0.0, pondR * 0.82, dPond)))
+            y = y * (1.0 - pondBedMask) + min(y, pondBedTarget) * pondBedMask
+            if chBedMask > 0.001 {
+                let brookBedTarget = chWaterY - 1.10
+                y = y * (1.0 - chBedMask) + min(y, brookBedTarget) * chBedMask
+            }
+
+            let rimRoll = smoothstepFloat(0.92, 1.05, rNorm) * (1.0 - chEmbankMask * 0.85)
+            y -= rimRoll * min(1.1, topRadius * 0.032)
+
+            let moisture = min(1.0, max(pondEmbankMask * 0.92, chEmbankMask * 0.90))
+            let pondDepth = max(0.0, layout.pondWaterY - y) * pondWaterMask
+            let brookDepth = hasWaterfall ? (max(0.0, chWaterY - y) * chWaterMask) : 0.0
+            let waterDepth = max(pondDepth, brookDepth)
+            return SkyIslandSurfaceSample(
+                y: y,
+                moisture: moisture,
+                waterDepth: waterDepth,
+                gully: 0.0,
+                talus: 0.0,
+                ridge: 0.0,
+                valleyMask: 1.0,
+                normalY: 0.92
+            )
+        }
+
+        // 2. Complex Alpine High & Forest Valley Landscape (Medium Highland & Colossal Mega-Islands!)
+        let pt = SIMD2<Float>(localX, localZ)
+        let along = simd_dot(pt, layout.valleyDir)
+        let valCenter = layout.valleyCenterXZ(atAlong: along, topRadius: topRadius)
+        let distFromValley = abs(simd_dot(pt - valCenter, layout.valleyPerp))
+
+        // Broad U-shaped glacial valley pass cutting cleanly through the mountain massifs from back saddle to waterfall notch!
+        let vNorm = distFromValley / max(12.0, layout.valleyHalfWidth)
+        let valleyFloorFlat = 1.0 - smoothstepFloat(0.55, 1.55, vNorm)
+        let valleyWallRise = smoothstepFloat(0.45, 2.05, vNorm) // 0 in valley corridor, 1 up on mountain massifs
+        let rimFalloff = 1.0 - smoothstepFloat(0.80, 1.02, rNorm) // foothills & ridges sweep richly out toward the plunging cliff rim!
+
+        // Multi-scale ridged multifractal granite erosion & dendritic drainage gullies (fast branchless integer-hash noise!)
+        let invScale = 1.0 / max(48.0, topRadius * 0.23)
+        let nx = localX * invScale
+        let nz = localZ * invScale
+        let ridgedMacro = skyRidgedFbm2D(nx * 1.15, nz * 1.15, seed: layout.noiseSeed)
+        let ridgedFine = skyRidgedFbm2D(nx * 2.85 + 3.7, nz * 2.85 - 2.1, seed: layout.noiseSeed &+ 7919)
+        let macroFbm = skyFbm2D(nx * 0.72 - 1.9, nz * 0.72 + 4.3, seed: layout.noiseSeed &+ 3571)
+
+        // Evaluate anisotropic twin/triple Alpine mountain massifs with sharp razor arêtes, glacial cirques & radiating spurs!
+        @inline(__always)
+        func evalPeak(_ p: SkyIslandLayout.PeakLobe) -> Float {
+            let d = pt - p.center
+            let uA = (d.x * p.strikeCos + d.y * p.strikeSin) / max(10.0, p.radiusAlong)
+            let uB = (-d.x * p.strikeSin + d.y * p.strikeCos) / max(10.0, p.radiusAcross)
+            // Geological folding bends alpine ridge spines organically (zero symmetric gumdrop cones!)
+            let bend = (macroFbm - 0.5) * 0.34
+            let aFold = uA + bend * 0.55
+            let bFold = uB - bend * 0.90
+            // Sharp triangular/concave arête cross-section across ridge crest + elongated knife-edge spine
+            let ridgeDist = hypot(aFold * 0.88, abs(bFold) * 1.08 + 0.14 * bFold * bFold)
+            if ridgeDist >= 1.28 { return 0.0 }
+            let t = max(0.0, 1.0 - ridgeDist / 1.28)
+            let hornEnv = pow(t, p.sharpness)
+            let areteCrest = exp(-abs(bFold) * 3.8) * exp(-aFold * aFold * 1.35) * (0.12 + 0.14 * ridgedMacro)
+            let ridgeCarve = 0.42 + 0.50 * ridgedMacro + 0.18 * ridgedFine
+            return p.height * (hornEnv * ridgeCarve + areteCrest * t)
+        }
+
+        let h0 = evalPeak(layout.peaks.0)
+        let h1 = evalPeak(layout.peaks.1)
+        let h2 = layout.peakCount >= 3 ? evalPeak(layout.peaks.2) : 0.0
+        let peaksCombined = skySmoothMax(skySmoothMax(h0, h1, layout.peakRelief * 0.08), h2, layout.peakRelief * 0.07)
+
+        // Broad Forest Valley foothill benches, wooded coastal ridges & rocky cliff-rim crags (no empty flat pancake apron!)
+        let foothillBase = layout.peakRelief * (0.14 + 0.13 * macroFbm) * rimFalloff * valleyWallRise
+        let rimBenchMask = smoothstepFloat(0.42, 0.72, rNorm) * (1.0 - smoothstepFloat(0.86, 1.02, rNorm)) * valleyWallRise
+        let rimFoothills = rimBenchMask * (0.35 + 0.65 * ridgedMacro) * (layout.tier == .mega ? 24.0 : 10.0)
+        let mountainH = (peaksCombined * 1.02 + foothillBase + rimFoothills) * rimFalloff * (0.06 + 0.94 * valleyWallRise)
+
+        // Deeply eroded alpine couloirs & drainage ravines descending from granite ridges toward the central valley floor
+        let gullyPattern = 1.0 - ridgedMacro // high in concave ravines between granite ribs
+        let gullyWeight = smoothstepFloat(0.32, 0.84, gullyPattern) * smoothstepFloat(0.16, 0.70, valleyWallRise) * rimFalloff
+        let gullyCarve = gullyWeight * (layout.tier == .mega ? 19.5 : 8.0)
+
+        // Smooth valley floor & gentle meadow hummocks inside the carved pass
+        let valleyBase = layout.valleyFloorY(atAlong: along, topRadius: topRadius)
+        let meadowRoll = (macroFbm - 0.48) * (layout.tier == .mega ? 5.5 : 3.2) * (1.0 - waterCalm * 0.92) * (1.0 - smoothstepFloat(0.84, 1.02, rNorm))
+
+        var y = valleyBase * (1.0 - smoothstepFloat(0.88, 1.03, rNorm)) + max(0.0, mountainH - gullyCarve) + meadowRoll
+
+        // Smooth C1 asymptotic summit soft-cap: strictly bounded <= `layout.peakRelief` (<= 195 m on mega-islands)
+        // with strictly positive slope everywhere so natural alpine horns NEVER clamp into flat tabletop plateaus!
+        let softCap = layout.peakRelief
+        let softKnee = softCap * 0.80
+        if y > softKnee {
+            let span = max(1.0, softCap - softKnee)
+            let over = y - softKnee
+            y = softKnee + span * (over / (over + span))
+        }
+
+        // Frame glacial alpine tarn & meandering stream shorelines cleanly above water so water NEVER floats!
+        let bankLift: Float = (layout.tier == .mega) ? 0.72 : 0.50
+        let pondBankFloor = layout.pondWaterY + bankLift
         y = y * (1.0 - pondEmbankMask) + max(y, pondBankFloor) * pondEmbankMask
         if chEmbankMask > 0.001 {
-            let brookBankFloor = chWaterY + 0.32
+            let brookBankFloor = chWaterY + bankLift * 0.90
             y = y * (1.0 - chEmbankMask) + max(y, brookBankFloor) * chEmbankMask
         }
 
-        // Carve smooth deep pond basin & meandering brook trough cleanly below their water levels
-        let pondBedTarget = pond.waterY - (0.55 + 0.85 * (1.0 - smoothstepFloat(0.0, pondR * 0.82, dPond)))
+        // Carve deep smooth glacial tarn basin & mountain stream channel strictly beneath water surface (zero terrain poke-through!)
+        let tarnDepth: Float = (layout.tier == .mega) ? 2.4 : 1.5
+        let pondBedTarget = layout.pondWaterY - (tarnDepth * 0.55 + tarnDepth * 0.75 * (1.0 - smoothstepFloat(0.0, pondR * 0.82, dPond)))
         y = y * (1.0 - pondBedMask) + min(y, pondBedTarget) * pondBedMask
         if chBedMask > 0.001 {
-            let brookBedTarget = chWaterY - 1.10
+            let streamDepth: Float = (layout.tier == .mega) ? 2.4 : 1.5
+            let brookBedTarget = chWaterY - streamDepth
             y = y * (1.0 - chBedMask) + min(y, brookBedTarget) * chBedMask
         }
 
-        // Gentle overhang roll-off right at the outer dry turf lip (skip inside brook spillway so channel banks stay crisp)
-        let rimRoll = smoothstepFloat(0.92, 1.05, rNorm) * (1.0 - chEmbankMask * 0.85)
-        y -= rimRoll * min(1.1, topRadius * 0.032)
+        // Smooth cliff-lip roll-off right at the outer dry rim (keeping waterfall spillway notch crisp at -0.28 m!)
+        let rimRoll = smoothstepFloat(0.93, 1.05, rNorm) * (1.0 - chEmbankMask * 0.90)
+        y -= rimRoll * min(3.2, topRadius * 0.014)
 
-        let moisture = min(1.0, max(pondEmbankMask * 0.92, chEmbankMask * 0.90))
-        let pondDepth = max(0.0, pond.waterY - y) * pondWaterMask
+        let moisture = min(1.0, max(pondEmbankMask * 0.94, chEmbankMask * 0.92))
+        let pondDepth = max(0.0, layout.pondWaterY - y) * pondWaterMask
         let brookDepth = hasWaterfall ? (max(0.0, chWaterY - y) * chWaterMask) : 0.0
         let waterDepth = max(pondDepth, brookDepth)
 
-        return (y, moisture, waterDepth)
+        // Geomorphological masks driving Alpine High / Forest Valley PBR shading & treeline placement
+        let relElev = max(0.0, y / max(1.0, layout.peakRelief))
+        let ridgeMask = clampFloat(smoothstepFloat(0.42, 0.84, ridgedMacro) * smoothstepFloat(0.18, 0.55, relElev) * (1.0 - valleyFloorFlat * 0.8), 0.0, 1.0)
+        let gullyMask = clampFloat(gullyWeight * (0.45 + 0.55 * smoothstepFloat(0.10, 0.60, relElev)), 0.0, 1.0)
+        let talusMask = clampFloat(smoothstepFloat(0.16, 0.52, relElev) * (1.0 - smoothstepFloat(0.68, 0.92, relElev)) * (0.35 + 0.65 * gullyPattern) * (1.0 - moisture), 0.0, 1.0)
+        // Fast analytical slope estimate for treeline/flora gating
+        let approxSlope = clampFloat(1.0 / hypot(1.0, (mountainH / max(24.0, topRadius * 0.24)) * (0.65 + 0.70 * ridgedMacro)), 0.30, 1.0)
+
+        return SkyIslandSurfaceSample(
+            y: y,
+            moisture: moisture,
+            waterDepth: waterDepth,
+            gully: gullyMask,
+            talus: talusMask,
+            ridge: ridgeMask,
+            valleyMask: valleyFloorFlat,
+            normalY: approxSlope
+        )
     }
 
-    /// Shared tapered craggy cliff profile used by both `SkyIslandsMeshBuilder` and `hullRadius(atLocalY:)`.
+    /// Evaluates the smoothly contoured top terrain height, bank moisture `[0...1]`, and water depth (`>0` inside tarn/stream).
+    public func topSurfaceSample(localX: Float, localZ: Float) -> (y: Float, moisture: Float, waterDepth: Float) {
+        let d = topSurfaceDetails(localX: localX, localZ: localZ)
+        return (d.y, d.moisture, d.waterDepth)
+    }
+
+    /// Evaluates the exact sculpted asymmetric multi-keel underside elevation (negative local Y meters below `worldPosition.y`)
+    /// at island-local `(localX, localZ)`. Shared 1:1 between `SkyIslandsMeshBuilder` (Near & Far LOD) and 3D flight clearance!
+    public func undersideSurfaceY(localX: Float, localZ: Float) -> Float {
+        let r = hypot(localX, localZ)
+        let ang = atan2(localZ, localX)
+        let rimScale = max(0.70, Self.radialNoise(angle: ang, ringFrac: 0.0, seed: seed))
+        let rNorm = min(1.08, r / max(1.0, topRadius * rimScale))
+
+        // Natural steep monumental cliff hull plunging sharply below the rim into broad interlocking hanging granite keels!
+        let invScale = 1.0 / max(32.0, topRadius * 0.34)
+        let crag = skyRidgedFbm2D(localX * invScale + 5.1, localZ * invScale - 3.4, seed: layout.noiseSeed &+ 5113)
+        let strata = sin(rNorm * 13.0 + crag * 2.8 + layout.s1) * 0.055
+        let edgeMask = 1.0 - smoothstepFloat(0.84, 1.04, rNorm)
+        let rClamped = min(1.0, rNorm * 0.955)
+        let r2 = rClamped * rClamped
+        // Small islets taper organically like fractured rock wedges; medium/mega islands plunge steeply into thick monumental cliffs!
+        let rimTap: Float = (layout.tier == .small)
+            ? pow(max(0.0, 1.0 - r2), 0.56)
+            : pow(max(0.0, 1.0 - r2 * r2 * r2), 0.42)
+        let vaultBaseFrac: Float = (layout.tier == .small) ? 0.44 : 0.40
+        let baseVaultDepth = depth * vaultBaseFrac * rimTap * (0.76 + 0.40 * crag + strata)
+
+        // Asymmetric hanging granite mountain-roots / keels merged via smooth-max
+        let pt = SIMD2<Float>(localX, localZ)
+        @inline(__always)
+        func evalKeel(_ k: SkyIslandLayout.KeelLobe) -> Float {
+            let d = pt - k.center
+            let dist = simd_length(d)
+            if dist >= k.radius * 1.18 { return 0.0 }
+            let kAng = atan2(d.y, d.x)
+            let rib = 1.0 + 0.14 * sin(kAng * 3.0 + k.phase) + 0.08 * cos(kAng * 5.0 - k.phase * 1.3)
+            let effR = max(4.0, k.radius * rib)
+            let t = max(0.0, 1.0 - dist / effR)
+            // Broad fractured granite root buttress profile with stepped strata ribs (no skinny spike!)
+            let strataStep = 1.0 + 0.07 * sin(t * 14.0 + k.phase)
+            return k.depthReach * pow(t, 1.18) * strataStep
+        }
+
+        var keelDepth = evalKeel(layout.keels.0)
+        if layout.keelCount >= 2 { keelDepth = skySmoothMax(keelDepth, evalKeel(layout.keels.1), depth * 0.12) }
+        if layout.keelCount >= 3 { keelDepth = skySmoothMax(keelDepth, evalKeel(layout.keels.2), depth * 0.12) }
+        if layout.keelCount >= 4 { keelDepth = skySmoothMax(keelDepth, evalKeel(layout.keels.3), depth * 0.11) }
+        if layout.keelCount >= 5 { keelDepth = skySmoothMax(keelDepth, evalKeel(layout.keels.4), depth * 0.11) }
+
+        let totalDepth = skySmoothMax(baseVaultDepth, keelDepth * (0.28 + 0.72 * edgeMask), depth * 0.13)
+        // Clamp strictly inside `[-depth, -1.5]` inside the island belly
+        let minBellyFloor = 1.5 * (1.0 - smoothstepFloat(0.88, 1.05, rNorm))
+        let clampedDepth = max(minBellyFloor, min(depth, totalDepth))
+        return -clampedDepth
+    }
+
+    /// Conservative analytical local tree/shrub/boulder canopy clearance height (meters above ground) at `(localX, localZ)`.
+    /// Drops cleanly to `0` over open alpine tarns/streams, sheer cliffs, and above alpine treeline so pilots can
+    /// skim over tarns, soar through mountain passes, and glide past snow-capped granite peaks with zero invisible walls!
+    public func localCanopyAddition(localX: Float, localZ: Float) -> Float {
+        let samp = topSurfaceDetails(localX: localX, localZ: localZ)
+        return localCanopyAddition(sample: samp, localX: localX, localZ: localZ)
+    }
+
+    private func localCanopyAddition(sample samp: SkyIslandSurfaceSample, localX: Float, localZ: Float) -> Float {
+        if layout.tier == .small {
+            return samp.waterDepth > 0.02 ? 0.0 : layout.maxCanopyTreeH
+        }
+        let r = hypot(localX, localZ)
+        let ang = atan2(localZ, localX)
+        let rimScale = max(0.70, Self.radialNoise(angle: ang, ringFrac: 0.0, seed: seed))
+        let rNorm = r / max(1.0, topRadius * rimScale)
+        let rimFade = 1.0 - smoothstepFloat(0.86, 0.96, rNorm)
+        if rimFade <= 0.001 { return 0.0 }
+
+        // Open central valley meadow & water corridor clearance:
+        // Keeps the central emerald valley floor, alpine tarn & meandering stream open for exhilarating low valley flight,
+        // framed on both sides by lush Forest Valley woodland climbing up to alpine treeline!
+        let pt = SIMD2<Float>(localX, localZ)
+        let along = simd_dot(pt, layout.valleyDir)
+        let valCenter = layout.valleyCenterXZ(atAlong: along, topRadius: topRadius)
+        let distFromValley = abs(simd_dot(pt - valCenter, layout.valleyPerp))
+        let valleyClearInner = layout.valleyHalfWidth * (layout.tier == .mega ? 0.30 : 0.24)
+        let valleyClearOuter = layout.valleyHalfWidth * (layout.tier == .mega ? 0.56 : 0.48)
+        let valleyCorridorClear = smoothstepFloat(valleyClearInner, valleyClearOuter, distFromValley)
+
+        let dp = SIMD2<Float>(localX - layout.pondCenter.x, localZ - layout.pondCenter.y)
+        let pondR = pondBoundaryRadius(atAngle: atan2(dp.y, dp.x))
+        let dPond = hypot(dp.x, dp.y)
+        var waterClear = min(valleyCorridorClear, smoothstepFloat(pondR * 1.02, pondR * 1.02 + 16.0, dPond))
+        if hasWaterfall {
+            let spec = brookPathSpec()
+            let rel = SIMD2<Float>(localX, localZ) - spec.origin
+            let u = simd_dot(rel, spec.dir) / spec.length
+            // Cover strictly past `rimEnvelopeRadius` (`u <= 1.20`) so stream clearing never switches off discontinuously at the waterfall lip!
+            if u >= -0.05 && u <= 1.20 {
+                let bs = brookSample(atU: max(0.0, min(1.0, u)))
+                let across = abs(simd_dot(SIMD2<Float>(localX, localZ) - bs.centerXZ, bs.perp))
+                let streamClear = smoothstepFloat(bs.halfWidth * 1.05, bs.halfWidth * 1.05 + 16.0, across)
+                waterClear = min(waterClear, streamClear)
+            }
+        }
+        let dryMask = 1.0 - smoothstepFloat(0.0, 0.08, samp.waterDepth)
+        waterClear *= dryMask
+
+        // Strictly zero trees above alpine treeline or on sheer vertical cliffs; gentle boulder/shrub cover below snowline
+        let elevTreeFade = 1.0 - smoothstepFloat(layout.treelineLocalY - 8.0, layout.treelineLocalY + 10.0, samp.y)
+        let slopeTreeFade = smoothstepFloat(0.56, 0.76, samp.normalY)
+        let treeCover = layout.maxCanopyTreeH * waterClear * elevTreeFade * slopeTreeFade * rimFade
+
+        let shrubBoulderCover: Float = dryMask
+            * (4.8 * (1.0 - smoothstepFloat(layout.snowlineLocalY + 12.0, layout.snowlineLocalY + 38.0, samp.y)) * rimFade)
+        return max(treeCover, shrubBoulderCover)
+    }
+
+    /// Strict conservative local solid ceiling (`terrain + local canopy + adaptive concave-ravine chord margin`) in island-local Y.
+    /// Keeps clearance razor-tight in the open valley pass & over alpine tarns while conservatively bounding triangle chords
+    /// bridging deeply incised alpine rock couloirs & sharp granite ridge faces!
+    public func localSolidTopY(localX: Float, localZ: Float) -> Float {
+        let samp = topSurfaceDetails(localX: localX, localZ: localZ)
+        let canopy = localCanopyAddition(sample: samp, localX: localX, localZ: localZ)
+        let ravineChordPad: Float
+        switch layout.tier {
+        case .small:
+            ravineChordPad = 0.0
+        case .medium:
+            ravineChordPad = samp.gully * 6.5 + (1.0 - samp.valleyMask) * 4.8 + samp.ridge * 2.0
+        case .mega:
+            ravineChordPad = samp.gully * 15.5 + (1.0 - samp.valleyMask) * 14.5 + samp.ridge * 5.0
+        }
+        return samp.y + canopy + layout.chordMargin + ravineChordPad
+    }
+
+    /// Strict conservative local underside rock floor (island-local Y) enclosing the multi-keel underside mesh & hanging crag spires
+    /// (including interior & edge-midpoint chords of steep curved cliff/belly triangles!).
+    public func localUndersideFloorY(localX: Float, localZ: Float) -> Float {
+        let rawY = undersideSurfaceY(localX: localX, localZ: localZ)
+        let spirePad: Float = switch layout.tier {
+        case .small: max(4.5, depth * 0.09)
+        case .medium: max(16.8, depth * 0.19)
+        case .mega: max(19.5, depth * 0.165)
+        }
+        return max(-depth - 4.2, rawY - spirePad)
+    }
+
+    /// Evaluates the exact signed horizontal clearance from ALL 13 banked wingspan probes to the curved lobed rim,
+    /// plus the exact outward boundary normal of the lobed rim at the deepest-penetrating (or closest) probe.
+    public func wingRimClearance(
+        relXZ: SIMD2<Float>,
+        wingRadius: Float = RiderMeshBuilder.gossamerWingspanMeters * 0.5 + 0.6
+    ) -> (minGap: Float, outwardDir: SIMD2<Float>) {
+        let rMid = wingRadius * 0.5
+        let diag = wingRadius * 0.70710678
+        let offsets: [SIMD2<Float>] = [
+            .zero,
+            SIMD2<Float>( wingRadius, 0), SIMD2<Float>(-wingRadius, 0),
+            SIMD2<Float>(0,  wingRadius), SIMD2<Float>(0, -wingRadius),
+            SIMD2<Float>( diag,  diag), SIMD2<Float>(-diag,  diag),
+            SIMD2<Float>( diag, -diag), SIMD2<Float>(-diag, -diag),
+            SIMD2<Float>( rMid, 0), SIMD2<Float>(-rMid, 0),
+            SIMD2<Float>(0,  rMid), SIMD2<Float>(0, -rMid)
+        ]
+        var minGap: Float = .greatestFiniteMagnitude
+        var worstQ = relXZ
+        for off in offsets {
+            let q = relXZ + off
+            let qR = simd_length(q)
+            let rimR = rimEnvelopeRadius(atAngle: atan2(q.y, q.x))
+            let gap = qR - rimR
+            if gap < minGap {
+                minGap = gap
+                worstQ = q
+            }
+        }
+        // Outward normal of the curved lobed rim `F(x, z) = |q| - rimEnvelopeRadius(atan2(z, x))` at `worstQ`
+        let eps: Float = 1.5
+        @inline(__always)
+        func rimSDF(_ p: SIMD2<Float>) -> Float {
+            simd_length(p) - rimEnvelopeRadius(atAngle: atan2(p.y, p.x))
+        }
+        let gx = rimSDF(SIMD2<Float>(worstQ.x + eps, worstQ.y)) - rimSDF(SIMD2<Float>(worstQ.x - eps, worstQ.y))
+        let gz = rimSDF(SIMD2<Float>(worstQ.x, worstQ.y + eps)) - rimSDF(SIMD2<Float>(worstQ.x, worstQ.y - eps))
+        let gVec = SIMD2<Float>(gx, gz)
+        let gLen = simd_length(gVec)
+        let outwardDir: SIMD2<Float>
+        if gLen > 1e-4 {
+            outwardDir = gVec / gLen
+        } else {
+            let d = simd_length(relXZ)
+            outwardDir = d > 1e-4 ? (relXZ / d) : SIMD2<Float>(1, 0)
+        }
+        return (minGap, outwardDir)
+    }
+
+    /// Evaluates exact 3D solid clearance of a banked 10 m wingspan aircraft (`wingRadius = 5.6 m`, vertical `[-1.8, +5.8] m`)
+    /// against this island in toroidal world coordinates. Used identically by flight physics and verification tests!
+    public func evaluateAircraftClearance(
+        worldPosition aircraftPos: SIMD3<Float>,
+        wingRadius: Float = RiderMeshBuilder.gossamerWingspanMeters * 0.5 + 0.6
+    ) -> SkyIslandClearanceSample {
+        let relXZ = SkyIslandsField.wrapDeltaXZ(
+            from: SIMD2<Float>(worldPosition.x, worldPosition.z),
+            to: SIMD2<Float>(aircraftPos.x, aircraftPos.z)
+        )
+        let localY = aircraftPos.y - worldPosition.y
+        let botLocalY = localY - 1.8
+        let topLocalY = localY + 5.8
+        let isAboveRim = localY >= Self.rimClearanceSplitLocalY
+
+        // Fast broadphase reject
+        let broadR = maxHullRadius + wingRadius + 4.0
+        if simd_length_squared(relXZ) > broadR * broadR {
+            return SkyIslandClearanceSample(
+                overlapsFootprint: false,
+                maxLocalTopY: -depth - 10.0,
+                minLocalUndersideY: hullTopLimit + 10.0,
+                signedClearance: simd_length(relXZ) - (maxHullRadius + wingRadius),
+                isAboveRimRegime: isAboveRim
+            )
+        }
+
+        // Small islets preserve exact radial hull clearance (seamless compatibility & crisp glide-around feel!)
+        if layout.tier == .small {
+            let hullR = maxHullRadius(inLocalYRange: localY - 1.8, localY + 5.8)
+            let dist = simd_length(relXZ)
+            let clearance = (hullR > 0.001) ? (dist - (hullR + wingRadius)) : 100.0
+            return SkyIslandClearanceSample(
+                overlapsFootprint: hullR > 0.001 && dist < hullR + wingRadius,
+                maxLocalTopY: canopyHeight + 5.0,
+                minLocalUndersideY: -depth - 4.5,
+                signedClearance: clearance,
+                isAboveRimRegime: isAboveRim
+            )
+        }
+
+        // Medium & Colossal Mega-Islands: 13-point banked wingspan disk probe against 3D terrain + canopy + multi-keel underside!
+        let rMid = wingRadius * 0.5
+        let diag = wingRadius * 0.70710678
+        let offsets: [SIMD2<Float>] = [
+            .zero,
+            SIMD2<Float>( wingRadius, 0), SIMD2<Float>(-wingRadius, 0),
+            SIMD2<Float>(0,  wingRadius), SIMD2<Float>(0, -wingRadius),
+            SIMD2<Float>( diag,  diag), SIMD2<Float>(-diag,  diag),
+            SIMD2<Float>( diag, -diag), SIMD2<Float>(-diag, -diag),
+            SIMD2<Float>( rMid, 0), SIMD2<Float>(-rMid, 0),
+            SIMD2<Float>(0,  rMid), SIMD2<Float>(0, -rMid)
+        ]
+
+        var overlaps = false
+        var maxTopY: Float = -depth - 10.0
+        var minBotY: Float = hullTopLimit + 10.0
+        var minHorizMargin: Float = .greatestFiniteMagnitude
+
+        for off in offsets {
+            let q = relXZ + off
+            let qR = simd_length(q)
+            let qAng = atan2(q.y, q.x)
+            // Always preserve the full azimuth footprint `rimR` and let exact local `localSolidTopY` / `localUndersideFloorY`
+            // determine 3D vertical separation — guarantees offset deep keels NEVER escape collision detection!
+            let activeR = rimEnvelopeRadius(atAngle: qAng)
+            minHorizMargin = min(minHorizMargin, qR - activeR)
+            if qR <= activeR {
+                overlaps = true
+                let tY = localSolidTopY(localX: q.x, localZ: q.y)
+                let bY = localUndersideFloorY(localX: q.x, localZ: q.y)
+                if tY > maxTopY { maxTopY = tY }
+                if bY < minBotY { minBotY = bY }
+            }
+        }
+
+        if !overlaps {
+            return SkyIslandClearanceSample(
+                overlapsFootprint: false,
+                maxLocalTopY: maxTopY,
+                minLocalUndersideY: minBotY,
+                signedClearance: max(0.0, minHorizMargin),
+                isAboveRimRegime: isAboveRim
+            )
+        }
+
+        let aboveClear = botLocalY - maxTopY
+        let belowClear = minBotY - topLocalY
+        let signed = max(aboveClear, belowClear)
+        return SkyIslandClearanceSample(
+            overlapsFootprint: true,
+            maxLocalTopY: maxTopY,
+            minLocalUndersideY: minBotY,
+            signedClearance: signed,
+            isAboveRimRegime: isAboveRim
+        )
+    }
+
+    /// Shared cliff overhang profile used for outer moss rim, stepped rock ledges, and conservative underside bounds.
     public static let cliffProfile: [(df: Float, rScale: Float, moss: Float)] = [
-        (0.00, 1.04, 1.00), // overhanging lush turf lip
-        (0.07, 1.05, 0.96), // rounded draping emerald moss cushion
-        (0.15, 0.96, 0.80), // mossy earthen overhang skirt
-        (0.26, 0.87, 0.44), // upper rock shoulder ledge with hanging moss
-        (0.42, 0.73, 0.20), // craggy mid-upper cliff buttress
-        (0.60, 0.53, 0.08), // stepped mid-lower granite crag
-        (0.78, 0.31, 0.03), // lower tapered crag
-        (0.92, 0.13, 0.00), // spire neck
-        (1.00, 0.00, 0.00)  // rocky tip point
+        (0.00, 1.04, 1.00), // overhanging lush turf lip (watertight match to top outer ring!)
+        (0.05, 1.052, 0.96), // rounded draping emerald moss cushion
+        (0.11, 0.995, 0.72), // mossy earthen overhang skirt
+        (0.19, 0.935, 0.32), // upper granite shelf ledge with hanging moss
+        (0.28, 0.855, 0.08), // stepped mid-upper granite buttress
+        (0.42, 0.74, 0.02),  // outer multi-keel belly ring
+        (0.58, 0.58, 0.00),  // mid multi-keel belly ring
+        (0.74, 0.40, 0.00),  // inner multi-keel belly ring
+        (0.88, 0.20, 0.00),  // core belly ring
+        (1.00, 0.00, 0.00)   // center closure vertex
     ]
 
     private static func interpolatedCliffScale(atDepthFrac df: Float) -> Float {
@@ -295,8 +1038,8 @@ public struct SkyIsland: Identifiable, Sendable {
         return 0.0
     }
 
-    /// Exact aerodynamic hull radius enclosing 100% of the island's rendered grass terrain, cliff rock, hanging spires,
-    /// boulders, shrubs, and transformed hero + companion tree groves. Smoothly tapers to 0 at vertical bounds without steps.
+    /// Conservative horizontal radial hull enclosing the island's rendered geometry at height `localY`.
+    /// Used directly for small islets, broadphase culling, thermal/jet separation, and below-rim rock bounds.
     public func hullRadius(atLocalY localY: Float) -> Float {
         let topLimit = hullTopLimit
         let botLimit = hullBotLimit
@@ -304,37 +1047,34 @@ public struct SkyIsland: Identifiable, Sendable {
             return 0
         }
         if localY >= 0 {
-            let domePeak = maxTopSurfaceHeight
-            // 1. Overhanging contoured lush meadow + perimeter boulders & shrubs (matches 1.47R cliff lip at y=0 for C0 continuity!)
-            let domeTop = domePeak + 5.2
-            let domeR = topRadius * 1.47 * (1.0 - smoothstepFloat(domePeak * 0.45, domeTop, localY))
-
-            // 2. Hero crowning tree grove envelope (stays full width through canopy, tapers cleanly at apex)
-            let heroFullR = topRadius * Self.maxHeroOffsetFrac + heroTreeScale * Self.broadleafUnitCrownRadius
-            let heroR = heroFullR * (1.0 - smoothstepFloat(canopyHeight - 1.0, topLimit, localY))
-
-            // 3. Companion broadleaf / birch / conifer grove envelope across the rolling plateau
-            let compTop = domePeak + heroTreeScale * Self.maxCompanionScaleRatio * Self.broadleafUnitHeight
-            let compFullR = topRadius * Self.maxCompanionRadialFrac
-                + heroTreeScale * Self.maxCompanionScaleRatio * Self.broadleafUnitCrownRadius
-            let compR = (topRadius > 10.5)
-                ? compFullR * (1.0 - smoothstepFloat(compTop - 1.0, compTop + 2.8, localY))
-                : 0.0
-
-            return max(domeR, max(heroR, compR))
+            if layout.tier == .small {
+                let domePeak = maxTopSurfaceHeight
+                let domeTop = domePeak + 5.2
+                let domeR = topRadius * 1.47 * (1.0 - smoothstepFloat(domePeak * 0.45, domeTop, localY))
+                let heroFullR = topRadius * Self.maxHeroOffsetFrac + heroTreeScale * Self.broadleafUnitCrownRadius
+                let heroR = heroFullR * (1.0 - smoothstepFloat(canopyHeight - 1.0, topLimit, localY))
+                let compTop = domePeak + heroTreeScale * Self.maxCompanionScaleRatio * Self.broadleafUnitHeight
+                let compFullR = topRadius * Self.maxCompanionRadialFrac
+                    + heroTreeScale * Self.maxCompanionScaleRatio * Self.broadleafUnitCrownRadius
+                let compR = (topRadius > 10.5)
+                    ? compFullR * (1.0 - smoothstepFloat(compTop - 1.0, compTop + 2.8, localY))
+                    : 0.0
+                return max(domeR, max(heroR, compR))
+            } else {
+                // Conservative outer envelope for medium/mega islands (exact 3D valley clearance uses `evaluateAircraftClearance`)
+                let topFade = 1.0 - smoothstepFloat(maxTopSurfaceHeight * 0.65, topLimit, localY)
+                return topRadius * 1.44 * max(0.0, topFade)
+            }
         } else {
             let df = max(0.0, min(1.0, -localY / max(1.0, depth)))
-            // Account for ±0.032*D vertical ledge jitter by evaluating the wider upper neighbor df-0.05
-            let rawScale = max(Self.interpolatedCliffScale(atDepthFrac: max(0.0, df - 0.05)),
+            let rawScale = max(Self.interpolatedCliffScale(atDepthFrac: max(0.0, df - 0.06)),
                                Self.interpolatedCliffScale(atDepthFrac: df))
-            // Smooth continuous tip-offset margin (zero step discontinuity at df=0.80!)
-            let tipOffset = smoothstepFloat(0.70, 0.90, df) * (topRadius * 0.12)
-            // 1.40 strictly encloses radialNoise (<=1.243) * facet (<=1.075) = 1.336 plus smooth tip offset
-            let rockBodyR = topRadius * rawScale * 1.40 + tipOffset
-            // Enclose hanging rocky root-spires tucked beneath the upper cliff (radFrac <= 0.52, spireR <= 0.11, df <= 0.56)
-            let spireFloor = (topRadius * 0.68 + 0.5) * (1.0 - smoothstepFloat(0.56, 0.72, df))
-            let botTaper = smoothstepFloat(botLimit, -depth + 0.5, localY)
-            return max(rockBodyR, spireFloor) * botTaper
+            // Enclose both the thick monumental cliff drop, primary offset keel down to `-depth`, AND broader hanging roots/spires!
+            let primaryKeelFloor = topRadius * (layout.tier == .small ? 0.56 : 0.94)
+            let secondaryKeelFloor = topRadius * (layout.tier == .small ? 0.88 : 1.18) * (1.0 - smoothstepFloat(0.55, 0.95, df))
+            let rockBodyR = topRadius * rawScale * 1.40
+            let botTaper = smoothstepFloat(botLimit, -depth - 0.5, localY)
+            return max(rockBodyR, max(primaryKeelFloor, secondaryKeelFloor)) * botTaper
         }
     }
 }
@@ -1071,11 +1811,6 @@ public struct SkyIslandsField: Sendable {
         var thermals: [SkyThermalZone] = []
         var jetStreams: [SkyJetStream] = []
 
-        let wingspan = RiderMeshBuilder.gossamerWingspanMeters
-        func maxTopDome(radius r: Float) -> Float {
-            min(6.2, r * 0.15) + min(3.2, r * 0.085) + min(1.3, r * 0.036) + 0.65
-        }
-
         func makeIsland(
             id: Int,
             xz: SIMD2<Float>,
@@ -1084,39 +1819,84 @@ public struct SkyIslandsField: Sendable {
             altAboveCloud: Float,
             hasWaterfall: Bool,
             waterfallAngle: Float,
-            isOuterVista: Bool
+            isOuterVista: Bool,
+            explicitSeed: UInt64? = nil
         ) -> SkyIsland {
             let wrappedXZ = wrapXZ(xz)
             let cloudY = tempField.cloudSurfaceHeight(atWorldXZ: wrappedXZ)
-            let depth = radius * depthScale
-            let heroTreeScale = max(1.55, min(2.85, radius * rng.nextRange(0.055, 0.072)))
-            let canopyH = maxTopDome(radius: radius) + heroTreeScale * SkyIsland.broadleafUnitHeight
-            let topPos = SIMD3<Float>(wrappedXZ.x, cloudY + altAboveCloud, wrappedXZ.y)
+            let tier: SkyIslandTier = radius < 85.0 ? .small : (radius < 260.0 ? .medium : .mega)
+            let rawDepth = radius * depthScale
+            // Keep even the deepest multi-keel underside comfortably above abyssFloorY (-180 m) so pilots can swoop beneath!
+            let minBottomY = Self.abyssFloorY + 42.0
+            let topY = cloudY + altAboveCloud
+            let clampedDepth = max(24.0, min(rawDepth, max(28.0, topY - minBottomY)))
+
+            let heroTreeScale: Float
+            let wfWidth: Float
+            let wfDrop: Float
+            switch tier {
+            case .small:
+                heroTreeScale = max(1.55, min(2.75, radius * rng.nextRange(0.048, 0.064)))
+                wfWidth = max(6.0, min(14.0, radius * rng.nextRange(0.18, 0.25)))
+                wfDrop = max(32.0, min(115.0, altAboveCloud + 14.0))
+            case .medium:
+                heroTreeScale = rng.nextRange(2.15, 2.85)
+                wfWidth = max(14.0, min(25.0, radius * rng.nextRange(0.10, 0.14)))
+                wfDrop = max(55.0, min(155.0, clampedDepth * 0.85 + 22.0))
+            case .mega:
+                heroTreeScale = rng.nextRange(2.45, 3.20)
+                wfWidth = max(24.0, min(40.0, radius * rng.nextRange(0.060, 0.085)))
+                wfDrop = max(95.0, min(195.0, clampedDepth * 0.88 + 26.0))
+            }
+
+            let islSeed = explicitSeed ?? rng.next()
+            let topPos = SIMD3<Float>(wrappedXZ.x, topY, wrappedXZ.y)
             return SkyIsland(
                 id: id,
                 worldPosition: topPos,
                 topRadius: radius,
-                depth: depth,
+                depth: clampedDepth,
                 heroTreeScale: heroTreeScale,
-                canopyHeight: canopyH,
+                canopyHeight: 0.0, // SkyIsland.init computes exact conservative peak + canopy ceiling
                 hasWaterfall: hasWaterfall,
                 waterfallAngle: waterfallAngle,
-                waterfallWidth: radius * rng.nextRange(0.18, 0.27),
-                waterfallDrop: max(28.0, min(110.0, altAboveCloud + 10.0)),
+                waterfallWidth: wfWidth,
+                waterfallDrop: wfDrop,
                 isOuterVista: isOuterVista,
-                seed: rng.next()
+                seed: islSeed
             )
+        }
+
+        // Keep opening spawn (0,0), plunging canyon rift (0,-340), and hero cumulus tower flight corridor (-360, -340..-640) clear!
+        func isClearOfHeroCloudCorridors(xz: SIMD2<Float>, maxHullR: Float) -> Bool {
+            if hypot(xz.x, xz.y) < maxHullR + 135.0 { return false }
+            let riftD = wrapDeltaXZ(from: SIMD2<Float>(0.0, -340.0), to: xz)
+            if simd_length(riftD) < maxHullR + 95.0 { return false }
+            let towerD = wrapDeltaXZ(from: SIMD2<Float>(-360.0, -490.0), to: xz)
+            if simd_length(towerD) < maxHullR + 185.0 { return false }
+            return true
         }
 
         var nextIslandID = 0
 
-        // 1A. Guaranteed scenic welcome archipelago framing the opening vista ahead of spawn (0, y, 0) heading -Z.
-        //     Keeps the immediate spawn lane ([-42, +42] x [-95, +35]) open while showcasing meadows, waterfalls & sanctuaries!
+        // 1A. Opening sunny spawn vista showcasing dramatic 10x scale contrast:
+        //     foreground lush small islets (76–96 m) framing the unobstructed sunlit sky corridor straight ahead,
+        //     with a colossal 850 m snow-capped twin-peaked Alpine/Forest mega-island floating high above the cloud sea
+        //     dead center between the flanking cumulus castles — its carved wooded pass, 140 m waterfall & multi-keel
+        //     granite underside immediately greeting the rider!
         let welcomeSpecs: [(xz: SIMD2<Float>, r: Float, depthSc: Float, alt: Float, fall: Bool, fallAng: Float)] = [
-            (SIMD2<Float>(  74.0, -172.0), wingspan * 3.6, 0.88, 28.0, true,  Float.pi * 0.82),
-            (SIMD2<Float>( -96.0, -295.0), wingspan * 4.1, 0.94, 42.0, true,  Float.pi * 0.18),
-            (SIMD2<Float>( 142.0, -475.0), wingspan * 4.5, 1.02, 78.0, true,  Float.pi * 0.72),
-            (SIMD2<Float>(-168.0, -680.0), wingspan * 4.8, 1.04, 58.0, true,  Float.pi * 0.12)
+            // 0: Foreground right small lush islet (receives dramatic 3D cloud shadow from hero cumulus puff!)
+            (SIMD2<Float>(   96.0,  -210.0),  38.0, 0.90,  30.0, true,  2.55),
+            // 1: Midground left small lush islet hovering beside the plunging cloud rift
+            (SIMD2<Float>( -148.0,  -305.0),  48.0, 0.96,  44.0, true,  0.38),
+            // 2: Hero Colossal Mega-Island (850 m wide, ~185 m snow-capped twin/triple peaks, monumental 212 m multi-keel underside!)
+            (SIMD2<Float>(   30.0, -1055.0), 425.0, 0.50, 104.0, true,  1.60),
+            // 3: High orbiting satellite rock islet on Hero Mega-Island's right-front shoulder (10x contrast!)
+            (SIMD2<Float>(  765.0,  -750.0),  46.0, 1.04, 152.0, true,  2.85),
+            // 4: High orbiting satellite islet on Hero Mega-Island's left-front shoulder
+            (SIMD2<Float>( -705.0,  -735.0),  50.0, 0.98, 138.0, true,  0.18),
+            // 5: Mid-distance Forest Valley medium highland island framing the left horizon
+            (SIMD2<Float>( -760.0, -1720.0), 178.0, 0.72,  78.0, true,  0.72)
         ]
         for spec in welcomeSpecs {
             let isl = makeIsland(
@@ -1129,89 +1909,164 @@ public struct SkyIslandsField: Sendable {
                 waterfallAngle: spec.fallAng,
                 isOuterVista: false
             )
-            if isIslandClear(isl, of: islands, padding: 36.0) {
+            if isIslandClear(isl, of: islands, padding: 40.0) {
                 islands.append(isl)
                 nextIslandID += 1
             }
         }
 
-        // 1B. Full 360-degree 6400x6400m archipelago basin (12x12 jittered toroidal cells = 533m cells, ~130-145 grand islands)
-        let gridCells = 12
-        let cellSize = worldExtent / Float(gridCells)
-        for cz in 0..<gridCells {
-            for cx in 0..<gridCells {
-                // Leave ~14% of cells as broad open sunlit cloud bays for soaring circles
-                if rng.nextUnit() < 0.14 { continue }
-
-                let baseX = -halfWorldExtent + (Float(cx) + 0.5) * cellSize
-                let baseZ = -halfWorldExtent + (Float(cz) + 0.5) * cellSize
-                let jitter = cellSize * 0.36
-                let candXZ = wrapXZ(SIMD2<Float>(
-                    baseX + rng.nextRange(-jitter, jitter),
-                    baseZ + rng.nextRange(-jitter, jitter)
-                ))
-
-                // Keep immediate spawn area cleanly clear of islands
-                if hypot(candXZ.x, candXZ.y) < 125.0 { continue }
-
-                let isHighSanctuary = rng.nextUnit() < 0.28
-                let isLowMeadow = !isHighSanctuary && (nextIslandID % 2 == 0)
-                let radius = isHighSanctuary
-                    ? rng.nextRange(wingspan * 3.3, wingspan * 4.9) // 66m - 98m diameter
-                    : rng.nextRange(wingspan * 2.6, wingspan * 4.4) // 52m - 88m diameter
-                let depthSc = rng.nextRange(0.80, 1.08)
-                let altAboveCloud: Float
-                if isHighSanctuary {
-                    altAboveCloud = rng.nextRange(76.0, 128.0)
-                } else if isLowMeadow {
-                    altAboveCloud = rng.nextRange(18.0, 32.0) + radius * depthSc * 0.32
-                } else {
-                    altAboveCloud = rng.nextRange(32.0, 56.0) + radius * depthSc * 0.42
+        // 1B. Colossal Mega-Islands (320–560 m radius => 640–1,120 m across, 100–210 m vertical Alpine mountain relief!)
+        //     Distributed across a 3x3 macro toroidal grid (~2133 m cells) covering all 4 quadrants.
+        let megaGrid = 3
+        let megaCell = worldExtent / Float(megaGrid)
+        var placedTitan = false
+        for mz in 0..<megaGrid {
+            for mx in 0..<megaGrid {
+                let baseX = -halfWorldExtent + (Float(mx) + 0.5) * megaCell
+                let baseZ = -halfWorldExtent + (Float(mz) + 0.5) * megaCell
+                let jitter = megaCell * 0.34
+                for attempt in 0..<18 {
+                    let candXZ = wrapXZ(SIMD2<Float>(
+                        baseX + rng.nextRange(-jitter, jitter),
+                        baseZ + rng.nextRange(-jitter, jitter)
+                    ))
+                    // Guarantee at least one 1+ km titan mega-island (R = 500–560 m => 1,000–1,120 m across!)
+                    let radius: Float = (!placedTitan && attempt < 10)
+                        ? rng.nextRange(500.0, 560.0)
+                        : rng.nextRange(325.0, 545.0)
+                    let depthSc = rng.nextRange(0.46, 0.54)
+                    let altAboveCloud = rng.nextRange(86.0, 120.0)
+                    let isl = makeIsland(
+                        id: nextIslandID,
+                        xz: candXZ,
+                        radius: radius,
+                        depthScale: depthSc,
+                        altAboveCloud: altAboveCloud,
+                        hasWaterfall: true,
+                        waterfallAngle: rng.nextRange(0.0, .pi * 2.0),
+                        isOuterVista: false
+                    )
+                    if isClearOfHeroCloudCorridors(xz: candXZ, maxHullR: isl.maxHullRadius),
+                       isIslandClear(isl, of: islands, padding: 64.0) {
+                        islands.append(isl)
+                        nextIslandID += 1
+                        if radius >= 490.0 { placedTitan = true }
+                        break
+                    }
                 }
-                let isl = makeIsland(
-                    id: nextIslandID,
-                    xz: candXZ,
-                    radius: radius,
-                    depthScale: depthSc,
-                    altAboveCloud: altAboveCloud,
-                    hasWaterfall: rng.nextUnit() < 0.74,
-                    waterfallAngle: rng.nextRange(0.0, .pi * 2.0),
-                    isOuterVista: false
-                )
-                if isIslandClear(isl, of: islands, padding: 38.0) {
-                    islands.append(isl)
-                    nextIslandID += 1
+            }
+        }
+        let megaIslandsSnapshot = islands.filter { $0.sizeTier == .mega }
 
-                    // Occasionally pair a smaller companion island nearby to form scenic archipelago clusters
-                    if rng.nextUnit() < 0.20 {
-                        let pairAng = rng.nextRange(0.0, .pi * 2.0)
-                        let pairDist = rng.nextRange(165.0, 235.0)
-                        let pairXZ = wrapXZ(candXZ + SIMD2<Float>(cos(pairAng) * pairDist, sin(pairAng) * pairDist))
-                        if hypot(pairXZ.x, pairXZ.y) >= 125.0 {
-                            let compR = rng.nextRange(wingspan * 2.5, wingspan * 3.5)
-                            let compDepthSc = rng.nextRange(0.82, 1.08)
-                            let compAlt = rng.nextRange(24.0, 72.0)
-                            let comp = makeIsland(
-                                id: nextIslandID,
-                                xz: pairXZ,
-                                radius: compR,
-                                depthScale: compDepthSc,
-                                altAboveCloud: compAlt,
-                                hasWaterfall: rng.nextUnit() < 0.65,
-                                waterfallAngle: pairAng + .pi + rng.nextRange(-0.5, 0.5),
-                                isOuterVista: false
-                            )
-                            if isIslandClear(comp, of: islands, padding: 36.0) {
-                                islands.append(comp)
-                                nextIslandID += 1
-                            }
-                        }
+        // 1C. Medium Highland Islands (110–220 m radius => 220–440 m across, Forest Valley wooded hills, tarns & waterfalls)
+        let medGrid = 6
+        let medCell = worldExtent / Float(medGrid)
+        for cz in 0..<medGrid {
+            for cx in 0..<medGrid {
+                if rng.nextUnit() < 0.16 { continue }
+                let baseX = -halfWorldExtent + (Float(cx) + 0.5) * medCell
+                let baseZ = -halfWorldExtent + (Float(cz) + 0.5) * medCell
+                let jitter = medCell * 0.42
+                for _ in 0..<12 {
+                    let candXZ = wrapXZ(SIMD2<Float>(
+                        baseX + rng.nextRange(-jitter, jitter),
+                        baseZ + rng.nextRange(-jitter, jitter)
+                    ))
+                    let radius = rng.nextRange(112.0, 218.0)
+                    let depthSc = rng.nextRange(0.62, 0.80)
+                    let altAboveCloud = rng.nextRange(48.0, 98.0)
+                    let isl = makeIsland(
+                        id: nextIslandID,
+                        xz: candXZ,
+                        radius: radius,
+                        depthScale: depthSc,
+                        altAboveCloud: altAboveCloud,
+                        hasWaterfall: rng.nextUnit() < 0.85,
+                        waterfallAngle: rng.nextRange(0.0, .pi * 2.0),
+                        isOuterVista: false
+                    )
+                    if isClearOfHeroCloudCorridors(xz: candXZ, maxHullR: isl.maxHullRadius),
+                       isIslandClear(isl, of: islands, padding: 48.0) {
+                        islands.append(isl)
+                        nextIslandID += 1
+                        break
                     }
                 }
             }
         }
 
-        // 2. Updraft & Downdraft Thermal Columns distributed across the 6400x6400m basin (strictly clear of islands & spawn)
+        // 1D. Clustered Small Satellite Islets & Rock Spires (32–75 m radius) orbiting every colossal mega-island!
+        for mega in megaIslandsSnapshot {
+            let targetSatellites = 3
+            var addedForMega = 0
+            let megaXZ = SIMD2<Float>(mega.worldPosition.x, mega.worldPosition.z)
+            for _ in 0..<18 {
+                if addedForMega >= targetSatellites { break }
+                let satR = rng.nextRange(32.0, 72.0)
+                let ang = rng.nextRange(0.0, .pi * 2.0)
+                let orbitDist = mega.maxHullRadius + satR * 1.48 + rng.nextRange(62.0, 210.0)
+                let candXZ = wrapXZ(megaXZ + SIMD2<Float>(cos(ang) * orbitDist, sin(ang) * orbitDist))
+                let depthSc = rng.nextRange(0.84, 1.14)
+                let highSatellite = (addedForMega % 2 == 1)
+                let altAboveCloud = highSatellite ? rng.nextRange(92.0, 168.0) : rng.nextRange(28.0, 76.0)
+                let isl = makeIsland(
+                    id: nextIslandID,
+                    xz: candXZ,
+                    radius: satR,
+                    depthScale: depthSc,
+                    altAboveCloud: altAboveCloud,
+                    hasWaterfall: rng.nextUnit() < 0.65,
+                    waterfallAngle: ang + .pi + rng.nextRange(-0.6, 0.6),
+                    isOuterVista: false
+                )
+                if isClearOfHeroCloudCorridors(xz: candXZ, maxHullR: isl.maxHullRadius),
+                   isIslandClear(isl, of: islands, padding: 42.0) {
+                    islands.append(isl)
+                    nextIslandID += 1
+                    addedForMega += 1
+                }
+            }
+        }
+
+        // 1E. Open-Basin Small Islets & Crags (32–75 m radius) across open cloud bays and above plunging rifts
+        let smallGrid = 10
+        let smallCell = worldExtent / Float(smallGrid)
+        for cz in 0..<smallGrid {
+            for cx in 0..<smallGrid {
+                if rng.nextUnit() < 0.22 { continue }
+                let baseX = -halfWorldExtent + (Float(cx) + 0.5) * smallCell
+                let baseZ = -halfWorldExtent + (Float(cz) + 0.5) * smallCell
+                let jitter = smallCell * 0.40
+                for _ in 0..<6 {
+                    let candXZ = wrapXZ(SIMD2<Float>(
+                        baseX + rng.nextRange(-jitter, jitter),
+                        baseZ + rng.nextRange(-jitter, jitter)
+                    ))
+                    let radius = rng.nextRange(32.0, 74.0)
+                    let depthSc = rng.nextRange(0.82, 1.12)
+                    let isHighSpire = rng.nextUnit() < 0.30
+                    let altAboveCloud = isHighSpire ? rng.nextRange(82.0, 148.0) : rng.nextRange(24.0, 66.0)
+                    let isl = makeIsland(
+                        id: nextIslandID,
+                        xz: candXZ,
+                        radius: radius,
+                        depthScale: depthSc,
+                        altAboveCloud: altAboveCloud,
+                        hasWaterfall: rng.nextUnit() < 0.68,
+                        waterfallAngle: rng.nextRange(0.0, .pi * 2.0),
+                        isOuterVista: false
+                    )
+                    if isClearOfHeroCloudCorridors(xz: candXZ, maxHullR: isl.maxHullRadius),
+                       isIslandClear(isl, of: islands, padding: 38.0) {
+                        islands.append(isl)
+                        nextIslandID += 1
+                        break
+                    }
+                }
+            }
+        }
+
+        // 2. Updraft & Downdraft Thermal Columns distributed across the 6400x6400m basin (strictly clear of ALL island massifs!)
         var nextThermalID = 0
 
         func tryAddThermal(xz: SIMD2<Float>, kind: SkyThermalKind, radius: Float) -> Bool {
@@ -1220,7 +2075,7 @@ public struct SkyIslandsField: Sendable {
             if hypot(wrappedXZ.x, wrappedXZ.y) < 95.0 { return false }
             let clearOfIslands = !islands.contains { isl in
                 let d = wrapDeltaXZ(from: SIMD2<Float>(isl.worldPosition.x, isl.worldPosition.z), to: wrappedXZ)
-                return simd_length(d) < isl.maxHullRadius + radius + 12.0
+                return simd_length(d) < isl.maxHullRadius + radius + 16.0
             }
             guard clearOfIslands else { return false }
             let clearOfThermals = !thermals.contains { other in
@@ -1229,7 +2084,7 @@ public struct SkyIslandsField: Sendable {
             }
             guard clearOfThermals else { return false }
             let baseCloudY = tempField.cloudSurfaceHeight(atWorldXZ: wrappedXZ)
-            let topY = baseCloudY + (kind == .updraft ? rng.nextRange(128.0, 155.0) : rng.nextRange(138.0, 162.0))
+            let topY = baseCloudY + (kind == .updraft ? rng.nextRange(148.0, 195.0) : rng.nextRange(142.0, 178.0))
             let peakRate: Float = kind == .updraft ? rng.nextRange(9.4, 12.6) : -rng.nextRange(8.2, 10.8)
             thermals.append(SkyThermalZone(
                 id: nextThermalID,
@@ -1246,7 +2101,7 @@ public struct SkyIslandsField: Sendable {
 
         // Guaranteed inviting updraft & downdraft within easy sightseeing range ahead of spawn
         _ = tryAddThermal(xz: SIMD2<Float>(-46.0, -175.0), kind: .updraft, radius: 24.0)
-        _ = tryAddThermal(xz: SIMD2<Float>( 88.0, -335.0), kind: .downdraft, radius: 24.0)
+        _ = tryAddThermal(xz: SIMD2<Float>( 88.0, -345.0), kind: .downdraft, radius: 24.0)
 
         let thermalGrid = 10
         let thermalCell = worldExtent / Float(thermalGrid)
@@ -1257,10 +2112,10 @@ public struct SkyIslandsField: Sendable {
                 placeUpdraft.toggle()
                 let baseX = -halfWorldExtent + (Float(tx) + 0.5) * thermalCell
                 let baseZ = -halfWorldExtent + (Float(tz) + 0.5) * thermalCell
-                for _ in 0..<6 {
+                for _ in 0..<14 {
                     let candXZ = wrapXZ(SIMD2<Float>(
-                        baseX + rng.nextRange(-thermalCell * 0.40, thermalCell * 0.40),
-                        baseZ + rng.nextRange(-thermalCell * 0.40, thermalCell * 0.40)
+                        baseX + rng.nextRange(-thermalCell * 0.44, thermalCell * 0.44),
+                        baseZ + rng.nextRange(-thermalCell * 0.44, thermalCell * 0.44)
                     ))
                     if tryAddThermal(xz: candXZ, kind: kind, radius: rng.nextRange(20.0, 27.0)) {
                         break
@@ -1269,13 +2124,20 @@ public struct SkyIslandsField: Sendable {
             }
         }
 
-        // 3. Sweeping 3D Jet Streams across the 6400x6400m basin (curving luminous wind lanes at varied altitudes)
+        // 3. Sweeping 3D Jet Streams across the 6400x6400m basin (curving luminous wind lanes cleanly clear of all mountain massifs)
         var nextJetID = 0
 
-        func tryAddJetStream(originXZ: SIMD2<Float>, dirAngle: Float, length: Float, altAboveCloud: Float) -> Bool {
+        func tryAddJetStream(
+            originXZ: SIMD2<Float>,
+            dirAngle: Float,
+            length: Float,
+            altAboveCloud: Float,
+            maxSwayAmp: Float? = nil
+        ) -> Bool {
             let dir = SIMD2<Float>(sin(dirAngle), -cos(dirAngle))
             let tubeR = rng.nextRange(16.0, 21.0)
-            let swayAmp = rng.nextRange(14.0, 28.0)
+            let rawSway = rng.nextRange(14.0, 28.0)
+            let swayAmp = maxSwayAmp.map { min($0, rawSway) } ?? rawSway
             let swayPhase = rng.nextRange(0.0, .pi * 2.0)
             let cand = SkyJetStream(
                 id: nextJetID,
@@ -1288,16 +2150,16 @@ public struct SkyIslandsField: Sendable {
                 tubeRadius: tubeR,
                 speedBoost: rng.nextRange(0.72, 0.90)
             )
-            // Keep jet ribbon clear of floating island hulls along sampled stations
-            for step in 0...6 {
-                let u = Float(step) / 6.0
+            // Keep jet ribbon strictly clear of floating island hulls along sampled stations
+            for step in 0...8 {
+                let u = Float(step) / 8.0
                 let pt = cand.continuousCenterPosition(in: tempField, atU: u)
                 let ptXZ = SIMD2<Float>(pt.x, pt.z)
                 for isl in islands {
                     let hullR = isl.maxHullRadius(inLocalYRange: pt.y - isl.worldPosition.y - tubeR, pt.y - isl.worldPosition.y + tubeR)
                     guard hullR > 0.1 else { continue }
                     let d = wrapDeltaXZ(from: SIMD2<Float>(isl.worldPosition.x, isl.worldPosition.z), to: ptXZ)
-                    if simd_length(d) < hullR + tubeR + 8.0 {
+                    if simd_length(d) < hullR + tubeR + 14.0 {
                         return false
                     }
                 }
@@ -1307,21 +2169,21 @@ public struct SkyIslandsField: Sendable {
             return true
         }
 
-        // Guaranteed inviting jet stream visible cleanly ahead down the central channel of the welcome archipelago
-        _ = tryAddJetStream(originXZ: SIMD2<Float>(10.0, -365.0), dirAngle: 0.0, length: 240.0, altAboveCloud: 34.0)
+        // Guaranteed inviting jet stream sweeping cleanly down the open sunlit opening channel between Islets #0/#1 and Hero Mega-Island #2!
+        _ = tryAddJetStream(originXZ: SIMD2<Float>(-22.0, -120.0), dirAngle: 0.05, length: 225.0, altAboveCloud: 36.0, maxSwayAmp: 8.0)
 
-        let jetGrid = 7
+        let jetGrid = 8
         let jetCell = worldExtent / Float(jetGrid)
         for jz in 0..<jetGrid {
             for jx in 0..<jetGrid {
                 let baseX = -halfWorldExtent + (Float(jx) + 0.5) * jetCell
                 let baseZ = -halfWorldExtent + (Float(jz) + 0.5) * jetCell
-                for _ in 0..<6 {
-                    let ox = baseX + rng.nextRange(-jetCell * 0.35, jetCell * 0.35)
-                    let oz = baseZ + rng.nextRange(-jetCell * 0.35, jetCell * 0.35)
+                for _ in 0..<14 {
+                    let ox = baseX + rng.nextRange(-jetCell * 0.42, jetCell * 0.42)
+                    let oz = baseZ + rng.nextRange(-jetCell * 0.42, jetCell * 0.42)
                     if hypot(ox, oz) < 120.0 { continue }
                     let isHigh = (nextJetID % 3 == 1)
-                    let alt: Float = isHigh ? rng.nextRange(64.0, 108.0) : rng.nextRange(20.0, 44.0)
+                    let alt: Float = isHigh ? rng.nextRange(72.0, 128.0) : rng.nextRange(22.0, 48.0)
                     let len = rng.nextRange(230.0, 355.0)
                     let ang = rng.nextRange(0.0, .pi * 2.0)
                     if tryAddJetStream(originXZ: SIMD2<Float>(ox, oz), dirAngle: ang, length: len, altAboveCloud: alt) {
@@ -1339,19 +2201,16 @@ public struct SkyIslandsField: Sendable {
         )
     }
 
+    /// Strict shortest-toroidal horizontal clearance check guaranteeing ZERO pairwise overlap across the 6400×6400 m basin!
     private static func isIslandClear(_ candidate: SkyIsland, of existing: [SkyIsland], padding: Float) -> Bool {
         let wingspanGap = RiderMeshBuilder.gossamerWingspanMeters + 2.4 // >= 2x hardWingMargin clear channel
         let candXZ = SIMD2<Float>(candidate.worldPosition.x, candidate.worldPosition.z)
         for other in existing {
-            let maxSpan = (candidate.topRadius + other.topRadius) * 1.48 + wingspanGap + padding
+            let maxSpan = candidate.maxHullRadius + other.maxHullRadius + wingspanGap + padding
             let otherXZ = SIMD2<Float>(other.worldPosition.x, other.worldPosition.z)
             let d = wrapDeltaXZ(from: otherXZ, to: candXZ)
             if simd_length(d) < maxSpan {
-                // Allow vertical stacking only if cleanly separated vertically (including aircraft vertical clearance)
-                let vertGap = abs(candidate.worldPosition.y - other.worldPosition.y)
-                if vertGap < max(candidate.depth + other.canopyHeight, other.depth + candidate.canopyHeight) + 18.0 {
-                    return false
-                }
+                return false
             }
         }
         return true
@@ -1658,21 +2517,44 @@ public struct SkyFlightController: Sendable {
             return SIMD2<Float>(r.x, r.z)
         }()
 
-        // 3D toroidal island spawn safety loop
+        // 3D toroidal island spawn safety loop (supports spawning directly inside mega-island valley passes!)
         for _ in 0..<5 {
             var changed = false
             for island in field.islands {
-                let localY = spawnY - island.worldPosition.y
-                let hullR = island.maxHullRadius(inLocalYRange: localY - 3.0, localY + 8.5)
-                guard hullR > 0.001 else { continue }
-                let hardR = hullR + hardWingMargin
-                let islXZ = SIMD2<Float>(island.worldPosition.x, island.worldPosition.z)
-                let rel = SkyIslandsField.wrapDeltaXZ(from: islXZ, to: spawnXZ)
-                let dist = simd_length(rel)
-                if dist < hardR {
-                    let dir = dist > 1e-4 ? (rel / dist) : right2D
-                    spawnXZ = SkyIslandsField.wrapXZ(islXZ + dir * (hardR + 0.6))
-                    changed = true
+                let candPos = SIMD3<Float>(spawnXZ.x, spawnY, spawnXZ.y)
+                if island.sizeTier == .small {
+                    let localY = spawnY - island.worldPosition.y
+                    let hullR = island.maxHullRadius(inLocalYRange: localY - 3.0, localY + 8.5)
+                    guard hullR > 0.001 else { continue }
+                    let hardR = hullR + hardWingMargin
+                    let islXZ = SIMD2<Float>(island.worldPosition.x, island.worldPosition.z)
+                    let rel = SkyIslandsField.wrapDeltaXZ(from: islXZ, to: spawnXZ)
+                    let dist = simd_length(rel)
+                    if dist < hardR {
+                        let dir = dist > 1e-4 ? (rel / dist) : right2D
+                        spawnXZ = SkyIslandsField.wrapXZ(islXZ + dir * (hardR + 0.6))
+                        changed = true
+                    }
+                } else {
+                    let clr = island.evaluateAircraftClearance(worldPosition: candPos, wingRadius: hardWingMargin)
+                    guard clr.overlapsFootprint && clr.signedClearance < 0.25 else { continue }
+                    let aboveTargetY = island.worldPosition.y + clr.maxLocalTopY + 1.8 + 0.65
+                    let belowTargetY = island.worldPosition.y + clr.minLocalUndersideY - 5.8 - 0.65
+                    if clr.isAboveRimRegime && aboveTargetY <= SkyIslandsField.skyCeilingY - 2.0 {
+                        spawnY = aboveTargetY
+                        changed = true
+                    } else if !clr.isAboveRimRegime && belowTargetY >= SkyIslandsField.abyssFloorY + 2.0 {
+                        spawnY = belowTargetY
+                        changed = true
+                    } else {
+                        let islXZ = SIMD2<Float>(island.worldPosition.x, island.worldPosition.z)
+                        let rel = SkyIslandsField.wrapDeltaXZ(from: islXZ, to: spawnXZ)
+                        let dist = simd_length(rel)
+                        let dir = dist > 1e-4 ? (rel / dist) : right2D
+                        let rimR = island.rimEnvelopeRadius(atAngle: atan2(dir.y, dir.x))
+                        spawnXZ = SkyIslandsField.wrapXZ(islXZ + dir * (max(rimR, island.maxHullRadius) + hardWingMargin + 0.6))
+                        changed = true
+                    }
                 }
             }
             if !changed { break }
@@ -1914,16 +2796,18 @@ public struct SkyFlightController: Sendable {
             verticalVelocity = min(0.0, verticalVelocity)
         }
 
-        // 5. Smooth 3D Toroidal Aerodynamic Shear Forces around Floating Sky Islands (no corridor walls!)
-        //    Protects the full 10m Gossamer wingspan (`hardWingMargin = 5.6m`) across vertical span [-1.5, +5.2]m.
+        // 5. Smooth 3D Terrain-Following Valley Flight Clearance & Aerodynamic Shear Forces around Floating Sky Islands!
+        //    Protects the full 10 m banked Gossamer wingspan (`hardWingMargin = 5.6 m`, vertical `[-1.8, +5.8] m`)
+        //    while enabling pilots to soar freely through mega-island mountain passes, skim alpine tarns, and dive off waterfalls!
         var shearPeak: Float = 0.0
         var shearSigned: Float = 0.0
         let boundaryThickness: Float = 24.0
         let hardWingMargin: Float = RiderMeshBuilder.gossamerWingspanMeters * 0.5 + 0.6 // 5.6m > 5.0m half-wingspan!
-
-        // 5a. Smooth buoyant canopy-top ridge cushion & vertical-shelf guard
+        let prevXZ = SIMD2<Float>(worldPosition.x, worldPosition.z)
         let prevWorldY = worldPosition.y
-        for island in field.islands {
+
+        // 5a. Small Islets: buoyant canopy-top ridge cushion & vertical-shelf guard (100% continuous glide-around)
+        for island in field.islands where island.sizeTier == .small {
             let islXZ = SIMD2<Float>(island.worldPosition.x, island.worldPosition.z)
             let relXZ = SkyIslandsField.wrapDeltaXZ(from: islXZ, to: nextXZ)
             let maxCheckR = island.maxHullRadius + hardWingMargin + 8.0
@@ -1931,8 +2815,7 @@ public struct SkyFlightController: Sendable {
             guard distSq < maxCheckR * maxCheckR else { continue }
             let distXZ = sqrt(distSq)
 
-            // Buoyant cushion band above the crowning canopy top (smooth rate-limited ridge-lift)
-            let canopyClearY = island.worldPosition.y + island.canopyHeight + 6.6 // canopyClearY - 1.5 > hullTopLimit
+            let canopyClearY = island.worldPosition.y + island.canopyHeight + 6.6
             let canopyTopR = island.maxHullRadius(inLocalYRange: island.canopyHeight - 10.0, island.canopyHeight + 5.0) + hardWingMargin + 6.0
             if canopyClearY <= maxAllowedY && distXZ < canopyTopR && prevWorldY >= canopyClearY - 1.5 {
                 let heightAbove = max(0.0, prevWorldY - canopyClearY)
@@ -1951,13 +2834,11 @@ public struct SkyFlightController: Sendable {
                 continue
             }
 
-            // General vertical-shelf guard: if previous altitude was clear over this XZ and vertical motion alone
-            // would enter a wider hull slice (descending onto companion grove or climbing into overhanging spire), stay clear smoothly!
             if abs(nextWorldY - prevWorldY) > 1e-4 {
                 let prevLocalY = prevWorldY - island.worldPosition.y
                 let nextLocalY = nextWorldY - island.worldPosition.y
-                let prevHullR = island.maxHullRadius(inLocalYRange: prevLocalY - 1.5, prevLocalY + 5.2)
-                let nextHullR = island.maxHullRadius(inLocalYRange: nextLocalY - 1.5, nextLocalY + 5.2)
+                let prevHullR = island.maxHullRadius(inLocalYRange: prevLocalY - 1.8, prevLocalY + 5.8)
+                let nextHullR = island.maxHullRadius(inLocalYRange: nextLocalY - 1.8, nextLocalY + 5.8)
                 let wasClear = (prevHullR <= 0.1) || (distXZ >= prevHullR + hardWingMargin - 0.15)
                 if wasClear && nextHullR > 0.1 && distXZ < nextHullR + hardWingMargin {
                     if nextWorldY < prevWorldY {
@@ -1972,15 +2853,439 @@ public struct SkyFlightController: Sendable {
             }
         }
 
-        func resolveIslandShearPass(pass: Int) {
+        // 5b. Medium & Colossal Mega-Islands: True 3D Terrain-Following Valley Flight Clearance + Multi-Keel Underside Deflection!
+        func resolveTerrainIslandSoftPass() {
             let curFwd3 = Self.forwardVector(forHeading: headingRadians)
             let curRight3 = Self.rightVector(forHeading: headingRadians)
             let curFwd2 = SIMD2<Float>(curFwd3.x, curFwd3.z)
             let curRight2 = SIMD2<Float>(curRight3.x, curRight3.z)
 
-            for island in field.islands {
+            for island in field.islands where island.sizeTier != .small {
+                let islXZ = SIMD2<Float>(island.worldPosition.x, island.worldPosition.z)
+                let relXZ = SkyIslandsField.wrapDeltaXZ(from: islXZ, to: nextXZ)
+                let broadR = island.maxHullRadius + hardWingMargin + 44.0
+                let distSq = simd_length_squared(relXZ)
+                guard distSq < broadR * broadR else { continue }
+
                 let localY = nextWorldY - island.worldPosition.y
-                let hardHullR = island.maxHullRadius(inLocalYRange: localY - 1.5, localY + 5.2)
+                if localY - 1.8 > island.canopyHeight + 24.0 || localY + 5.8 < -island.depth - 24.0 {
+                    continue
+                }
+
+                let clr = island.evaluateAircraftClearance(
+                    worldPosition: SIMD3<Float>(nextXZ.x, nextWorldY, nextXZ.y),
+                    wingRadius: hardWingMargin
+                )
+
+                let prevLocalY = prevWorldY - island.worldPosition.y
+                let closerToTopThanBottom = clr.overlapsFootprint && ((localY - clr.maxLocalTopY) >= (clr.minLocalUndersideY - localY))
+                let inAboveRimRegime = localY >= SkyIsland.rimClearanceSplitLocalY
+                    || prevLocalY >= SkyIsland.rimClearanceSplitLocalY
+                    || closerToTopThanBottom
+
+                if inAboveRimRegime {
+                    // Above-rim valley-flight regime: evaluate local terrain + forward lookahead across full 10 m wingspan!
+                    var aheadMaxTopY = clr.overlapsFootprint ? clr.maxLocalTopY : (-island.depth - 10.0)
+                    var anyAheadOverlaps = clr.overlapsFootprint
+                    var lookContactDist: Float = 36.0
+                    let lookDists: [Float] = [5.0, 12.0, 22.0, 34.0]
+                    for ld in lookDists {
+                        let centerProbe = relXZ + curFwd2 * ld
+                        for wingOff: Float in [-hardWingMargin, 0.0, hardWingMargin] {
+                            let q = centerProbe + curRight2 * wingOff
+                            let qR = simd_length(q)
+                            let rimR = island.rimEnvelopeRadius(atAngle: atan2(q.y, q.x))
+                            if qR <= rimR {
+                                anyAheadOverlaps = true
+                                let topY = island.localSolidTopY(localX: q.x, localZ: q.y)
+                                if topY > aheadMaxTopY {
+                                    aheadMaxTopY = topY
+                                    lookContactDist = min(lookContactDist, ld)
+                                }
+                            }
+                        }
+                    }
+                    guard anyAheadOverlaps else { continue }
+
+                    let botLocalY = localY - 1.8
+                    let curGap = clr.overlapsFootprint ? (botLocalY - clr.maxLocalTopY) : 99.0
+                    let aheadGap = botLocalY - aheadMaxTopY
+
+                    // Approaching a sheer tall outer cliff wall from OUTSIDE the island -> smooth horizontal glide-around
+                    // using the exact 13-probe curved lobed-rim normal (so protruding rim lobes never surprise the wingspan!).
+                    if !clr.overlapsFootprint && (aheadGap < -24.0 || (localY < 6.0 && aheadGap < -6.0)) {
+                        let rimInfo = island.wingRimClearance(relXZ: relXZ, wingRadius: hardWingMargin)
+                        let t = max(0.0, min(1.0, (boundaryThickness - rimInfo.minGap) / max(0.5, boundaryThickness)))
+                        let smoothT = t * t * (3.0 - 2.0 * t)
+                        if smoothT > 0.001 {
+                            let pushDir = rimInfo.outwardDir
+                            let pushSign: Float = simd_dot(pushDir, curRight2) >= 0.0 ? 1.0 : -1.0
+                            let radialSpeed = (10.0 + effectiveSpeed * 1.25) * smoothT
+                            nextXZ = SkyIslandsField.wrapXZ(nextXZ + pushDir * (radialSpeed * clampedDt))
+                            let headOn = -simd_dot(curFwd2, pushDir)
+                            if headOn > 0.02 && effectiveSpeed > 0.5 {
+                                headingRadians = Self.normalizeAngle(headingRadians + pushSign * (0.45 + 0.50 * headOn) * smoothT * clampedDt)
+                            }
+                            if smoothT > shearPeak {
+                                shearPeak = smoothT
+                                shearSigned = pushSign * smoothT
+                            }
+                        }
+                        continue
+                    }
+
+                    // Inside or cresting the mountain landscape: smooth buoyant terrain-following ridge-lift + steep peak deflection!
+                    let minGap = min(curGap, aheadGap)
+                    if minGap < 16.0 {
+                        // Compute horizontal downhill gradient of `localSolidTopY` around aircraft
+                        let gEps: Float = 6.0
+                        let hX0 = island.localSolidTopY(localX: relXZ.x - gEps, localZ: relXZ.y)
+                        let hX1 = island.localSolidTopY(localX: relXZ.x + gEps, localZ: relXZ.y)
+                        let hZ0 = island.localSolidTopY(localX: relXZ.x, localZ: relXZ.y - gEps)
+                        let hZ1 = island.localSolidTopY(localX: relXZ.x, localZ: relXZ.y + gEps)
+                        let grad = SIMD2<Float>((hX1 - hX0) / (2.0 * gEps), (hZ1 - hZ0) / (2.0 * gEps))
+                        let gradMag = simd_length(grad)
+
+                        // Smooth vertical ridge-lift cushion over valleys, tarns & slopes (never a hard jolt!)
+                        if curGap < 15.0 && verticalVelocity < 0.0 {
+                            let cushionT = 1.0 - smoothstepFloat(0.0, 15.0, max(0.0, curGap))
+                            let dampedV = verticalVelocity * (1.0 - cushionT * 0.88)
+                            verticalVelocity += (dampedV - verticalVelocity) * (1.0 - exp(-clampedDt * 12.0))
+                            nextWorldY = max(minAllowedY, prevWorldY + verticalVelocity * clampedDt)
+                        }
+                        if aheadGap < 9.0 {
+                            let prox = 1.0 - smoothstepFloat(0.0, 9.0, max(0.0, aheadGap))
+                            let neededClimb = max(0.0, (aheadMaxTopY + 3.2) - botLocalY)
+                            let targetLiftMS = min(13.5, neededClimb / max(0.8, lookContactDist / max(4.0, effectiveSpeed)) + 2.5 * prox)
+                            if verticalVelocity < targetLiftMS {
+                                verticalVelocity += (targetLiftMS - verticalVelocity) * (1.0 - exp(-clampedDt * 6.5))
+                            }
+                            let liftedY = min(maxAllowedY, prevWorldY + verticalVelocity * clampedDt)
+                            if liftedY > nextWorldY { nextWorldY = liftedY }
+                        }
+
+                        // Steep mountain wall / peak face deflection -> glide smoothly downhill back into open valley air!
+                        if gradMag > 0.30 {
+                            let downhillDir = -grad / gradMag
+                            let steepW = smoothstepFloat(0.30, 1.10, gradMag)
+                            let proxW = 1.0 - smoothstepFloat(0.0, 16.0, max(0.0, minGap))
+                            let latStrength = steepW * proxW
+                            if latStrength > 0.005 {
+                                let pushSign: Float = simd_dot(downhillDir, curRight2) >= 0.0 ? 1.0 : -1.0
+                                let latSpeed = (8.5 + effectiveSpeed * 1.15) * latStrength
+                                // Cap the push component opposing heading so head-on mountain slopes deflect smoothly without hovering/freezing!
+                                var pushV = downhillDir * latSpeed
+                                let back = simd_dot(pushV, curFwd2)
+                                let backCap = -0.60 * effectiveSpeed
+                                if back < backCap { pushV += curFwd2 * (backCap - back) }
+                                nextXZ = SkyIslandsField.wrapXZ(nextXZ + pushV * clampedDt)
+                                let uphillDot = -simd_dot(curFwd2, downhillDir)
+                                if uphillDot > 0.02 && effectiveSpeed > 0.5 {
+                                    headingRadians = Self.normalizeAngle(headingRadians + pushSign * (0.42 + 0.52 * uphillDot) * latStrength * clampedDt)
+                                }
+                                if latStrength * 0.85 > shearPeak {
+                                    shearPeak = latStrength * 0.85
+                                    shearSigned = pushSign * latStrength * 0.85
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Below-rim underside regime: full forward lookahead & smooth keel-flank deflection mirroring above-rim flight!
+                    let nextTopLocalY = (nextWorldY + 5.8) - island.worldPosition.y
+                    var aheadMinBotY = clr.overlapsFootprint ? clr.minLocalUndersideY : (island.canopyHeight + 10.0)
+                    var anyAheadOverlaps = clr.overlapsFootprint
+                    var lookContactDist: Float = 36.0
+                    let lookDists: [Float] = [5.0, 12.0, 22.0, 34.0]
+                    for ld in lookDists {
+                        let centerProbe = relXZ + curFwd2 * ld
+                        for wingOff: Float in [-hardWingMargin, 0.0, hardWingMargin] {
+                            let q = centerProbe + curRight2 * wingOff
+                            let qR = simd_length(q)
+                            let rimR = island.rimEnvelopeRadius(atAngle: atan2(q.y, q.x))
+                            if qR <= rimR {
+                                anyAheadOverlaps = true
+                                let botY = island.localUndersideFloorY(localX: q.x, localZ: q.y)
+                                if botY < aheadMinBotY {
+                                    aheadMinBotY = botY
+                                    lookContactDist = min(lookContactDist, ld)
+                                }
+                            }
+                        }
+                    }
+                    guard anyAheadOverlaps else { continue }
+
+                    let curGapBelow = clr.overlapsFootprint ? (clr.minLocalUndersideY - nextTopLocalY) : 99.0
+                    let aheadGapBelow = aheadMinBotY - nextTopLocalY
+
+                    // Approaching a monumental vertical cliff wall from OUTSIDE the island -> smooth curved-rim glide-around!
+                    if !clr.overlapsFootprint && aheadGapBelow < -18.0 {
+                        let rimInfo = island.wingRimClearance(relXZ: relXZ, wingRadius: hardWingMargin)
+                        let t = max(0.0, min(1.0, (boundaryThickness - rimInfo.minGap) / max(0.5, boundaryThickness)))
+                        let smoothT = t * t * (3.0 - 2.0 * t)
+                        if smoothT > 0.001 {
+                            let pushDir = rimInfo.outwardDir
+                            let pushSign: Float = simd_dot(pushDir, curRight2) >= 0.0 ? 1.0 : -1.0
+                            let radialSpeed = (12.0 + effectiveSpeed * 1.40) * smoothT
+                            nextXZ = SkyIslandsField.wrapXZ(nextXZ + pushDir * (radialSpeed * clampedDt))
+                            let headOn = -simd_dot(curFwd2, pushDir)
+                            if headOn > 0.02 && effectiveSpeed > 0.5 {
+                                headingRadians = Self.normalizeAngle(headingRadians + pushSign * (0.48 + 0.55 * headOn) * smoothT * clampedDt)
+                            }
+                            if smoothT > shearPeak {
+                                shearPeak = smoothT
+                                shearSigned = pushSign * smoothT
+                            }
+                        }
+                        continue
+                    }
+
+                    // Swooping beneath vaulted arches & offset hanging keels: smooth climb damping, proactive dive, and keel deflection!
+                    let minGapBelow = min(curGapBelow, aheadGapBelow)
+                    if minGapBelow < 18.0 {
+                        if curGapBelow < 16.0 && verticalVelocity > 0.0 {
+                            let cushionT = 1.0 - smoothstepFloat(0.0, 16.0, max(0.0, curGapBelow))
+                            let dampedV = verticalVelocity * (1.0 - cushionT * 0.90)
+                            verticalVelocity += (dampedV - verticalVelocity) * (1.0 - exp(-clampedDt * 12.0))
+                            nextWorldY = max(minAllowedY, prevWorldY + verticalVelocity * clampedDt)
+                            shearPeak = max(shearPeak, cushionT * 0.35)
+                        }
+                        if aheadGapBelow < 11.0 {
+                            let prox = 1.0 - smoothstepFloat(0.0, 11.0, max(0.0, aheadGapBelow))
+                            let neededDrop = max(0.0, nextTopLocalY - (aheadMinBotY - 3.2))
+                            let targetDiveMS = -min(16.0, neededDrop / max(0.65, lookContactDist / max(4.0, effectiveSpeed)) + 2.5 * prox)
+                            if verticalVelocity > targetDiveMS {
+                                verticalVelocity += (targetDiveMS - verticalVelocity) * (1.0 - exp(-clampedDt * 7.5))
+                            }
+                            let divedY = max(minAllowedY, prevWorldY + verticalVelocity * clampedDt)
+                            if divedY < nextWorldY { nextWorldY = divedY }
+                            shearPeak = max(shearPeak, prox * 0.40)
+                        }
+
+                        // Horizontal gradient of `localUndersideFloorY`: points toward HIGHER (shallower/open) underside air!
+                        let gEps: Float = 6.0
+                        let bX0 = island.localUndersideFloorY(localX: relXZ.x - gEps, localZ: relXZ.y)
+                        let bX1 = island.localUndersideFloorY(localX: relXZ.x + gEps, localZ: relXZ.y)
+                        let bZ0 = island.localUndersideFloorY(localX: relXZ.x, localZ: relXZ.y - gEps)
+                        let bZ1 = island.localUndersideFloorY(localX: relXZ.x, localZ: relXZ.y + gEps)
+                        let openGrad = SIMD2<Float>((bX1 - bX0) / (2.0 * gEps), (bZ1 - bZ0) / (2.0 * gEps))
+                        let gradMag = simd_length(openGrad)
+                        if gradMag > 0.25 {
+                            let awayFromKeel = openGrad / gradMag
+                            let steepW = smoothstepFloat(0.25, 1.00, gradMag)
+                            let proxW = 1.0 - smoothstepFloat(0.0, 18.0, max(0.0, minGapBelow))
+                            let latStrength = steepW * proxW
+                            if latStrength > 0.005 {
+                                let pushSign: Float = simd_dot(awayFromKeel, curRight2) >= 0.0 ? 1.0 : -1.0
+                                let latSpeed = (9.5 + effectiveSpeed * 1.25) * latStrength
+                                // Cap the push component opposing heading so underside keel flanks deflect smoothly without hovering/freezing!
+                                var pushV = awayFromKeel * latSpeed
+                                let back = simd_dot(pushV, curFwd2)
+                                let backCap = -0.60 * effectiveSpeed
+                                if back < backCap { pushV += curFwd2 * (backCap - back) }
+                                nextXZ = SkyIslandsField.wrapXZ(nextXZ + pushV * clampedDt)
+                                let intoKeelDot = -simd_dot(curFwd2, awayFromKeel)
+                                if intoKeelDot > 0.02 && effectiveSpeed > 0.5 {
+                                    headingRadians = Self.normalizeAngle(headingRadians + pushSign * (0.45 + 0.55 * intoKeelDot) * latStrength * clampedDt)
+                                }
+                                if latStrength * 0.85 > shearPeak {
+                                    shearPeak = latStrength * 0.85
+                                    shearSigned = pushSign * latStrength * 0.85
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        func resolveTerrainIslandHardPass() {
+            let curFwd3 = Self.forwardVector(forHeading: headingRadians)
+            let curFwd2 = SIMD2<Float>(curFwd3.x, curFwd3.z)
+            let curRight3 = Self.rightVector(forHeading: headingRadians)
+            let curRight2 = SIMD2<Float>(curRight3.x, curRight3.z)
+            for island in field.islands where island.sizeTier != .small {
+                let islXZ = SIMD2<Float>(island.worldPosition.x, island.worldPosition.z)
+                let relXZ = SkyIslandsField.wrapDeltaXZ(from: islXZ, to: nextXZ)
+                let broadR = island.maxHullRadius + hardWingMargin + 8.0
+                guard simd_length_squared(relXZ) < broadR * broadR else { continue }
+
+                let clr = island.evaluateAircraftClearance(
+                    worldPosition: SIMD3<Float>(nextXZ.x, nextWorldY, nextXZ.y),
+                    wingRadius: hardWingMargin
+                )
+                guard clr.overlapsFootprint && clr.signedClearance < 0.05 else { continue }
+
+                let aboveTargetY = island.worldPosition.y + clr.maxLocalTopY + 1.8 + 0.12
+                let belowTargetY = island.worldPosition.y + clr.minLocalUndersideY - 5.8 - 0.12
+                let canPushUp = aboveTargetY <= maxAllowedY
+                let canPushDown = belowTargetY >= minAllowedY
+                let upDist = canPushUp ? max(0.0, aboveTargetY - nextWorldY) : Float.greatestFiniteMagnitude
+                let downDist = canPushDown ? max(0.0, nextWorldY - belowTargetY) : Float.greatestFiniteMagnitude
+
+                // 1. Evaluate exact 13-probe curved-rim lateral escape (never uses center-azimuth-only `rimR`!).
+                let rimInfo = island.wingRimClearance(relXZ: relXZ, wingRadius: hardWingMargin)
+                let pushSign: Float = simd_dot(rimInfo.outwardDir, curRight2) >= 0.0 ? 1.0 : -1.0
+                let trueOutDist = max(0.0, -rimInfo.minGap + 0.18)
+
+                if trueOutDist > 0.0 && trueOutDist <= 3.2 && trueOutDist < min(upDist, downDist) {
+                    var candXZ = nextXZ
+                    var totalPushed: Float = 0.0
+                    var clearedOutward = false
+                    for _ in 0..<3 {
+                        let cRel = SkyIslandsField.wrapDeltaXZ(from: islXZ, to: candXZ)
+                        let cRim = island.wingRimClearance(relXZ: cRel, wingRadius: hardWingMargin)
+                        let need = max(0.0, -cRim.minGap + 0.15)
+                        if need <= 1e-3 {
+                            clearedOutward = true
+                            break
+                        }
+                        let step = min(need, max(0.0, 3.4 - totalPushed))
+                        if step <= 1e-4 { break }
+                        candXZ = SkyIslandsField.wrapXZ(candXZ + cRim.outwardDir * step)
+                        totalPushed += step
+                    }
+                    if clearedOutward || island.evaluateAircraftClearance(
+                        worldPosition: SIMD3<Float>(candXZ.x, nextWorldY, candXZ.y),
+                        wingRadius: hardWingMargin
+                    ).signedClearance >= 0.0 {
+                        nextXZ = candXZ
+                        shearPeak = 1.0
+                        shearSigned = pushSign
+                        continue
+                    }
+                }
+
+                // 2. Smooth bounded vertical resolution when vertical gap is small (`<= 1.35 m`).
+                let minVertDist = min(upDist, downDist)
+                if minVertDist <= 1.35 {
+                    if upDist <= downDist && canPushUp {
+                        nextWorldY = max(nextWorldY, aboveTargetY)
+                        verticalVelocity = max(0.0, verticalVelocity)
+                        shearPeak = max(shearPeak, 0.45)
+                        continue
+                    } else if canPushDown {
+                        nextWorldY = min(nextWorldY, belowTargetY)
+                        verticalVelocity = min(0.0, verticalVelocity)
+                        shearPeak = max(shearPeak, 0.45)
+                        continue
+                    }
+                }
+
+                // 3. Large vertical step (`> 1.35 m`, e.g. grazing a curved rim lobe diagonally):
+                //    preserve the largest safe horizontal movement fraction + glide tangentially along the rim
+                //    while smoothly climbing/descending (ZERO vertical teleports & ZERO residual clearance violation!).
+                let stepDeltaXZ = SkyIslandsField.wrapDeltaXZ(from: prevXZ, to: nextXZ)
+                let prevClrAtNextY = island.evaluateAircraftClearance(
+                    worldPosition: SIMD3<Float>(prevXZ.x, nextWorldY, prevXZ.y),
+                    wingRadius: hardWingMargin
+                )
+                let prevClrAtPrevY = island.evaluateAircraftClearance(
+                    worldPosition: SIMD3<Float>(prevXZ.x, prevWorldY, prevXZ.y),
+                    wingRadius: hardWingMargin
+                )
+                let usePrevY = !(!prevClrAtNextY.overlapsFootprint || prevClrAtNextY.signedClearance >= 0.0)
+                    && (!prevClrAtPrevY.overlapsFootprint || prevClrAtPrevY.signedClearance >= 0.0)
+                if (!prevClrAtNextY.overlapsFootprint || prevClrAtNextY.signedClearance >= 0.0) || usePrevY {
+                    let safeBaseY = usePrevY ? prevWorldY : nextWorldY
+                    var lo: Float = 0.0
+                    var hi: Float = 1.0
+                    for _ in 0..<6 {
+                        let mid = 0.5 * (lo + hi)
+                        let testXZ = SkyIslandsField.wrapXZ(prevXZ + stepDeltaXZ * mid)
+                        let testClr = island.evaluateAircraftClearance(
+                            worldPosition: SIMD3<Float>(testXZ.x, safeBaseY, testXZ.y),
+                            wingRadius: hardWingMargin
+                        )
+                        if !testClr.overlapsFootprint || testClr.signedClearance >= 0.02 {
+                            lo = mid
+                        } else {
+                            hi = mid
+                        }
+                    }
+                    var safeXZ = SkyIslandsField.wrapXZ(prevXZ + stepDeltaXZ * lo)
+                    // Glide smoothly along the curved rim tangent so forward flight never stalls while cresting!
+                    let sRel = SkyIslandsField.wrapDeltaXZ(from: islXZ, to: safeXZ)
+                    let sRim = island.wingRimClearance(relXZ: sRel, wingRadius: hardWingMargin)
+                    let tangA = SIMD2<Float>(-sRim.outwardDir.y, sRim.outwardDir.x)
+                    let tang = (simd_dot(tangA, curFwd2) >= 0.0) ? tangA : -tangA
+                    let remSlide = max(0.0, simd_length(stepDeltaXZ) * (1.0 - lo))
+                    if remSlide > 0.02 {
+                        let slideCand = SkyIslandsField.wrapXZ(safeXZ + tang * remSlide + sRim.outwardDir * 0.08)
+                        let slideClr = island.evaluateAircraftClearance(
+                            worldPosition: SIMD3<Float>(slideCand.x, safeBaseY, slideCand.y),
+                            wingRadius: hardWingMargin
+                        )
+                        if !slideClr.overlapsFootprint || slideClr.signedClearance >= 0.02 {
+                            safeXZ = slideCand
+                        }
+                    }
+                    // Add bounded smooth vertical assist (`<= 0.9 m`) toward cresting/clearing the rim
+                    var safeY = safeBaseY
+                    if upDist <= downDist && canPushUp {
+                        let lift = min(0.90, max(0.0, aboveTargetY - safeBaseY))
+                        let liftY = min(maxAllowedY, safeBaseY + lift)
+                        let liftClr = island.evaluateAircraftClearance(
+                            worldPosition: SIMD3<Float>(safeXZ.x, liftY, safeXZ.y),
+                            wingRadius: hardWingMargin
+                        )
+                        if !liftClr.overlapsFootprint || liftClr.signedClearance >= 0.0 {
+                            safeY = liftY
+                            verticalVelocity = max(verticalVelocity, min(14.0, lift / max(0.01, clampedDt)))
+                        }
+                    } else if canPushDown {
+                        let drop = min(0.90, max(0.0, safeBaseY - belowTargetY))
+                        let dropY = max(minAllowedY, safeBaseY - drop)
+                        let dropClr = island.evaluateAircraftClearance(
+                            worldPosition: SIMD3<Float>(safeXZ.x, dropY, safeXZ.y),
+                            wingRadius: hardWingMargin
+                        )
+                        if !dropClr.overlapsFootprint || dropClr.signedClearance >= 0.0 {
+                            safeY = dropY
+                            verticalVelocity = min(verticalVelocity, -min(14.0, drop / max(0.01, clampedDt)))
+                        }
+                    }
+                    nextXZ = safeXZ
+                    nextWorldY = safeY
+                    shearPeak = max(shearPeak, 0.85)
+                    shearSigned = pushSign * 0.85
+                    continue
+                }
+
+                // 4. Ultimate non-penetration safety fallback (only if starting state was already inside solid envelope)
+                if upDist <= downDist && canPushUp {
+                    nextWorldY = max(nextWorldY, aboveTargetY)
+                    verticalVelocity = max(0.0, verticalVelocity)
+                    shearPeak = max(shearPeak, 0.45)
+                } else if canPushDown {
+                    nextWorldY = min(nextWorldY, belowTargetY)
+                    verticalVelocity = min(0.0, verticalVelocity)
+                    shearPeak = max(shearPeak, 0.45)
+                } else {
+                    var candXZ = nextXZ
+                    for _ in 0..<4 {
+                        let cRel = SkyIslandsField.wrapDeltaXZ(from: islXZ, to: candXZ)
+                        let cRim = island.wingRimClearance(relXZ: cRel, wingRadius: hardWingMargin)
+                        let need = max(0.0, -cRim.minGap + 0.15)
+                        if need <= 1e-3 { break }
+                        candXZ = SkyIslandsField.wrapXZ(candXZ + cRim.outwardDir * need)
+                    }
+                    nextXZ = candXZ
+                    shearPeak = 1.0
+                    shearSigned = pushSign
+                }
+            }
+        }
+
+        func resolveSmallIslandShearPass(pass: Int) {
+            let curFwd3 = Self.forwardVector(forHeading: headingRadians)
+            let curRight3 = Self.rightVector(forHeading: headingRadians)
+            let curFwd2 = SIMD2<Float>(curFwd3.x, curFwd3.z)
+            let curRight2 = SIMD2<Float>(curRight3.x, curRight3.z)
+
+            for island in field.islands where island.sizeTier == .small {
+                let localY = nextWorldY - island.worldPosition.y
+                let hardHullR = island.maxHullRadius(inLocalYRange: localY - 1.8, localY + 5.8)
                 let softHullR = (pass == 0)
                     ? island.maxHullRadius(inLocalYRange: localY - 3.0, localY + 9.0)
                     : hardHullR
@@ -2010,14 +3315,13 @@ public struct SkyFlightController: Sendable {
                     let radialSpeed = (12.0 + effectiveSpeed * 1.45) * smoothT
                     nextXZ = SkyIslandsField.wrapXZ(nextXZ + outDir * (radialSpeed * clampedDt))
 
-                    let headOn = -simd_dot(curFwd2, outDir) // > 0 when flying toward island center
+                    let headOn = -simd_dot(curFwd2, outDir)
                     if headOn > 0.02 && effectiveSpeed > 0.5 {
                         let tangentTurnRate = pushSign * (0.48 + 0.55 * headOn) * smoothT
                         headingRadians = Self.normalizeAngle(headingRadians + tangentTurnRate * clampedDt)
                     }
                 }
 
-                // Exact analytical non-penetration safety floor in 3D toroidal space
                 if hardHullR > 0.1 {
                     let hardR = hardHullR + hardWingMargin
                     let postRel = SkyIslandsField.wrapDeltaXZ(from: islXZ, to: nextXZ)
@@ -2032,8 +3336,11 @@ public struct SkyFlightController: Sendable {
             }
         }
 
-        resolveIslandShearPass(pass: 0)
-        resolveIslandShearPass(pass: 1)
+        resolveTerrainIslandSoftPass()
+        resolveSmallIslandShearPass(pass: 0)
+        resolveTerrainIslandHardPass()
+        resolveSmallIslandShearPass(pass: 1)
+        resolveTerrainIslandHardPass()
 
         // Final altitude bounds clamp (never drops into abyss or exceeds upper sky ceiling)
         if nextWorldY < minAllowedY {
@@ -2057,6 +3364,81 @@ public struct SkyFlightController: Sendable {
         shearIntensity += (shearPeak - shearIntensity) * shearBlend
         shearDirection += (shearSigned - shearDirection) * shearBlend
     }
+}
+
+@inline(__always)
+private func clampFloat(_ x: Float, _ lo: Float, _ hi: Float) -> Float {
+    max(lo, min(hi, x))
+}
+
+@inline(__always)
+private func skySmoothMax(_ a: Float, _ b: Float, _ k: Float) -> Float {
+    let safeK = max(1e-4, k)
+    let h = max(0.0, min(1.0, 0.5 + 0.5 * (b - a) / safeK))
+    return a + (b - a) * h + safeK * h * (1.0 - h)
+}
+
+@inline(__always)
+private func skyTerrainHash(_ ix: Int32, _ iz: Int32, _ seed: UInt32) -> Float {
+    var h = UInt32(bitPattern: ix) &* 374_761_393
+        &+ UInt32(bitPattern: iz) &* 668_265_263
+        &+ seed &* 1_442_695_041
+    h = (h ^ (h >> 13)) &* 1_274_126_177
+    h ^= (h >> 16)
+    return Float(h >> 8) * (1.0 / 16_777_216.0)
+}
+
+@inline(__always)
+private func skyTerrainNoise2D(_ x: Float, _ z: Float, seed: UInt32) -> Float {
+    let fx = floor(x)
+    let fz = floor(z)
+    let ix = Int32(fx)
+    let iz = Int32(fz)
+    let tx = x - fx
+    let tz = z - fz
+    let ux = tx * tx * (3.0 - 2.0 * tx)
+    let uz = tz * tz * (3.0 - 2.0 * tz)
+    let n00 = skyTerrainHash(ix, iz, seed)
+    let n10 = skyTerrainHash(ix &+ 1, iz, seed)
+    let n01 = skyTerrainHash(ix, iz &+ 1, seed)
+    let n11 = skyTerrainHash(ix &+ 1, iz &+ 1, seed)
+    let nx0 = n00 + (n10 - n00) * ux
+    let nx1 = n01 + (n11 - n01) * ux
+    return nx0 + (nx1 - nx0) * uz
+}
+
+@inline(__always)
+private func skyFbm2D(_ x: Float, _ z: Float, seed: UInt32) -> Float {
+    let n0 = skyTerrainNoise2D(x, z, seed: seed)
+    let x1 = x * 1.62 - z * 1.22 + 3.1
+    let z1 = x * 1.22 + z * 1.62 - 1.7
+    let n1 = skyTerrainNoise2D(x1, z1, seed: seed &+ 1013)
+    let x2 = x1 * 1.62 - z1 * 1.22 - 4.3
+    let z2 = x1 * 1.22 + z1 * 1.62 + 2.9
+    let n2 = skyTerrainNoise2D(x2, z2, seed: seed &+ 2027)
+    return n0 * 0.56 + n1 * 0.30 + n2 * 0.14
+}
+
+@inline(__always)
+private func skyRidgedFbm2D(_ x: Float, _ z: Float, seed: UInt32) -> Float {
+    var sum: Float = 0.0
+    var amp: Float = 0.56
+    var weight: Float = 1.0
+    var px = x
+    var pz = z
+    for oct in 0..<3 {
+        let n = skyTerrainNoise2D(px, pz, seed: seed &+ UInt32(oct) &* 1301)
+        var r = 1.0 - abs(n * 2.0 - 1.0)
+        r = r * r * weight
+        weight = max(0.25, min(1.0, r * 1.45))
+        sum += r * amp
+        let rx = px * 1.62 - pz * 1.22 + 2.3
+        let rz = px * 1.22 + pz * 1.62 - 1.9
+        px = rx
+        pz = rz
+        amp *= 0.48
+    }
+    return min(1.0, sum * 1.12)
 }
 
 @inline(__always)
