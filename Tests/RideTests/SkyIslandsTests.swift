@@ -2236,4 +2236,225 @@ final class SkyIslandsTests: XCTestCase {
         XCTAssertEqual(engine2.standingCadenceThresholdRPM, 62.0, accuracy: 0.001)
         XCTAssertEqual(engine2.makeRenderSnapshot(frameDelta: 0.016).standingCadenceThresholdRPM, 62.0, accuracy: 0.001)
     }
+
+    @MainActor
+    func testDeskSimulatorCadenceOverridePresetsAndSkyIslandsControl() throws {
+        // 1. Verify dynamic presets stay aligned with curve regimes across default (88/60) and tight-gap (70/60) settings
+        for (pref, stand) in [(88.0, 60.0), (70.0, 60.0)] {
+            let presets = SimulatedCadencePresets.presets(preferredCadenceRPM: pref, standingThresholdRPM: stand)
+            let byLabel = Dictionary(uniqueKeysWithValues: presets.map { ($0.label, $0.rpm) })
+            XCTAssertEqual(byLabel["Coast"] ?? -1, 0.0)
+            XCTAssertNil(byLabel["Auto"] ?? 1.0)
+            let standRPM = try XCTUnwrap(byLabel["Stand"] ?? nil)
+            let dropRPM = try XCTUnwrap(byLabel["Drop"] ?? nil)
+            let cruiseRPM = try XCTUnwrap(byLabel["Cruise"] ?? nil)
+            let climbRPM = try XCTUnwrap(byLabel["Climb"] ?? nil)
+
+            XCTAssertLessThan(standRPM, stand, "Stand preset must trigger out-of-saddle avatar posture")
+            XCTAssertEqual(
+                SkyFlightController.cadenceClimbRateMS(
+                    cadenceRPM: standRPM, powerWatts: 220, ftpWatts: 260, preferredCadenceRPM: pref, standingThresholdRPM: stand
+                ),
+                10.5, accuracy: 0.05
+            )
+            XCTAssertLessThan(
+                SkyFlightController.cadenceClimbRateMS(
+                    cadenceRPM: dropRPM, powerWatts: 220, ftpWatts: 260, preferredCadenceRPM: pref, standingThresholdRPM: stand
+                ),
+                -1.0, "Drop preset must produce seated descent even at tight standing/preferred gap"
+            )
+            XCTAssertEqual(
+                SkyFlightController.cadenceClimbRateMS(
+                    cadenceRPM: cruiseRPM, powerWatts: 220, ftpWatts: 260, preferredCadenceRPM: pref, standingThresholdRPM: stand
+                ),
+                0.0, accuracy: 1e-4
+            )
+            XCTAssertGreaterThan(
+                SkyFlightController.cadenceClimbRateMS(
+                    cadenceRPM: climbRPM, powerWatts: 220, ftpWatts: 260, preferredCadenceRPM: pref, standingThresholdRPM: stand
+                ),
+                6.0
+            )
+        }
+
+        // 1b. Verify HUD mode badge aligns with actual coasting threshold and Sky Islands climb direction (incl. 60..64 RPM blend)
+        XCTAssertEqual(SimulatedCadencePresets.modeBadge(overrideRPM: nil, powerWatts: 200, ftpWatts: 260, preferredCadenceRPM: 88, standingThresholdRPM: 60), .auto)
+        XCTAssertEqual(SimulatedCadencePresets.modeBadge(overrideRPM: 0, powerWatts: 0, ftpWatts: 260, preferredCadenceRPM: 88, standingThresholdRPM: 60), .coast)
+        XCTAssertEqual(SimulatedCadencePresets.modeBadge(overrideRPM: 3, powerWatts: 200, ftpWatts: 260, preferredCadenceRPM: 88, standingThresholdRPM: 60), .low)
+        XCTAssertEqual(SimulatedCadencePresets.modeBadge(overrideRPM: 54, powerWatts: 200, ftpWatts: 260, preferredCadenceRPM: 88, standingThresholdRPM: 60), .standing)
+        XCTAssertEqual(SimulatedCadencePresets.modeBadge(overrideRPM: 62, powerWatts: 200, ftpWatts: 260, preferredCadenceRPM: 88, standingThresholdRPM: 60), .climb)
+        XCTAssertEqual(SimulatedCadencePresets.modeBadge(overrideRPM: 74, powerWatts: 200, ftpWatts: 260, preferredCadenceRPM: 88, standingThresholdRPM: 60), .descend)
+        XCTAssertEqual(SimulatedCadencePresets.modeBadge(overrideRPM: 88, powerWatts: 200, ftpWatts: 260, preferredCadenceRPM: 88, standingThresholdRPM: 60), .cruise)
+        XCTAssertEqual(SimulatedCadencePresets.modeBadge(overrideRPM: 100, powerWatts: 200, ftpWatts: 260, preferredCadenceRPM: 88, standingThresholdRPM: 60), .climb)
+
+        // 2. Engine + SimulatedTrainer manual cadence override, stepping, coasting, pause/resume, and Sky Islands climb control
+        let fixedID = UUID(uuidString: "22222222-3333-4444-5555-666666666666")!
+        let steadyWorkout = Workout(
+            id: fixedID,
+            name: "Desk Cadence Override Test",
+            subtitle: "Steady 75% FTP",
+            intervals: [
+                WorkoutInterval(name: "Steady", duration: 300, startPowerFraction: 0.75, endPowerFraction: 0.75)
+            ]
+        )
+        let (engine, cleanup) = makeIsolatedEngine(workout: steadyWorkout)
+        defer {
+            engine.trainerMode = .simulator
+            cleanup()
+        }
+        engine.simulatedTrainer.stop()
+        engine.softErgPreferredCadence = 88.0
+        engine.standingCadenceThresholdRPM = 60.0
+        engine.visualStyle = .skyIslands
+
+        // Clamping and stepping
+        XCTAssertNil(engine.simulatedCadenceOverrideRPM)
+        engine.setSimulatedCadenceOverride(-20.0)
+        XCTAssertEqual(engine.simulatedCadenceOverrideRPM, 0.0)
+        XCTAssertEqual(engine.cadenceRPM, 0.0, accuracy: 0.01)
+        XCTAssertEqual(engine.currentWatts, 0.0, accuracy: 0.01, "Coasting override (0 RPM) should drop simulated watts to 0")
+
+        engine.setSimulatedCadenceOverride(200.0)
+        XCTAssertEqual(engine.simulatedCadenceOverrideRPM, 130.0)
+        XCTAssertGreaterThan(engine.currentWatts, 100.0, "Resuming from 0 RPM override must restore live simulated power")
+
+        engine.setSimulatedCadenceOverride(.nan)
+        XCTAssertNil(engine.simulatedCadenceOverrideRPM)
+
+        // Keyboard-style stepping from live cadence
+        engine.setSimulatedCadenceOverride(88.0)
+        engine.adjustSimulatedCadence(delta: 3.0)
+        XCTAssertEqual(engine.simulatedCadenceOverrideRPM, 91.0)
+        engine.adjustSimulatedCadence(delta: -10.0)
+        XCTAssertEqual(engine.simulatedCadenceOverrideRPM, 81.0)
+
+        // SimulatedTrainer emits exact override cadence (and 0 W / 0 RPM when coasting)
+        engine.setSimulatedCadenceOverride(54.0)
+        engine.simulatedTrainer.stepForTesting(dt: 0.25)
+        XCTAssertEqual(engine.cadenceRPM, 54.0, accuracy: 0.01)
+        XCTAssertGreaterThan(engine.currentWatts, 100.0)
+
+        // Drive Sky Islands climb directly via Desk Simulator standing cadence override (54 RPM -> ~+10.5 m/s)
+        let t0 = Date()
+        for i in 1...60 { // 3.0 s
+            engine.advanceClock(dt: 0.05, now: t0.addingTimeInterval(Double(i) * 0.05))
+            XCTAssertNil(engine.skyFlightState.activeThermal)
+        }
+        XCTAssertGreaterThan(engine.skyFlightState.verticalSpeedMS, 8.5,
+                             "Desk Simulator standing cadence override (54 RPM) must drive Sky Islands standing climb")
+
+        // Switch to Coast (0 RPM) -> watts drop to 0 and vertical speed returns smoothly to level glide
+        engine.setSimulatedCadenceOverride(0.0)
+        engine.simulatedTrainer.stepForTesting(dt: 0.25)
+        XCTAssertEqual(engine.cadenceRPM, 0.0, accuracy: 0.01)
+        XCTAssertEqual(engine.currentWatts, 0.0, accuracy: 0.01)
+        for i in 61...120 {
+            engine.advanceClock(dt: 0.05, now: t0.addingTimeInterval(Double(i) * 0.05))
+        }
+        XCTAssertLessThan(abs(engine.skyFlightState.verticalSpeedMS), 0.25,
+                          "Desk Simulator Coast override (0 RPM) must settle to level glide")
+
+        // Coast -> Auto transition must NOT dip through 44 RPM / standing climb on subsequent trainer ticks!
+        engine.resetSimulatedCadenceToAuto()
+        XCTAssertNil(engine.simulatedCadenceOverrideRPM)
+        XCTAssertNil(engine.simulatedTrainer.manualCadenceOverrideRPM)
+        XCTAssertGreaterThan(engine.cadenceRPM, 70.0)
+        for tick in 1...6 {
+            engine.simulatedTrainer.stepForTesting(dt: 0.25)
+            XCTAssertGreaterThan(engine.cadenceRPM, engine.standingCadenceThresholdRPM + 15.0,
+                                 "Coast -> Auto must not dip through standing cadence on trainer tick \(tick)")
+            for sub in 0..<5 {
+                let idx = 120 + (tick - 1) * 5 + sub + 1
+                engine.advanceClock(dt: 0.05, now: t0.addingTimeInterval(Double(idx) * 0.05))
+            }
+            if engine.skyFlightState.activeThermal == nil {
+                XCTAssertLessThan(engine.skyFlightState.verticalSpeedMS, 2.0,
+                                  "Coast -> Auto must not trigger a phantom standing climb hop")
+            }
+        }
+
+        // Direct out-of-range public property mutation must both clamp AND sync the trainer
+        engine.simulatedCadenceOverrideRPM = 54.0
+        engine.simulatedCadenceOverrideRPM = 200.0
+        XCTAssertEqual(engine.simulatedCadenceOverrideRPM, 130.0)
+        XCTAssertEqual(engine.simulatedTrainer.manualCadenceOverrideRPM, 130.0)
+        XCTAssertEqual(engine.cadenceRPM, 130.0, accuracy: 0.01)
+        engine.simulatedCadenceOverrideRPM = .nan
+        XCTAssertNil(engine.simulatedCadenceOverrideRPM)
+        XCTAssertNil(engine.simulatedTrainer.manualCadenceOverrideRPM)
+
+        // Pause zeroes live cadence while preserving the override, then resume reapplies it cleanly
+        engine.setSimulatedCadenceOverride(100.0)
+        engine.pause()
+        XCTAssertEqual(engine.cadenceRPM, 0.0, accuracy: 0.01)
+        XCTAssertEqual(engine.simulatedCadenceOverrideRPM, 100.0)
+        engine.togglePlayPause()
+        XCTAssertEqual(engine.cadenceRPM, 100.0, accuracy: 0.01)
+        XCTAssertGreaterThan(engine.currentWatts, 100.0)
+
+        // Paused Manual (3 RPM) -> Auto -> Resume must stay zero while paused and snap cleanly to automatic cadence on resume
+        engine.setSimulatedCadenceOverride(3.0)
+        engine.simulatedTrainer.stepForTesting(dt: 0.25)
+        XCTAssertEqual(engine.cadenceRPM, 3.0, accuracy: 0.01)
+        engine.pause()
+        engine.resetSimulatedCadenceToAuto()
+        XCTAssertEqual(engine.cadenceRPM, 0.0, accuracy: 0.01, "Selecting Auto while paused must keep paused cadence at 0")
+        XCTAssertEqual(engine.currentWatts, 0.0, accuracy: 0.01, "Selecting Auto while paused must keep paused watts at 0")
+        engine.togglePlayPause()
+        XCTAssertGreaterThan(engine.cadenceRPM, engine.standingCadenceThresholdRPM + 15.0)
+        for tick in 1...4 {
+            engine.simulatedTrainer.stepForTesting(dt: 0.25)
+            XCTAssertGreaterThan(engine.cadenceRPM, engine.standingCadenceThresholdRPM + 15.0,
+                                 "Paused Manual (3 RPM) -> Auto -> Resume must not dip through standing band on tick \(tick)")
+        }
+
+        // Soft-ERG sustained simulated coasting must NOT leak accumulated guardrail grade into Bluetooth mode!
+        engine.ergControlMode = .softERG
+        let baselineSoftErgGrade = AutoGearSoftErgController.solveBaseGradePercent(
+            targetWatts: engine.targetWatts,
+            preferredCadenceRPM: engine.softErgPreferredCadence,
+            drivetrainScale: engine.softErgDrivetrainScale
+        )
+        engine.setSimulatedCadenceOverride(0.0)
+        for i in 1...400 { // 20 s of simulated Soft-ERG coasting -> guardrail climbs toward +3.0%
+            engine.advanceClock(dt: 0.05, now: t0.addingTimeInterval(10.0 + Double(i) * 0.05))
+        }
+        XCTAssertGreaterThan(engine.softErgGradeOffsetPercent, 1.5,
+                             "Precondition: sustained Soft-ERG coasting accumulates positive guardrail offset")
+
+        // Switching to Bluetooth clears override, blocks simulator cadence mutations, AND resets transient Soft-ERG guardrail!
+        engine.trainerMode = .bluetooth
+        XCTAssertNil(engine.simulatedCadenceOverrideRPM, "Bluetooth mode must clear any simulated cadence override")
+        XCTAssertEqual(engine.softErgGradeOffsetPercent, 0.0, accuracy: 1e-4,
+                       "Switching to Bluetooth must reset transient Soft-ERG guardrail accumulated during simulated coasting")
+        XCTAssertEqual(engine.softErgCommandedGradePercent, baselineSoftErgGrade, accuracy: 0.05,
+                       "Bluetooth trainer must receive clean baseline Soft-ERG grade without simulated coast inflation")
+        engine.setSimulatedCadenceOverride(60.0)
+        engine.adjustSimulatedCadence(delta: 10.0)
+        engine.simulatedCadenceOverrideRPM = 52.0
+        XCTAssertNil(engine.simulatedCadenceOverrideRPM, "Bluetooth mode must ignore simulated cadence overrides")
+
+        // Pause in Auto (8 ticks at 0 speed decaying internal baseline) -> 3 RPM -> resume -> Bluetooth -> Desk Simulator
+        // must reseed automatic cadence on the first moving automatic tick without dipping through standing!
+        engine.trainerMode = .simulator
+        engine.simulatedTrainer.stop()
+        engine.ergControlMode = .strictERG
+        engine.pause()
+        for _ in 0..<8 {
+            engine.simulatedTrainer.stepForTesting(dt: 0.25)
+        }
+        engine.setSimulatedCadenceOverride(3.0)
+        engine.togglePlayPause()
+        engine.simulatedTrainer.stepForTesting(dt: 0.25)
+        XCTAssertEqual(engine.cadenceRPM, 3.0, accuracy: 0.01)
+        engine.trainerMode = .bluetooth
+        XCTAssertNil(engine.simulatedCadenceOverrideRPM)
+        engine.trainerMode = .simulator
+        engine.simulatedTrainer.stop()
+        for tick in 1...4 {
+            engine.simulatedTrainer.stepForTesting(dt: 0.25)
+            XCTAssertGreaterThan(engine.cadenceRPM, engine.standingCadenceThresholdRPM + 15.0,
+                                 "Returning from Bluetooth after paused baseline decay + manual override must not dip through standing band on tick \(tick)")
+        }
+    }
 }

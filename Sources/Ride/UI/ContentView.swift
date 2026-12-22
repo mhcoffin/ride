@@ -476,6 +476,9 @@ private final class HoldToLookKeyMonitor: ObservableObject {
         let ch = event.charactersIgnoringModifiers?.lowercased()
         let isA = (ch == "a")
         let isD = (ch == "d")
+        let isW = (ch == "w")
+        let isS = (ch == "s")
+        let isZero = (ch == "0")
 
         if isDownArrow || isUpArrow {
             guard event.type == .keyDown else { return event }
@@ -485,6 +488,25 @@ private final class HoldToLookKeyMonitor: ObservableObject {
             guard event.modifierFlags.intersection(blockedMods).isEmpty else { return event }
             let step = event.modifierFlags.contains(.shift) ? 0.05 : 0.01
             engine.adjustIntensity(delta: isUpArrow ? step : -step)
+            return nil
+        }
+
+        if isW || isS || isZero {
+            guard event.type == .keyDown else { return event }
+            guard !isDisabled, let engine, !engine.isFrozen, engine.trainerMode == .simulator else { return event }
+            guard hostWindow?.isKeyWindow == true else { return event }
+            if NSApp.keyWindow?.firstResponder is NSTextView { return event }
+            let blockedMods: NSEvent.ModifierFlags = [.command, .option, .control]
+            guard event.modifierFlags.intersection(blockedMods).isEmpty else { return event }
+            if isZero {
+                guard !event.modifierFlags.contains(.shift) else { return event }
+                engine.resetSimulatedCadenceToAuto()
+            } else {
+                let step = event.modifierFlags.contains(.shift)
+                    ? RideEngine.coarseSimulatedCadenceStepRPM
+                    : RideEngine.defaultSimulatedCadenceStepRPM
+                engine.adjustSimulatedCadence(delta: isW ? step : -step)
+            }
             return nil
         }
 

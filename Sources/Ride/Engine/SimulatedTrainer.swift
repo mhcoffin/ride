@@ -30,6 +30,15 @@ public final class SimulatedTrainer: TrainerController {
     public var roadSpeedMS: Double = 8.0
     /// Preferred cadence (RPM) targeted when auto-shifting through the virtual cassette.
     public var preferredCadenceRPM: Double = 88.0
+    /// Optional manual cadence override (RPM, `0...130`) controlled from Desk Simulator UI/keyboard (`nil` = automatic cadence).
+    public var manualCadenceOverrideRPM: Double? = nil {
+        didSet {
+            if manualCadenceOverrideRPM != nil {
+                needsAutoCadenceReseed = true
+            }
+        }
+    }
+    private var needsAutoCadenceReseed: Bool = false
     /// Active virtual gear selected by the simulated rider.
     public private(set) var selectedGear: BicycleGear = DrivetrainPreset.road.selectGear(forSpeedMS: 8.0, preferredCadenceRPM: 88.0)
 
@@ -48,6 +57,21 @@ public final class SimulatedTrainer: TrainerController {
             currentGear: selectedGear,
             hysteresisRPM: 6.0
         )
+    }
+
+    /// Snaps automatic drivetrain gear and internal cadence smoothing state to the kinematic cadence
+    /// for `speedMS`, returning the resulting cadence (RPM). Used when returning from a manual cadence
+    /// override to Auto so the next trainer tick never sweeps upward from 0 RPM through the standing band.
+    @discardableResult
+    public func snapAutomaticCadence(forSpeedMS speedMS: Double, preferredCadenceRPM: Double? = nil) -> Double {
+        let safeSpeed = max(0.0, speedMS)
+        syncGear(forSpeedMS: safeSpeed, preferredCadenceRPM: preferredCadenceRPM)
+        let kinematic = safeSpeed > 0.1
+            ? max(30.0, min(130.0, drivetrainPreset.cadenceRPM(speedMS: safeSpeed, gear: selectedGear)))
+            : max(30.0, min(130.0, preferredCadenceRPM ?? self.preferredCadenceRPM))
+        currentCadence = kinematic
+        needsAutoCadenceReseed = false
+        return kinematic
     }
 
     public init() {}
@@ -80,8 +104,18 @@ public final class SimulatedTrainer: TrainerController {
         timer = nil
     }
 
+    internal func stepForTesting(dt: Double = 0.25) {
+        tick(dt: dt)
+    }
+
     private func tick(dt: Double) {
         phase += dt
+
+        let manualOverride: Double? = {
+            guard let raw = manualCadenceOverrideRPM, raw.isFinite else { return nil }
+            return max(0.0, min(130.0, raw))
+        }()
+        let isCoastingOverride = (manualOverride != nil && manualOverride! <= 0.5)
 
         // In Soft-ERG mode, rider effort multiplier directly regulates simulated output watts (punching vs soft-pedaling!)
         let activeMultiplier = isSoftERGMode ? max(0.35, min(2.0, effortMultiplier)) : 1.0
@@ -92,28 +126,51 @@ public final class SimulatedTrainer: TrainerController {
         let responseRate = 1.0 - exp(-dt * rate)
         currentWatts += (desiredWatts - currentWatts) * responseRate
 
-        // Subtle natural pedaling oscillation (slightly livelier in Soft-ERG)
+        // Subtle natural pedaling oscillation (slightly livelier in Soft-ERG); zero watts when simulating coasting at 0 RPM
         let noiseScale = isSoftERGMode ? 1.45 : 1.0
         let pedalNoise = (sin(phase * 3.1) * 2.2 + cos(phase * 7.3) * 1.4) * noiseScale
-        let reportedWatts = max(20, currentWatts + pedalNoise)
+        let reportedWatts = isCoastingOverride ? 0.0 : max(20, currentWatts + pedalNoise)
 
-        // Select a realistic gear for the current road speed & target cadence, then derive cadence from speed/gear.
+        // Select a realistic gear for the current road speed & target/override cadence.
         let relEffort = reportedWatts / max(100, ftp)
-        let targetCad = effectiveTargetCadence(base: preferredCadenceRPM)
         let safeSpeed = max(0.0, roadSpeedMS)
-        selectedGear = drivetrainPreset.selectGear(
-            forSpeedMS: safeSpeed,
-            preferredCadenceRPM: targetCad,
-            currentGear: selectedGear,
-            hysteresisRPM: 6.0
-        )
-        let kinematicCadence = safeSpeed > 0.1
-            ? max(30.0, min(130.0, drivetrainPreset.cadenceRPM(speedMS: safeSpeed, gear: selectedGear)))
-            : 0.0
-        currentCadence += (kinematicCadence - currentCadence) * (1.0 - exp(-dt * 2.8))
-        let reportedCadence = safeSpeed > 0.1
-            ? max(30.0, currentCadence + sin(phase * 1.7) * 1.0)
-            : 0.0
+        let reportedCadence: Double
+        if let overrideRPM = manualOverride {
+            needsAutoCadenceReseed = true
+            if isCoastingOverride {
+                reportedCadence = 0.0
+            } else {
+                reportedCadence = overrideRPM
+                if safeSpeed > 0.1 {
+                    selectedGear = drivetrainPreset.matchingGear(
+                        forSpeedMS: safeSpeed,
+                        actualCadenceRPM: overrideRPM,
+                        currentGear: selectedGear,
+                        hysteresisRatioFraction: 0.03
+                    )
+                }
+            }
+        } else {
+            let targetCad = effectiveTargetCadence(base: preferredCadenceRPM)
+            selectedGear = drivetrainPreset.selectGear(
+                forSpeedMS: safeSpeed,
+                preferredCadenceRPM: targetCad,
+                currentGear: selectedGear,
+                hysteresisRPM: 6.0
+            )
+            let kinematicCadence = safeSpeed > 0.1
+                ? max(30.0, min(130.0, drivetrainPreset.cadenceRPM(speedMS: safeSpeed, gear: selectedGear)))
+                : 0.0
+            if safeSpeed > 0.1 && needsAutoCadenceReseed {
+                currentCadence = kinematicCadence
+                needsAutoCadenceReseed = false
+            } else {
+                currentCadence += (kinematicCadence - currentCadence) * (1.0 - exp(-dt * 2.8))
+            }
+            reportedCadence = safeSpeed > 0.1
+                ? max(30.0, currentCadence + sin(phase * 1.7) * 1.0)
+                : 0.0
+        }
 
         // Heart rate responds more slowly to actual power output
         let desiredHR = 102.0 + max(0, min(86, (relEffort - 0.35) * 86.0))

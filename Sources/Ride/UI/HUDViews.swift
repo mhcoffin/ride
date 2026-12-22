@@ -751,31 +751,38 @@ public struct PowerAndMetricsHUD: View {
 
             Spacer()
 
-            // Right: Cadence (with optional target), Gear, HR, Speed, Climb, Elapsed
-            HStack(spacing: 12) {
-                cadenceTile
-                metricTile(label: "GEAR", value: engine.currentGear.label, unit: "")
-                metricTile(label: "HEART RATE", value: engine.heartRateBPM.map { "\($0)" } ?? "--", unit: "BPM")
-                Divider().frame(height: 30).overlay(.white.opacity(0.18))
-                metricTile(
-                    label: "SPEED",
-                    value: engine.unitSystem.formatSpeedValue(fromKmh: engine.currentSpeedKmh),
-                    unit: engine.unitSystem.speedUnitLabel
+            // Right column: Desk Simulator Cadence Control (when simulating) + Telemetry Metrics Bar
+            VStack(alignment: .trailing, spacing: 8) {
+                if engine.trainerMode == .simulator {
+                    SimulatedCadenceCard(engine: engine)
+                }
+
+                // Right: Cadence (with optional target), Gear, HR, Speed, Climb, Elapsed
+                HStack(spacing: 12) {
+                    cadenceTile
+                    metricTile(label: "GEAR", value: engine.currentGear.label, unit: "")
+                    metricTile(label: "HEART RATE", value: engine.heartRateBPM.map { "\($0)" } ?? "--", unit: "BPM")
+                    Divider().frame(height: 30).overlay(.white.opacity(0.18))
+                    metricTile(
+                        label: "SPEED",
+                        value: engine.unitSystem.formatSpeedValue(fromKmh: engine.currentSpeedKmh),
+                        unit: engine.unitSystem.speedUnitLabel
+                    )
+                    metricTile(
+                        label: "CLIMB",
+                        value: "\(Int(engine.unitSystem.elevationValue(fromMeters: engine.elevationGainedMeters).rounded()))",
+                        unit: engine.unitSystem.elevationUnitLabel
+                    )
+                    metricTile(label: "ELAPSED", value: formatTime(engine.elapsed), unit: "/ \(formatTime(engine.currentWorkout.totalDuration))")
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 12)
+                .background(.black.opacity(0.54), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(.white.opacity(0.15), lineWidth: 1)
                 )
-                metricTile(
-                    label: "CLIMB",
-                    value: "\(Int(engine.unitSystem.elevationValue(fromMeters: engine.elevationGainedMeters).rounded()))",
-                    unit: engine.unitSystem.elevationUnitLabel
-                )
-                metricTile(label: "ELAPSED", value: formatTime(engine.elapsed), unit: "/ \(formatTime(engine.currentWorkout.totalDuration))")
             }
-            .padding(.horizontal, 13)
-            .padding(.vertical, 12)
-            .background(.black.opacity(0.54), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(.white.opacity(0.15), lineWidth: 1)
-            )
         }
     }
 
@@ -1017,6 +1024,335 @@ public struct SoftErgEffortCard: View {
         let pct = Int(((engine.simulatedEffortMultiplier - 1.0) * 100.0).rounded())
         if abs(pct) <= 1 { return "100%" }
         return pct > 0 ? "+\(pct)%" : "\(pct)%"
+    }
+}
+
+/// Pure helper computing Desk Simulator cadence presets adapted to the rider's preferred cadence and standing threshold.
+public enum SimulatedCadencePresets {
+    public struct Preset: Equatable, Sendable {
+        public let label: String
+        public let rpm: Double?
+
+        public init(label: String, rpm: Double?) {
+            self.label = label
+            self.rpm = rpm
+        }
+    }
+
+    public static func presets(
+        preferredCadenceRPM: Double,
+        standingThresholdRPM: Double
+    ) -> [Preset] {
+        let pref = preferredCadenceRPM.isFinite
+            ? max(RideEngine.minPreferredCadenceRPM, min(RideEngine.maxPreferredCadenceRPM, preferredCadenceRPM))
+            : RideEngine.defaultPreferredCadenceRPM
+        let standEdge = min(
+            standingThresholdRPM.isFinite ? standingThresholdRPM : RideEngine.defaultStandingCadenceThresholdRPM,
+            pref - RideEngine.minStandingPreferredGapRPM
+        )
+        let transW = max(4.0, min(8.0, 0.42 * (pref - standEdge - 2.5)))
+        let standRPM = max(35.0, (standEdge - 6.0).rounded())
+        let valleyLo = standEdge + transW + 1.0
+        let valleyHi = pref - 3.0
+        let dropRPM = max(valleyLo, min(valleyHi, pref - 14.0)).rounded()
+        let cruiseRPM = pref.rounded()
+        let climbRPM = min(RideEngine.maxSimulatedCadenceRPM, (pref + 12.0).rounded())
+
+        return [
+            Preset(label: "Coast", rpm: 0.0),
+            Preset(label: "Stand", rpm: standRPM),
+            Preset(label: "Drop", rpm: dropRPM),
+            Preset(label: "Cruise", rpm: cruiseRPM),
+            Preset(label: "Climb", rpm: climbRPM),
+            Preset(label: "Auto", rpm: nil)
+        ]
+    }
+
+    public enum ModeBadge: String, Equatable, Sendable {
+        case auto = "AUTO"
+        case coast = "COAST"
+        case low = "LOW"
+        case standing = "STANDING"
+        case climb = "CLIMB"
+        case descend = "DESCEND"
+        case cruise = "CRUISE"
+    }
+
+    /// Classifies the Desk Simulator cadence badge consistently with both trainer coasting (`<= 0.5 RPM`),
+    /// avatar standing threshold, and Sky Islands' exact `cadenceClimbRateMS` curve.
+    public static func modeBadge(
+        overrideRPM: Double?,
+        powerWatts: Double,
+        ftpWatts: Double,
+        preferredCadenceRPM: Double,
+        standingThresholdRPM: Double
+    ) -> ModeBadge {
+        guard let overrideRPM, overrideRPM.isFinite else { return .auto }
+        if overrideRPM <= 0.5 { return .coast }
+        if overrideRPM <= 12.0 { return .low }
+        if overrideRPM < standingThresholdRPM { return .standing }
+        let climbMS = SkyFlightController.cadenceClimbRateMS(
+            cadenceRPM: overrideRPM,
+            powerWatts: powerWatts,
+            ftpWatts: ftpWatts,
+            preferredCadenceRPM: preferredCadenceRPM,
+            standingThresholdRPM: standingThresholdRPM
+        )
+        if climbMS > 0.35 { return .climb }
+        if climbMS < -0.35 { return .descend }
+        return .cruise
+    }
+}
+
+/// Interactive Desk Simulator cadence slider & quick presets (`W`/`S` ±3 RPM, `Shift+W/S` ±10 RPM, `0` = Auto)
+/// so riders can test standing posture and Sky Islands cadence climb/descent right at their desk.
+public struct SimulatedCadenceCard: View {
+    @ObservedObject var engine: RideEngine
+
+    public init(engine: RideEngine) {
+        self.engine = engine
+    }
+
+    private var displayedCadence: Double {
+        engine.simulatedCadenceOverrideRPM ?? engine.cadenceRPM
+    }
+
+    private var activeBadge: SimulatedCadencePresets.ModeBadge {
+        let effectiveWatts = engine.isEffectivelyPaused ? engine.targetWatts : engine.currentWatts
+        return SimulatedCadencePresets.modeBadge(
+            overrideRPM: engine.simulatedCadenceOverrideRPM,
+            powerWatts: effectiveWatts,
+            ftpWatts: engine.ftp,
+            preferredCadenceRPM: engine.softErgPreferredCadence,
+            standingThresholdRPM: engine.standingCadenceThresholdRPM
+        )
+    }
+
+    private var accentColor: Color {
+        switch activeBadge {
+        case .auto:
+            return Color.white.opacity(0.82)
+        case .coast, .low:
+            return Color.white.opacity(0.68)
+        case .standing:
+            return Color(red: 1.0, green: 0.72, blue: 0.25)
+        case .climb:
+            return Color(red: 1.0, green: 0.78, blue: 0.30)
+        case .descend:
+            return Color(red: 0.42, green: 0.80, blue: 1.0)
+        case .cruise:
+            return Color.mint
+        }
+    }
+
+    private var modeBadgeText: String {
+        activeBadge.rawValue
+    }
+
+    public var body: some View {
+        let presets = SimulatedCadencePresets.presets(
+            preferredCadenceRPM: engine.softErgPreferredCadence,
+            standingThresholdRPM: engine.standingCadenceThresholdRPM
+        )
+        let sliderBinding = Binding<Double>(
+            get: { displayedCadence },
+            set: { engine.setSimulatedCadenceOverride($0) }
+        )
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                HStack(spacing: 4) {
+                    Image(systemName: "figure.outdoor.cycle")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(accentColor)
+                    Text("SIM CADENCE")
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .tracking(0.85)
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+
+                Text("W/S")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.45))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+
+                Spacer(minLength: 4)
+
+                Text(modeBadgeText)
+                    .font(.system(size: 9, weight: .black, design: .rounded))
+                    .tracking(0.5)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(accentColor.opacity(0.22), in: Capsule())
+                    .overlay(Capsule().strokeBorder(accentColor.opacity(0.65), lineWidth: 0.8))
+                    .foregroundStyle(accentColor)
+
+                Text("\(Int(displayedCadence.rounded())) RPM")
+                    .font(.system(size: 11.5, weight: .heavy, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(.white)
+                    .frame(minWidth: 54, alignment: .trailing)
+            }
+
+            HStack(spacing: 7) {
+                Text("0")
+                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.48))
+
+                SimulatedCadenceSliderTrack(
+                    value: sliderBinding,
+                    preferredCadenceRPM: engine.softErgPreferredCadence,
+                    standingThresholdRPM: engine.standingCadenceThresholdRPM,
+                    accentColor: accentColor,
+                    isManual: engine.simulatedCadenceOverrideRPM != nil
+                )
+
+                Text("130")
+                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.48))
+            }
+
+            HStack(spacing: 4) {
+                ForEach(presets, id: \.label) { preset in
+                    let isSelected: Bool = {
+                        if let rpm = preset.rpm {
+                            guard let active = engine.simulatedCadenceOverrideRPM else { return false }
+                            return abs(active - rpm) < 0.5
+                        }
+                        return engine.simulatedCadenceOverrideRPM == nil
+                    }()
+                    Button {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            if let rpm = preset.rpm {
+                                engine.setSimulatedCadenceOverride(rpm)
+                            } else {
+                                engine.resetSimulatedCadenceToAuto()
+                            }
+                        }
+                    } label: {
+                        Text(preset.label)
+                            .font(.system(size: 9.5, weight: isSelected ? .bold : .semibold, design: .rounded))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(
+                                isSelected ? accentColor.opacity(0.30) : Color.white.opacity(0.08),
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule().strokeBorder(
+                                    isSelected ? accentColor.opacity(0.85) : Color.white.opacity(0.12),
+                                    lineWidth: 0.8
+                                )
+                            )
+                            .foregroundStyle(isSelected ? .white : .white.opacity(0.78))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 9)
+        .frame(width: 336, alignment: .leading)
+        .background(.black.opacity(0.56), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(
+                    engine.simulatedCadenceOverrideRPM != nil ? accentColor.opacity(0.48) : Color.white.opacity(0.15),
+                    lineWidth: 1.0
+                )
+        )
+        .help("Adjust simulated cadence (W/S ±3 RPM · Shift+W/S ±10 RPM · 0 = Auto)")
+    }
+}
+
+/// Custom tactile SwiftUI cadence slider (`0...130 RPM`) with standing-threshold and preferred-cadence markers.
+private struct SimulatedCadenceSliderTrack: View {
+    @Binding var value: Double
+    let preferredCadenceRPM: Double
+    let standingThresholdRPM: Double
+    let accentColor: Color
+    let isManual: Bool
+
+    var body: some View {
+        let minRPM = RideEngine.minSimulatedCadenceRPM
+        let maxRPM = RideEngine.maxSimulatedCadenceRPM
+        let span = max(1.0, maxRPM - minRPM)
+
+        GeometryReader { geo in
+            let w = max(1, geo.size.width)
+            let thumbR: CGFloat = 6.5
+            let inset = min(thumbR, w * 0.5)
+            let travel = max(1, w - 2 * inset)
+
+            let xForRPM: (Double) -> CGFloat = { rpm in
+                let norm = CGFloat(max(0.0, min(1.0, (rpm - minRPM) / span)))
+                return inset + norm * travel
+            }
+            let thumbX = xForRPM(value)
+            let prefX = xForRPM(preferredCadenceRPM)
+            let standX = xForRPM(standingThresholdRPM)
+            let trackY = geo.size.height * 0.5
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(.white.opacity(0.16))
+                    .frame(height: 5)
+
+                let fillStart = min(prefX, thumbX)
+                let fillWidth = max(3, abs(thumbX - prefX))
+                Capsule()
+                    .fill(accentColor.opacity(isManual ? 0.88 : 0.40))
+                    .frame(width: fillWidth, height: 5)
+                    .offset(x: fillStart)
+
+                // Standing cadence threshold tick (amber)
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(Color(red: 1.0, green: 0.72, blue: 0.25).opacity(0.85))
+                    .frame(width: 2, height: 10)
+                    .offset(x: standX - 1)
+
+                // Preferred cadence neutral tick (white)
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(.white.opacity(0.80))
+                    .frame(width: 2, height: 12)
+                    .offset(x: prefX - 1)
+
+                Circle()
+                    .fill(.white)
+                    .frame(width: thumbR * 2, height: thumbR * 2)
+                    .overlay(Circle().strokeBorder(accentColor, lineWidth: 2.0))
+                    .shadow(color: accentColor.opacity(isManual ? 0.60 : 0.25), radius: 3.5, y: 0)
+                    .position(x: thumbX, y: trackY)
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { drag in
+                        let norm = Double(max(0, min(1, (drag.location.x - inset) / travel)))
+                        let raw = minRPM + norm * span
+                        // Gentle magnetic detent around preferred cadence so neutral level glide is effortless
+                        value = abs(raw - preferredCadenceRPM) < 1.5 ? preferredCadenceRPM.rounded() : raw.rounded()
+                    }
+            )
+        }
+        .frame(height: 16)
+        .accessibilityElement()
+        .accessibilityLabel("Simulated cadence")
+        .accessibilityValue("\(Int(value.rounded())) RPM")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment:
+                value = min(maxRPM, value + RideEngine.defaultSimulatedCadenceStepRPM)
+            case .decrement:
+                value = max(minRPM, value - RideEngine.defaultSimulatedCadenceStepRPM)
+            @unknown default:
+                break
+            }
+        }
     }
 }
 

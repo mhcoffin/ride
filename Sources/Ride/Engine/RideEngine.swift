@@ -61,6 +61,10 @@ public final class RideEngine: ObservableObject {
     public nonisolated static let minStandingCadenceThresholdRPM: Double = 45.0
     public nonisolated static let maxStandingCadenceThresholdRPM: Double = 70.0
     public nonisolated static let minStandingPreferredGapRPM: Double = 10.0
+    public nonisolated static let minSimulatedCadenceRPM: Double = 0.0
+    public nonisolated static let maxSimulatedCadenceRPM: Double = 130.0
+    public nonisolated static let defaultSimulatedCadenceStepRPM: Double = 3.0
+    public nonisolated static let coarseSimulatedCadenceStepRPM: Double = 10.0
     public nonisolated static let defaultRiderWeightKg: Double = 75.0
     public nonisolated static let minRiderWeightKg: Double = 35.0
     public nonisolated static let maxRiderWeightKg: Double = 180.0
@@ -87,6 +91,12 @@ public final class RideEngine: ObservableObject {
             return min(defaultStandingCadenceThresholdRPM, maxAllowed)
         }
         return max(minStandingCadenceThresholdRPM, min(maxAllowed, value.rounded()))
+    }
+
+    /// Clamps and rounds an optional Desk Simulator manual cadence override to `0...130` RPM (`nil` = automatic).
+    public nonisolated static func clampedSimulatedCadenceOverride(_ value: Double?) -> Double? {
+        guard let value, value.isFinite else { return nil }
+        return max(minSimulatedCadenceRPM, min(maxSimulatedCadenceRPM, value.rounded()))
     }
 
     /// Clamps and quantizes Sky Islands air-current visibility/prominence to 5% steps within `0.50...2.50` (`50%`–`250%`).
@@ -442,6 +452,88 @@ public final class RideEngine: ObservableObject {
             if clamped != simulatedEffortMultiplier { simulatedEffortMultiplier = clamped; return }
             simulatedTrainer.effortMultiplier = clamped
         }
+    }
+    /// Optional Desk Simulator manual cadence override (`0...130` RPM; `nil` = automatic drivetrain cadence).
+    /// Always cleared in Bluetooth Trainer mode so live sensor telemetry is never overridden.
+    @Published public var simulatedCadenceOverrideRPM: Double? = nil {
+        didSet {
+            if trainerMode != .simulator {
+                if simulatedCadenceOverrideRPM != nil {
+                    simulatedCadenceOverrideRPM = nil
+                }
+                simulatedTrainer.manualCadenceOverrideRPM = nil
+                needsAutoCadenceSnapOnResume = false
+                return
+            }
+            let clamped = Self.clampedSimulatedCadenceOverride(simulatedCadenceOverrideRPM)
+            if clamped != simulatedCadenceOverrideRPM {
+                simulatedCadenceOverrideRPM = clamped
+            }
+            simulatedTrainer.manualCadenceOverrideRPM = clamped
+            if let overrideRPM = clamped {
+                needsAutoCadenceSnapOnResume = false
+                if !isEffectivelyPaused && !isFrozen {
+                    cadenceRPM = overrideRPM
+                    if overrideRPM <= 0.5 {
+                        currentWatts = 0.0
+                    } else if currentWatts < 1.0 {
+                        let mult = ergControlMode == .softERG ? simulatedEffortMultiplier : 1.0
+                        currentWatts = max(30.0, (targetWatts * mult).rounded())
+                    }
+                    updateDerivedState()
+                }
+            } else if oldValue != nil {
+                if !isEffectivelyPaused && !isFrozen {
+                    needsAutoCadenceSnapOnResume = false
+                    snapSimulatedCadenceToAutoNow()
+                    updateDerivedState()
+                } else {
+                    needsAutoCadenceSnapOnResume = true
+                }
+            }
+        }
+    }
+    private var needsAutoCadenceSnapOnResume: Bool = false
+
+    private func snapSimulatedCadenceToAutoNow() {
+        if currentWatts < 1.0 {
+            let mult = ergControlMode == .softERG ? simulatedEffortMultiplier : 1.0
+            currentWatts = max(30.0, (targetWatts * mult).rounded())
+        }
+        let effectiveSpeedMS = currentSpeedKmh / 3.6
+        let refSpeedMS = effectiveSpeedMS > 0.1
+            ? effectiveSpeedMS
+            : (ergControlMode == .softERG
+                ? course.sampleForRide(atDistance: rideDistanceMeters).speed
+                : course.sampleForRide(atElapsed: elapsed).speed)
+        let targetAutoCad = Double(currentTargetCadence ?? Int(softErgPreferredCadence.rounded()))
+        cadenceRPM = simulatedTrainer.snapAutomaticCadence(
+            forSpeedMS: refSpeedMS,
+            preferredCadenceRPM: targetAutoCad
+        ).rounded()
+    }
+
+    public func setSimulatedCadenceOverride(_ rpm: Double?) {
+        guard trainerMode == .simulator, !isFrozen else { return }
+        simulatedCadenceOverrideRPM = Self.clampedSimulatedCadenceOverride(rpm)
+    }
+
+    public func adjustSimulatedCadence(delta: Double) {
+        guard trainerMode == .simulator, !isFrozen, delta.isFinite else { return }
+        let baseline: Double
+        if let existing = simulatedCadenceOverrideRPM {
+            baseline = existing
+        } else if !isEffectivelyPaused && cadenceRPM > 0.5 {
+            baseline = cadenceRPM
+        } else {
+            baseline = softErgPreferredCadence
+        }
+        simulatedCadenceOverrideRPM = Self.clampedSimulatedCadenceOverride(baseline + delta)
+    }
+
+    public func resetSimulatedCadenceToAuto() {
+        guard !isFrozen else { return }
+        simulatedCadenceOverrideRPM = nil
     }
 
     // Ride state
@@ -1398,12 +1490,20 @@ public final class RideEngine: ObservableObject {
             pushERGTarget()
         case .bluetooth:
             simulatedTrainer.stop()
+            simulatedTrainer.manualCadenceOverrideRPM = nil
+            simulatedCadenceOverrideRPM = nil
             playbackSpeed = 1.0
             // Clear simulated telemetry so rides without live sensors never carry fake watts/cadence/HR.
             currentWatts = 0
             cadenceRPM = 0
             heartRateBPM = nil
             trainerState = bluetoothTrainer.connectionState
+            if ergControlMode == .softERG {
+                // Reset transient guardrail/rolling-power state from simulated riding (e.g. Desk Simulator Coast)
+                // while preserving learned drivetrainScale so Bluetooth trainers never inherit inflated grade.
+                softErgController.resetForSegment(targetWatts: targetWatts)
+                syncSoftErgPublishedState()
+            }
             bluetoothTrainer.startScanning(autoReconnectRemembered: true)
             pushTrainerControl()
         }
@@ -1831,6 +1931,7 @@ public final class RideEngine: ObservableObject {
             isPlaying = true
             zeroPedalDuration = 0
             coastFactor = trainerMode == .simulator ? 1.0 : max(coastFactor, 0.25)
+            applySimulatedCadenceOverrideOnResumeIfNeeded()
             pushTrainerControl()
         } else {
             isPlaying.toggle()
@@ -1850,11 +1951,29 @@ public final class RideEngine: ObservableObject {
                 flushRecoveryCheckpoint(now: now, sync: false)
             } else {
                 coastFactor = trainerMode == .simulator ? 1.0 : max(coastFactor, 0.25)
+                applySimulatedCadenceOverrideOnResumeIfNeeded()
             }
         }
         lastTickDate = Date()
         resetSkySteerTimeline()
         updateDerivedState()
+    }
+
+    private func applySimulatedCadenceOverrideOnResumeIfNeeded() {
+        guard trainerMode == .simulator else { return }
+        if let overrideRPM = simulatedCadenceOverrideRPM {
+            needsAutoCadenceSnapOnResume = false
+            cadenceRPM = overrideRPM
+            if overrideRPM <= 0.5 {
+                currentWatts = 0.0
+            } else if currentWatts < 1.0 {
+                let mult = ergControlMode == .softERG ? simulatedEffortMultiplier : 1.0
+                currentWatts = max(30.0, (targetWatts * mult).rounded())
+            }
+        } else if needsAutoCadenceSnapOnResume {
+            needsAutoCadenceSnapOnResume = false
+            snapSimulatedCadenceToAutoNow()
+        }
     }
 
     public func seek(to time: TimeInterval) {
@@ -2029,9 +2148,13 @@ public final class RideEngine: ObservableObject {
     }
 
     public func snapSimulatedTelemetryToTarget(cadenceOverride: Double? = nil, wattsOverride: Double? = nil) {
+        let resolvedManualCadence: Double? = (cadenceOverride == nil) ? simulatedCadenceOverrideRPM : nil
+        let isCoastingManual = resolvedManualCadence.map { $0 <= 0.5 } ?? false
         let watts: Double
         if let wattsOverride {
             watts = wattsOverride
+        } else if isCoastingManual {
+            watts = 0.0
         } else if ergControlMode == .softERG {
             watts = (targetWatts * simulatedEffortMultiplier).rounded()
         } else {
@@ -2060,6 +2183,8 @@ public final class RideEngine: ObservableObject {
 
         if let cadenceOverride {
             cadenceRPM = cadenceOverride.rounded()
+        } else if let manualCadence = resolvedManualCadence {
+            cadenceRPM = manualCadence.rounded()
         } else {
             let preferredCadence = Double(currentTargetCadence ?? Int(softErgPreferredCadence.rounded()))
             let gear = drivetrainPreset.selectGear(forSpeedMS: speedMS, preferredCadenceRPM: preferredCadence)
@@ -2293,7 +2418,7 @@ public final class RideEngine: ObservableObject {
 
             // Integrate live bicycle speed with real physics (power, weight, grade, aero drag, Crr & inertia)
             let isActivelyPedaling = (trainerMode == .simulator)
-                ? (isPlaying && !isAutoPaused && coastFactor > 0.05)
+                ? (isPlaying && !isAutoPaused && coastFactor > 0.05 && (simulatedCadenceOverrideRPM.map { $0 > 0.5 } ?? true))
                 : (cadenceRPM >= 5.0 || currentWatts >= 15.0)
             let effectiveWatts = isActivelyPedaling ? currentWatts : 0.0
             let prevSpeed = liveRoadSpeedMS
@@ -2735,9 +2860,18 @@ public final class RideEngine: ObservableObject {
         simulatedTrainer.preferredCadenceRPM = preferredCad
         let gearReferenceSpeed = effectiveSpeedMS > 0.1 ? effectiveSpeedMS : sample.speed
         if trainerMode == .simulator {
-            // Publish the simulator's selected gear directly (avoiding ±1 RPM wobble re-inference flicker).
-            simulatedTrainer.syncGear(forSpeedMS: gearReferenceSpeed, preferredCadenceRPM: preferredCad)
-            currentGear = simulatedTrainer.selectedGear
+            if let overrideRPM = simulatedCadenceOverrideRPM, !isEffectivelyPaused, effectiveSpeedMS > 0.1, overrideRPM >= 5.0 {
+                currentGear = drivetrainPreset.matchingGear(
+                    forSpeedMS: effectiveSpeedMS,
+                    actualCadenceRPM: overrideRPM,
+                    currentGear: currentGear,
+                    hysteresisRatioFraction: 0.03
+                )
+            } else {
+                // Publish the simulator's selected gear directly (avoiding ±1 RPM wobble re-inference flicker).
+                simulatedTrainer.syncGear(forSpeedMS: gearReferenceSpeed, preferredCadenceRPM: preferredCad)
+                currentGear = simulatedTrainer.selectedGear
+            }
         } else if !isEffectivelyPaused && effectiveSpeedMS > 0.1 && cadenceRPM >= 5.0 {
             currentGear = drivetrainPreset.matchingGear(
                 forSpeedMS: effectiveSpeedMS,
