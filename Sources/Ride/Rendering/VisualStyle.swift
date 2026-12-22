@@ -26,7 +26,7 @@ public enum VisualStyle: Int, CaseIterable, Identifiable, Codable, Sendable {
         case .forestValley: return "Detailed sunlit woodland, natural trees & swaying meadows"
         case .alpineHigh: return "High-alpine pass, granite peaks, meadows, lakes & stone bridges"
         case .riverValley: return "Broad mountain valley with merging streams, waterfalls & hillside trail"
-        case .skyIslands: return "Golden-hour cloud sea with floating sky islands, thermals & jet streams"
+        case .skyIslands: return "Sunlit cloud sea with floating sky islands, thermals & jet streams"
         }
     }
 

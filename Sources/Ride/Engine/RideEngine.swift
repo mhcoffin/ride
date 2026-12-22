@@ -229,21 +229,13 @@ public final class RideEngine: ObservableObject {
         didSet {
             guard oldValue != visualStyle else { return }
             let switchNow = Date()
-            updateLookYawFromButtons(at: switchNow)
+            skyBankTrimNotch = 0
+            resetSkyBankTimeline()
+            updateLookYawFromButtons(at: switchNow, allowSkyRisingEdge: false)
             if visualStyle == .skyIslands {
                 let field = ensureSkyIslandsField()
-                skyFlightController.reset(toCourseDistance: currentDistanceMeters, field: field)
-                skyFlightState = skyFlightController.makeRenderState(steerInput: skySteerInput)
-                // Anchor any already-held steering to the world-entry timestamp rather than backdating it to lastTickDate.
-                skySteerAtTickStart = 0.0
-                pendingSkySteerTransitions.removeAll(keepingCapacity: true)
-                if skySteerInput != 0.0 && !isEffectivelyPaused && !isFrozen {
-                    pendingSkySteerTransitions.append((date: switchNow, steer: skySteerInput))
-                } else {
-                    skySteerAtTickStart = skySteerInput
-                }
-            } else {
-                resetSkySteerTimeline()
+                skyFlightController.reset(field: field)
+                skyFlightState = skyFlightController.makeRenderState()
             }
         }
     }
@@ -553,14 +545,16 @@ public final class RideEngine: ObservableObject {
     /// Target rider head & camera glance yaw (- = look left, + = look right, 0 = straight ahead).
     /// Keyboard and Zwift Click holds are independent, so either can be released first.
     @Published public private(set) var lookYawTarget: Float = 0.0
-    /// Live lateral steering input in Sky Islands mode (`-1` left, `0` straight, `+1` right).
-    @Published public private(set) var skySteerInput: Float = 0.0
+    /// Active tap-to-set bank trim notch in Sky Islands mode (`-3...3`, mapping to `-30°...+30°`).
+    @Published public private(set) var skyBankTrimNotch: Int = 0
     /// Live Sky Islands flight telemetry published for the subtle HUD variometer & wind pill.
     @Published public private(set) var skyFlightState: SkyFlightRenderState = .default
     private var skyIslandsFieldCache: (version: Int, field: SkyIslandsField)?
     private var skyFlightController = SkyFlightController()
-    private var skySteerAtTickStart: Float = 0.0
-    private var pendingSkySteerTransitions: [(date: Date, steer: Float)] = []
+    private var skyBankNotchAtTickStart: Int = 0
+    private var pendingSkyBankTransitions: [(date: Date, notch: Int)] = []
+    private var skyLeftWasHeld: Bool = false
+    private var skyRightWasHeld: Bool = false
     /// Persistent mapping from Zwift Click V2 buttons to rider operations.
     @Published public var clickButtonMapping: ClickButtonMapping = .default {
         didSet {
@@ -568,7 +562,7 @@ public final class RideEngine: ObservableObject {
             if let data = clickButtonMapping.encodesToJSON() {
                 userDefaults.set(data, forKey: Self.clickButtonMappingDefaultsKey)
             }
-            updateLookYawFromButtons()
+            updateLookYawFromButtons(allowSkyRisingEdge: false)
         }
     }
     /// Brief HUD confirmation pill shown when a discrete Zwift Click action fires.
@@ -583,7 +577,11 @@ public final class RideEngine: ObservableObject {
         guard !isFrozen, clickHeld != buttons else { return }
         let newlyPressed = buttons.subtracting(clickHeld).subtracting(suppressedDiscrete)
         clickHeld = buttons
-        updateLookYawFromButtons(at: now)
+        updateLookYawFromButtons(
+            at: now,
+            allowSkyRisingEdge: true,
+            newlyPressedClickButtons: newlyPressed
+        )
         if !newlyPressed.isEmpty {
             for button in ClickButton.allCases where newlyPressed.contains(button.flag) {
                 let action = clickButtonMapping.action(for: button)
@@ -599,7 +597,7 @@ public final class RideEngine: ObservableObject {
     func syncClickHeldBaseline(_ buttons: ClickButtons) {
         guard !isFrozen else { return }
         clickHeld = buttons
-        updateLookYawFromButtons()
+        updateLookYawFromButtons(allowSkyRisingEdge: false)
     }
 
     public func resetClickButtonMapping() {
@@ -756,48 +754,68 @@ public final class RideEngine: ObservableObject {
         if held && isFrozen { return }
         guard lookLeftHeld != held else { return }
         lookLeftHeld = held
-        updateLookYawFromButtons(at: now)
+        updateLookYawFromButtons(at: now, allowSkyRisingEdge: true, keyboardLeftRising: held)
     }
 
     public func setLookRightHeld(_ held: Bool, at now: Date = Date()) {
         if held && isFrozen { return }
         guard lookRightHeld != held else { return }
         lookRightHeld = held
-        updateLookYawFromButtons(at: now)
+        updateLookYawFromButtons(at: now, allowSkyRisingEdge: true, keyboardRightRising: held)
     }
 
     public func resetLook() {
         clickHeld = []
         lookLeftHeld = false
         lookRightHeld = false
+        skyLeftWasHeld = false
+        skyRightWasHeld = false
         if lookYawTarget != 0.0 {
             lookYawTarget = 0.0
         }
-        setSkySteerInput(0.0, at: Date())
     }
 
-    private func setSkySteerInput(_ nextSteer: Float, at now: Date) {
-        guard skySteerInput != nextSteer else { return }
-        skySteerInput = nextSteer
-        if visualStyle == .skyIslands && !isEffectivelyPaused && !isFrozen {
-            if let last = pendingSkySteerTransitions.last, abs(now.timeIntervalSince(last.date)) < 1e-9 {
-                pendingSkySteerTransitions[pendingSkySteerTransitions.count - 1].steer = nextSteer
-            } else {
-                pendingSkySteerTransitions.append((date: now, steer: nextSteer))
+    private func setSkyBankTrimNotch(_ rawNotch: Int, at now: Date, showFeedback: Bool) {
+        let nextNotch = SkyFlightController.clampedBankTrimNotch(rawNotch)
+        let changed = (skyBankTrimNotch != nextNotch)
+        skyBankTrimNotch = nextNotch
+        guard visualStyle == .skyIslands else { return }
+        if !isEffectivelyPaused && !isFrozen {
+            if changed {
+                if let last = pendingSkyBankTransitions.last, abs(now.timeIntervalSince(last.date)) < 1e-9 {
+                    pendingSkyBankTransitions[pendingSkyBankTransitions.count - 1].notch = nextNotch
+                } else {
+                    pendingSkyBankTransitions.append((date: now, notch: nextNotch))
+                }
+            }
+            if skyFlightState.isInitialized {
+                skyFlightState.bankTrimNotch = nextNotch
             }
         } else {
-            skySteerAtTickStart = nextSteer
-            pendingSkySteerTransitions.removeAll(keepingCapacity: true)
+            skyBankNotchAtTickStart = nextNotch
+            pendingSkyBankTransitions.removeAll(keepingCapacity: true)
+            skyFlightController.setBankTrimNotch(nextNotch)
+            skyFlightState = skyFlightController.makeRenderState()
+        }
+        if showFeedback {
+            let deg = abs(nextNotch) * Int(SkyFlightController.bankDegreesPerNotch)
+            if nextNotch < 0 {
+                showClickActionFeedback(iconName: "arrow.turn.up.left", title: "Bank L \(deg)°")
+            } else if nextNotch > 0 {
+                showClickActionFeedback(iconName: "arrow.turn.up.right", title: "Bank R \(deg)°")
+            } else {
+                showClickActionFeedback(iconName: "airplane", title: "Level Wings")
+            }
         }
     }
 
-    private func resetSkySteerTimeline() {
-        skySteerAtTickStart = skySteerInput
-        pendingSkySteerTransitions.removeAll(keepingCapacity: true)
+    private func resetSkyBankTimeline() {
+        skyBankNotchAtTickStart = skyBankTrimNotch
+        pendingSkyBankTransitions.removeAll(keepingCapacity: true)
     }
 
-    /// Integrates Sky Islands flight physics across `[startDate, endDate]`, splitting at any mid-tick steering
-    /// transitions so late-tick button presses/reversals never retroactively apply across the elapsed tick
+    /// Integrates Sky Islands flight physics across `[startDate, endDate]`, splitting at any mid-tick bank trim
+    /// transitions so late-tick taps never retroactively apply across the elapsed tick
     /// (especially under 4x/12x accelerated playback).
     private func stepSkyFlightWithTransitions(
         controller: inout SkyFlightController,
@@ -807,7 +825,6 @@ public final class RideEngine: ObservableObject {
         baseForwardSpeedMS: Float,
         isPaused: Bool,
         field: SkyIslandsField,
-        anchorCourseDistance: Double? = nil,
         cadenceRPM: Double? = nil,
         powerWatts: Double = 0.0,
         ftpWatts: Double = 260.0,
@@ -815,14 +832,13 @@ public final class RideEngine: ObservableObject {
         standingThresholdRPM: Double = RideEngine.defaultStandingCadenceThresholdRPM
     ) {
         let wallSpan = endDate.timeIntervalSince(startDate)
-        if isPaused || pendingSkySteerTransitions.isEmpty || totalScaledDt <= 1e-6 || wallSpan <= 1e-9 {
+        if isPaused || pendingSkyBankTransitions.isEmpty || totalScaledDt <= 1e-6 || wallSpan <= 1e-9 {
             controller.step(
                 dt: totalScaledDt,
                 baseForwardSpeedMS: baseForwardSpeedMS,
-                steerInput: skySteerInput,
+                bankTrimNotch: skyBankTrimNotch,
                 isPaused: isPaused,
                 field: field,
-                anchorCourseDistance: anchorCourseDistance,
                 cadenceRPM: cadenceRPM,
                 powerWatts: powerWatts,
                 ftpWatts: ftpWatts,
@@ -832,14 +848,13 @@ public final class RideEngine: ObservableObject {
             return
         }
 
-        let startAnchor = anchorCourseDistance.map { max(0.0, $0 - Double(max(0.0, baseForwardSpeedMS) * totalScaledDt)) }
         var cursorDate = startDate
-        var activeSteer = skySteerAtTickStart
+        var activeNotch = skyBankNotchAtTickStart
         var accumScaledDt: Float = 0
 
-        for transition in pendingSkySteerTransitions {
+        for transition in pendingSkyBankTransitions {
             if transition.date <= startDate {
-                activeSteer = transition.steer
+                activeNotch = transition.notch
                 continue
             }
             if transition.date >= endDate {
@@ -849,20 +864,12 @@ public final class RideEngine: ObservableObject {
             let segDt = Float((segWall / wallSpan) * Double(totalScaledDt))
             if segDt > 1e-6 {
                 accumScaledDt += segDt
-                let segAnchor: Double?
-                if let anchorCourseDistance, let startAnchor {
-                    let frac = min(1.0, Double(accumScaledDt / totalScaledDt))
-                    segAnchor = startAnchor + (anchorCourseDistance - startAnchor) * frac
-                } else {
-                    segAnchor = nil
-                }
                 controller.step(
                     dt: segDt,
                     baseForwardSpeedMS: baseForwardSpeedMS,
-                    steerInput: activeSteer,
+                    bankTrimNotch: activeNotch,
                     isPaused: false,
                     field: field,
-                    anchorCourseDistance: segAnchor,
                     cadenceRPM: cadenceRPM,
                     powerWatts: powerWatts,
                     ftpWatts: ftpWatts,
@@ -871,7 +878,7 @@ public final class RideEngine: ObservableObject {
                 )
             }
             cursorDate = transition.date
-            activeSteer = transition.steer
+            activeNotch = transition.notch
         }
 
         let remDt = max(0.0, totalScaledDt - accumScaledDt)
@@ -879,10 +886,9 @@ public final class RideEngine: ObservableObject {
             controller.step(
                 dt: remDt,
                 baseForwardSpeedMS: baseForwardSpeedMS,
-                steerInput: activeSteer,
+                bankTrimNotch: activeNotch,
                 isPaused: false,
                 field: field,
-                anchorCourseDistance: anchorCourseDistance,
                 cadenceRPM: cadenceRPM,
                 powerWatts: powerWatts,
                 ftpWatts: ftpWatts,
@@ -890,9 +896,16 @@ public final class RideEngine: ObservableObject {
                 standingThresholdRPM: standingThresholdRPM
             )
         }
+        controller.setBankTrimNotch(activeNotch)
     }
 
-    private func updateLookYawFromButtons(at now: Date = Date()) {
+    private func updateLookYawFromButtons(
+        at now: Date = Date(),
+        allowSkyRisingEdge: Bool = false,
+        keyboardLeftRising: Bool = false,
+        keyboardRightRising: Bool = false,
+        newlyPressedClickButtons: ClickButtons = []
+    ) {
         let clickLookLeft = ClickButton.allCases.contains {
             clickHeld.contains($0.flag) && clickButtonMapping.action(for: $0) == .lookLeft
         }
@@ -901,14 +914,35 @@ public final class RideEngine: ObservableObject {
         }
         let left = lookLeftHeld || clickLookLeft
         let right = lookRightHeld || clickLookRight
+
+        let prevLeft = skyLeftWasHeld
+        let prevRight = skyRightWasHeld
+        skyLeftWasHeld = left
+        skyRightWasHeld = right
+
         if visualStyle == .skyIslands {
-            let nextSteer: Float = (left == right) ? 0.0 : (left ? -1.0 : 1.0)
-            setSkySteerInput(nextSteer, at: now)
             if lookYawTarget != 0.0 {
                 lookYawTarget = 0.0
             }
+            guard allowSkyRisingEdge, !isFrozen else { return }
+
+            let clickLeftRising = ClickButton.allCases.contains {
+                newlyPressedClickButtons.contains($0.flag) && clickButtonMapping.action(for: $0) == .lookLeft
+            }
+            let clickRightRising = ClickButton.allCases.contains {
+                newlyPressedClickButtons.contains($0.flag) && clickButtonMapping.action(for: $0) == .lookRight
+            }
+            let leftRising = (keyboardLeftRising || clickLeftRising) && !prevLeft
+            let rightRising = (keyboardRightRising || clickRightRising) && !prevRight
+
+            if left && right && (leftRising || rightRising) {
+                setSkyBankTrimNotch(0, at: now, showFeedback: true)
+            } else if leftRising && !right {
+                setSkyBankTrimNotch(skyBankTrimNotch - 1, at: now, showFeedback: true)
+            } else if rightRising && !left {
+                setSkyBankTrimNotch(skyBankTrimNotch + 1, at: now, showFeedback: true)
+            }
         } else {
-            setSkySteerInput(0.0, at: now)
             let next: Float
             if left == right {
                 next = 0.0
@@ -932,12 +966,13 @@ public final class RideEngine: ObservableObject {
         return generated
     }
 
-    private func resetSkyFlightIfActive(toDistance distance: Double) {
-        resetSkySteerTimeline()
+    private func resetSkyFlightIfActive() {
+        skyBankTrimNotch = 0
+        resetSkyBankTimeline()
         guard visualStyle == .skyIslands else { return }
         let field = ensureSkyIslandsField()
-        skyFlightController.reset(toCourseDistance: distance, field: field)
-        skyFlightState = skyFlightController.makeRenderState(steerInput: skySteerInput)
+        skyFlightController.reset(field: field)
+        skyFlightState = skyFlightController.makeRenderState()
     }
     /// True when a newly loaded workout is paused at the start line waiting for the rider to pedal (or press Space).
     @Published public private(set) var isWaitingToStart: Bool = false
@@ -1704,7 +1739,7 @@ public final class RideEngine: ObservableObject {
         }
         lastTickDate = Date()
         updateDerivedState()
-        resetSkyFlightIfActive(toDistance: 0)
+        resetSkyFlightIfActive()
         syncAudioCueBaseline()
         softErgController.resetForSegment(targetWatts: targetWatts)
         syncSoftErgPublishedState()
@@ -1871,7 +1906,7 @@ public final class RideEngine: ObservableObject {
         // Re-persist immediately in case auto-saving a live ride above cleared the checkpoint file on disk.
         activityRecorder.writeRecoveryCheckpoint(cp, sync: true)
         updateDerivedState()
-        resetSkyFlightIfActive(toDistance: rideDistanceMeters)
+        resetSkyFlightIfActive()
         if isLegacyPrePhysicsCheckpoint {
             activityRecorder.rebaseAltitude(to: currentElevationMeters)
         }
@@ -1917,7 +1952,7 @@ public final class RideEngine: ObservableObject {
             flushRecoveryCheckpoint(now: now, sync: false)
         }
         lastTickDate = Date()
-        resetSkySteerTimeline()
+        resetSkyBankTimeline()
         skyFlightController.resetCadenceSmoothing()
         updateDerivedState()
     }
@@ -1955,7 +1990,7 @@ public final class RideEngine: ObservableObject {
             }
         }
         lastTickDate = Date()
-        resetSkySteerTimeline()
+        resetSkyBankTimeline()
         updateDerivedState()
     }
 
@@ -1987,7 +2022,6 @@ public final class RideEngine: ObservableObject {
         lastTickDate = Date()
         recomputeElevationGain(upTo: min(elapsed, currentWorkout.totalDuration))
         updateDerivedState()
-        resetSkyFlightIfActive(toDistance: rideDistanceMeters)
         syncAudioCueBaseline()
         softErgController.resetForSegment(targetWatts: targetWatts)
         syncSoftErgPublishedState()
@@ -2142,8 +2176,8 @@ public final class RideEngine: ObservableObject {
         }
 
         updateDerivedState()
-        resetSkyFlightIfActive(toDistance: rideDistanceMeters)
         // Rebase recorder altitude baseline so rebuilding geometry mid-ride never logs fictitious FIT ascent.
+        // Open-3D Sky Islands is keyed solely by workout ID, so physics-profile edits preserve live flight position & bank.
         activityRecorder.rebaseAltitude(to: currentElevationMeters)
     }
 
@@ -2270,7 +2304,16 @@ public final class RideEngine: ObservableObject {
                     standingThresholdRPM: standingCadenceThresholdRPM
                 )
             }
-            snapshotSkyFlight = preview.makeRenderState(steerInput: skySteerInput)
+            var activeAtPreview = skyBankNotchAtTickStart
+            if pendingSkyBankTransitions.isEmpty {
+                activeAtPreview = skyBankTrimNotch
+            } else {
+                for transition in pendingSkyBankTransitions where transition.date <= now {
+                    activeAtPreview = transition.notch
+                }
+            }
+            preview.setBankTrimNotch(activeAtPreview)
+            snapshotSkyFlight = preview.makeRenderState()
         } else {
             snapshotSkyFlight = .default
         }
@@ -2306,7 +2349,7 @@ public final class RideEngine: ObservableObject {
     private func startClock() {
         stopClock()
         lastTickDate = Date()
-        resetSkySteerTimeline()
+        resetSkyBankTimeline()
         timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.clockTick()
@@ -2499,8 +2542,7 @@ public final class RideEngine: ObservableObject {
             if !isEffectivelyPaused {
                 baseFlightSpeedMS = Float(currentSpeedKmh / 3.6)
             } else if didAdvanceThisTick && scaledDt > 1e-5 {
-                // Final workout tick when `!continueAfterWorkout` paused playback right at the finish line:
-                // still advance flight across that final segment so visualDistance reaches the exact finish!
+                // Final workout tick when `!continueAfterWorkout` paused playback right at the finish line
                 baseFlightSpeedMS = Float(distDelta / Double(scaledDt))
             } else {
                 baseFlightSpeedMS = 0.0
@@ -2514,24 +2556,26 @@ public final class RideEngine: ObservableObject {
                 baseForwardSpeedMS: baseFlightSpeedMS,
                 isPaused: skyIsPaused,
                 field: field,
-                anchorCourseDistance: currentDistanceMeters,
                 cadenceRPM: skyIsPaused ? 0.0 : cadenceRPM,
                 powerWatts: currentWatts,
                 ftpWatts: ftp,
                 preferredCadenceRPM: softErgPreferredCadence,
                 standingThresholdRPM: standingCadenceThresholdRPM
             )
-            skyFlightState = skyFlightController.makeRenderState(steerInput: skySteerInput)
         }
-        if !pendingSkySteerTransitions.isEmpty {
-            var activeAtNow = skySteerAtTickStart
-            for transition in pendingSkySteerTransitions where transition.date <= now {
-                activeAtNow = transition.steer
+        if !pendingSkyBankTransitions.isEmpty {
+            var activeAtNow = skyBankNotchAtTickStart
+            for transition in pendingSkyBankTransitions where transition.date <= now {
+                activeAtNow = transition.notch
             }
-            pendingSkySteerTransitions.removeAll { $0.date <= now }
-            skySteerAtTickStart = pendingSkySteerTransitions.isEmpty ? skySteerInput : activeAtNow
+            pendingSkyBankTransitions.removeAll { $0.date <= now }
+            skyBankNotchAtTickStart = pendingSkyBankTransitions.isEmpty ? skyBankTrimNotch : activeAtNow
         } else {
-            skySteerAtTickStart = skySteerInput
+            skyBankNotchAtTickStart = skyBankTrimNotch
+        }
+        if visualStyle == .skyIslands {
+            skyFlightController.setBankTrimNotch(skyBankNotchAtTickStart)
+            skyFlightState = skyFlightController.makeRenderState()
         }
         evaluateIntervalAudioCues(wasExtended: wasExtended, dt: dt, speedMultiplier: speedMultiplier)
         let isActivelyRecording: Bool
@@ -2613,7 +2657,7 @@ public final class RideEngine: ObservableObject {
                 zeroPedalDuration = 0
                 coastFactor = max(coastFactor, 0.25)
                 lastTickDate = Date()
-                resetSkySteerTimeline()
+                resetSkyBankTimeline()
                 updateDerivedState()
                 pushTrainerControl()
             }
