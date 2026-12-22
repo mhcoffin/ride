@@ -315,9 +315,20 @@ public final class RideEngine: ObservableObject {
             guard oldValue != ergControlMode else { return }
             userDefaults.set(ergControlMode.rawValue, forKey: Self.ergControlModeDefaultsKey)
             simulatedTrainer.isSoftERGMode = (ergControlMode == .softERG)
+            softErgCoastStartSpeedMS = nil
             if ergControlMode == .softERG {
                 let curSample = course.sampleForRide(atElapsed: elapsed)
-                rideDistanceMeters = curSample.distance
+                let maxSafeLoopTime = course.maxSafeRideTime
+                if elapsed > maxSafeLoopTime && maxSafeLoopTime > 1.0 {
+                    let wraps = floor(elapsed / maxSafeLoopTime)
+                    let loopDist = course.sample(atTime: maxSafeLoopTime).distance
+                    rideDistanceMeters = wraps * loopDist + curSample.distance
+                } else {
+                    rideDistanceMeters = curSample.distance
+                }
+                softErgFinishElapsed = (rideDistanceMeters >= course.workoutEndDistance && course.workoutEndDistance > 1.0)
+                    ? min(elapsed, currentWorkout.totalDuration)
+                    : nil
                 liveRoadSpeedMS = curSample.speed * coastFactor
                 updateDerivedState()
                 softErgController.resetForSegment(targetWatts: targetWatts)
@@ -327,9 +338,25 @@ public final class RideEngine: ObservableObject {
                 }
             } else {
                 // Keep timeline seamless when switching back from Soft-ERG to Strict ERG
-                elapsed = timelineProgressTime
+                if rideDistanceMeters >= course.workoutEndDistance && course.workoutEndDistance > 1.0 {
+                    let priorExtended = softErgFinishElapsed.map { max(0.0, elapsed - $0) } ?? 0.0
+                    elapsed = currentWorkout.totalDuration + priorExtended
+                } else {
+                    let mappedTime = course.sample(atDistance: rideDistanceMeters).time
+                    if let seg = course.segment(atDistance: rideDistanceMeters) {
+                        let upperBound = max(seg.startTime, seg.endTime - 1e-3)
+                        elapsed = max(seg.startTime, min(upperBound, mappedTime))
+                    } else {
+                        elapsed = currentWorkout.totalDuration > 0
+                            ? min(max(0.0, currentWorkout.totalDuration - 1e-3), mappedTime)
+                            : 0.0
+                    }
+                }
+                softErgFinishElapsed = nil
                 updateDerivedState()
             }
+            // Rebase recorder altitude baseline so mode switching never logs fictitious FIT ascent.
+            activityRecorder.rebaseAltitude(to: currentElevationMeters)
             syncAudioCueBaseline()
             pushTrainerControl()
         }
@@ -493,6 +520,12 @@ public final class RideEngine: ObservableObject {
                 iconName: action.iconName,
                 title: "Next Interval",
                 detail: currentIntervalName
+            )
+        case .toggleSoftERG:
+            ergControlMode = (ergControlMode == .softERG) ? .strictERG : .softERG
+            showClickActionFeedback(
+                iconName: ergControlMode.iconName,
+                title: ergControlMode.title
             )
         case .nextWorld:
             cycleVisualStyle(delta: 1)

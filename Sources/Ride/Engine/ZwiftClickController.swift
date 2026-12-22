@@ -159,6 +159,7 @@ public enum ClickAction: String, CaseIterable, Identifiable, Codable, Sendable, 
     case resetIntensity
     case previousInterval
     case nextInterval
+    case toggleSoftERG
     case nextWorld
     case previousWorld
     case worldForestValley
@@ -188,7 +189,7 @@ public enum ClickAction: String, CaseIterable, Identifiable, Codable, Sendable, 
         case .lookLeft, .lookRight, .toggleMinimalHUD:
             return .camera
         case .togglePlayPause, .intensityUp1, .intensityDown1, .intensityUp5, .intensityDown5,
-             .resetIntensity, .previousInterval, .nextInterval:
+             .resetIntensity, .previousInterval, .nextInterval, .toggleSoftERG:
             return .workout
         case .nextWorld, .previousWorld, .worldForestValley, .worldAlpineHigh, .worldRiverValley, .worldSkyIslands,
              .cycleGraphicsQuality, .toggleSafeMode2D:
@@ -214,6 +215,7 @@ public enum ClickAction: String, CaseIterable, Identifiable, Codable, Sendable, 
         case .resetIntensity:       return "Reset Intensity (100%)"
         case .previousInterval:     return "Previous Interval"
         case .nextInterval:         return "Next Interval"
+        case .toggleSoftERG:        return "Toggle Soft-ERG"
         case .nextWorld:            return "Next World"
         case .previousWorld:        return "Previous World"
         case .worldForestValley:    return "World: Forest Valley"
@@ -239,6 +241,7 @@ public enum ClickAction: String, CaseIterable, Identifiable, Codable, Sendable, 
         case .resetIntensity:       return "Int 100%"
         case .previousInterval:     return "Prev Int"
         case .nextInterval:         return "Next Int"
+        case .toggleSoftERG:        return "Soft-ERG"
         case .nextWorld:            return "Next World"
         case .previousWorld:        return "Prev World"
         case .worldForestValley:    return "Forest"
@@ -264,6 +267,7 @@ public enum ClickAction: String, CaseIterable, Identifiable, Codable, Sendable, 
         case .resetIntensity:       return "arrow.counterclockwise"
         case .previousInterval:     return "backward.end.fill"
         case .nextInterval:         return "forward.end.fill"
+        case .toggleSoftERG:        return "dial.medium.fill"
         case .nextWorld:            return "globe.americas.fill"
         case .previousWorld:        return "globe.americas"
         case .worldForestValley:    return "tree.fill"
