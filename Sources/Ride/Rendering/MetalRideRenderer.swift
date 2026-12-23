@@ -205,8 +205,6 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private let worldPBRTextures: WorldPBRTextureLibrary
     private let pbrDefaultTextures: PBRAssetDefaultTextures
     private let skyCloudNoise3DTex: MTLTexture
-    private let skyCloudDeckTowerBoundsTex: MTLTexture
-    private let skyCloudPuffBoundsTex: MTLTexture
     private let skyCloudDeckTowerVol3DTex: MTLTexture
     private let skyCloudPuffVol3DTex: MTLTexture
     private var pbrAssets: [AssetSlot: PBRAssetGPUModel] = [:]
@@ -1233,8 +1231,6 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 initCmd.commit()
             }
             self.skyCloudNoise3DTex = noise3DTex
-            self.skyCloudDeckTowerBoundsTex = deckTowerBoundsTex
-            self.skyCloudPuffBoundsTex = puffBoundsTex
             self.skyCloudDeckTowerVol3DTex = deckTowerVol3DTex
             self.skyCloudPuffVol3DTex = puffVol3DTex
 
@@ -4262,10 +4258,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 rayEnc.setRenderPipelineState(skyCloudRaymarchPipeline)
                 rayEnc.setFragmentTexture(targets.hdrDepthResolveTex, index: 0)
                 rayEnc.setFragmentTexture(skyCloudNoise3DTex, index: 1)
-                rayEnc.setFragmentTexture(skyCloudDeckTowerBoundsTex, index: 2)
-                rayEnc.setFragmentTexture(skyCloudPuffBoundsTex, index: 3)
-                rayEnc.setFragmentTexture(skyCloudDeckTowerVol3DTex, index: 4)
-                rayEnc.setFragmentTexture(skyCloudPuffVol3DTex, index: 5)
+                rayEnc.setFragmentTexture(skyCloudDeckTowerVol3DTex, index: 2)
+                rayEnc.setFragmentTexture(skyCloudPuffVol3DTex, index: 3)
                 rayEnc.setFragmentBytes(&cloudParams, length: MemoryLayout<SkyCloudVolumeParams>.stride, index: 0)
                 rayEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                 rayEnc.endEncoding()

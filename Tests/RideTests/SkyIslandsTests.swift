@@ -3566,6 +3566,63 @@ final class SkyIslandsTests: XCTestCase {
         }
     }
 
+    /// Regression for vertical curtains that slid sideways across cumulus towers: the raymarch used to leap over empty air by a
+    /// distance read from a 2D map with hard 25 m cells, so whole pixel columns changed when the camera crossed a cell edge.
+    /// With fixed ray jitter (TAA off), moving the camera 2 cm must leave distant towers essentially unchanged.
+    @MainActor
+    func testDistantCloudTowersChangeContinuouslyAsCameraMoves() throws {
+        guard MTLCreateSystemDefaultDevice() != nil,
+              let renderer = MetalRideRenderer(engine: nil, loadCustomAssets: false) else {
+            throw XCTSkip("Metal GPU unavailable in this test environment")
+        }
+        let course = CourseGenerator.generate(from: .arcadeShowcase)
+        let w = 960, h = 574
+        let heading: Float = 182.0 * .pi / 180.0
+        let stepM: Float = 0.02
+
+        func luma(step: Int) throws -> [Double] {
+            let pos = SIMD3<Float>(1098.0, 240.0, 2303.0) + SkyFlightController.forwardVector(forHeading: heading) * (Float(step) * stepM)
+            let flight = SkyFlightRenderState(
+                isInitialized: true, worldPosition: SkyIslandsField.wrapPosition(pos), headingRadians: heading, bankTrimNotch: 0,
+                flightDistanceMeters: 0, altitudeAboveClouds: 220.0, worldY: pos.y, verticalSpeedMS: 0,
+                jetStreamMultiplier: 1.0, jetStreamIntensity: 0, activeThermal: nil,
+                bankAngle: 0, pitchAngle: 0, shearIntensity: 0, shearDirection: 0
+            )
+            let snap = RideRenderSnapshot(
+                elapsed: 60, distance: 600, physicalElevation: 0, grade: 0, speedMS: 11,
+                targetWatts: 200, actualWatts: 200, ftp: 260, cadenceRPM: 88, zone: .endurance,
+                style: .skyIslands, isPaused: false, visualTime: 1126.0,
+                wildlifeDensities: .uniform(0.0), skyFlight: flight
+            )
+            let img = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snap, width: w, height: h, enableTAA: false))
+            let cg = try XCTUnwrap(img.cgImage(forProposedRect: nil, context: nil, hints: nil))
+            var rgba = [UInt8](repeating: 0, count: w * h * 4)
+            CGContext(
+                data: &rgba, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )?.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            // Left and right thirds between the horizon towers and the deck, clear of the aircraft.
+            var out: [Double] = []
+            for y in 230..<470 {
+                for x in Array(0..<270) + Array(690..<w) {
+                    let i = (y * w + x) * 4
+                    out.append(0.299 * Double(rgba[i]) + 0.587 * Double(rgba[i + 1]) + 0.114 * Double(rgba[i + 2]))
+                }
+            }
+            return out
+        }
+
+        var frames: [[Double]] = []
+        for step in 0..<4 { frames.append(try luma(step: step)) }
+        let stats = try XCTUnwrap(renderer.inspectLastSkyCloudVolumeStats())
+        XCTAssertGreaterThan(stats.opaquePixels, (w / 2) * (h / 2) / 4, "The view must actually be filled with towers and deck")
+        for step in 1..<frames.count {
+            let jumped = zip(frames[step - 1], frames[step]).reduce(0) { $0 + (abs($1.0 - $1.1) > 4.0 ? 1 : 0) }
+            // About 45 of 129,600 pixels change (island edges); the old empty-space leaps changed 290-410.
+            XCTAssertLessThan(jumped, 100, "Cloud columns jumped between camera positions 2 cm apart (step \(step): \(jumped) px)")
+        }
+    }
+
     @MainActor
     func testDelayedSkyIslandsSwitchSpawnsInClearAirWithUnifiedCloudClock() {
         let suiteName = "RideTests.SkyCloudClock.\(UUID().uuidString)"

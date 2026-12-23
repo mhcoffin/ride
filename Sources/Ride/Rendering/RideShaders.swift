@@ -8190,10 +8190,8 @@ public enum RideShaders {
         PostOut in [[stage_in]],
         depth2d<float> fullDepthTex [[texture(0)]],
         texture3d<float> cloudNoise3DTex [[texture(1)]],
-        texture2d<float> deckTowerBoundsTex [[texture(2)]],
-        texture2d<float> puffBoundsTex [[texture(3)]],
-        texture3d<float> deckTowerVolTex [[texture(4)]],
-        texture3d<float> puffVolTex [[texture(5)]],
+        texture3d<float> deckTowerVolTex [[texture(2)]],
+        texture3d<float> puffVolTex [[texture(3)]],
         constant SkyCloudVolumeParams& p [[buffer(0)]]
     ) {
         SkyCloudHalfOut out;
@@ -8295,10 +8293,6 @@ public enum RideShaders {
         // Count ONLY contributing cloud integration steps (`dens > 0.004`) against `maxCloudSteps`, with a bounded
         // `maxIter` traversal budget so grazing-deck transparent skirts NEVER exhaust the budget before distant towers!
         int cloudStepsUsed = 0;
-        float dtShiftX = wrap6400(windDir.x * (t * 1.6));
-        float dtShiftZ = wrap6400(windDir.y * (t * 1.6));
-        float pfShiftX = wrap6400(windDir.x * (t * 4.5));
-        float pfShiftZ = wrap6400(windDir.y * (t * 4.5));
         for (int iter = 0; iter < maxIter && cloudStepsUsed < maxCloudSteps && s < tExit; iter++) {
             float baseDt = clamp((4.6 + s * 0.044) * stepScale, 4.6, 105.0);
             float dt = min(baseDt, tExit - s);
@@ -8307,21 +8301,10 @@ public enum RideShaders {
 
             SkyCloudMacroResult m = evalSkyCloudMacroVol(sampleP, t, deckTowerVolTex, puffVolTex);
             if (m.margin < -0.32) {
-                float safeJump = baseDt;
-                if (sampleP.y > 72.0) {
-                    float pxD = wrap6400(sampleP.x + dtShiftX);
-                    float pzD = wrap6400(sampleP.z + dtShiftZ);
-                    float towerClearXZ = deckTowerBoundsTex.read(uint2(uint(pxD * (256.0 / 6400.0)) & 255u, uint(pzD * (256.0 / 6400.0)) & 255u)).z;
-                    float pxP = wrap6400(sampleP.x + pfShiftX);
-                    float pzP = wrap6400(sampleP.z + pfShiftZ);
-                    float puffClearXZ = puffBoundsTex.read(uint2(uint(pxP * (256.0 / 6400.0)) & 255u, uint(pzP * (256.0 / 6400.0)) & 255u)).z;
-                    if (towerClearXZ > 1.0 && puffClearXZ > 1.0) {
-                        float deckClear = (rayDir.y < -1e-3) ? max(0.0, (sampleP.y - 72.0) / (-rayDir.y)) : 1e6;
-                        float safe3D = min(deckClear, min(towerClearXZ, puffClearXZ)) * 0.85;
-                        safeJump = max(safeJump, safe3D);
-                    }
-                }
-                s += min(safeJump, 185.0);
+                // Every ray walks the same distance ladder (jitter aside), so neighbouring pixels sample a cloud at matching depths.
+                // Variable-length empty-space jumps broke that: a 2D clearance map made adjacent columns land at different
+                // depths, which showed up as vertical curtains sliding across the towers.
+                s += dt;
                 continue;
             }
 
