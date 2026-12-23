@@ -1460,12 +1460,16 @@ public enum RiderMeshBuilder {
     }
 
     /// Builds the translucent backlit Gossamer Mylar wing, tail empennage, sheer nose fairing,
-    /// and subtle pedal-driven spinning pusher-propeller motion-blur disc (`effectKind = 4.0` sails, `5.0` prop blur).
+    /// subtle pedal-driven spinning pusher-propeller motion-blur disc, and kingpost silk tell-tale streamer
+    /// (`effectKind = 4.0` sails, `5.0` prop blur, `11.0` aviation silk tell-tale ribbon).
     public static func buildGliderWingSails(
         wingFlex: Float = 0.0,
         crankAngle: Float = 0.0,
         cadenceRPM: Float = 85.0,
         isPaused: Bool = false,
+        workoutEffort: Float = 0.0,
+        visualTime: Float = 0.0,
+        wispPhaseOffset: Float = 0.0,
         into out: inout [RideVertex]
     ) {
         out.removeAll(keepingCapacity: true)
@@ -1576,6 +1580,72 @@ public enum RiderMeshBuilder {
                 out.append(RideVertex(position: p0,         normal: pNorm, color: propCol, uv: SIMD2(0.5 + 0.5 * cos(a0), 0.5 + 0.5 * sin(a0)), extra: propExtra))
                 out.append(RideVertex(position: p1,         normal: pNorm, color: propCol, uv: SIMD2(0.5 + 0.5 * cos(a1), 0.5 + 0.5 * sin(a1)), extra: propExtra))
             }
+        }
+
+        // 6. Classic glider kingpost silk tell-tale wind streamer (`effectKind = 11.0`):
+        //    crossed `+` ribbon geometry (vertical + horizontal strips) so it stays crisply readable from directly
+        //    behind at all bank angles, uses monotonic integrated flutter phase (zero transition thrashing), and
+        //    preserves frozen `visualTime` when paused!
+        let clampedEffort = max(0.0, min(1.0, workoutEffort.isFinite ? workoutEffort : 0.0))
+        let safeT = visualTime.isFinite ? visualTime : 0.0
+        let safeWisp = wispPhaseOffset.isFinite ? wispPhaseOffset : 0.0
+        let flutterPhase: Float = safeT * 4.2 + safeWisp * 22.0
+        let wingRootMain = gossamerWingPoint(side: 1, u: 0.0, v: 0.28, wingFlex: wingFlex)
+        let ribbonAnchor = (wingRootMain + SIMD3<Float>(0, 0.44, -0.02)) * riderScale
+        let ribbonLen: Float = (0.72 + 0.26 * clampedEffort) * riderScale
+        let ribbonSegs = 10
+        let waveSpatial: Float = 4.6 + 6.4 * clampedEffort
+        let waveAmpX: Float = (0.028 + 0.085 * clampedEffort) * riderScale
+        let waveAmpY: Float = (0.014 + 0.042 * clampedEffort) * riderScale
+        let droopMag: Float = (0.20 - 0.185 * clampedEffort) * riderScale
+        let ribbonCol = SIMD4<Float>(0.96, 0.24, 0.12, 1.0)
+        let ribbonExtra = SIMD4<Float>(11.0, clampedEffort, safeWisp, 1.0)
+
+        var prevTop = SIMD3<Float>.zero
+        var prevBot = SIMD3<Float>.zero
+        var prevLeft = SIMD3<Float>.zero
+        var prevRight = SIMD3<Float>.zero
+        var prevU: Float = 0.0
+        let rNormV = SIMD3<Float>(1, 0, 0)
+        let rNormH = SIMD3<Float>(0, 1, 0)
+        for i in 0...ribbonSegs {
+            let u = Float(i) / Float(ribbonSegs)
+            let env = u * u
+            let flutterX = sin(u * waveSpatial - flutterPhase) * waveAmpX * env
+            let flutterY = cos(u * (waveSpatial * 1.25) - flutterPhase * 1.18) * waveAmpY * env
+            let center = ribbonAnchor + SIMD3<Float>(
+                flutterX,
+                -droopMag * env + flutterY,
+                u * ribbonLen
+            )
+            // Tapered silk pennant (crossed `+` strip keeps clean visual width even when viewed dead-astern at 0° bank!)
+            let halfH = (0.044 * (1.0 - 0.56 * u) + 0.012) * riderScale
+            let halfW = halfH * 0.72
+            let topP = center + SIMD3<Float>(0, halfH, 0)
+            let botP = center - SIMD3<Float>(0, halfH, 0)
+            let leftP = center - SIMD3<Float>(halfW, 0, 0)
+            let rightP = center + SIMD3<Float>(halfW, 0, 0)
+            if i > 0 {
+                // Vertical ribbon plane
+                out.append(RideVertex(position: prevTop, normal: rNormV, color: ribbonCol, uv: SIMD2(0.0, prevU), extra: ribbonExtra))
+                out.append(RideVertex(position: topP,    normal: rNormV, color: ribbonCol, uv: SIMD2(0.0, u),     extra: ribbonExtra))
+                out.append(RideVertex(position: prevBot, normal: rNormV, color: ribbonCol, uv: SIMD2(1.0, prevU), extra: ribbonExtra))
+                out.append(RideVertex(position: prevBot, normal: rNormV, color: ribbonCol, uv: SIMD2(1.0, prevU), extra: ribbonExtra))
+                out.append(RideVertex(position: topP,    normal: rNormV, color: ribbonCol, uv: SIMD2(0.0, u),     extra: ribbonExtra))
+                out.append(RideVertex(position: botP,    normal: rNormV, color: ribbonCol, uv: SIMD2(1.0, u),     extra: ribbonExtra))
+                // Crossed horizontal ribbon plane
+                out.append(RideVertex(position: prevLeft,  normal: rNormH, color: ribbonCol, uv: SIMD2(0.0, prevU), extra: ribbonExtra))
+                out.append(RideVertex(position: leftP,     normal: rNormH, color: ribbonCol, uv: SIMD2(0.0, u),     extra: ribbonExtra))
+                out.append(RideVertex(position: prevRight, normal: rNormH, color: ribbonCol, uv: SIMD2(1.0, prevU), extra: ribbonExtra))
+                out.append(RideVertex(position: prevRight, normal: rNormH, color: ribbonCol, uv: SIMD2(1.0, prevU), extra: ribbonExtra))
+                out.append(RideVertex(position: leftP,     normal: rNormH, color: ribbonCol, uv: SIMD2(0.0, u),     extra: ribbonExtra))
+                out.append(RideVertex(position: rightP,    normal: rNormH, color: ribbonCol, uv: SIMD2(1.0, u),     extra: ribbonExtra))
+            }
+            prevTop = topP
+            prevBot = botP
+            prevLeft = leftP
+            prevRight = rightP
+            prevU = u
         }
     }
 

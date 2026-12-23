@@ -2496,8 +2496,12 @@ public struct SkyWorkoutCueState: Sendable, Equatable {
     public static let prominenceSmoothingTauSeconds: Float = 0.50
     /// Smoothing time constant (seconds) for easing forecast ribbon prominence into calm extended post-workout flight.
     public static let extendedBlendSmoothingTauSeconds: Float = 0.85
+    /// Smoothing time constant (seconds) for horizon weather-front effort transitions so back-to-back intervals stay seamless.
+    public static let weatherFrontSmoothingTauSeconds: Float = 0.75
     /// Countdown window (seconds) before a meaningful interval step where anticipation swell / calming builds smoothly.
     public static let transitionSwellWindowSeconds: Float = 5.5
+    /// Far-horizon distance (meters) where an approaching weather front first emerges at `25 s` lookahead.
+    public static let weatherFrontHorizonDistanceMeters: Float = 1850.0
 
     /// True when populated for an active Sky Islands workout timeline (`false` for default / non-Sky worlds).
     public var isInitialized: Bool
@@ -2515,6 +2519,14 @@ public struct SkyWorkoutCueState: Sendable, Equatable {
     public var transitionProminence: Float
     /// Smoothly filtered blend `[0...1]` into calm extended post-workout riding (`0` during structured workout, easing to `1` after finish).
     public var extendedBlend: Float
+    /// Smoothly filtered atmospheric weather effort `[0...1]` beyond the approaching horizon front (`== workoutEffort` when steady).
+    public var aheadWeatherEffort: Float
+    /// Distance (meters) along the forward view to the approaching weather-front boundary (`0` when steady or just crossed).
+    public var weatherFrontDistanceMeters: Float
+    /// Smoothly enveloped visibility strength `[0...1]` of the approaching wide-horizon weather-front / clearing curtain.
+    public var weatherFrontIntensity: Float
+    /// Signed direction of the approaching weather front: `+1` storm squall approaching, `-1` sunlit clearing approaching, `0` none.
+    public var weatherFrontDirection: Float
     /// Signed direction of the next meaningful transition within `0...25 s`: `+1` harder, `-1` easier, `0` steady/none.
     public var nextTransitionDirection: Float
     /// Exact seconds until the next meaningful interval power step within `0...25 s` (`nil` if steady or extended ride).
@@ -2545,6 +2557,10 @@ public struct SkyWorkoutCueState: Sendable, Equatable {
         recoveryCalm: Float,
         transitionProminence: Float = 0.0,
         extendedBlend: Float = 0.0,
+        aheadWeatherEffort: Float? = nil,
+        weatherFrontDistanceMeters: Float = 0.0,
+        weatherFrontIntensity: Float = 0.0,
+        weatherFrontDirection: Float = 0.0,
         nextTransitionDirection: Float,
         nextTransitionSeconds: Float?,
         nextTransitionDelta: Float,
@@ -2564,6 +2580,10 @@ public struct SkyWorkoutCueState: Sendable, Equatable {
         self.recoveryCalm = recoveryCalm
         self.transitionProminence = transitionProminence
         self.extendedBlend = extendedBlend
+        self.aheadWeatherEffort = aheadWeatherEffort ?? workoutEffort
+        self.weatherFrontDistanceMeters = weatherFrontDistanceMeters
+        self.weatherFrontIntensity = weatherFrontIntensity
+        self.weatherFrontDirection = weatherFrontDirection
         self.nextTransitionDirection = nextTransitionDirection
         self.nextTransitionSeconds = nextTransitionSeconds
         self.nextTransitionDelta = nextTransitionDelta
@@ -2703,6 +2723,31 @@ public struct SkyWorkoutCueState: Sendable, Equatable {
             if cand > best { best = cand }
         }
         return clampFloat(best, 0.0, 1.0)
+    }
+
+    /// Computes approaching weather-front horizon state from the first upcoming transition inside `(0...25 s]`
+    /// that meaningfully shifts normalized atmospheric effort (`|postEffort - rawEffort| >= 0.08`).
+    /// Fades smoothly in across `25 s -> 20 s` and dissolves its curtain cleanly over `3.5 s -> 0.5 s` so crossing `0 s` never pops.
+    private static func computeRawWeatherFront(
+        rawEffort: Float,
+        transitions: [SkyWorkoutTransition]
+    ) -> (aheadEffort: Float, distanceMeters: Float, intensity: Float, direction: Float) {
+        for tr in transitions {
+            let postEff = normalizedEffort(forPowerFraction: tr.postPowerFraction)
+            let effDelta = postEff - rawEffort
+            let effGap = abs(effDelta)
+            guard effGap >= 0.08 else { continue }
+            let uT = clampFloat(tr.seconds / lookaheadHorizonSeconds, 0.0, 1.0)
+            let enterFade = 1.0 - smoothstepFloat(0.80, 1.0, uT)
+            let exitFade = smoothstepFloat(0.02, 0.14, uT)
+            let magWeight = smoothstepFloat(0.08, 0.42, effGap)
+            let aheadEffort = clampFloat(rawEffort + effDelta * enterFade, 0.0, 1.0)
+            let dist = weatherFrontHorizonDistanceMeters * pow(uT, 1.35)
+            let intensity = clampFloat(magWeight * enterFade * exitFade, 0.0, 1.0)
+            let dir: Float = effDelta > 0.0 ? 1.0 : -1.0
+            return (aheadEffort, dist, intensity, dir)
+        }
+        return (rawEffort, 0.0, 0.0, 0.0)
     }
 
     /// Pure deterministic evaluator computing an immediately snapped `SkyWorkoutCueState` for both
@@ -2903,6 +2948,7 @@ public struct SkyWorkoutCueState: Sendable, Equatable {
         let rawCurrentFrac = Float(rawCurrentFracD)
         let rawTransProm = computeRawTransitionProminence(transitions: transitions)
         let effort = normalizedEffort(forPowerFraction: rawCurrentFrac)
+        let front = computeRawWeatherFront(rawEffort: effort, transitions: transitions)
         return SkyWorkoutCueState(
             isInitialized: true,
             currentPowerFraction: rawCurrentFrac,
@@ -2912,6 +2958,10 @@ public struct SkyWorkoutCueState: Sendable, Equatable {
             recoveryCalm: rawCalm,
             transitionProminence: rawTransProm,
             extendedBlend: 0.0,
+            aheadWeatherEffort: front.aheadEffort,
+            weatherFrontDistanceMeters: front.distanceMeters,
+            weatherFrontIntensity: front.intensity,
+            weatherFrontDirection: front.direction,
             nextTransitionDirection: nextTransDir,
             nextTransitionSeconds: nextTransSec,
             nextTransitionDelta: nextTransDelta,
@@ -2936,6 +2986,10 @@ public struct SkyWorkoutCueController: Sendable {
     public private(set) var smoothedRecoveryCalm: Float = 0.0
     public private(set) var smoothedTransitionProminence: Float = 0.0
     public private(set) var smoothedExtendedBlend: Float = 0.0
+    public private(set) var smoothedAheadWeatherEffort: Float = 0.0
+    public private(set) var smoothedWeatherFrontIntensity: Float = 0.0
+    public private(set) var activeWeatherFrontDistanceMeters: Float = 0.0
+    public private(set) var activeWeatherFrontDirection: Float = 0.0
     public private(set) var wispPhaseOffset: Float = 0.0
 
     public init() {}
@@ -2974,6 +3028,10 @@ public struct SkyWorkoutCueController: Sendable {
         smoothedRecoveryCalm = raw.recoveryCalm
         smoothedTransitionProminence = raw.transitionProminence
         smoothedExtendedBlend = raw.extendedBlend
+        smoothedAheadWeatherEffort = raw.aheadWeatherEffort
+        smoothedWeatherFrontIntensity = raw.weatherFrontIntensity
+        activeWeatherFrontDistanceMeters = raw.weatherFrontDistanceMeters
+        activeWeatherFrontDirection = raw.weatherFrontDirection
         return raw
     }
 
@@ -3030,6 +3088,54 @@ public struct SkyWorkoutCueController: Sendable {
             smoothedTransitionProminence += (raw.transitionProminence - smoothedTransitionProminence) * promAlpha
             if raw.transitionProminence < 1e-4 && smoothedTransitionProminence < 1e-4 { smoothedTransitionProminence = 0.0 }
 
+            // Weather-front handoff guard:
+            // - While `smoothedEffort` is still settling after a crossing (`>= 0.04` away from `raw.workoutEffort`),
+            //   hold off acquiring the next distant front so short (`<= 25 s`) intervals never flash back to the prior weather!
+            // - Never flip `activeWeatherFrontDirection` while residual curtain opacity is still visible (`>= 0.015`).
+            // - On mid-ride bias cancellation, keep the active front distance latched while `aheadWeatherEffort` & intensity decay cleanly.
+            let rawHasFront = raw.weatherFrontDistanceMeters > 0.0 && abs(raw.weatherFrontDirection) > 0.5
+            let effortSettling = abs(smoothedEffort - raw.workoutEffort) >= 0.04
+            let opposingDirectionWhileVisible = rawHasFront
+                && activeWeatherFrontDirection != 0.0
+                && (raw.weatherFrontDirection * activeWeatherFrontDirection < 0.0)
+                && smoothedWeatherFrontIntensity >= 0.015
+
+            let targetAheadEffort: Float
+            let targetFrontIntensity: Float
+            if effortSettling || opposingDirectionWhileVisible {
+                targetAheadEffort = raw.workoutEffort
+                targetFrontIntensity = 0.0
+                if activeWeatherFrontDistanceMeters < 20.0 {
+                    activeWeatherFrontDistanceMeters = 0.0
+                }
+            } else if rawHasFront {
+                targetAheadEffort = raw.aheadWeatherEffort
+                targetFrontIntensity = raw.weatherFrontIntensity
+                activeWeatherFrontDistanceMeters = raw.weatherFrontDistanceMeters
+                activeWeatherFrontDirection = raw.weatherFrontDirection
+            } else {
+                targetAheadEffort = raw.workoutEffort
+                targetFrontIntensity = 0.0
+                if abs(smoothedAheadWeatherEffort - smoothedEffort) < 0.025 && smoothedWeatherFrontIntensity < 0.01 {
+                    activeWeatherFrontDistanceMeters = 0.0
+                    activeWeatherFrontDirection = 0.0
+                }
+            }
+
+            let frontAlpha = 1.0 - exp(-clampedDt / SkyWorkoutCueState.weatherFrontSmoothingTauSeconds)
+            smoothedAheadWeatherEffort += (targetAheadEffort - smoothedAheadWeatherEffort) * frontAlpha
+            smoothedWeatherFrontIntensity += (targetFrontIntensity - smoothedWeatherFrontIntensity) * promAlpha
+            if targetFrontIntensity < 1e-4 && smoothedWeatherFrontIntensity < 1e-4 {
+                smoothedWeatherFrontIntensity = 0.0
+                if effortSettling || opposingDirectionWhileVisible || !rawHasFront {
+                    activeWeatherFrontDirection = 0.0
+                }
+            }
+            if !rawHasFront && smoothedWeatherFrontIntensity == 0.0 && abs(smoothedAheadWeatherEffort - smoothedEffort) < 0.025 {
+                activeWeatherFrontDistanceMeters = 0.0
+                activeWeatherFrontDirection = 0.0
+            }
+
             let extAlpha = 1.0 - exp(-clampedDt / SkyWorkoutCueState.extendedBlendSmoothingTauSeconds)
             smoothedExtendedBlend += (raw.extendedBlend - smoothedExtendedBlend) * extAlpha
             if raw.extendedBlend < 1e-4 && smoothedExtendedBlend < 1e-4 { smoothedExtendedBlend = 0.0 }
@@ -3048,6 +3154,10 @@ public struct SkyWorkoutCueController: Sendable {
             recoveryCalm: clampFloat(smoothedRecoveryCalm, 0.0, 1.0),
             transitionProminence: clampFloat(smoothedTransitionProminence, 0.0, 1.0),
             extendedBlend: clampFloat(smoothedExtendedBlend, 0.0, 1.0),
+            aheadWeatherEffort: clampFloat(smoothedAheadWeatherEffort, 0.0, 1.0),
+            weatherFrontDistanceMeters: activeWeatherFrontDistanceMeters,
+            weatherFrontIntensity: clampFloat(smoothedWeatherFrontIntensity, 0.0, 1.0),
+            weatherFrontDirection: activeWeatherFrontDirection,
             nextTransitionDirection: raw.nextTransitionDirection,
             nextTransitionSeconds: raw.nextTransitionSeconds,
             nextTransitionDelta: raw.nextTransitionDelta,
@@ -3093,6 +3203,10 @@ public struct SkyWorkoutCueController: Sendable {
             recoveryCalm: clampFloat(smoothedRecoveryCalm, 0.0, 1.0),
             transitionProminence: clampFloat(smoothedTransitionProminence, 0.0, 1.0),
             extendedBlend: clampFloat(smoothedExtendedBlend, 0.0, 1.0),
+            aheadWeatherEffort: clampFloat(smoothedAheadWeatherEffort, 0.0, 1.0),
+            weatherFrontDistanceMeters: activeWeatherFrontDistanceMeters,
+            weatherFrontIntensity: clampFloat(smoothedWeatherFrontIntensity, 0.0, 1.0),
+            weatherFrontDirection: activeWeatherFrontDirection,
             nextTransitionDirection: raw.nextTransitionDirection,
             nextTransitionSeconds: raw.nextTransitionSeconds,
             nextTransitionDelta: raw.nextTransitionDelta,

@@ -1643,10 +1643,13 @@ final class SkyIslandsTests: XCTestCase {
         defer { corruptBoolReload.freeze() }
         XCTAssertEqual(corruptBoolReload.skyCurrentsProminence, 1.0, accuracy: 1e-9)
 
-        XCTAssertEqual(MemoryLayout<RideUniforms>.stride, 624)
+        XCTAssertEqual(MemoryLayout<RideUniforms>.stride, 640)
         XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.shadowCascadeParams), 448)
         XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.skyWorkoutParams), 608)
-        XCTAssertEqual(MemoryLayout<SkyCloudVolumeParams>.stride, 144)
+        XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.skyWeatherFront), 624)
+        XCTAssertEqual(MemoryLayout<SkyCloudVolumeParams>.stride, 176)
+        XCTAssertEqual(MemoryLayout<SkyCloudVolumeParams>.offset(of: \.weatherFront), 144)
+        XCTAssertEqual(MemoryLayout<SkyCloudVolumeParams>.offset(of: \.forwardHoriz), 160)
     }
 
     @MainActor
@@ -6150,6 +6153,465 @@ final class SkyIslandsTests: XCTestCase {
         }
     }
 
+    func testWeatherFrontCurtainHeadwindStreaksAndTellTaleCues() throws {
+        // 1. Multi-step workout verifying weather front skips minor recovery-to-recovery steps to preview looming VO2 storm
+        let workout = Workout(
+            id: UUID(),
+            name: "Weather Front Probe",
+            subtitle: "Minor recovery step followed by VO2 storm & sunlit clearing",
+            intervals: [
+                WorkoutInterval(name: "Easy 1", duration: 60, startPowerFraction: 0.45),
+                WorkoutInterval(name: "Easy 2", duration: 10, startPowerFraction: 0.52), // still recovery (effort 0)
+                WorkoutInterval(name: "VO2 Storm", duration: 60, startPowerFraction: 1.18),
+                WorkoutInterval(name: "Sunlit Recovery", duration: 60, startPowerFraction: 0.45)
+            ]
+        )
+        let course = CourseGenerator.generate(from: workout, ftp: 260.0)
+
+        let steadyEasy = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 15.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.5, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertEqual(steadyEasy.aheadWeatherEffort, 0.0, accuracy: 1e-5)
+        XCTAssertEqual(steadyEasy.weatherFrontIntensity, 0.0, accuracy: 1e-5)
+        XCTAssertEqual(steadyEasy.weatherFrontDirection, 0.0, accuracy: 1e-5)
+
+        // At t = 55s: Easy 1->Easy 2 is 5s away (effort delta 0), VO2 Storm is 15s away (effort delta +1.0)!
+        let approachStorm15 = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 55.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.5, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertEqual(approachStorm15.weatherFrontDirection, 1.0, accuracy: 1e-5,
+                       "Weather front must skip minor recovery step and surface upcoming VO2 storm front")
+        XCTAssertEqual(approachStorm15.aheadWeatherEffort, 1.0, accuracy: 1e-4)
+        XCTAssertGreaterThan(approachStorm15.weatherFrontIntensity, 0.85)
+        XCTAssertGreaterThan(approachStorm15.weatherFrontDistanceMeters, 800.0)
+
+        let approachStorm5 = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 65.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.5, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertLessThan(approachStorm5.weatherFrontDistanceMeters, approachStorm15.weatherFrontDistanceMeters,
+                          "Approaching weather front distance must close monotonically as transition nears")
+
+        // At t = 120s: 10s before VO2 -> Recovery sunlit clearing
+        let approachClearing10 = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 120.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 7.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertEqual(approachClearing10.workoutEffort, 1.0, accuracy: 1e-5)
+        XCTAssertEqual(approachClearing10.aheadWeatherEffort, 0.0, accuracy: 1e-4)
+        XCTAssertEqual(approachClearing10.weatherFrontDirection, -1.0, accuracy: 1e-5)
+        XCTAssertGreaterThan(approachClearing10.weatherFrontIntensity, 0.85)
+
+        // 2. Live 60 FPS crossing soak across Easy -> Hard boundary (t = 68s -> 73s): zero aheadWeather flash-back!
+        var ctrl = SkyWorkoutCueController()
+        var prevCue = ctrl.snap(
+            course: course, elapsed: 68.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.5, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        for step in 1...300 {
+            let t = 68.0 + Double(step) * (1.0 / 60.0)
+            let cur = ctrl.step(
+                dt: Float(1.0 / 60.0), isPaused: false, course: course, elapsed: t, distance: 0,
+                ergControlMode: .strictERG, effectiveSpeedMS: 10.5, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+            )
+            XCTAssertGreaterThanOrEqual(cur.aheadWeatherEffort, 0.99,
+                                        "Ahead weather must stay seamlessly at 1.0 across t=0 boundary crossing without flashing back (t=\(t))")
+            XCTAssertLessThan(abs(cur.weatherFrontIntensity - prevCue.weatherFrontIntensity), 0.06,
+                              "Weather front curtain intensity must ease smoothly across crossing (t=\(t))")
+            prevCue = cur
+        }
+
+        // 3. Weather front curtain geometry (kind == 9): zero when steady, wide non-railroading arc when approaching, persists when paused
+        let flight = SkyFlightRenderState(
+            isInitialized: true, worldPosition: SIMD3<Float>(0, 110, 0), headingRadians: 0.0,
+            bankTrimNotch: 0, flightDistanceMeters: 0, altitudeAboveClouds: 80.0, worldY: 110.0,
+            verticalSpeedMS: 0.0, jetStreamMultiplier: 1.0, jetStreamIntensity: 0.0,
+            activeThermal: nil, bankAngle: 0.0, pitchAngle: 0.0, shearIntensity: 0.0, shearDirection: 0.0
+        )
+        let camPos = SIMD3<Float>(0, 115.0, 11.5)
+
+        var steadyCurtain: [RideVertex] = []
+        SkyIslandsMeshBuilder.appendWeatherFrontCurtain(
+            flight: flight, cue: steadyEasy, cameraPos: camPos, isPaused: false, into: &steadyCurtain
+        )
+        XCTAssertTrue(steadyCurtain.isEmpty, "Steady easy flight must emit 0 weather-front curtain vertices")
+
+        var stormCurtain: [RideVertex] = []
+        SkyIslandsMeshBuilder.appendWeatherFrontCurtain(
+            flight: flight, cue: approachStorm5, cameraPos: camPos, isPaused: false, into: &stormCurtain
+        )
+        XCTAssertGreaterThan(stormCurtain.count, 400)
+        var minX: Float = .greatestFiniteMagnitude
+        var maxX: Float = -.greatestFiniteMagnitude
+        for v in stormCurtain {
+            XCTAssertTrue(v.position.x.isFinite && v.position.y.isFinite && v.position.z.isFinite)
+            XCTAssertEqual(v.extra.x, 9.0, accuracy: 1e-4)
+            XCTAssertEqual(v.extra.z, 1.0, accuracy: 1e-4)
+            minX = min(minX, v.position.x)
+            maxX = max(maxX, v.position.x)
+        }
+        XCTAssertLessThan(minX, -120.0, "Storm curtain must span broadly across left horizon without railroading")
+        XCTAssertGreaterThan(maxX, 120.0, "Storm curtain must span broadly across right horizon without railroading")
+
+        var pausedCurtain: [RideVertex] = []
+        SkyIslandsMeshBuilder.appendWeatherFrontCurtain(
+            flight: flight, cue: approachStorm5, cameraPos: camPos, isPaused: true, into: &pausedCurtain
+        )
+        XCTAssertEqual(pausedCurtain.count, stormCurtain.count,
+                       "Atmospheric horizon curtain must persist cleanly when paused to match frozen storm sky")
+
+        // 4. Headwind streaks geometry (kind == 10): zero in calm Recovery & paused, brisk in VO2, clear of pilot/center vista
+        var easyStreaks: [RideVertex] = []
+        SkyIslandsMeshBuilder.appendHeadwindStreaks(
+            flight: flight, cue: steadyEasy, cameraPos: camPos, visualTime: 4.0, isPaused: false, into: &easyStreaks
+        )
+        XCTAssertTrue(easyStreaks.isEmpty, "Calm recovery must emit 0 headwind streak vertices")
+
+        var pausedStreaks: [RideVertex] = []
+        SkyIslandsMeshBuilder.appendHeadwindStreaks(
+            flight: flight, cue: approachClearing10, cameraPos: camPos, visualTime: 4.0, isPaused: true, into: &pausedStreaks
+        )
+        XCTAssertTrue(pausedStreaks.isEmpty, "Paused state must hide moving headwind streaks")
+
+        var vo2Streaks: [RideVertex] = []
+        SkyIslandsMeshBuilder.appendHeadwindStreaks(
+            flight: flight, cue: approachClearing10, cameraPos: camPos, visualTime: 4.0, isPaused: false, into: &vo2Streaks
+        )
+        XCTAssertGreaterThan(vo2Streaks.count, 100, "Active VO2 effort must emit brisk peripheral headwind streaks")
+        for v in vo2Streaks {
+            XCTAssertTrue(v.position.x.isFinite && v.position.y.isFinite && v.position.z.isFinite)
+            XCTAssertEqual(v.extra.x, 10.0, accuracy: 1e-4)
+        }
+
+        // 5. Glider kingpost silk tell-tale streamer (kind == 11): droops lower in calm recovery vs taut horizontal in VO2,
+        //    preserves frozen geometry across pause toggle, and maintains crossed `+` width when viewed dead-astern!
+        var easySails: [RideVertex] = []
+        var easyPausedSails: [RideVertex] = []
+        var vo2Sails: [RideVertex] = []
+        RiderMeshBuilder.buildGliderWingSails(wingFlex: 0.0, crankAngle: 0.0, cadenceRPM: 85.0, isPaused: false, workoutEffort: 0.0, visualTime: 2.0, wispPhaseOffset: 0.0, into: &easySails)
+        RiderMeshBuilder.buildGliderWingSails(wingFlex: 0.0, crankAngle: 0.0, cadenceRPM: 85.0, isPaused: true,  workoutEffort: 0.0, visualTime: 2.0, wispPhaseOffset: 0.0, into: &easyPausedSails)
+        RiderMeshBuilder.buildGliderWingSails(wingFlex: 0.0, crankAngle: 0.0, cadenceRPM: 96.0, isPaused: false, workoutEffort: 1.0, visualTime: 2.0, wispPhaseOffset: 1.3, into: &vo2Sails)
+        let easyTellTale = easySails.filter { abs($0.extra.x - 11.0) < 0.01 }
+        let easyPausedTellTale = easyPausedSails.filter { abs($0.extra.x - 11.0) < 0.01 }
+        let vo2TellTale = vo2Sails.filter { abs($0.extra.x - 11.0) < 0.01 }
+        XCTAssertEqual(easyTellTale.count, easyPausedTellTale.count, "Tell-tale vertex count must not change on pause")
+        for (a, b) in zip(easyTellTale, easyPausedTellTale) {
+            XCTAssertEqual(a.position.x, b.position.x, accuracy: 1e-6, "Pausing must not snap tell-tale X to t=0")
+            XCTAssertEqual(a.position.y, b.position.y, accuracy: 1e-6, "Pausing must not snap tell-tale Y to t=0")
+            XCTAssertEqual(a.position.z, b.position.z, accuracy: 1e-6, "Pausing must not snap tell-tale Z to t=0")
+        }
+        let easyMinX = easyTellTale.map(\.position.x).min() ?? 0.0
+        let easyMaxX = easyTellTale.map(\.position.x).max() ?? 0.0
+        XCTAssertGreaterThan(easyMaxX - easyMinX, 0.05,
+                             "Crossed `+` tell-tale strip must maintain readable horizontal width even in calm 0-bank flight")
+        let easyTipY = easyTellTale.filter { $0.uv.y > 0.95 }.map(\.position.y).reduce(0, +)
+            / Float(max(1, easyTellTale.filter { $0.uv.y > 0.95 }.count))
+        let vo2TipY = vo2TellTale.filter { $0.uv.y > 0.95 }.map(\.position.y).reduce(0, +)
+            / Float(max(1, vo2TellTale.filter { $0.uv.y > 0.95 }.count))
+        XCTAssertGreaterThan(vo2TipY - easyTipY, 0.12,
+                             "Kingpost tell-tale streamer must pull noticeably higher/tauter in VO2 than relaxed recovery droop")
+
+        // 6. Short-interval (60s Easy -> 15s VO2 -> 15s Easy) 60 FPS live crossing soak:
+        //    evaluates exact shader `evalSkySpatialWeather` at d = 440 m across BOTH boundaries, verifying zero flash-back,
+        //    zero curtain direction flip while visible, and smooth curtain dissolve before rawDist hits 1.0 m!
+        let shortWorkout = Workout(
+            id: UUID(),
+            name: "Short 15/15 Intervals",
+            subtitle: "60s Easy -> 15s VO2 -> 15s Easy -> 15s VO2",
+            intervals: [
+                WorkoutInterval(name: "Easy", duration: 60, startPowerFraction: 0.45),
+                WorkoutInterval(name: "VO2 1", duration: 15, startPowerFraction: 1.18),
+                WorkoutInterval(name: "Rest 1", duration: 15, startPowerFraction: 0.45),
+                WorkoutInterval(name: "VO2 2", duration: 15, startPowerFraction: 1.18)
+            ]
+        )
+        let shortCourse = CourseGenerator.generate(from: shortWorkout, ftp: 260.0)
+        func shaderSpatialWeather(_ cue: SkyWorkoutCueState, forwardDist: Float) -> Float {
+            let localEnergy = max(0.0, min(1.0, cue.workoutEffort + cue.transitionSwell * 0.28 - cue.recoveryCalm * 0.22))
+            let aheadW = max(0.0, min(1.0, cue.aheadWeatherEffort))
+            if abs(aheadW - localEnergy) <= 1e-4 { return localEnergy }
+            let frontDist = max(0.0, cue.weatherFrontDistanceMeters)
+            let frontBand = 65.0 + 195.0 * min(1.0, frontDist / 1400.0)
+            let t = max(0.0, min(1.0, (forwardDist - (frontDist - frontBand)) / max(1e-4, 2.0 * frontBand)))
+            let mask = t * t * (3.0 - 2.0 * t)
+            return localEnergy + (aheadW - localEnergy) * mask
+        }
+
+        var shortCtrl = SkyWorkoutCueController()
+        var prevShortCue = shortCtrl.snap(
+            course: shortCourse, elapsed: 54.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        var prevWeather440 = shaderSpatialWeather(prevShortCue, forwardDist: 440.0)
+        var maxDelta440: Float = 0.0
+        func curtainEffAlpha(_ cue: SkyWorkoutCueState) -> Float {
+            let closeT = max(0.0, min(1.0, (cue.weatherFrontDistanceMeters - 1.0) / 27.0))
+            let closeFade = closeT * closeT * (3.0 - 2.0 * closeT)
+            return cue.weatherFrontDistanceMeters > 1.0 ? cue.weatherFrontIntensity * closeFade : 0.0
+        }
+        var prevCurtainEff: Float = curtainEffAlpha(prevShortCue)
+        for step in 1...(26 * 60) {
+            let t = 54.0 + Double(step) * (1.0 / 60.0)
+            let cur = shortCtrl.step(
+                dt: Float(1.0 / 60.0), isPaused: false, course: shortCourse, elapsed: t, distance: 0,
+                ergControlMode: .strictERG, effectiveSpeedMS: 10.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+            )
+            let w440 = shaderSpatialWeather(cur, forwardDist: 440.0)
+            maxDelta440 = max(maxDelta440, abs(w440 - prevWeather440))
+            if prevShortCue.weatherFrontDirection != 0.0 && cur.weatherFrontDirection != 0.0 &&
+               prevShortCue.weatherFrontDirection * cur.weatherFrontDirection < 0.0 {
+                XCTAssertLessThan(prevShortCue.weatherFrontIntensity, 0.02,
+                                  "Curtain direction must never flip while opaque (t=\(t), prevInt=\(prevShortCue.weatherFrontIntensity))")
+            }
+            let curtainEff = curtainEffAlpha(cur)
+            XCTAssertLessThan(abs(curtainEff - prevCurtainEff), 0.05,
+                              "Curtain effective alpha must never hard-pop across boundary crossing (t=\(t))")
+            prevShortCue = cur
+            prevWeather440 = w440
+            prevCurtainEff = curtainEff
+        }
+        XCTAssertLessThan(maxDelta440, 0.06,
+                          "Short 15/15 interval crossing must never flash world weather at d=440m (maxDelta=\(maxDelta440))")
+
+        // 7. Mid-ride intensityBias cancellation, Soft-ERG lookahead, and Extended Ride settling
+        var biasCtrl = SkyWorkoutCueController()
+        let preBias = biasCtrl.snap(
+            course: course, elapsed: 60.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.5, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertGreaterThan(preBias.weatherFrontDistanceMeters, 400.0)
+        // Drop bias to 0.50 -> upcoming 1.18 * 0.50 = 0.59 (effGap < 0.08, cancels storm front!)
+        let syncRefreshed = biasCtrl.currentStateWithRefreshedLookahead(
+            course: course, elapsed: 60.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.5, ftp: 260.0, intensityBias: 0.50, isExtendedRide: false
+        )
+        XCTAssertEqual(syncRefreshed.weatherFrontDistanceMeters, preBias.weatherFrontDistanceMeters, accuracy: 1e-4,
+                       "Synchronous intensity-bias refresh must not snap front distance to 0 while storm is still visible")
+        let nextFrameBias = biasCtrl.step(
+            dt: Float(1.0 / 60.0), isPaused: false, course: course, elapsed: 60.0 + 1.0 / 60.0, distance: 0,
+            ergControlMode: .strictERG, effectiveSpeedMS: 10.5, ftp: 260.0, intensityBias: 0.50, isExtendedRide: false
+        )
+        XCTAssertEqual(nextFrameBias.weatherFrontDistanceMeters, preBias.weatherFrontDistanceMeters, accuracy: 1e-4,
+                       "Bias cancellation must keep front distance latched while ahead weather decays so foreground never flashes dark")
+
+        let softDistBeforeVO2 = max(0.0, course.segments[2].startDistance - 10.0 * 10.0)
+        let softFront = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 0.0, distance: softDistBeforeVO2, ergControlMode: .softERG,
+            effectiveSpeedMS: 10.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertEqual(softFront.weatherFrontDirection, 1.0, accuracy: 1e-5, "Soft-ERG must surface approaching storm front")
+        XCTAssertGreaterThan(softFront.weatherFrontIntensity, 0.70)
+
+        let extState = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 240.0, distance: course.workoutEndDistance + 100.0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: true
+        )
+        XCTAssertEqual(extState.weatherFrontIntensity, 0.0, accuracy: 1e-5)
+        XCTAssertEqual(extState.aheadWeatherEffort, extState.workoutEffort, accuracy: 1e-5)
+
+        // 8. Late-ride (visualTime = 1800 s) effort-transition phase continuity:
+        //    headwind streaks & kingpost streamer must NEVER jump/reverse when effort changes 30 min into a ride!
+        var lateCtrl = SkyWorkoutCueController()
+        let lateStart = lateCtrl.snap(
+            course: course, elapsed: 130.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 9.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        ) // right at VO2 -> Recovery drop
+        _ = lateStart
+        let prevLateCue = lateCtrl.step(
+            dt: 0.5, isPaused: false, course: course, elapsed: 130.5, distance: 0,
+            ergControlMode: .strictERG, effectiveSpeedMS: 9.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        var prevLateStreaks: [RideVertex] = []
+        var prevLateSails: [RideVertex] = []
+        let lateT0: Float = 1800.0
+        SkyIslandsMeshBuilder.appendHeadwindStreaks(
+            flight: flight, cue: prevLateCue, cameraPos: camPos, visualTime: lateT0, isPaused: false, into: &prevLateStreaks
+        )
+        RiderMeshBuilder.buildGliderWingSails(
+            wingFlex: 0.0, crankAngle: 0.0, cadenceRPM: 88.0, isPaused: false,
+            workoutEffort: prevLateCue.workoutEffort, visualTime: lateT0, wispPhaseOffset: prevLateCue.wispPhaseOffset, into: &prevLateSails
+        )
+        let prevLateTip = prevLateSails.filter { abs($0.extra.x - 11.0) < 0.01 && $0.uv.y > 0.95 }.first!.position
+
+        let dt60: Float = 1.0 / 60.0
+        let nextLateCue = lateCtrl.step(
+            dt: dt60, isPaused: false, course: course, elapsed: 130.5 + Double(dt60), distance: 0,
+            ergControlMode: .strictERG, effectiveSpeedMS: 9.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        var nextLateStreaks: [RideVertex] = []
+        var nextLateSails: [RideVertex] = []
+        SkyIslandsMeshBuilder.appendHeadwindStreaks(
+            flight: flight, cue: nextLateCue, cameraPos: camPos, visualTime: lateT0 + dt60, isPaused: false, into: &nextLateStreaks
+        )
+        RiderMeshBuilder.buildGliderWingSails(
+            wingFlex: 0.0, crankAngle: 0.0, cadenceRPM: 88.0, isPaused: false,
+            workoutEffort: nextLateCue.workoutEffort, visualTime: lateT0 + dt60, wispPhaseOffset: nextLateCue.wispPhaseOffset, into: &nextLateSails
+        )
+        let nextLateTip = nextLateSails.filter { abs($0.extra.x - 11.0) < 0.01 && $0.uv.y > 0.95 }.first!.position
+        XCTAssertLessThan(simd_length(nextLateTip - prevLateTip), 0.035,
+                          "Late-ride (t=1800s) effort transition must not thrash kingpost streamer")
+        // Verify first active streak moved smoothly aft (+Z) by < 4 m (never teleported/reversed 50 m!)
+        if prevLateStreaks.count >= 6 && nextLateStreaks.count >= 6 {
+            let z0 = (prevLateStreaks[0].position.z + prevLateStreaks[1].position.z) * 0.5
+            let z1 = (nextLateStreaks[0].position.z + nextLateStreaks[1].position.z) * 0.5
+            let dz = z1 - z0
+            let wrappedDz = dz < -33.0 ? (dz + 66.0) : (dz > 33.0 ? (dz - 66.0) : dz)
+            XCTAssertGreaterThanOrEqual(wrappedDz, 0.0, "Headwind streaks must never reverse backward on effort drop at t=1800s (dz=\(wrappedDz))")
+            XCTAssertLessThan(wrappedDz, 3.5, "Headwind streaks must advance smoothly per 60Hz frame at t=1800s (dz=\(wrappedDz))")
+        }
+    }
+
+    @MainActor
+    func testHeadwindStreakForegroundCloudOcclusionBeyondNearSplit() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let cmdQueue = device.makeCommandQueue() else {
+            throw XCTSkip("Metal GPU unavailable in this test environment")
+        }
+        let lib = try device.makeLibrary(source: RideShaders.source, options: nil)
+        let vFunc = try XCTUnwrap(lib.makeFunction(name: "skyEffectsVertex"))
+        let fFunc = try XCTUnwrap(lib.makeFunction(name: "skyEffectsVolumetricFragment"))
+
+        let vDesc = MTLVertexDescriptor()
+        vDesc.attributes[0].format = .float3; vDesc.attributes[0].offset = MemoryLayout<RideVertex>.offset(of: \.position)!; vDesc.attributes[0].bufferIndex = 0
+        vDesc.attributes[1].format = .float3; vDesc.attributes[1].offset = MemoryLayout<RideVertex>.offset(of: \.normal)!;   vDesc.attributes[1].bufferIndex = 0
+        vDesc.attributes[2].format = .float4; vDesc.attributes[2].offset = MemoryLayout<RideVertex>.offset(of: \.color)!;    vDesc.attributes[2].bufferIndex = 0
+        vDesc.attributes[3].format = .float2; vDesc.attributes[3].offset = MemoryLayout<RideVertex>.offset(of: \.uv)!;       vDesc.attributes[3].bufferIndex = 0
+        vDesc.attributes[4].format = .float4; vDesc.attributes[4].offset = MemoryLayout<RideVertex>.offset(of: \.extra)!;    vDesc.attributes[4].bufferIndex = 0
+        vDesc.layouts[0].stride = MemoryLayout<RideVertex>.stride
+
+        let pDesc = MTLRenderPipelineDescriptor()
+        pDesc.vertexFunction = vFunc
+        pDesc.fragmentFunction = fFunc
+        pDesc.vertexDescriptor = vDesc
+        pDesc.colorAttachments[0].pixelFormat = .rgba32Float
+        pDesc.colorAttachments[0].isBlendingEnabled = false
+        let pipeline = try device.makeRenderPipelineState(descriptor: pDesc)
+
+        let qw = 32, qh = 32
+        let colorDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: qw, height: qh, mipmapped: false)
+        colorDesc.usage = [.renderTarget, .shaderRead]
+        colorDesc.storageMode = .shared
+        let colorTex = try XCTUnwrap(device.makeTexture(descriptor: colorDesc))
+
+        // Build a tiny 1x1x1 clear 3D macro volume (density = 0) and a dense 3D macro volume whose cloud slab sits
+        // strictly between 20 m and 36 m ahead of camera (leaving the streak itself at 46 m in 100% clear air!).
+        func makeUniform3D(r: UInt8, g: UInt8, b: UInt8, a: UInt8) throws -> MTLTexture {
+            let td = MTLTextureDescriptor()
+            td.textureType = .type3D
+            td.pixelFormat = .rgba8Unorm
+            td.width = 2; td.height = 2; td.depth = 2
+            td.usage = [.shaderRead]
+            td.storageMode = .shared
+            let tex = try XCTUnwrap(device.makeTexture(descriptor: td))
+            var data = [UInt8](repeating: 0, count: 2 * 2 * 2 * 4)
+            for i in 0..<8 {
+                data[i * 4 + 0] = r; data[i * 4 + 1] = g; data[i * 4 + 2] = b; data[i * 4 + 3] = a
+            }
+            tex.replace(region: MTLRegionMake3D(0, 0, 0, 2, 2, 2), mipmapLevel: 0, slice: 0, withBytes: data, bytesPerRow: 2 * 4, bytesPerImage: 2 * 2 * 4)
+            return tex
+        }
+        // Build a 1x1x1024 macro volume spanning Z in [0..6400 m] (6.25 m/slice) with a dense cloud bank ONLY at Z in [6346..6380 m]
+        // (i.e. 20..54 m ahead of camera at z=0 looking toward -Z), while z = -60 m (6340 m wrapped) is 100% clear air!
+        let depthSlices = 1024
+        let bankDesc = MTLTextureDescriptor()
+        bankDesc.textureType = .type3D
+        bankDesc.pixelFormat = .rgba8Unorm
+        bankDesc.width = 1; bankDesc.height = 1; bankDesc.depth = depthSlices
+        bankDesc.usage = [.shaderRead]
+        bankDesc.storageMode = .shared
+        let occludedDeckTex = try XCTUnwrap(device.makeTexture(descriptor: bankDesc))
+        var bankBytes = [UInt8](repeating: 0, count: depthSlices * 4)
+        for zIdx in 0..<depthSlices {
+            let zWorld = (Float(zIdx) + 0.5) / Float(depthSlices) * 6400.0
+            let inForegroundBank = (zWorld >= 6346.0 && zWorld <= 6380.0) // 20..54 m in front of z=0 along -Z
+            bankBytes[zIdx * 4 + 0] = inForegroundBank ? 255 : 0 // density
+            bankBytes[zIdx * 4 + 1] = inForegroundBank ? 250 : 0 // margin
+            bankBytes[zIdx * 4 + 2] = 180                        // hNorm
+            bankBytes[zIdx * 4 + 3] = 0
+        }
+        occludedDeckTex.replace(
+            region: MTLRegionMake3D(0, 0, 0, 1, 1, depthSlices),
+            mipmapLevel: 0, slice: 0, withBytes: bankBytes, bytesPerRow: 4, bytesPerImage: 4
+        )
+        let clearVolTex = try makeUniform3D(r: 0, g: 0, b: 0, a: 0)
+        let lightVolTex = try makeUniform3D(r: 0, g: 0, b: 0, a: 0)
+
+        func renderKind10Pixel(deckTex: MTLTexture) throws -> SIMD4<Float> {
+            // Streak quad at world z = -60 m (clear air behind the 34 m thick foreground cloud at -20..-54 m!), Y = 60 m
+            let camPos = SIMD3<Float>(0, 60, 0)
+            let z: Float = -60.0
+            let extra = SIMD4<Float>(10.0, 1.0, 0.5, 10.0)
+            let col = SIMD4<Float>(0.88, 0.94, 1.00, 1.0)
+            let n = SIMD3<Float>(0, 0, 1)
+            let verts: [RideVertex] = [
+                RideVertex(position: SIMD3(-1, 59, z), normal: n, color: col, uv: SIMD2(0.5, 0.45), extra: extra),
+                RideVertex(position: SIMD3( 1, 59, z), normal: n, color: col, uv: SIMD2(0.5, 0.45), extra: extra),
+                RideVertex(position: SIMD3(-1, 61, z), normal: n, color: col, uv: SIMD2(0.5, 0.45), extra: extra),
+                RideVertex(position: SIMD3( 1, 59, z), normal: n, color: col, uv: SIMD2(0.5, 0.45), extra: extra),
+                RideVertex(position: SIMD3( 1, 61, z), normal: n, color: col, uv: SIMD2(0.5, 0.45), extra: extra),
+                RideVertex(position: SIMD3(-1, 61, z), normal: n, color: col, uv: SIMD2(0.5, 0.45), extra: extra),
+            ]
+            // Orthographic-like NDC mapping putting (-1..1, 59..61, -60) squarely over the render target
+            var vp = matrix_identity_float4x4
+            vp.columns.2 = SIMD4<Float>(0, 0, -1.0 / 200.0, 0)
+            vp.columns.3 = SIMD4<Float>(0, -60.0, 0, 1)
+            var u = RideUniforms(
+                viewProjection: vp,
+                invViewProjection: matrix_identity_float4x4,
+                modelMatrix: matrix_identity_float4x4,
+                lightViewProjection: matrix_identity_float4x4,
+                shadowLightVP0: matrix_identity_float4x4,
+                shadowLightVP1: matrix_identity_float4x4,
+                shadowLightVP2: matrix_identity_float4x4,
+                shadowCascadeParams: SIMD4<Float>(32, 132, 445, 1.0),
+                cameraPos: SIMD4<Float>(camPos, 0.0), // t = 0 => zero cloud drift so Z slab stays exactly at 20..54 m
+                forwardDir: SIMD4<Float>(0, 0, -1, 3.0),
+                zoneColor: SIMD4<Float>(1, 1, 1, 1),
+                rideParams: .zero,
+                sunDir: SIMD4<Float>(simd_normalize(SIMD3<Float>(0.58, 0.62, -0.53)), 0),
+                wildlifeParams: .zero,
+                markerParams: .zero,
+                wildlifeLegIK: .zero,
+                wildlifeGaitParams: .zero,
+                skyWorkoutParams: SIMD4<Float>(1.0, 0.0, 0.0, 0.0),
+                skyWeatherFront: SIMD4<Float>(1.0, 0.0, 65.0, 0.0)
+            )
+            let rp = MTLRenderPassDescriptor()
+            rp.colorAttachments[0].texture = colorTex
+            rp.colorAttachments[0].loadAction = .clear
+            rp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+            rp.colorAttachments[0].storeAction = .store
+            let cmd = try XCTUnwrap(cmdQueue.makeCommandBuffer())
+            let enc = try XCTUnwrap(cmd.makeRenderCommandEncoder(descriptor: rp))
+            enc.setRenderPipelineState(pipeline)
+            enc.setVertexBytes(verts, length: MemoryLayout<RideVertex>.stride * verts.count, index: 0)
+            enc.setVertexBytes(&u, length: MemoryLayout<RideUniforms>.stride, index: 1)
+            enc.setFragmentTexture(deckTex, index: 0)
+            enc.setFragmentTexture(clearVolTex, index: 1)
+            enc.setFragmentTexture(lightVolTex, index: 8)
+            enc.setFragmentTexture(lightVolTex, index: 9)
+            enc.setFragmentBytes(&u, length: MemoryLayout<RideUniforms>.stride, index: 0)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: verts.count)
+            enc.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+
+            var pixels = [SIMD4<Float>](repeating: .zero, count: qw * qh)
+            colorTex.getBytes(&pixels, bytesPerRow: qw * MemoryLayout<SIMD4<Float>>.stride, from: MTLRegionMake2D(0, 0, qw, qh), mipmapLevel: 0)
+            return pixels[qh / 2 * qw + qw / 2]
+        }
+
+        let clearPx = try renderKind10Pixel(deckTex: clearVolTex)
+        let occludedPx = try renderKind10Pixel(deckTex: occludedDeckTex)
+        XCTAssertGreaterThan(clearPx.w, 0.05, "Unobstructed kind==10 headwind streak in clear air must render visibly (alpha=\(clearPx.w))")
+        XCTAssertLessThan(occludedPx.w, clearPx.w * 0.65,
+                          "Headwind streak at 60 m behind dense foreground cloud (20..54 m) must have alpha attenuated by foreground transmittance (clear=\(clearPx.w), occ=\(occludedPx.w))")
+        XCTAssertLessThan(occludedPx.x, clearPx.x * 0.55,
+                          "Headwind streak radiance behind dense foreground cloud must be strongly attenuated by foreground transmittance (clearR=\(clearPx.x), occR=\(occludedPx.x))")
+    }
+
     @MainActor
     func testPhase4SixVisualSnapshotsCloudOcclusionProminenceAndRetinaBenchmark() throws {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -6289,18 +6751,48 @@ final class SkyIslandsTests: XCTestCase {
             }
         }
 
-        // 1. Verify VO2 effort produces a visually distinct sky/FOV/streamline frame vs Steady Easy recovery
+        // 1. Verify VO2 storm effort produces an unmistakable macro atmospheric contrast vs Steady Easy sunlit recovery,
+        //    and that approaching storm/clearing fronts visibly transform the forward horizon ahead of arrival!
         let pxEasy = try XCTUnwrap(renderedPixels["01_steady_easy_recovery.png"])
         let pxVO2  = try XCTUnwrap(renderedPixels["02_steady_hard_vo2.png"])
+        let pxAppHard = try XCTUnwrap(renderedPixels["03_approaching_easy_to_hard_10s.png"])
+        let pxAppEasy = try XCTUnwrap(renderedPixels["04_approaching_hard_to_easy_10s.png"])
         var diffSum = 0.0
-        for i in stride(from: 0, to: pxEasy.count, by: 4) {
-            diffSum += abs(Double(pxVO2[i]) - Double(pxEasy[i]))
-                + abs(Double(pxVO2[i + 1]) - Double(pxEasy[i + 1]))
-                + abs(Double(pxVO2[i + 2]) - Double(pxEasy[i + 2]))
+        var easyUpperLuma = 0.0
+        var vo2UpperLuma = 0.0
+        var appHardUpperLuma = 0.0
+        var appEasyUpperLuma = 0.0
+        var upperPxCount = 0
+        for y in 0..<renderH {
+            let fy = Double(y) / Double(renderH)
+            for x in 0..<renderW {
+                let i = (y * renderW + x) * 4
+                diffSum += abs(Double(pxVO2[i]) - Double(pxEasy[i]))
+                    + abs(Double(pxVO2[i + 1]) - Double(pxEasy[i + 1]))
+                    + abs(Double(pxVO2[i + 2]) - Double(pxEasy[i + 2]))
+                // Upper forward sky/horizon band (fy in 0.08..0.48) where approaching fronts & storm sky dominate
+                if fy >= 0.08 && fy <= 0.48 {
+                    easyUpperLuma += 0.2126 * Double(pxEasy[i]) + 0.7152 * Double(pxEasy[i + 1]) + 0.0722 * Double(pxEasy[i + 2])
+                    vo2UpperLuma  += 0.2126 * Double(pxVO2[i])  + 0.7152 * Double(pxVO2[i + 1])  + 0.0722 * Double(pxVO2[i + 2])
+                    appHardUpperLuma += 0.2126 * Double(pxAppHard[i]) + 0.7152 * Double(pxAppHard[i + 1]) + 0.0722 * Double(pxAppHard[i + 2])
+                    appEasyUpperLuma += 0.2126 * Double(pxAppEasy[i]) + 0.7152 * Double(pxAppEasy[i + 1]) + 0.0722 * Double(pxAppEasy[i + 2])
+                    upperPxCount += 1
+                }
+            }
         }
         let meanDiffEasyVsVO2 = diffSum / Double(renderW * renderH * 3)
-        XCTAssertGreaterThan(meanDiffEasyVsVO2, 1.5,
-                             "Steady VO2 atmosphere/FOV/wingtips must visibly differ from Steady Easy recovery (meanDiff=\(meanDiffEasyVsVO2))")
+        let avgEasySky = easyUpperLuma / Double(max(1, upperPxCount))
+        let avgVO2Sky  = vo2UpperLuma / Double(max(1, upperPxCount))
+        let avgAppHardSky = appHardUpperLuma / Double(max(1, upperPxCount))
+        let avgAppEasySky = appEasyUpperLuma / Double(max(1, upperPxCount))
+        XCTAssertGreaterThan(meanDiffEasyVsVO2, 18.0,
+                             "Steady VO2 storm atmosphere must unmistakably differ from Steady Easy sunlit recovery (meanDiff=\(meanDiffEasyVsVO2))")
+        XCTAssertGreaterThan(avgEasySky - avgVO2Sky, 28.0,
+                             "VO2 storm sky/clouds must be unmistakably moodier than sunlit Easy recovery (easy=\(avgEasySky), vo2=\(avgVO2Sky))")
+        XCTAssertLessThan(avgAppHardSky, avgEasySky - 10.0,
+                          "Approaching Easy->Hard storm front (10s out) must visibly darken the forward sky/horizon (appHard=\(avgAppHardSky), easy=\(avgEasySky))")
+        XCTAssertGreaterThan(avgAppEasySky, avgVO2Sky + 10.0,
+                             "Approaching Hard->Easy sunlit clearing (10s out) must visibly brighten the forward horizon (appEasy=\(avgAppEasySky), vo2=\(avgVO2Sky))")
 
         // 2. Verify inside-cloud whiteout cleanly dissolves forecast wind-stream (zero harsh neon orange/red spikes!)
         let pxCloud = try XCTUnwrap(renderedPixels["06_cloud_whiteout_dissolve.png"])

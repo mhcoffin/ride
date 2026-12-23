@@ -24,6 +24,7 @@ public enum RideShaders {
         float4 wildlifeLegIK;   // x = frontHipY, y = frontHipZ, z = signedRearHipY (+knee / -hock), w = rearHipZ
         float4 wildlifeGaitParams; // x = walkDuty, y = runDuty, z = runStrideBoost, w = swingAmp
         float4 skyWorkoutParams; // x = workoutEffort [0..1], y = transitionSwell [0..1], z = recoveryCalm [0..1], w = wispPhaseOffset
+        float4 skyWeatherFront;  // x = aheadWeatherEffort [0..1], y = frontDistanceMeters, z = frontBandMeters, w = frontIntensity [0..1]
     };
 
     struct VertexIn {
@@ -1785,54 +1786,102 @@ public enum RideShaders {
         return clamp(skyWorkoutParams.x + skyWorkoutParams.y * 0.28 - skyWorkoutParams.z * 0.22, 0.0, 1.15);
     }
 
-    // Crisp bright high-altitude daylight sky dome for Sky Islands:
-    // serene tranquil daylight at effort 0 -> richer high-altitude cobalt contrast & crisp solar brilliance at effort 1!
-    float3 evalSkyIslandsSkyBase(float3 rayDir, float3 sunD, float skyEnergy = 0.0) {
+    // Evaluates spatially continuous atmospheric weather severity [0..1] across an approaching horizon front:
+    //   0.0 = radiant sunlit calm (Recovery)
+    //   0.5 = crisp high-contrast mountain wind (Tempo / Sweet Spot)
+    //   1.0 = brooding high-altitude storm squall (Threshold / VO2 / Anaerobic)
+    inline float evalSkySpatialWeather(float localEnergy, float4 weatherFront, float forwardDist) {
+        float localW = clamp(localEnergy, 0.0, 1.0);
+        float aheadW = clamp(weatherFront.x, 0.0, 1.0);
+        if (abs(aheadW - localW) <= 1e-4) {
+            return localW;
+        }
+        float frontDist = max(0.0, weatherFront.y);
+        float frontBand = max(35.0, weatherFront.z);
+        float mask = smoothstep(frontDist - frontBand, frontDist + frontBand, forwardDist);
+        return mix(localW, aheadW, mask);
+    }
+
+    inline float evalSkyPointWeather(float localEnergy, float4 weatherFront, float3 worldPos, float3 cameraPos, float3 forwardDir) {
+        float2 fwdXZ = forwardDir.xz;
+        float fwdLen = length(fwdXZ);
+        float2 camFwdH = (fwdLen > 1e-4) ? (fwdXZ / fwdLen) : float2(0.0, -1.0);
+        float fwdDist = max(0.0, dot(worldPos.xz - cameraPos.xz, camFwdH));
+        return evalSkySpatialWeather(localEnergy, weatherFront, fwdDist);
+    }
+
+    inline float evalSkyDomeWeather(float localEnergy, float4 weatherFront, float3 rayDir, float3 forwardDir) {
+        float2 fwdXZ = forwardDir.xz;
+        float fwdLen = length(fwdXZ);
+        float2 camFwdH = (fwdLen > 1e-4) ? (fwdXZ / fwdLen) : float2(0.0, -1.0);
+        float2 rayXZ = rayDir.xz;
+        float rayLen = length(rayXZ);
+        float2 rayH = (rayLen > 1e-4) ? (rayXZ / rayLen) : camFwdH;
+        float fwdAlign = max(0.0, dot(rayH, camFwdH));
+        float skyForwardDist = (220.0 / max(0.035, max(0.0, rayDir.y))) * (0.55 + 0.45 * fwdAlign);
+        return evalSkySpatialWeather(localEnergy, weatherFront, skyForwardDist);
+    }
+
+    inline float3 evalSkySunLight(float weather) {
+        float w = pow(clamp(weather, 0.0, 1.0), 0.92);
+        return mix(float3(3.52, 3.40, 3.08), float3(1.52, 1.66, 1.96), w);
+    }
+
+    inline float3 evalSkyAmbientTint(float weather) {
+        float w = pow(clamp(weather, 0.0, 1.0), 0.92);
+        return mix(float3(1.06, 1.09, 1.13), float3(0.46, 0.56, 0.80), w);
+    }
+
+    // Dynamic high-altitude Sky Islands sky dome:
+    // radiant warm summer cerulean in Recovery (0) -> dramatic brooding thunderhead slate-indigo in Threshold/VO2 (1)!
+    float3 evalSkyIslandsSkyBase(float3 rayDir, float3 sunD, float skyWeather = 0.0) {
         float h = clamp(rayDir.y, -0.45, 1.0);
         float sinE = max(0.0, h);
         float cosTheta = dot(rayDir, sunD);
         float sunDot = max(0.0, cosTheta);
-        float e = clamp(skyEnergy, 0.0, 1.15);
+        float w = pow(clamp(skyWeather, 0.0, 1.0), 0.88);
 
-        float3 zenithCol   = mix(float3(0.012, 0.095, 0.560), float3(0.006, 0.068, 0.625), clamp(e, 0.0, 1.0));
-        float3 midSkyCol   = mix(float3(0.052, 0.270, 0.845), float3(0.032, 0.225, 0.895), clamp(e, 0.0, 1.0));
-        float3 paleHoriz   = mix(float3(0.455, 0.685, 0.965), float3(0.415, 0.655, 0.980), clamp(e, 0.0, 1.0));
-        float3 sunAureole  = float3(0.950, 0.945, 0.880) * (1.0 + 0.16 * e);
+        float3 zenithCol   = mix(float3(0.014, 0.108, 0.585), float3(0.010, 0.022, 0.088), w);
+        float3 midSkyCol   = mix(float3(0.062, 0.305, 0.875), float3(0.034, 0.068, 0.162), w);
+        float3 paleHoriz   = mix(float3(0.505, 0.735, 0.985), float3(0.135, 0.195, 0.295), w);
+        float3 sunAureole  = mix(float3(0.980, 0.950, 0.840), float3(0.620, 0.680, 0.780), w);
 
         float3 col = mix(paleHoriz, midSkyCol, smoothstep(0.008, 0.20, pow(sinE, 0.72)));
         col = mix(col, zenithCol, smoothstep(0.16, 0.74, sinE));
 
-        // Crisp high-altitude solar aureole around the midday sun (luminous daylight without bleaching the sky dome)
+        // Radiant warm solar aureole in recovery -> muted storm-break silver glare in hard intervals
         float horizonGlow = exp(-sinE * 5.0);
-        col += sunAureole * pow(sunDot, 7.0) * (0.14 + 0.24 * horizonGlow);
-        col += float3(1.55, 1.48, 1.32) * pow(sunDot, 44.0) * (0.72 + 0.12 * e);
+        col += sunAureole * pow(sunDot, 7.0) * (0.15 + 0.24 * horizonGlow) * mix(1.05, 0.45, w);
+        col += mix(float3(1.62, 1.52, 1.32), float3(0.82, 0.86, 0.94), w) * pow(sunDot, 44.0) * mix(0.76, 0.36, w);
 
-        // Bright sunlit azure-white horizon haze transitioning into a deep mystical cobalt chasm far below rifts!
+        // Bright sunlit azure-white horizon haze -> deep brooding storm chasm below rifts during hard efforts
         if (h < 0.0) {
-            float3 lowerCloudMist = mix(float3(0.46, 0.68, 0.94), float3(0.08, 0.22, 0.54), smoothstep(0.0, -0.38, h));
-            lowerCloudMist += float3(0.22, 0.24, 0.26) * pow(sunDot, 4.0) * 0.30;
+            float3 lowerTop = mix(float3(0.49, 0.71, 0.96), float3(0.12, 0.18, 0.28), w);
+            float3 lowerBot = mix(float3(0.08, 0.23, 0.56), float3(0.02, 0.04, 0.10), w);
+            float3 lowerCloudMist = mix(lowerTop, lowerBot, smoothstep(0.0, -0.38, h));
+            lowerCloudMist += mix(float3(0.24, 0.25, 0.26), float3(0.08, 0.10, 0.14), w) * pow(sunDot, 4.0) * 0.30;
             col = mix(col, lowerCloudMist, smoothstep(0.0, -0.18, h));
         }
         return max(col, float3(0.0));
     }
 
-    // Crisp bright daylight aerial perspective for Sky Islands (colossal mega-islands visible 3–4 km across the sky,
-    // dissolving seamlessly into exact physical sky before 4200 m maxDist / 4500 m farZ -> ZERO pop-in!)
-    float3 skyIslandsAtmosphericFog(float3 col, float viewDist, float3 worldPos, float3 cameraPos, float3 sunDir, float skyEnergy = 0.0) {
+    // Dynamic aerial perspective for Sky Islands: crystal-clear sunlit azure haze in Recovery -> moody slate storm mist in VO2,
+    // dissolving seamlessly into exact physical sky before 4200 m maxDist / 4500 m farZ -> ZERO pop-in!
+    float3 skyIslandsAtmosphericFog(float3 col, float viewDist, float3 worldPos, float3 cameraPos, float3 sunDir, float skyWeather = 0.0) {
         float3 rayDir = normalize(worldPos - cameraPos);
         float sunAmt = max(0.0, dot(rayDir, sunDir));
-        float e = clamp(skyEnergy, 0.0, 1.0);
-        float3 coolHaze = mix(float3(0.460, 0.690, 0.960), float3(0.420, 0.662, 0.975), e);
-        float3 sunHaze  = float3(0.840, 0.920, 1.000);
-        float3 fogColor = mix(coolHaze, sunHaze, 0.34 + pow(sunAmt, 3.0) * 0.56);
+        float w = pow(clamp(skyWeather, 0.0, 1.0), 0.88);
+        float3 coolHaze = mix(float3(0.490, 0.720, 0.975), float3(0.130, 0.188, 0.288), w);
+        float3 sunHaze  = mix(float3(0.880, 0.940, 1.000), float3(0.320, 0.380, 0.480), w);
+        float3 fogColor = mix(coolHaze, sunHaze, 0.34 + pow(sunAmt, 3.0) * mix(0.56, 0.32, w));
 
-        float fogDensity = mix(0.00040, 0.00033, e);
-        float fog = 1.0 - exp(-pow(viewDist * fogDensity, 1.30));
-        float3 fogged = mix(col, fogColor, clamp(fog, 0.0, 0.78));
+        float fogDensity = mix(0.00038, 0.00058, w);
+        float fog = 1.0 - exp(-pow(viewDist * fogDensity, 1.28));
+        float3 fogged = mix(col, fogColor, clamp(fog, 0.0, 0.82));
 
         float horizonDissolve = smoothstep(2950.0, 4150.0, viewDist);
         if (horizonDissolve > 0.001) {
-            float3 exactSky = evalSkyIslandsSkyBase(rayDir, sunDir, skyEnergy);
+            float3 exactSky = evalSkyIslandsSkyBase(rayDir, sunDir, skyWeather);
             return mix(fogged, exactSky, horizonDissolve);
         }
         return fogged;
@@ -1843,15 +1892,15 @@ public enum RideShaders {
         return 0.64 * vnoise2(p) + 0.36 * vnoise2(p * 2.06 + float2(17.1, 31.7));
     }
 
-    // Sweeping, wind-combed fibrous high-altitude cirrus lit by bright high-altitude sunshine (100% wrap-invariant!).
-    float3 evalSkyIslandsSkyWithCirrus(float3 rayDir, float3 camPos, float3 sunD, float t, float skyEnergy = 0.0, float wispOffset = 0.0) {
-        float3 col = evalSkyIslandsSkyBase(rayDir, sunD, skyEnergy);
+    // Sweeping, wind-combed fibrous high-altitude cirrus (serene white sunlit wisps -> brooding wind-sheared storm anvil!).
+    float3 evalSkyIslandsSkyWithCirrus(float3 rayDir, float3 camPos, float3 sunD, float t, float skyWeather = 0.0, float wispOffset = 0.0) {
+        float3 col = evalSkyIslandsSkyBase(rayDir, sunD, skyWeather);
         float h = rayDir.y;
         if (h <= 0.010) { return col; }
 
         float cosTheta = dot(rayDir, sunD);
         float sunDot = max(0.0, cosTheta);
-        float e = clamp(skyEnergy, 0.0, 1.15);
+        float w = pow(clamp(skyWeather, 0.0, 1.0), 0.88);
 
         // Curved-atmosphere projection onto high-altitude cirrus deck (~9.5 km); omits camPos.xz so ±3200 m wrap has zero jump!
         float cDist = 9500.0 / (h + 0.072);
@@ -1907,22 +1956,28 @@ public enum RideShaders {
                         * smoothstep(0.010, 0.058, h) * (1.0 - smoothstep(0.085, 0.22, h)) * 0.32;
 
         float elevFade = smoothstep(0.016, 0.11, h) * (1.0 - smoothstep(0.76, 0.99, h) * 0.20);
-        float cirrusDens = clamp((cirrusA + cirrusB * (1.0 - cirrusA * 0.38)) * elevFade + horizVeil, 0.0, 1.0);
+        float stormAnvil = smoothstep(0.20, 0.85, fbm2Fast2(float2(pFlow.x * 0.42, pFlow.y * 0.92) + float2(2.1, -3.7))) * w * 0.36;
+        float cirrusDens = clamp(((cirrusA + cirrusB * (1.0 - cirrusA * 0.38)) * (1.0 + 0.32 * w) + stormAnvil) * elevFade + horizVeil * (1.0 + 0.55 * w), 0.0, 1.0);
 
         if (cirrusDens > 0.002) {
             float fwdGlow   = pow(sunDot, 2.8);
             float silverRim = pow(sunDot, 8.0);
-            float3 shadowTone = mix(float3(0.56, 0.70, 0.90), float3(0.78, 0.86, 0.96), smoothstep(0.05, 0.55, fwdGlow));
-            float3 brightLit  = mix(float3(1.24, 1.30, 1.38), float3(1.62, 1.64, 1.66), fwdGlow);
-            float3 whiteTip   = float3(1.72, 1.74, 1.76);
+            float3 calmShadow  = mix(float3(0.58, 0.72, 0.92), float3(0.80, 0.88, 0.98), smoothstep(0.05, 0.55, fwdGlow));
+            float3 stormShadow = mix(float3(0.11, 0.14, 0.22), float3(0.22, 0.27, 0.37), smoothstep(0.05, 0.55, fwdGlow));
+            float3 shadowTone  = mix(calmShadow, stormShadow, w);
+
+            float3 calmLit     = mix(float3(1.26, 1.32, 1.40), float3(1.66, 1.66, 1.64), fwdGlow);
+            float3 stormLit    = mix(float3(0.46, 0.54, 0.66), float3(0.88, 0.92, 0.98), fwdGlow);
+            float3 brightLit   = mix(calmLit, stormLit, w);
+            float3 whiteTip    = mix(float3(1.74, 1.76, 1.78), float3(0.96, 1.02, 1.12), w);
 
             float thinFeather = 1.0 - smoothstep(0.20, 0.82, cirrusDens);
             float3 cCol = mix(shadowTone, brightLit, clamp(selfLit * 0.74 + fwdGlow * 0.34 + thinFeather * 0.24, 0.0, 1.0));
-            cCol = mix(cCol, whiteTip * (1.0 + 0.08 * e), clamp(coreA * 0.46 + cirrusB * 0.48 + thinFeather * 0.20, 0.0, 0.70) * (0.45 + 0.55 * selfLit));
-            cCol += float3(0.95, 0.97, 1.00) * silverRim * (0.35 + 0.65 * thinFeather) * (0.42 + 0.14 * e);
+            cCol = mix(cCol, whiteTip, clamp(coreA * 0.46 + cirrusB * 0.48 + thinFeather * 0.20, 0.0, 0.70) * (0.45 + 0.55 * selfLit));
+            cCol += mix(float3(0.95, 0.97, 1.00), float3(1.12, 1.16, 1.24), w) * silverRim * (0.35 + 0.65 * thinFeather) * (0.42 + 0.36 * w);
 
             float horizMix = smoothstep(0.014, 0.12, h);
-            col = mix(col, cCol, cirrusDens * mix(0.36, 0.72, horizMix));
+            col = mix(col, cCol, cirrusDens * mix(0.38, mix(0.72, 0.86, w), horizMix));
         }
         return col;
     }
@@ -2724,31 +2779,37 @@ public enum RideShaders {
         float phaseMulti,
         float sunGlowPow,
         float rimSunPow,
-        float cloudEnergy = 0.0
+        float cloudWeather = 0.0
     ) {
-        float e = clamp(cloudEnergy, 0.0, 1.15);
-        float macroSelfShadow = (1.0 - m.hNorm) * 1.10 + (1.0 - creviceAO) * 1.15;
+        float w = pow(clamp(cloudWeather, 0.0, 1.0), 0.90);
+        float macroSelfShadow = (1.0 - m.hNorm) * mix(1.06, 1.48, w) + (1.0 - creviceAO) * mix(1.12, 1.42, w);
         float lightTau = sunTau + macroSelfShadow;
 
         float attenPrimary = exp(-lightTau);
-        float attenMulti   = exp(-lightTau * 0.38) * 0.34;
-        float attenDeep    = exp(-lightTau * 0.14) * 0.24;
+        float attenMulti   = exp(-lightTau * 0.38) * mix(0.35, 0.22, w);
+        float attenDeep    = exp(-lightTau * 0.14) * mix(0.24, 0.15, w);
 
         float powder = 1.0 - exp(-stepTau * 2.6);
         float powderMod = mix(1.0, 0.66 + 0.54 * powder, 0.46 * (1.0 - sunDot * 0.62));
 
-        // Crisper sunlit white cloud-crown brilliance during hard efforts while preserving tranquil daylight at effort 0
-        float crownHighlight = 1.0 + 0.15 * e * smoothstep(0.30, 0.86, m.hNorm);
-        float3 directScatter = float3(2.44, 2.40, 2.32) * (attenPrimary * powderMod * phasePrimary * crownHighlight)
-                             + float3(0.86, 0.96, 1.14) * (attenMulti * phaseMulti)
-                             + float3(0.14, 0.32, 0.68) * (attenDeep * (1.0 - attenPrimary * 0.82));
+        // Radiant bright sunlit white cumulus crowns in Recovery (0) -> dramatic brooding slate thunderheads
+        // with crisp electric silver-lit upper rims in Threshold/VO2 (1)!
+        float3 primaryTint = mix(float3(2.48, 2.44, 2.34), float3(1.16, 1.24, 1.44), w);
+        float3 multiTint   = mix(float3(0.88, 0.98, 1.16), float3(0.34, 0.42, 0.58), w);
+        float3 deepTint    = mix(float3(0.15, 0.33, 0.69), float3(0.05, 0.10, 0.22), w);
+        float crownRimBoost = 1.0 + 0.34 * w * smoothstep(0.45, 0.92, m.hNorm);
+        float3 directScatter = primaryTint * (attenPrimary * powderMod * phasePrimary * crownRimBoost)
+                             + multiTint * (attenMulti * phaseMulti)
+                             + deepTint * (attenDeep * (1.0 - attenPrimary * 0.82));
 
-        float3 amb = mix(float3(0.07, 0.20, 0.50), float3(0.26, 0.46, 0.86), smoothstep(0.05, 0.86, m.hNorm));
-        amb *= float3(1.0 - 0.06 * clamp(e, 0.0, 1.0), 1.0 - 0.02 * clamp(e, 0.0, 1.0), 1.0 + 0.10 * clamp(e, 0.0, 1.0));
+        float3 calmAmb  = mix(float3(0.075, 0.21, 0.52), float3(0.28, 0.48, 0.88), smoothstep(0.05, 0.86, m.hNorm));
+        float3 stormAmb = mix(float3(0.022, 0.038, 0.082), float3(0.095, 0.135, 0.235), smoothstep(0.05, 0.86, m.hNorm));
+        float3 amb = mix(calmAmb, stormAmb, w);
         amb *= (0.40 + 0.60 * creviceAO) * (0.46 + 0.54 * m.hNorm) * mix(1.14, 0.16, attenPrimary);
 
         float rimMask = (1.0 - smoothstep(0.14, 0.62, dens)) * rimSunPow * smoothstep(0.20, 0.88, m.hNorm);
-        float3 silverRim = float3(1.88, 1.90, 1.86) * rimMask * (0.45 + 0.55 * attenPrimary) * (0.54 + 0.30 * e);
+        float3 rimTint = mix(float3(1.90, 1.92, 1.88), float3(2.15, 2.22, 2.38), w);
+        float3 silverRim = rimTint * rimMask * (0.42 + 0.58 * attenPrimary) * mix(0.54, 1.18, w);
 
         float3 outRad = directScatter + amb + silverRim;
 
@@ -2757,7 +2818,9 @@ public enum RideShaders {
         if (immersionW > 0.001) {
             float sunlitCore = smoothstep(0.08, 0.84, m.hNorm * 0.52 + attenPrimary * 0.24 + sunGlowPow);
             float eddyMod = 0.88 + 0.24 * clamp(b0Here, 0.0, 1.0);
-            float3 whiteoutCol = mix(float3(1.28, 1.38, 1.54), float3(2.24, 2.23, 2.18), sunlitCore) * eddyMod;
+            float3 calmWhiteout  = mix(float3(1.30, 1.40, 1.56), float3(2.26, 2.24, 2.18), sunlitCore);
+            float3 stormWhiteout = mix(float3(0.46, 0.54, 0.68), float3(0.96, 1.04, 1.16), sunlitCore);
+            float3 whiteoutCol = mix(calmWhiteout, stormWhiteout, w) * eddyMod;
             outRad = mix(outRad, whiteoutCol, immersionW);
         }
 
@@ -2947,9 +3010,11 @@ public enum RideShaders {
         float3 col;
         if (isSkyIslands) {
             float skyEnergy = evalSkyWorkoutEnergy(u.skyWorkoutParams);
-            col = evalSkyIslandsSkyWithCirrus(rayDir, u.cameraPos.xyz, sunD, t, skyEnergy, u.skyWorkoutParams.w);
+            float skyWeather = evalSkyDomeWeather(skyEnergy, u.skyWeatherFront, rayDir, u.forwardDir.xyz);
+            col = evalSkyIslandsSkyWithCirrus(rayDir, u.cameraPos.xyz, sunD, t, skyWeather, u.skyWorkoutParams.w);
             float sunDot = max(0.0, dot(rayDir, sunD));
-            col += float3(1.00, 0.98, 0.92) * smoothstep(0.9988, 0.9997, sunDot) * 14.0;
+            float discScale = mix(14.0, 4.2, pow(clamp(skyWeather, 0.0, 1.0), 0.88));
+            col += mix(float3(1.00, 0.98, 0.90), float3(0.86, 0.91, 1.00), skyWeather) * smoothstep(0.9988, 0.9997, sunDot) * discScale;
         } else {
             // 1. Physical Rayleigh + Mie + Ozone Sky Dome
             col = evalPhysicalSkyBase(rayDir, sunD, isAlpine);
@@ -3723,8 +3788,9 @@ public enum RideShaders {
         // ===========================================================
         else if (style == 3) {
             float3 viewDir = normalize(u.cameraPos.xyz - in.worldPos);
-            float3 sunLight = float3(3.45, 3.36, 3.12);
-            float3 dayAmb = evalDiffuseIBL(n, true) * float3(1.04, 1.08, 1.14);
+            float skyWeather = evalSkyPointWeather(evalSkyWorkoutEnergy(u.skyWorkoutParams), u.skyWeatherFront, in.worldPos, u.cameraPos.xyz, u.forwardDir.xyz);
+            float3 sunLight = evalSkySunLight(skyWeather);
+            float3 dayAmb = evalDiffuseIBL(n, true) * evalSkyAmbientTint(skyWeather);
 
             if (matID == 7) {
                 float isCliff = step(0.5, in.extra.w);
@@ -3906,7 +3972,7 @@ public enum RideShaders {
                     float rawNdl = max(0.0, dot(shadeN, sunD));
                     float snowNdl = clamp((dot(shadeN, sunD) + 0.10) / 1.10, 0.0, 1.0);
                     float ndl = mix(rawNdl, snowNdl, snowMask) * shadow;
-                    float3 surfAmb = evalDiffuseIBL(shadeN, true) * float3(1.04, 1.08, 1.14);
+                    float3 surfAmb = evalDiffuseIBL(shadeN, true) * evalSkyAmbientTint(skyWeather);
                     float3 snowAmb = surfAmb * float3(0.76, 1.02, 1.46);
                     float3 finalAmb = mix(surfAmb * 1.06, snowAmb, snowMask);
 
@@ -3965,7 +4031,7 @@ public enum RideShaders {
                 col = evalCyclistPBR(in, n, viewDir, sunD, sunLight, shadow, cloudShadow, activeZoneCol, u, customJerseyTex, true);
             }
 
-            col = skyIslandsAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, evalSkyWorkoutEnergy(u.skyWorkoutParams));
+            col = skyIslandsAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, skyWeather);
         }
 
         // ===========================================================
@@ -4771,8 +4837,11 @@ public enum RideShaders {
         // Use wrap-invariant canonical world coordinates for procedural foliage/boulder noise in Sky Islands!
         float3 matPos = isSkyIslands ? in.canonPos : in.worldPos;
         bool useAlpineIBL = isAlpine || isSkyIslands;
-        float3 sunLight = isSkyIslands ? float3(3.45, 3.36, 3.12) : (isAlpine ? float3(3.35, 3.18, 2.82) : float3(3.25, 2.92, 2.24));
-        float3 skyAmb = isSkyIslands ? (evalDiffuseIBL(n, true) * float3(1.02, 1.06, 1.12)) : evalDiffuseIBL(n, isAlpine);
+        float skyWeather = isSkyIslands
+            ? evalSkyPointWeather(evalSkyWorkoutEnergy(u.skyWorkoutParams), u.skyWeatherFront, in.worldPos, u.cameraPos.xyz, u.forwardDir.xyz)
+            : 0.0;
+        float3 sunLight = isSkyIslands ? evalSkySunLight(skyWeather) : (isAlpine ? float3(3.35, 3.18, 2.82) : float3(3.25, 2.92, 2.24));
+        float3 skyAmb = isSkyIslands ? (evalDiffuseIBL(n, true) * evalSkyAmbientTint(skyWeather)) : evalDiffuseIBL(n, isAlpine);
         float dapple = isSkyIslands ? evalSkyIslandsCloudShadow(in.worldPos, t, skyCloudDeckLightTex, skyCloudPuffLightTex) : evalWorldCloudShadow(in.worldPos, sunD, t, isAlpine);
         // Foliage gets softer normal-offset shadow lookup so translucent leaves/needles never self-shadow harshly
         float shadowNormOff = (matID == 11 || matID == 12 || matID == 13 || matID == 15) ? 0.06 : 0.16;
@@ -5252,7 +5321,7 @@ public enum RideShaders {
         }
 
         col = isSkyIslands
-            ? skyIslandsAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, evalSkyWorkoutEnergy(u.skyWorkoutParams))
+            ? skyIslandsAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, skyWeather)
             : (isAlpine
                 ? alpineAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD)
                 : naturalAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, style == 2));
@@ -6547,7 +6616,11 @@ public enum RideShaders {
         float3 nGeom = normalize(in.worldNormal);
         float3 sunD = normalize(u.sunDir.xyz);
         float3 viewDir = normalize(u.cameraPos.xyz - in.worldPos);
-        float3 sunLight = isSkyIslands ? float3(3.45, 3.36, 3.12) : (isAlpine ? float3(3.35, 3.18, 2.82) : float3(3.25, 2.92, 2.24));
+        float skyWeather = isSkyIslands
+            ? evalSkyPointWeather(evalSkyWorkoutEnergy(u.skyWorkoutParams), u.skyWeatherFront, in.worldPos, u.cameraPos.xyz, u.forwardDir.xyz)
+            : 0.0;
+        float3 sunLight = isSkyIslands ? evalSkySunLight(skyWeather) : (isAlpine ? float3(3.35, 3.18, 2.82) : float3(3.25, 2.92, 2.24));
+        float3 skyAmbTint = isSkyIslands ? evalSkyAmbientTint(skyWeather) : float3(1.0);
 
         // Single-sheet soaring wings & eagle tail are wound CCW from above (with setFrontFacing(.counterClockwise)),
         // so hardware [[front_facing]] cleanly identifies dorsal vs. ventral sides with zero mid-triangle seam!
@@ -6599,7 +6672,7 @@ public enum RideShaders {
                 float3 envRefl = evalSpecularIBL(reflect(-viewDir, n), 0.04, sunD, isAlpine);
                 float ndl = max(0.0, dot(n, sunD)) * riderShadow;
                 float glint = pow(max(0.0, dot(n, halfVec)), 140.0) * 1.90 * shadow;
-                col = srgbToLinear(baseCol) * (evalDiffuseIBL(n, isAlpine) * 0.6 + sunLight * ndl * 0.8) + envRefl * fres + sunLight * glint;
+                col = srgbToLinear(baseCol) * (evalDiffuseIBL(n, isAlpine) * skyAmbTint * 0.6 + sunLight * ndl * 0.8) + envRefl * fres + sunLight * glint;
             } else {
                 // Antlers, Ibex horns, beaks, claws, hooves, toenails: annular keratin growth rings + weathered tips
                 float ringFade = 1.0 - smoothstep(0.015, 0.06, fwL);
@@ -6612,7 +6685,7 @@ public enum RideShaders {
                     n = normalize(n - (gW - n * dot(gW, n)));
                 }
                 float3 halfVec = normalize(sunD + viewDir);
-                float3 skyAmb = evalDiffuseIBL(n, isAlpine);
+                float3 skyAmb = evalDiffuseIBL(n, isAlpine) * skyAmbTint;
                 float grain = fbm3(lp * 4.5);
                 float ringShade = mix(0.84, 1.08, mix(0.5, ring, ringFade));
                 float ndl = max(0.0, dot(n, sunD)) * riderShadow;
@@ -6633,7 +6706,7 @@ public enum RideShaders {
             }
             float3 halfVec = normalize(sunD + viewDir);
             float rim = pow(1.0 - max(0.0, dot(n, viewDir)), 3.0);
-            float3 skyAmb = evalDiffuseIBL(n, isAlpine);
+            float3 skyAmb = evalDiffuseIBL(n, isAlpine) * skyAmbTint;
             float wrapNdl = clamp((dot(n, sunD) + 0.34) / 1.34, 0.0, 1.0) * riderShadow;
             float spec = pow(max(0.0, dot(n, halfVec)), 28.0) * 0.16 * shadow;
             float plumDetail = mix(1.0, 0.84 + 0.22 * scallop + 0.14 * (fineBarb - 0.5), barbFade);
@@ -6708,7 +6781,7 @@ public enum RideShaders {
             // 4. Dry matte weathered-leather shading in linear HDR (eliminates plastic sheen!)
             float3 halfVec = normalize(sunD + viewDir);
             float rim = pow(1.0 - max(0.0, dot(n, viewDir)), 3.5);
-            float3 skyAmb = evalDiffuseIBL(n, isAlpine);
+            float3 skyAmb = evalDiffuseIBL(n, isAlpine) * skyAmbTint;
             float rawNdl = dot(n, sunD);
             float wrapNdl = clamp((rawNdl + 0.26) / 1.26, 0.0, 1.0) * riderShadow;
             float leatherSpec = pow(max(0.0, dot(n, halfVec)), 10.0) * 0.032 * (0.45 + 0.55 * scaleH) * shadow;
@@ -6775,7 +6848,7 @@ public enum RideShaders {
             }
 
             float rim = pow(1.0 - max(0.0, dot(n, viewDir)), 2.5);
-            float3 skyAmb = evalDiffuseIBL(n, isAlpine);
+            float3 skyAmb = evalDiffuseIBL(n, isAlpine) * skyAmbTint;
             float wrapNdl = clamp((dot(n, sunD) + 0.42) / 1.42, 0.0, 1.0) * riderShadow;
             float rimGain = isShaggyBear ? 0.34 : (isWetFur ? 0.22 : 0.28);
             float3 furRim = mix(skyAmb, sunLight * 0.38, isShaggyBear ? 0.60 : 0.50) * rim * rimGain * (0.50 + 0.50 * shadow);
@@ -6792,7 +6865,7 @@ public enum RideShaders {
         }
 
         if (style == 3) {
-            col = skyIslandsAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, evalSkyWorkoutEnergy(u.skyWorkoutParams));
+            col = skyIslandsAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, skyWeather);
         } else if (isAlpine) {
             col = alpineAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD);
         } else {
@@ -6923,7 +6996,8 @@ public enum RideShaders {
         }
 
         if (style == 3) {
-            col = skyIslandsAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, evalSkyWorkoutEnergy(u.skyWorkoutParams));
+            float signWeather = evalSkyPointWeather(evalSkyWorkoutEnergy(u.skyWorkoutParams), u.skyWeatherFront, in.worldPos, u.cameraPos.xyz, u.forwardDir.xyz);
+            col = skyIslandsAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, signWeather);
         } else if (isAlpine) {
             col = alpineAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD);
         } else {
@@ -8049,7 +8123,11 @@ public enum RideShaders {
         bool isAlpine = (style == 1) || isSkyIslands;
         float3 sunD = normalize(u.sunDir.xyz);
         float3 viewDir = normalize(u.cameraPos.xyz - in.worldPos);
-        float3 sunLight = isSkyIslands ? float3(3.45, 3.36, 3.12) : (isAlpine ? float3(3.35, 3.18, 2.82) : float3(3.25, 2.92, 2.24));
+        float skyWeather = isSkyIslands
+            ? evalSkyPointWeather(evalSkyWorkoutEnergy(u.skyWorkoutParams), u.skyWeatherFront, in.worldPos, u.cameraPos.xyz, u.forwardDir.xyz)
+            : 0.0;
+        float3 sunLight = isSkyIslands ? evalSkySunLight(skyWeather) : (isAlpine ? float3(3.35, 3.18, 2.82) : float3(3.25, 2.92, 2.24));
+        float3 skyAmbTint = isSkyIslands ? evalSkyAmbientTint(skyWeather) : float3(1.0);
         float shadow = sampleShadow(in.worldPos, geomN, sunD, in.viewDist, u, shadowMap, 0.052);
         if (isSkyIslands) {
             shadow *= evalSkyIslandsCloudShadow(in.worldPos, u.cameraPos.w, skyCloudDeckLightTex, skyCloudPuffLightTex);
@@ -8084,13 +8162,13 @@ public enum RideShaders {
         // Analytical Linear Hemispherical Diffuse & Roughness-Filtered Specular Sky/Mountain IBL
         float3 F_ibl = F0 + (max(float3(1.0 - roughness), F0) - F0) * pow(max(0.0, 1.0 - ndv), 5.0);
         float3 kD_ibl = (1.0 - F_ibl) * (1.0 - metallic);
-        float3 diffuseIBL = kD_ibl * albedo * evalDiffuseIBL(N, isAlpine) * ao;
+        float3 diffuseIBL = kD_ibl * albedo * (evalDiffuseIBL(N, isAlpine) * skyAmbTint) * ao;
         float3 reflDir = reflect(-viewDir, N);
         float3 specIBL = evalSpecularIBL(reflDir, roughness, sunD, isAlpine) * F_ibl * mix(0.45, 1.0, ao) * mix(0.55, 1.0, shadow);
 
         float3 col = diffuseIBL + specIBL + direct + emissive;
         col = (style == 3)
-            ? skyIslandsAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, evalSkyWorkoutEnergy(u.skyWorkoutParams))
+            ? skyIslandsAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, skyWeather)
             : (isAlpine
                 ? alpineAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD)
                 : naturalAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, style == 2));
@@ -8110,6 +8188,8 @@ public enum RideShaders {
         float4 fullResAndFrame;     // xy = fullW, fullH, z = frameIndex (0 when TAA off), w = ladder scale (1 = finest)
         float4 halfResAndFarZ;      // xy = halfW, halfH, z = farZ (4500.0 m), w = enableTAA (0 or 1)
         float4 cloudImmersion;      // x = camImmersion [0..1], y = workoutEffort [0..1], z = signed transitionPulse (+swell/-calm), w = wispPhaseOffset
+        float4 weatherFront;        // x = aheadWeatherEffort [0..1], y = frontDistanceMeters, z = frontBandMeters, w = frontIntensity [0..1]
+        float4 forwardHoriz;        // xyz = normalized horizontal camera forward, w = unused
     };
 
     struct SkyCloudHalfOut {
@@ -8220,6 +8300,7 @@ public enum RideShaders {
         float camImmersion = p.cloudImmersion.x;
         float cloudEnergy = clamp(p.cloudImmersion.y + max(0.0, p.cloudImmersion.z) * 0.28 - max(0.0, -p.cloudImmersion.z) * 0.22, 0.0, 1.15);
         float wispOffset = p.cloudImmersion.w;
+        float rayFwdScale = max(0.0, dot(rayDir.xz, p.forwardHoriz.xz));
 
         // Every ray samples the same distance ladder (plus its own jitter). Clear air may only skip whole rungs, never move them, and only
         // rungs the baked clearance proves empty. The image is therefore the same with or without skipping; jumping to arbitrary
@@ -8264,11 +8345,12 @@ public enum RideShaders {
             float stepTrans = exp(-stepTau);
             float contribW = transmittance * (1.0 - stepTrans);
             float sunTau = skyCloudShadingSunTau(l, billow, sampleP, t, sunD, footprint, sampleDist, cloudNoise3DTex, deckTowerVolTex, puffVolTex, deckLightTex, puffLightTex);
+            float sampleWeather = evalSkySpatialWeather(cloudEnergy, p.weatherFront, sampleDist * rayFwdScale);
             float3 stepRad = evalSkyCloudShading(
                 m, dens, skyCloudCreviceAO(billow, m.hNorm), billow, stepTau, sampleDist, camImmersion,
                 sunTau,
                 sunDot, phasePrimary, phaseMulti, sunGlowPow, rimSunPow,
-                cloudEnergy
+                sampleWeather
             );
             accumLight += contribW * stepRad;
             avgDist += sampleDist * contribW;
@@ -8290,7 +8372,8 @@ public enum RideShaders {
         float3 cloudUnpremult = accumLight / cloudAlpha;
         // Aerial perspective softens distant cloud walls smoothly into daylight azure haze & horizon sky
         float3 fogPos = camPos + rayDir * min(effDist, 4100.0);
-        float3 foggedCloud = skyIslandsAtmosphericFog(cloudUnpremult, min(effDist, 4100.0), fogPos, camPos, sunD, cloudEnergy);
+        float fogWeather = evalSkySpatialWeather(cloudEnergy, p.weatherFront, min(effDist, 4100.0) * rayFwdScale);
+        float3 foggedCloud = skyIslandsAtmosphericFog(cloudUnpremult, min(effDist, 4100.0), fogPos, camPos, sunD, fogWeather);
         float farHorizonFade = 1.0 - smoothstep(3200.0, 4350.0, effDist);
         float finalAlpha = clamp(cloudAlpha * farHorizonFade, 0.0, 1.0);
         float3 finalPremult = sanitizeHDR(foggedCloud * finalAlpha, 32.0);
@@ -8510,6 +8593,7 @@ public enum RideShaders {
 
         float camImmersion = p.cloudImmersion.x;
         float cloudEnergy = clamp(p.cloudImmersion.y + max(0.0, p.cloudImmersion.z) * 0.28 - max(0.0, -p.cloudImmersion.z) * 0.22, 0.0, 1.15);
+        float nearWeather = evalSkySpatialWeather(cloudEnergy, p.weatherFront, 8.0);
 
         float cosTheta = dot(rayDir, sunD);
         float sunDot = max(0.0, cosTheta);
@@ -8554,7 +8638,7 @@ public enum RideShaders {
                     m, dens, skyCloudCreviceAO(billow, m.hNorm), billow, stepTau, s, camImmersion,
                     sunTau,
                     sunDot, phasePrimary, phaseMulti, sunGlowPow, rimSunPow,
-                    cloudEnergy
+                    nearWeather
                 );
                 float stepTrans = exp(-stepTau);
                 accumLight += transmittance * stepRad * (1.0 - stepTrans);
@@ -8610,6 +8694,9 @@ public enum RideShaders {
         float currentProminence = clamp(u.shadowCascadeParams.w > 0.0 ? u.shadowCascadeParams.w : 1.0, 0.5, 2.5);
         float currentBoost = clamp((currentProminence - 1.0) / 1.5, 0.0, 1.0);
         float cloudShadow = applyCloudShadow ? evalSkyIslandsCloudShadow(in.worldPos, t, skyCloudDeckLightTex, skyCloudPuffLightTex) : 1.0;
+        float skyWeather = evalSkyPointWeather(evalSkyWorkoutEnergy(u.skyWorkoutParams), u.skyWeatherFront, in.worldPos, u.cameraPos.xyz, u.forwardDir.xyz);
+        float weatherDim = mix(1.0, 0.56, pow(clamp(skyWeather, 0.0, 1.0), 0.90));
+        float3 weatherTint = mix(float3(1.0), float3(0.76, 0.84, 1.02), clamp(skyWeather, 0.0, 1.0));
 
         if (kind == 0) {
             // Plunging Sky Island Waterfall Curtain: bright daylight turquoise aerated plumes & sparkling white spray!
@@ -8628,7 +8715,7 @@ public enum RideShaders {
             float3 aquaCore = float3(0.32, 0.78, 0.94);
             float3 sunlitFoam = float3(1.50, 1.54, 1.58) + float3(0.45, 0.48, 0.50) * backlit;
             col = mix(aquaCore, sunlitFoam, clamp(braids * 0.78 + lipSolid * 0.35 + mistBloom * 0.45, 0.0, 1.0));
-            col *= mix(0.46, 1.0, cloudShadow);
+            col *= mix(0.46, 1.0, cloudShadow) * weatherDim * weatherTint;
             alpha = clamp((0.26 + 0.64 * braids + lipSolid * 0.32 + mistBloom * 0.25) * pow(edgeSoft, 0.65) * bottomDissolve, 0.0, 0.88);
         } else if (kind == 1) {
             // Warm Rising Updraft Thermal Column: rich radiant solar amber-gold wisps contrasting crisply against bright blue sky & white clouds!
@@ -8697,9 +8784,14 @@ public enum RideShaders {
             float topLit = max(0.0, abs(dot(n, sunD)));
 
             float3 baseTint = srgbToLinear(in.color.rgb);
-            float3 dayTrans = float3(1.48, 1.46, 1.38) * (0.46 + 0.82 * backlit) * cloudShadow;
-            float3 specSheen = float3(1.26, 1.24, 1.18) * pow(max(0.0, abs(dot(n, normalize(sunD + viewDir)))), 28.0) * 0.44 * cloudShadow;
-            col = baseTint * (float3(0.54, 0.64, 0.78) + float3(1.88, 1.82, 1.68) * (0.42 + 0.58 * topLit) * cloudShadow) * microGrid
+            float effortLoad = clamp(u.skyWorkoutParams.x, 0.0, 1.0);
+            float aeroRipple = sin(spanU * 26.0 + chordV * 14.0 - (t * 10.0 + u.skyWorkoutParams.w * 21.5)) * 0.5 + 0.5;
+            float tautSheen = smoothstep(0.32, 0.95, chordV) * aeroRipple * effortLoad * (1.0 - isCanopy);
+            float3 sailSun = evalSkySunLight(skyWeather) * 0.54;
+            float3 sailAmb = mix(float3(0.54, 0.64, 0.78), float3(0.28, 0.36, 0.52), skyWeather);
+            float3 dayTrans = mix(float3(1.48, 1.46, 1.38), float3(0.92, 1.02, 1.18), skyWeather) * (0.46 + 0.82 * backlit) * cloudShadow;
+            float3 specSheen = mix(float3(1.26, 1.24, 1.18), float3(1.38, 1.44, 1.56), skyWeather) * (pow(max(0.0, abs(dot(n, normalize(sunD + viewDir)))), 28.0) * 0.44 + tautSheen * 0.26) * cloudShadow;
+            col = baseTint * (sailAmb + sailSun * (0.42 + 0.58 * topLit) * cloudShadow) * microGrid
                 + dayTrans * 0.44 * (1.0 - ribWave * 0.45)
                 + specSheen;
             col *= (1.0 - ribWave * 0.22);
@@ -8755,12 +8847,16 @@ public enum RideShaders {
             float3 halfV = normalize(sunD + viewDir);
             float sunSparkle = pow(max(0.0, dot(waterN, halfV)), 72.0) * 3.2 * cloudShadow;
 
-            float3 deepTeal = float3(0.05, 0.28, 0.42);
-            float3 shallowAqua = float3(0.14, 0.56, 0.64);
-            float3 skyReflect = mix(float3(0.62, 0.82, 1.04), float3(0.24, 0.56, 0.98), clamp(waterN.y * 0.65, 0.0, 1.0));
+            float3 deepTeal = mix(float3(0.05, 0.28, 0.42), float3(0.025, 0.12, 0.22), skyWeather);
+            float3 shallowAqua = mix(float3(0.14, 0.56, 0.64), float3(0.07, 0.26, 0.36), skyWeather);
+            float3 skyReflect = mix(
+                mix(float3(0.62, 0.82, 1.04), float3(0.24, 0.56, 0.98), clamp(waterN.y * 0.65, 0.0, 1.0)),
+                mix(float3(0.22, 0.30, 0.44), float3(0.08, 0.14, 0.26), clamp(waterN.y * 0.65, 0.0, 1.0)),
+                skyWeather
+            );
             float3 waterBody = mix(deepTeal, shallowAqua, clamp(rip1 * 0.65 + (isStream ? 0.35 : in.uv.x * 0.45), 0.0, 1.0)) * mix(0.54, 1.0, cloudShadow);
-            col = mix(waterBody, skyReflect, clamp(fresnel * 0.78, 0.0, 0.85)) + float3(1.65, 1.62, 1.54) * sunSparkle;
-            col = mix(col, float3(1.38, 1.42, 1.46) * mix(0.55, 1.0, cloudShadow), shoreFoam * 0.65);
+            col = mix(waterBody, skyReflect, clamp(fresnel * 0.78, 0.0, 0.85)) + evalSkySunLight(skyWeather) * 0.48 * sunSparkle;
+            col = mix(col, float3(1.38, 1.42, 1.46) * weatherDim * mix(0.55, 1.0, cloudShadow), shoreFoam * 0.65);
             // Coordinate surface water fade strictly before the 2150 m Far LOD terrain transition (matching tree fade)
             // so streams and tarns never float above coarser Far LOD triangles while waterfalls remain visible across the sky!
             float waterDistFade = 1.0 - smoothstep(1750.0, 2150.0, in.viewDist);
@@ -8809,36 +8905,109 @@ public enum RideShaders {
                 windCol = mix(windCol, waveCol, clamp(waveMask * 0.82, 0.0, 0.86));
             }
 
+            // Subtle companion flanking forecast ribbons (`kind == 7`): keep clean & refined alongside the world-scale weather front
             col = windCol * mix(0.68, 1.0, cloudShadow);
-            float bodyAlpha = (0.14 + 0.34 * threads * (0.42 + 0.58 * vapor) + 0.20 * crestWave * mix(0.28, 1.0, localEffort)) * prom;
-            float waveAlpha = waveMask * (0.40 + 0.26 * coreA);
-            float maxAlpha = mix(0.62, 0.86, currentBoost);
+            float bodyAlpha = (0.11 + 0.28 * threads * (0.42 + 0.58 * vapor) + 0.16 * crestWave * mix(0.28, 1.0, localEffort)) * prom;
+            float waveAlpha = waveMask * (0.34 + 0.22 * coreA);
+            float maxAlpha = mix(0.54, 0.78, currentBoost);
             alpha = clamp((bodyAlpha + waveAlpha) * currentProminence * edgeSoft * headTailFade, 0.0, maxAlpha);
         } else if (kind == 8) {
-            // Graceful Translucent Gossamer Wingtip Airflow Slipstreams (kind == 8):
-            // delicate sunlit aerodynamic condensation trails behind outer wingtips during Threshold/VO2/Anaerobic efforts
+            // Crisp Aerodynamic Gossamer Wingtip Condensation Ribbons (kind == 8):
+            // sleek luminous silver-white vortex trails with sunlit outer rim contrasting boldly against storm clouds & sky!
             float across = clamp(in.uv.x, 0.0, 1.0);
             float uTail = clamp(in.uv.y, 0.0, 1.0);
             float strength = clamp(in.extra.y, 0.0, 1.0);
-            float edgeSoft = pow(max(0.0, sin(across * 3.14159265)), 1.35);
-            float tipAttach = smoothstep(0.0, 0.025, uTail);
-            float tailDissolve = pow(1.0 - smoothstep(0.18, 1.0, uTail), 1.25);
+            float edgeSoft = pow(max(0.0, sin(across * 3.14159265)), 1.55);
+            float tipAttach = smoothstep(0.0, 0.020, uTail);
+            float tailDissolve = pow(1.0 - smoothstep(0.16, 1.0, uTail), 1.18);
 
-            float wakeScroll = uTail * 8.5 - (t * 4.2 + u.skyWorkoutParams.w * 2.2) + phase;
-            float wisp = 0.55 + 0.45 * fbm2(float2(across * 3.2 + phase, wakeScroll * 0.75));
-            float coreThread = exp(-pow((across - 0.50) / 0.22, 2.0));
+            float wakeScroll = uTail * 10.5 - (t * 5.2 + u.skyWorkoutParams.w * 2.6) + phase;
+            float wisp = 0.55 + 0.45 * fbm2(float2(across * 3.6 + phase, wakeScroll * 0.85));
+            float coreThread = exp(-pow((across - 0.50) / 0.16, 2.0));
 
-            // Warm sunlit golden-amber aerodynamic core with crisp pale-sky contrast so trails read clearly over white clouds AND azure sky!
-            float3 vortexBase = mix(float3(0.42, 0.72, 0.96), float3(1.88, 0.92, 0.28), strength);
-            float3 sunlitEdge = mix(float3(1.18, 1.32, 1.48), float3(2.35, 1.56, 0.72), strength);
-            col = mix(vortexBase, sunlitEdge, clamp(coreThread * 0.62 + wisp * 0.24, 0.0, 1.0)) * mix(0.62, 1.0, cloudShadow);
-            float maxAlpha = mix(0.54, 0.80, currentBoost);
-            alpha = clamp((0.18 + 0.36 * (0.55 * coreThread + 0.45 * wisp)) * strength * currentProminence * edgeSoft * tipAttach * tailDissolve, 0.0, maxAlpha);
+            float3 mistOuter = mix(float3(0.68, 0.80, 0.96), float3(0.84, 0.90, 1.02), strength);
+            float3 crispCore = mix(float3(1.16, 1.26, 1.40), float3(1.58, 1.64, 1.74), strength);
+            col = mix(mistOuter, crispCore, clamp(coreThread * 0.68 + wisp * 0.24, 0.0, 1.0)) * mix(0.72, 1.0, cloudShadow);
+            float maxAlpha = mix(0.48, 0.70, currentBoost);
+            alpha = clamp((0.16 + 0.40 * (0.60 * coreThread + 0.40 * wisp)) * strength * currentProminence * edgeSoft * tipAttach * tailDissolve, 0.0, maxAlpha);
+        } else if (kind == 9) {
+            // Wide Horizon-Spanning Atmospheric Weather-Front Curtain (`kind == 9`):
+            //   frontDir > 0: approaching brooding storm squall wall with diagonal wind-sheared rain/mist shafts
+            //   frontDir < 0: approaching radiant golden-azure sunlit clearing break ("cresting the pass")!
+            float uArc = clamp(in.uv.x, 0.0, 1.0);
+            float vH   = clamp(in.uv.y, 0.0, 1.0);
+            float frontStrength = clamp(in.extra.y, 0.0, 1.0);
+            bool isStormWall = (in.extra.z > 0.0);
+
+            float sideFade = pow(max(0.0, sin(uArc * 3.14159265)), 0.75);
+            float vertFade = smoothstep(0.0, 0.16, vH) * (1.0 - smoothstep(0.68, 1.0, vH));
+            float camNearFade = smoothstep(8.0, 34.0, in.viewDist);
+
+            if (isStormWall) {
+                // Wind-sheared diagonal squall curtains & dramatic silver-slate anvil veil
+                float slantU = uArc * 7.5 + vH * 2.2 - t * 0.22;
+                float shaftsA = fbm2(float2(slantU, vH * 2.4 + t * 0.38));
+                float shaftsB = vnoise2(float2(slantU * 2.4 + 3.1, vH * 5.2 + t * 0.85));
+                float curtain = smoothstep(0.24, 0.82, shaftsA * 0.65 + shaftsB * 0.35);
+                float upperAnvil = smoothstep(0.36, 0.82, vH) * (0.45 + 0.55 * shaftsA);
+                float rimGlint = smoothstep(0.45, 0.76, vH) * (1.0 - smoothstep(0.76, 0.96, vH)) * pow(curtain, 1.6);
+
+                float3 squallBase = float3(0.09, 0.14, 0.24);
+                float3 squallMist = float3(0.24, 0.31, 0.44);
+                float3 shearRim   = float3(0.95, 0.86, 0.74);
+                col = mix(squallBase, squallMist, clamp(curtain * 0.72 + upperAnvil * 0.35, 0.0, 1.0)) + shearRim * rimGlint * 0.55;
+                alpha = clamp((0.20 + 0.44 * curtain + 0.18 * upperAnvil) * frontStrength * sideFade * vertFade * camNearFade, 0.0, 0.66);
+            } else {
+                // Radiant warm golden-azure sunlit clearing break pouring through the storm edge!
+                float rayU = uArc * 6.0 - vH * 1.6 + t * 0.12;
+                float raysA = fbm2(float2(rayU, vH * 1.8 - t * 0.16));
+                float raysB = 0.5 + 0.5 * sin(rayU * 5.2 + raysA * 2.6);
+                float godRays = smoothstep(0.25, 0.86, raysA * 0.55 + raysB * 0.45);
+                float horizonBloom = (1.0 - smoothstep(0.10, 0.65, vH)) * 0.65 + 0.35;
+
+                float3 clearAzure = float3(0.68, 1.06, 1.48);
+                float3 sunGold    = float3(1.88, 1.56, 0.96);
+                col = mix(clearAzure, sunGold, clamp(godRays * 0.65 + horizonBloom * 0.35, 0.0, 1.0));
+                alpha = clamp((0.16 + 0.38 * godRays) * horizonBloom * frontStrength * sideFade * vertFade * camNearFade, 0.0, 0.56);
+            }
+        } else if (kind == 10) {
+            // Crisp Full-Viewport 3D Headwind / Wind-Shear Streaks (`kind == 10`):
+            // taut aerodynamic mist filaments whipping past the Gossamer wings during active effort intervals!
+            float across = clamp(in.uv.x, 0.0, 1.0);
+            float along  = clamp(in.uv.y, 0.0, 1.0);
+            float windStr = clamp(in.extra.y, 0.0, 1.0);
+            float streakAlpha = clamp(in.color.a, 0.0, 1.0);
+
+            float crossCore = exp(-pow((across - 0.5) / 0.28, 2.0));
+            float tipTaper = smoothstep(0.0, 0.28, along) * (1.0 - smoothstep(0.55, 1.0, along));
+            float mistNoise = 0.70 + 0.30 * vnoise2(float2(across * 3.0 + phase * 7.0, along * 5.0 - t * 6.0));
+            float camNearFade = smoothstep(2.6, 7.5, in.viewDist);
+            float distFade = 1.0 - smoothstep(38.0, 68.0, in.viewDist);
+
+            float3 mistCool = float3(0.74, 0.84, 0.98);
+            float3 glintTip = float3(1.24, 1.32, 1.44);
+            col = mix(mistCool, glintTip, clamp(crossCore * 0.60 + along * 0.25, 0.0, 1.0));
+            alpha = clamp(crossCore * tipTaper * mistNoise * streakAlpha * mix(0.24, 0.48, windStr) * camNearFade * distFade, 0.0, 0.46);
+        } else if (kind == 11) {
+            // Classic Glider Kingpost Aviation-Silk Tell-Tale Streamer (`kind == 11`):
+            // vivid vermilion-coral pennant fluttering gently in recovery -> whipping razor-taut in VO2!
+            float across = clamp(in.uv.x, 0.0, 1.0);
+            float along  = clamp(in.uv.y, 0.0, 1.0);
+            float effortLoad = clamp(in.extra.y, 0.0, 1.0);
+            float edgeSoft = smoothstep(0.0, 0.14, across) * (1.0 - smoothstep(0.86, 1.0, across));
+            float tipFade = 1.0 - smoothstep(0.88, 1.0, along) * 0.35;
+            float weave = 0.88 + 0.12 * sin(along * 22.0 - (t * 6.0 + u.skyWorkoutParams.w * 21.5));
+            float backlit = pow(max(0.0, dot(-viewDir, sunD)), 2.0);
+
+            float3 silkBase = srgbToLinear(mix(float3(0.92, 0.22, 0.12), float3(1.00, 0.36, 0.10), effortLoad * along));
+            float3 silkLit = silkBase * (evalSkyAmbientTint(skyWeather) * 0.65 + evalSkySunLight(skyWeather) * (0.42 + 0.40 * backlit) * cloudShadow) * weave;
+            col = silkLit + float3(0.28, 0.10, 0.04) * effortLoad;
+            alpha = clamp(0.92 * edgeSoft * tipFade, 0.0, 0.95);
         }
 
         if (alpha <= 0.004) { return false; }
-        if (kind != 4 && kind != 5) {
-            col = skyIslandsAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, evalSkyWorkoutEnergy(u.skyWorkoutParams));
+        if (kind != 4 && kind != 5 && kind != 10 && kind != 11) {
+            col = skyIslandsAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, skyWeather);
         }
         outCol = col;
         outAlpha = alpha;
@@ -8885,7 +9054,7 @@ public enum RideShaders {
 
         int kind = int(round(in.extra.x));
         const float nearSplit = 18.0;
-        bool isVolumetricRibbon = (kind == 7 || kind == 8);
+        bool isVolumetricRibbon = (kind == 7 || kind == 8 || kind == 9 || kind == 10);
         if (isVolumetricRibbon) {
             // Dissolve seamlessly inside dense volumetric cloud whiteout cores (zero neon glow bleeding inside clouds!)
             float tLocal = u.cameraPos.w;
@@ -8893,7 +9062,7 @@ public enum RideShaders {
             alpha *= (1.0 - smoothstep(0.16, 0.72, mHere.density) * 0.88);
             if (alpha <= 0.004) { discard_fragment(); }
         }
-        if ((kind <= 3 || isVolumetricRibbon) && in.viewDist > nearSplit + 1.0) {
+        if ((kind <= 3 || kind == 7 || kind == 8 || kind == 9 || kind == 10) && in.viewDist > nearSplit + 1.0) {
             float3 camPos = u.cameraPos.xyz;
             float3 rayDir = (in.worldPos - camPos) / max(in.viewDist, 1e-4);
             float3 sunD = normalize(u.sunDir.xyz);
@@ -8902,14 +9071,29 @@ public enum RideShaders {
             float fgT = 1.0;
             float3 fgL = float3(0.0);
             float sunAmt = max(0.0, dot(rayDir, sunD));
-            for (int i = 0; i < 64 && s < in.viewDist; i++) {
-                float stepDt = min(clamp(16.0 + s * 0.045, 16.0, 82.0), in.viewDist - s);
-                float3 sp = camPos + rayDir * (s + 0.5 * stepDt);
+            float localEnergy = evalSkyWorkoutEnergy(u.skyWorkoutParams);
+            float2 fwdXZ = u.forwardDir.xz;
+            float fwdLen = length(fwdXZ);
+            float2 camFwdH = (fwdLen > 1e-4) ? (fwdXZ / fwdLen) : float2(0.0, -1.0);
+            float rayFwdScale = max(0.0, dot(rayDir.xz, camFwdH));
+            bool isWideCurtain = (kind == 9);
+            bool isNearStreak = (kind == 10);
+            int maxSteps = isNearStreak ? 6 : (isWideCurtain ? 12 : 64);
+            for (int i = 0; i < maxSteps && s < in.viewDist; i++) {
+                float rawStep = isNearStreak
+                    ? 10.0
+                    : (isWideCurtain ? clamp(52.0 + s * 0.16, 52.0, 185.0) : clamp(16.0 + s * 0.045, 16.0, 82.0));
+                float stepDt = min(rawStep, in.viewDist - s);
+                float sampleDist = s + 0.5 * stepDt;
+                float3 sp = camPos + rayDir * sampleDist;
                 SkyCloudMacroResult m = evalSkyCloudMacroVol(sp, t, deckTowerVolTex, puffVolTex);
                 if (m.density > 0.015) {
                     float stepTau = m.density * stepDt * 0.056;
                     float stepT = exp(-stepTau);
-                    float3 approxCloud = mix(float3(0.42, 0.58, 0.84), float3(1.52, 1.54, 1.56), clamp(m.hNorm * 0.72 + sunAmt * 0.28, 0.0, 1.0));
+                    float cw = pow(evalSkySpatialWeather(localEnergy, u.skyWeatherFront, sampleDist * rayFwdScale), 0.90);
+                    float3 cDark  = mix(float3(0.42, 0.58, 0.84), float3(0.10, 0.14, 0.24), cw);
+                    float3 cLight = mix(float3(1.52, 1.54, 1.56), float3(0.66, 0.72, 0.84), cw);
+                    float3 approxCloud = mix(cDark, cLight, clamp(m.hNorm * 0.72 + sunAmt * 0.28, 0.0, 1.0));
                     fgL += fgT * approxCloud * (1.0 - stepT);
                     fgT *= stepT;
                     if (fgT < 0.02) {

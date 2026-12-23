@@ -24,6 +24,7 @@ struct RideUniforms {
     var wildlifeLegIK: SIMD4<Float>             // x = frontHipY, y = frontHipZ, z = signedRearHipY (+knee / -hock), w = rearHipZ
     var wildlifeGaitParams: SIMD4<Float>        // x = walkDuty, y = runDuty, z = runStrideBoost, w = swingAmp
     var skyWorkoutParams: SIMD4<Float> = .zero  // x = workoutEffort [0..1], y = transitionSwell [0..1], z = recoveryCalm [0..1], w = wispPhaseOffset
+    var skyWeatherFront: SIMD4<Float> = .zero   // x = aheadWeatherEffort [0..1], y = frontDistanceMeters, z = frontBandMeters, w = frontIntensity [0..1]
 }
 
 struct ShadowCascadeSpec {
@@ -129,6 +130,8 @@ struct SkyCloudVolumeParams {
     var fullResAndFrame: SIMD4<Float>
     var halfResAndFarZ: SIMD4<Float>
     var cloudImmersion: SIMD4<Float>
+    var weatherFront: SIMD4<Float>
+    var forwardHoriz: SIMD4<Float>
 }
 
 struct TAAParams {
@@ -3048,6 +3051,17 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         let skyWispOffset: Float = skyCueActive
             ? (snapshot.skyWorkoutCue.wispPhaseOffset.isFinite ? snapshot.skyWorkoutCue.wispPhaseOffset : 0.0)
             : 0.0
+        let skyAheadWeather: Float = skyCueActive
+            ? max(0.0, min(1.0, snapshot.skyWorkoutCue.aheadWeatherEffort.isFinite ? snapshot.skyWorkoutCue.aheadWeatherEffort : skyEffort))
+            : 0.0
+        let skyFrontDist: Float = skyCueActive
+            ? max(0.0, snapshot.skyWorkoutCue.weatherFrontDistanceMeters.isFinite ? snapshot.skyWorkoutCue.weatherFrontDistanceMeters : 0.0)
+            : 0.0
+        let skyFrontBand: Float = 65.0 + 195.0 * min(1.0, skyFrontDist / 1400.0)
+        let skyFrontIntensity: Float = skyCueActive
+            ? max(0.0, min(1.0, snapshot.skyWorkoutCue.weatherFrontIntensity.isFinite ? snapshot.skyWorkoutCue.weatherFrontIntensity : 0.0))
+            : 0.0
+        let skyWeatherFrontVec = SIMD4<Float>(skyAheadWeather, skyFrontDist, skyFrontBand, skyFrontIntensity)
 
         var uniforms = RideUniforms(
             viewProjection: vp,
@@ -3087,7 +3101,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             ),
             wildlifeLegIK: .zero,
             wildlifeGaitParams: .zero,
-            skyWorkoutParams: SIMD4<Float>(skyEffort, skySwell, skyCalm, skyWispOffset)
+            skyWorkoutParams: SIMD4<Float>(skyEffort, skySwell, skyCalm, skyWispOffset),
+            skyWeatherFront: skyWeatherFrontVec
         )
 
         // Build articulated cyclist + bicycle geometry (or full Gossamer human-powered airplane in Sky Islands!)
@@ -3096,10 +3111,10 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             : 0.0
         let visualTForFlex = Float(snapshot.visualTime)
         let effortAirFlutter: Float = (skyCueActive && !snapshot.isPaused)
-            ? skyEffort * (0.045 * sin(visualTForFlex * 7.2) + 0.025 * cos(visualTForFlex * 11.7))
+            ? skyEffort * (0.068 * sin(visualTForFlex * 8.4) + 0.036 * cos(visualTForFlex * 13.7))
             : 0.0
         let effortWingLoad: Float = skyCueActive
-            ? (skyEffort * 0.26 + skySwell * 0.10 - skyCalm * 0.06 + effortAirFlutter)
+            ? (skyEffort * 0.44 + skySwell * 0.14 - skyCalm * 0.08 + effortAirFlutter)
             : 0.0
         let skyWingFlex: Float = isSkyIslands
             ? max(-0.8, min(1.0, snapshot.skyFlight.verticalSpeedMS * 0.08 + abs(skyBank) * 0.45 + (skyJetMult - 1.0) * 0.25 + cloudWingFlex + effortWingLoad))
@@ -3120,6 +3135,9 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 crankAngle: pose.crankAngle,
                 cadenceRPM: liveCadence,
                 isPaused: snapshot.isPaused,
+                workoutEffort: skyEffort,
+                visualTime: visualTForFlex,
+                wispPhaseOffset: skyWispOffset,
                 into: &riderWingsScratchVerts
             )
             if !riderWingsScratchVerts.isEmpty, let wingBuf = ensureRiderWingsRingBuffers(vertexCount: riderWingsScratchVerts.count) {
@@ -3187,10 +3205,11 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             riderBufForFrame = riderBuf
         }
 
-        // Build dynamic Sky Islands diegetic ahead-of-nose forecast wind-stream (kind 7) & wingtip airflow slipstreams (kind 8)
+        // Build dynamic Sky Islands diegetic weather-front curtain (9), subtle forecast wind-stream (7),
+        // wingtip airflow slipstreams (8) & headwind streaks (10)
         var skyDynamicFxBufForFrame: MTLBuffer? = nil
         skyDynamicFxScratchVerts.removeAll(keepingCapacity: true)
-        if skyCueActive && !snapshot.isPaused {
+        if skyCueActive {
             let effectiveFlight = SkyFlightRenderState(
                 isInitialized: true,
                 worldPosition: riderWorldPosition,
@@ -3211,42 +3230,62 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 cloudUpdraftMS: snapshot.skyFlight.cloudUpdraftMS,
                 isInsideCloud: snapshot.skyFlight.isInsideCloud
             )
-            let rawSpeed = Float(max(0.0, snapshot.speedMS.isFinite ? snapshot.speedMS : 10.0))
-            let skyAirspeed = SkyFlightController.skyAirspeedMS(roadSpeedMS: rawSpeed, workoutEffort: skyEffort, transitionSwell: skySwell)
-            if let liveDt = frameDelta {
-                SkyIslandsMeshBuilder.appendForecastWindStream(
+            // Atmospheric horizon front curtain persists smoothly when paused (matching frozen storm sky & clouds)
+            SkyIslandsMeshBuilder.appendWeatherFrontCurtain(
+                flight: effectiveFlight,
+                cue: snapshot.skyWorkoutCue,
+                cameraPos: camPos,
+                isPaused: snapshot.isPaused,
+                into: &skyDynamicFxScratchVerts
+            )
+            if !snapshot.isPaused {
+                let rawSpeed = Float(max(0.0, snapshot.speedMS.isFinite ? snapshot.speedMS : 10.0))
+                let skyAirspeed = SkyFlightController.skyAirspeedMS(roadSpeedMS: rawSpeed, workoutEffort: skyEffort, transitionSwell: skySwell)
+                if let liveDt = frameDelta {
+                    SkyIslandsMeshBuilder.appendForecastWindStream(
+                        flight: effectiveFlight,
+                        cue: snapshot.skyWorkoutCue,
+                        field: skyIslandsField,
+                        baseSpeedMS: skyAirspeed,
+                        cameraPos: camPos,
+                        isPaused: snapshot.isPaused,
+                        frameDelta: liveDt,
+                        liftFilter: &skyForecastLiftFilter,
+                        into: &skyDynamicFxScratchVerts
+                    )
+                } else {
+                    SkyIslandsMeshBuilder.appendForecastWindStream(
+                        flight: effectiveFlight,
+                        cue: snapshot.skyWorkoutCue,
+                        field: skyIslandsField,
+                        baseSpeedMS: skyAirspeed,
+                        cameraPos: camPos,
+                        isPaused: snapshot.isPaused,
+                        into: &skyDynamicFxScratchVerts
+                    )
+                }
+                if riderBufForFrame != nil {
+                    SkyIslandsMeshBuilder.appendWingtipSlipstreams(
+                        aircraftModelMatrix: riderUniforms.modelMatrix,
+                        flight: effectiveFlight,
+                        cue: snapshot.skyWorkoutCue,
+                        baseSpeedMS: skyAirspeed,
+                        wingFlex: skyWingFlex,
+                        cameraPos: camPos,
+                        isPaused: snapshot.isPaused,
+                        into: &skyDynamicFxScratchVerts
+                    )
+                }
+                SkyIslandsMeshBuilder.appendHeadwindStreaks(
                     flight: effectiveFlight,
                     cue: snapshot.skyWorkoutCue,
-                    field: skyIslandsField,
-                    baseSpeedMS: skyAirspeed,
                     cameraPos: camPos,
-                    isPaused: snapshot.isPaused,
-                    frameDelta: liveDt,
-                    liftFilter: &skyForecastLiftFilter,
-                    into: &skyDynamicFxScratchVerts
-                )
-            } else {
-                SkyIslandsMeshBuilder.appendForecastWindStream(
-                    flight: effectiveFlight,
-                    cue: snapshot.skyWorkoutCue,
-                    field: skyIslandsField,
-                    baseSpeedMS: skyAirspeed,
-                    cameraPos: camPos,
+                    visualTime: visualTForFlex,
                     isPaused: snapshot.isPaused,
                     into: &skyDynamicFxScratchVerts
                 )
-            }
-            if riderBufForFrame != nil {
-                SkyIslandsMeshBuilder.appendWingtipSlipstreams(
-                    aircraftModelMatrix: riderUniforms.modelMatrix,
-                    flight: effectiveFlight,
-                    cue: snapshot.skyWorkoutCue,
-                    baseSpeedMS: skyAirspeed,
-                    wingFlex: skyWingFlex,
-                    cameraPos: camPos,
-                    isPaused: snapshot.isPaused,
-                    into: &skyDynamicFxScratchVerts
-                )
+            } else if frameDelta != nil {
+                skyForecastLiftFilter.reset()
             }
             if !skyDynamicFxScratchVerts.isEmpty,
                let dynBuf = ensureSkyDynamicFxRingBuffers(vertexCount: skyDynamicFxScratchVerts.count) {
@@ -4163,7 +4202,9 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                     4500.0,
                     enableTAA ? 1.0 : 0.0
                 ),
-                cloudImmersion: SIMD4<Float>(camImmersion, skyEffort, skySwell - skyCalm, skyWispOffset)
+                cloudImmersion: SIMD4<Float>(camImmersion, skyEffort, skySwell - skyCalm, skyWispOffset),
+                weatherFront: skyWeatherFrontVec,
+                forwardHoriz: SIMD4<Float>(cam.gazeHorizFwd, 0.0)
             )
 
             // Pass 3: Half-Res 3D Volumetric Cloud Raymarch

@@ -2982,7 +2982,7 @@ public enum SkyIslandsMeshBuilder {
         let kappa = yawRate / max(1.0, effectiveSpeed)
         let vertSlope = max(-0.32, min(0.32, safeVertVel / max(4.0, effectiveSpeed)))
 
-        let trailLength: Float = 13.0 + 13.0 * trailStrength
+        let trailLength: Float = 15.0 + 16.0 * trailStrength
         let steps = 18
         var wakePts = [SIMD3<Float>](repeating: .zero, count: steps + 1)
 
@@ -3055,7 +3055,7 @@ public enum SkyIslandsMeshBuilder {
                 let normLenSq = simd_length_squared(normRaw)
                 let n = normLenSq > 1e-8 ? (normRaw / sqrt(normLenSq)) : SIMD3<Float>(0, 1, 0)
 
-                let halfW = (0.14 + 0.30 * u) * (0.82 + 0.36 * trailStrength)
+                let halfW = (0.11 + 0.24 * u) * (0.85 + 0.35 * trailStrength)
                 let pA = pt - sideDir * halfW
                 let pB = pt + sideDir * halfW
 
@@ -3073,6 +3073,200 @@ public enum SkyIslandsMeshBuilder {
                 prevU = u
             }
         }
+    }
+
+    /// Builds a wide, non-railroading horizon-spanning atmospheric weather-front curtain (`effectKind = 9`)
+    /// ahead of the aircraft along its live heading whenever an effort-changing interval boundary approaches within `25 s`:
+    /// - Easy -> Hard (`weatherFrontDirection > 0`): brooding wind-sheared storm squall wall rolling across the sky.
+    /// - Hard -> Easy (`weatherFrontDirection < 0`): radiant golden-azure sunlit clearing curtain ("cresting the pass").
+    public static func appendWeatherFrontCurtain(
+        flight: SkyFlightRenderState,
+        cue: SkyWorkoutCueState,
+        cameraPos: SIMD3<Float>,
+        isPaused: Bool,
+        into out: inout [RideVertex]
+    ) {
+        _ = isPaused
+        guard cue.isInitialized else { return }
+        let intensity = cue.weatherFrontIntensity.isFinite ? max(0.0, min(1.0, cue.weatherFrontIntensity)) : 0.0
+        let rawDist = cue.weatherFrontDistanceMeters.isFinite ? cue.weatherFrontDistanceMeters : 0.0
+        let dir = cue.weatherFrontDirection.isFinite ? cue.weatherFrontDirection : 0.0
+        guard intensity > 0.005, rawDist > 1.0, abs(dir) > 0.5 else { return }
+        guard flight.worldPosition.x.isFinite,
+              flight.worldPosition.y.isFinite,
+              flight.worldPosition.z.isFinite,
+              cameraPos.x.isFinite,
+              cameraPos.y.isFinite,
+              cameraPos.z.isFinite else { return }
+
+        // Place the visual veil cleanly in the forward vista (`16 m ... 1150 m`), oriented perpendicular to live heading
+        let curtainDist = max(16.0, min(1150.0, rawDist))
+        let safeHeading = flight.headingRadians.isFinite ? flight.headingRadians : 0.0
+        let fwd = SkyFlightController.forwardVector(forHeading: safeHeading)
+        let right = SkyFlightController.rightVector(forHeading: safeHeading)
+
+        let arcCols = 24
+        let vertRows = 5
+        let maxHalfAngle: Float = 62.0 * .pi / 180.0
+        let bottomY = max(SkyIslandsField.abyssFloorY + 35.0, flight.worldPosition.y - 130.0)
+        let topY = min(SkyIslandsField.skyCeilingY + 150.0, flight.worldPosition.y + 265.0)
+        let spanY = max(40.0, topY - bottomY)
+        let extFade = 1.0 - max(0.0, min(1.0, cue.extendedBlend))
+        let closeFade = meshSmoothstep(1.0, 28.0, rawDist)
+        let effIntensity = intensity * extFade * closeFade
+        guard effIntensity > 0.005 else { return }
+
+        let col = SIMD4<Float>(
+            max(0.0, min(1.0, cue.workoutEffort)),
+            max(0.0, min(1.0, cue.aheadWeatherEffort)),
+            dir > 0.0 ? 1.0 : 0.0,
+            effIntensity
+        )
+        let extra = SIMD4<Float>(9.0, effIntensity, dir, curtainDist)
+
+        var ringPts = [[SIMD3<Float>]](repeating: [SIMD3<Float>](repeating: .zero, count: arcCols + 1), count: vertRows + 1)
+        var ringNorms = [SIMD3<Float>](repeating: -fwd, count: arcCols + 1)
+        for c in 0...arcCols {
+            let u = Float(c) / Float(arcCols)
+            let ang = (u - 0.5) * 2.0 * maxHalfAngle
+            let radial = fwd * cos(ang) + right * sin(ang)
+            let horizPos = SIMD3<Float>(flight.worldPosition.x, 0.0, flight.worldPosition.z) + radial * curtainDist
+            ringNorms[c] = -radial
+            for r in 0...vertRows {
+                let v = Float(r) / Float(vertRows)
+                let y = bottomY + v * spanY
+                // Subtle natural storm-wall overhang leaning slightly forward near the top for dramatic volumetric depth
+                let lean = (v - 0.35) * (dir > 0.0 ? -18.0 : 12.0) * min(1.0, curtainDist / 260.0)
+                ringPts[r][c] = SIMD3<Float>(horizPos.x + radial.x * lean, y, horizPos.z + radial.z * lean)
+            }
+        }
+
+        for r in 0..<vertRows {
+            let v0 = Float(r) / Float(vertRows)
+            let v1 = Float(r + 1) / Float(vertRows)
+            for c in 0..<arcCols {
+                let u0 = Float(c) / Float(arcCols)
+                let u1 = Float(c + 1) / Float(arcCols)
+                let p00 = ringPts[r][c]
+                let p10 = ringPts[r][c + 1]
+                let p01 = ringPts[r + 1][c]
+                let p11 = ringPts[r + 1][c + 1]
+                let n0 = ringNorms[c]
+                let n1 = ringNorms[c + 1]
+                out.append(RideVertex(position: p00, normal: n0, color: col, uv: SIMD2(u0, v0), extra: extra))
+                out.append(RideVertex(position: p10, normal: n1, color: col, uv: SIMD2(u1, v0), extra: extra))
+                out.append(RideVertex(position: p01, normal: n0, color: col, uv: SIMD2(u0, v1), extra: extra))
+                out.append(RideVertex(position: p10, normal: n1, color: col, uv: SIMD2(u1, v0), extra: extra))
+                out.append(RideVertex(position: p11, normal: n1, color: col, uv: SIMD2(u1, v1), extra: extra))
+                out.append(RideVertex(position: p01, normal: n0, color: col, uv: SIMD2(u0, v1), extra: extra))
+            }
+        }
+    }
+
+    /// Builds crisp full-viewport 3D aerodynamic headwind / wind-shear streaks (`effectKind = 10`) streaming past the
+    /// Gossamer wings and cockpit during active effort intervals: strictly `0` vertices in calm Recovery, ramping into
+    /// brisk wind-driven filaments during Tempo, Threshold, and VO2 efforts for visceral resistance feedback.
+    public static func appendHeadwindStreaks(
+        flight: SkyFlightRenderState,
+        cue: SkyWorkoutCueState,
+        cameraPos: SIMD3<Float>,
+        visualTime: Float,
+        isPaused: Bool,
+        into out: inout [RideVertex]
+    ) {
+        guard cue.isInitialized && !isPaused else { return }
+        guard flight.worldPosition.x.isFinite,
+              flight.worldPosition.y.isFinite,
+              flight.worldPosition.z.isFinite,
+              cameraPos.x.isFinite,
+              cameraPos.y.isFinite,
+              cameraPos.z.isFinite else { return }
+
+        let effort = max(0.0, min(1.0, cue.workoutEffort.isFinite ? cue.workoutEffort : 0.0))
+        let swell = max(0.0, min(1.0, cue.transitionSwell.isFinite ? cue.transitionSwell : 0.0))
+        let calm = max(0.0, min(1.0, cue.recoveryCalm.isFinite ? cue.recoveryCalm : 0.0))
+        let windStrength = max(0.0, min(1.0, effort + swell * 0.35 - calm * 0.28))
+        guard windStrength > 0.04 else { return }
+
+        let safeHeading = flight.headingRadians.isFinite ? flight.headingRadians : 0.0
+        let safePitch = flight.pitchAngle.isFinite ? max(-0.36, min(0.38, flight.pitchAngle)) : 0.0
+        let horizFwd = SkyFlightController.forwardVector(forHeading: safeHeading)
+        let right = SkyFlightController.rightVector(forHeading: safeHeading)
+        let worldUp = SIMD3<Float>(0, 1, 0)
+        let fwd = simd_normalize(horizFwd * cos(safePitch) + worldUp * sin(safePitch))
+        let up = simd_normalize(simd_cross(right, fwd))
+
+        let safeTime = visualTime.isFinite ? visualTime : 0.0
+        let safeWisp = cue.wispPhaseOffset.isFinite ? cue.wispPhaseOffset : 0.0
+        // Fixed 54-streak pool with per-streak smooth activation fade (zero integer count pop-in!) and strictly
+        // monotonic integrated phase (`safeTime * base + safeWisp * gain`) so late-ride effort transitions never reverse or jump!
+        let maxStreaks = 54
+        let travelSpan: Float = 66.0
+        let minAhead: Float = -6.0
+        let integratedFlowPhase: Float = safeTime * 0.72 + safeWisp * 2.25
+
+        for i in 0..<maxStreaks {
+            let fi = Float(i)
+            let activationThreshold = (fi / Float(maxStreaks)) * 0.88
+            let slotFade = meshSmoothstep(activationThreshold - 0.08, activationThreshold + 0.08, windStrength)
+            if slotFade <= 0.01 { continue }
+
+            // Deterministic low-discrepancy distribution around the flight corridor (keeping pilot & center horizon clear)
+            let hAngle = fractMesh(fi * 0.61803399 + 0.17) * (.pi * 2.0)
+            let hRad = fractMesh(fi * 0.38196601 + 0.43)
+            let hPhase = fractMesh(fi * 0.75487767 + 0.29)
+            let hVar = fractMesh(fi * 0.56984029 + 0.11)
+
+            // Wide peripheral wing-flanking corridor leaving the pilot AND central vista horizon cleanly open!
+            let rNorm = sqrt(hRad)
+            let lateral = cos(hAngle) * (5.2 + 22.0 * rNorm)
+            let vertical = sin(hAngle) * (2.0 + 10.5 * rNorm) + 1.2
+            if abs(lateral) < 6.8 && vertical > -1.2 && vertical < 7.8 { continue }
+            if abs(lateral) < 3.0 && abs(vertical - 1.1) < 2.6 { continue }
+
+            let cycle = fractMesh(hPhase - integratedFlowPhase * (0.78 + 0.44 * hVar))
+            let distAlong = minAhead + cycle * travelSpan
+            let lifeFade = sin(cycle * .pi)
+            let streakAlpha = lifeFade * slotFade * windStrength * (0.50 + 0.50 * hVar)
+            if streakAlpha <= 0.015 { continue }
+
+            // Subtle aerodynamic cross-shear so wind filaments feel natural rather than rigid radial rays
+            let shearDir = simd_normalize(fwd + right * ((hVar - 0.5) * 0.06 * windStrength) - worldUp * (0.035 * windStrength))
+            let streakLen = (3.4 + 6.4 * windStrength) * (0.75 + 0.50 * hVar)
+            let center = flight.worldPosition + fwd * distAlong + right * lateral + up * vertical
+            let headPt = center + shearDir * (streakLen * 0.5)
+            let tailPt = center - shearDir * (streakLen * 0.5)
+
+            let toCam = cameraPos - center
+            let toCamLenSq = simd_length_squared(toCam)
+            let viewDir = toCamLenSq > 1e-6 ? (toCam / sqrt(toCamLenSq)) : -fwd
+            let sideRaw = simd_cross(shearDir, viewDir)
+            let sideLenSq = simd_length_squared(sideRaw)
+            let sideDir = sideLenSq > 1e-6 ? (sideRaw / sqrt(sideLenSq)) : right
+            let normRaw = simd_cross(sideDir, shearDir)
+            let normLenSq = simd_length_squared(normRaw)
+            let n = normLenSq > 1e-6 ? (normRaw / sqrt(normLenSq)) : up
+
+            let halfW = (0.020 + 0.034 * windStrength) * (0.80 + 0.40 * hVar)
+            let pH0 = headPt - sideDir * halfW
+            let pH1 = headPt + sideDir * halfW
+            let pT0 = tailPt - sideDir * halfW
+            let pT1 = tailPt + sideDir * halfW
+
+            let col = SIMD4<Float>(0.88, 0.94, 1.00, streakAlpha)
+            let extra = SIMD4<Float>(10.0, windStrength, hVar, streakLen)
+            out.append(RideVertex(position: pT0, normal: n, color: col, uv: SIMD2(0.0, 0.0), extra: extra))
+            out.append(RideVertex(position: pH0, normal: n, color: col, uv: SIMD2(0.0, 1.0), extra: extra))
+            out.append(RideVertex(position: pT1, normal: n, color: col, uv: SIMD2(1.0, 0.0), extra: extra))
+            out.append(RideVertex(position: pT1, normal: n, color: col, uv: SIMD2(1.0, 0.0), extra: extra))
+            out.append(RideVertex(position: pH0, normal: n, color: col, uv: SIMD2(0.0, 1.0), extra: extra))
+            out.append(RideVertex(position: pH1, normal: n, color: col, uv: SIMD2(1.0, 1.0), extra: extra))
+        }
+    }
+
+    @inline(__always)
+    private static func fractMesh(_ x: Float) -> Float {
+        x - floor(x)
     }
 
     // MARK: - Geometry Helpers
