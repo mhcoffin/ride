@@ -204,9 +204,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private var shadowMapSize = 2048
     private let worldPBRTextures: WorldPBRTextureLibrary
     private let pbrDefaultTextures: PBRAssetDefaultTextures
-    private let skyCloudNoise3DTex: MTLTexture
-    private let skyCloudDeckTowerVol3DTex: MTLTexture
-    private let skyCloudPuffVol3DTex: MTLTexture
+    private let skyCloudVolumes: SkyCloudVolumes
     private var pbrAssets: [AssetSlot: PBRAssetGPUModel] = [:]
     private var reloadAssetsObserver: NSObjectProtocol?
 
@@ -803,11 +801,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                   let skyEffectsVolFrag = library.makeFunction(name: "skyEffectsVolumetricFragment"),
                   let skyCloudRaymarchFrag = library.makeFunction(name: "skyCloudRaymarchFragment"),
                   let skyCloudCompositeFrag = library.makeFunction(name: "skyCloudCompositeFragment"),
-                  let skyCloudNearOverlayFrag = library.makeFunction(name: "skyCloudNearOverlayFragment"),
-                  let skyCloudNoise3DKernel = library.makeFunction(name: "generateSkyCloudNoise3D"),
-                  let skyCloudBounds2DKernel = library.makeFunction(name: "generateSkyCloudBounds2D"),
-                  let skyCloudDeckTowerVol3DKernel = library.makeFunction(name: "generateSkyCloudDeckTowerVol3D"),
-                  let skyCloudPuffVol3DKernel = library.makeFunction(name: "generateSkyCloudPuffVol3D") else {
+                  let skyCloudNearOverlayFrag = library.makeFunction(name: "skyCloudNearOverlayFragment") else {
                 return nil
             }
 
@@ -1156,83 +1150,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             self.fallbackJerseyTexture = fallbackJersey
             self.worldPBRTextures = WorldPBRTextureLibrary(device: device, commandQueue: commandQueue)
 
-            // Precompute seamless 64^3 tileable 3D cumulus Worley/wisp texture & 256^2 periodic acceleration bounds maps (< 1 ms on GPU)
-            let cloudNoise3DDesc = MTLTextureDescriptor()
-            cloudNoise3DDesc.textureType = .type3D
-            cloudNoise3DDesc.pixelFormat = .rgba8Unorm
-            cloudNoise3DDesc.width = 64
-            cloudNoise3DDesc.height = 64
-            cloudNoise3DDesc.depth = 64
-            cloudNoise3DDesc.usage = [.shaderRead, .shaderWrite]
-            cloudNoise3DDesc.storageMode = .private
-
-            let cloudBounds2DDesc = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba16Float,
-                width: 256,
-                height: 256,
-                mipmapped: false
-            )
-            cloudBounds2DDesc.usage = [.shaderRead, .shaderWrite]
-            cloudBounds2DDesc.storageMode = .private
-
-            let cloudDeckTowerVolDesc = MTLTextureDescriptor()
-            cloudDeckTowerVolDesc.textureType = .type3D
-            cloudDeckTowerVolDesc.pixelFormat = .rgba8Unorm
-            cloudDeckTowerVolDesc.width = 256
-            cloudDeckTowerVolDesc.height = 64
-            cloudDeckTowerVolDesc.depth = 256
-            cloudDeckTowerVolDesc.usage = [.shaderRead, .shaderWrite]
-            cloudDeckTowerVolDesc.storageMode = .private
-
-            let cloudPuffVolDesc = MTLTextureDescriptor()
-            cloudPuffVolDesc.textureType = .type3D
-            cloudPuffVolDesc.pixelFormat = .rgba8Unorm
-            cloudPuffVolDesc.width = 256
-            cloudPuffVolDesc.height = 32
-            cloudPuffVolDesc.depth = 256
-            cloudPuffVolDesc.usage = [.shaderRead, .shaderWrite]
-            cloudPuffVolDesc.storageMode = .private
-
-            guard let noise3DTex = device.makeTexture(descriptor: cloudNoise3DDesc),
-                  let deckTowerBoundsTex = device.makeTexture(descriptor: cloudBounds2DDesc),
-                  let puffBoundsTex = device.makeTexture(descriptor: cloudBounds2DDesc),
-                  let deckTowerVol3DTex = device.makeTexture(descriptor: cloudDeckTowerVolDesc),
-                  let puffVol3DTex = device.makeTexture(descriptor: cloudPuffVolDesc) else {
-                return nil
-            }
-            let noise3DPipe = try device.makeComputePipelineState(function: skyCloudNoise3DKernel)
-            let bounds2DPipe = try device.makeComputePipelineState(function: skyCloudBounds2DKernel)
-            let deckTowerVolPipe = try device.makeComputePipelineState(function: skyCloudDeckTowerVol3DKernel)
-            let puffVolPipe = try device.makeComputePipelineState(function: skyCloudPuffVol3DKernel)
-            if let initCmd = queue.makeCommandBuffer(),
-               let initComp = initCmd.makeComputeCommandEncoder() {
-                initComp.setComputePipelineState(noise3DPipe)
-                initComp.setTexture(noise3DTex, index: 0)
-                initComp.dispatchThreads(MTLSize(width: 64, height: 64, depth: 64), threadsPerThreadgroup: MTLSize(width: 4, height: 4, depth: 4))
-
-                initComp.setComputePipelineState(bounds2DPipe)
-                initComp.setTexture(deckTowerBoundsTex, index: 0)
-                initComp.setTexture(puffBoundsTex, index: 1)
-                initComp.dispatchThreads(MTLSize(width: 256, height: 256, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
-
-                initComp.memoryBarrier(resources: [deckTowerBoundsTex, puffBoundsTex])
-
-                initComp.setComputePipelineState(deckTowerVolPipe)
-                initComp.setTexture(deckTowerBoundsTex, index: 0)
-                initComp.setTexture(deckTowerVol3DTex, index: 1)
-                initComp.dispatchThreads(MTLSize(width: 256, height: 64, depth: 256), threadsPerThreadgroup: MTLSize(width: 8, height: 4, depth: 8))
-
-                initComp.setComputePipelineState(puffVolPipe)
-                initComp.setTexture(puffBoundsTex, index: 0)
-                initComp.setTexture(puffVol3DTex, index: 1)
-                initComp.dispatchThreads(MTLSize(width: 256, height: 32, depth: 256), threadsPerThreadgroup: MTLSize(width: 8, height: 4, depth: 8))
-
-                initComp.endEncoding()
-                initCmd.commit()
-            }
-            self.skyCloudNoise3DTex = noise3DTex
-            self.skyCloudDeckTowerVol3DTex = deckTowerVol3DTex
-            self.skyCloudPuffVol3DTex = puffVol3DTex
+            guard let skyCloudVolumes = SkyCloudVolumes(device: device, library: library, queue: queue) else { return nil }
+            self.skyCloudVolumes = skyCloudVolumes
 
             let shadowTexDesc = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: depthFormat,
@@ -3097,7 +3016,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             sunDir = simd_normalize(SIMD3<Float>(0.62, 0.58, -0.52))
         case .skyIslands:
             // Bright high-altitude midday/afternoon sunshine: crisp white cumulus tops, azure sky & vivid sunlit meadows
-            sunDir = simd_normalize(SIMD3<Float>(0.58, 0.62, -0.53))
+            sunDir = SkyCloudVolumes.sunDirection // baked into the cloud light volumes
         }
 
         // Build 3 texel-snapped orthographic directional shadow cascades (Near 2.15cm/tx, Mid 7.8cm/tx, Far 24.4cm/tx)
@@ -3764,6 +3683,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         hdrPass.depthAttachment.depthResolveFilter = (device.supportsFamily(.apple3) || device.supportsFamily(.mac2)) ? .max : .sample0
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: hdrPass) else { return false }
+        bindSkyCloudSunlight(to: encoder)
 
         // 1. World Course Pass (sky runs LAST at z = 0.0 with .equal depth test so early-Z skips covered terrain/trees/rider!)
         encoder.setRenderPipelineState(scenePipelines.world)
@@ -4215,11 +4135,11 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         //   Pass 4B: Post-Far-Cloud Translucent Waterfalls, Thermals, Jet Streams & Gossamer Mylar Wing Sails
         //   Pass 4C: Full-Res Near-Camera Volumetric Cloud & Whiteout Overlay ([0.4m .. min(fullDist, 18m)])
         if isSkyIslands {
-            let cloudSteps: Float
+            let cloudRungScale: Float
             switch quality {
-            case .high: cloudSteps = 36.0
-            case .balanced: cloudSteps = 28.0
-            case .quiet: cloudSteps = 20.0
+            case .high: cloudRungScale = 1.0
+            case .balanced: cloudRungScale = 1.4
+            case .quiet: cloudRungScale = 2.0
             }
             let visualT = Float(snapshot.visualTime)
             let camCloudSample = SkyIslandsField.sampleCloudVolume(at: camPos, time: visualT)
@@ -4235,7 +4155,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                     Float(targetWidth),
                     Float(targetHeight),
                     Float(enableTAA ? (taaFrameIndex % 64) : 0),
-                    cloudSteps
+                    cloudRungScale
                 ),
                 halfResAndFarZ: SIMD4<Float>(
                     Float(targets.skyCloudHalfColorTex.width),
@@ -4257,9 +4177,11 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             if let rayEnc = commandBuffer.makeRenderCommandEncoder(descriptor: cloudRayPass) {
                 rayEnc.setRenderPipelineState(skyCloudRaymarchPipeline)
                 rayEnc.setFragmentTexture(targets.hdrDepthResolveTex, index: 0)
-                rayEnc.setFragmentTexture(skyCloudNoise3DTex, index: 1)
-                rayEnc.setFragmentTexture(skyCloudDeckTowerVol3DTex, index: 2)
-                rayEnc.setFragmentTexture(skyCloudPuffVol3DTex, index: 3)
+                rayEnc.setFragmentTexture(skyCloudVolumes.noise, index: 1)
+                rayEnc.setFragmentTexture(skyCloudVolumes.deckMacro, index: 2)
+                rayEnc.setFragmentTexture(skyCloudVolumes.puffMacro, index: 3)
+                rayEnc.setFragmentTexture(skyCloudVolumes.deckLight, index: 4)
+                rayEnc.setFragmentTexture(skyCloudVolumes.puffLight, index: 5)
                 rayEnc.setFragmentBytes(&cloudParams, length: MemoryLayout<SkyCloudVolumeParams>.stride, index: 0)
                 rayEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                 rayEnc.endEncoding()
@@ -4300,8 +4222,9 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 fxEnc.setDepthStencilState(skyEffectsDepthState)
                 fxEnc.setCullMode(.none)
                 fxEnc.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
-                fxEnc.setFragmentTexture(skyCloudDeckTowerVol3DTex, index: 0)
-                fxEnc.setFragmentTexture(skyCloudPuffVol3DTex, index: 1)
+                fxEnc.setFragmentTexture(skyCloudVolumes.deckMacro, index: 0)
+                fxEnc.setFragmentTexture(skyCloudVolumes.puffMacro, index: 1)
+                bindSkyCloudSunlight(to: fxEnc)
                 fxEnc.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
                 drawSkyMeshChunks3D(
                     encoder: fxEnc,
@@ -4346,9 +4269,11 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 if let nearEnc = commandBuffer.makeRenderCommandEncoder(descriptor: nearPass) {
                     nearEnc.setRenderPipelineState(skyCloudNearOverlayPipeline)
                     nearEnc.setFragmentTexture(targets.hdrDepthResolveTex, index: 0)
-                    nearEnc.setFragmentTexture(skyCloudNoise3DTex, index: 1)
-                    nearEnc.setFragmentTexture(skyCloudDeckTowerVol3DTex, index: 2)
-                    nearEnc.setFragmentTexture(skyCloudPuffVol3DTex, index: 3)
+                    nearEnc.setFragmentTexture(skyCloudVolumes.noise, index: 1)
+                    nearEnc.setFragmentTexture(skyCloudVolumes.deckMacro, index: 2)
+                    nearEnc.setFragmentTexture(skyCloudVolumes.puffMacro, index: 3)
+                    nearEnc.setFragmentTexture(skyCloudVolumes.deckLight, index: 4)
+                    nearEnc.setFragmentTexture(skyCloudVolumes.puffLight, index: 5)
                     nearEnc.setFragmentBytes(&cloudParams, length: MemoryLayout<SkyCloudVolumeParams>.stride, index: 0)
                     nearEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                     nearEnc.endEncoding()
@@ -4709,6 +4634,12 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         }
     }
 
+    /// Slots 8 and 9 of every lit surface shader hold the baked cloud sunlight that casts Sky Islands cloud shadows.
+    private func bindSkyCloudSunlight(to encoder: MTLRenderCommandEncoder) {
+        encoder.setFragmentTexture(skyCloudVolumes.deckLight, index: 8)
+        encoder.setFragmentTexture(skyCloudVolumes.puffLight, index: 9)
+    }
+
     private func bindWorldPBRTextures(to encoder: MTLRenderCommandEncoder) {
         encoder.setFragmentTexture(worldPBRTextures.albedoArray, index: 1)
         encoder.setFragmentTexture(worldPBRTextures.normalArray, index: 2)
@@ -4821,6 +4752,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         enc.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
         enc.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
         enc.setFragmentTexture(shadowMapTexture, index: 0)
+        bindSkyCloudSunlight(to: enc)
         for sub in gpuModel.submeshes {
             var matU = sub.materialUniforms
             enc.setCullMode(sub.isDoubleSided ? .none : .back)

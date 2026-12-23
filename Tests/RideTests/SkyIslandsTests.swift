@@ -124,7 +124,7 @@ final class SkyIslandsTests: XCTestCase {
                         XCTAssertEqual(s0.density, sx.density, accuracy: 1e-4, "3D cloud density must wrap in X at \(p0)")
                         XCTAssertEqual(s0.density, sz.density, accuracy: 1e-4, "3D cloud density must wrap in Z at \(p0)")
                         XCTAssertEqual(s0.density, sDiag.density, accuracy: 1e-4, "3D cloud density must wrap diagonally at \(p0)")
-                        XCTAssertEqual(s0.towerUpdraftMS, sDiag.towerUpdraftMS, accuracy: 1e-4)
+                        XCTAssertEqual(s0.towerUpdraftMS, sDiag.towerUpdraftMS, accuracy: 1e-3) // m/s; Float32 wrap rounding
                         XCTAssertEqual(s0.macroMargin, sDiag.macroMargin, accuracy: 1e-4)
                     }
                 }
@@ -2626,76 +2626,45 @@ final class SkyIslandsTests: XCTestCase {
 
         struct CloudProbeIn {
             float4 posAndTime;
-            float4 sunDirAndPad;
         };
         struct CloudProbeOut {
             float4 macroResult;   // x = density, y = margin, z = hNorm, w = updraftMS
-            float4 fastResult;    // x = density, y = margin, z = hNorm, w = cloudShadow
-            float4 volResult;     // x = density, y = margin, z = hNorm, w = 0
+            float4 volResult;     // x = density, y = margin, z = hNorm, w = cloudShadow
         };
         kernel void probeSkyCloudParity(
             const device CloudProbeIn* inputs [[buffer(0)]],
             device CloudProbeOut* outputs [[buffer(1)]],
-            texture2d<float> deckTowerBoundsTex [[texture(0)]],
-            texture2d<float> puffBoundsTex [[texture(1)]],
-            texture3d<float> deckTowerVolTex [[texture(2)]],
-            texture3d<float> puffVolTex [[texture(3)]],
+            texture3d<float> deckTowerVolTex [[texture(0)]],
+            texture3d<float> puffVolTex [[texture(1)]],
+            texture3d<float> deckLightTex [[texture(2)]],
+            texture3d<float> puffLightTex [[texture(3)]],
             uint gid [[thread_position_in_grid]]
         ) {
             CloudProbeIn inp = inputs[gid];
             SkyCloudMacroResult m = evalSkyCloudMacro(inp.posAndTime.xyz, inp.posAndTime.w);
-            float clearT = 0.0, clearP = 0.0;
-            SkyCloudMacroResult mf = evalSkyCloudMacroFast(inp.posAndTime.xyz, inp.posAndTime.w, deckTowerBoundsTex, puffBoundsTex, clearT, clearP);
             SkyCloudMacroResult mv = evalSkyCloudMacroVol(inp.posAndTime.xyz, inp.posAndTime.w, deckTowerVolTex, puffVolTex);
-            float sh = evalSkyIslandsCloudShadow(inp.posAndTime.xyz, normalize(inp.sunDirAndPad.xyz), inp.posAndTime.w);
+            float sh = evalSkyIslandsCloudShadow(inp.posAndTime.xyz, inp.posAndTime.w, deckLightTex, puffLightTex);
             outputs[gid].macroResult = float4(m.density, m.margin, m.hNorm, m.updraftMS);
-            outputs[gid].fastResult = float4(mf.density, mf.margin, mf.hNorm, sh);
-            outputs[gid].volResult = float4(mv.density, mv.margin, mv.hNorm, 0.0);
+            outputs[gid].volResult = float4(mv.density, mv.margin, mv.hNorm, sh);
         }
         """
         let probeLib = try device.makeLibrary(source: probeKernelSource, options: nil)
         let probeFn = try XCTUnwrap(probeLib.makeFunction(name: "probeSkyCloudParity"))
-        let boundsFn = try XCTUnwrap(probeLib.makeFunction(name: "generateSkyCloudBounds2D"))
-        let dtVolFn = try XCTUnwrap(probeLib.makeFunction(name: "generateSkyCloudDeckTowerVol3D"))
-        let pfVolFn = try XCTUnwrap(probeLib.makeFunction(name: "generateSkyCloudPuffVol3D"))
         let probePipe = try device.makeComputePipelineState(function: probeFn)
-        let boundsPipe = try device.makeComputePipelineState(function: boundsFn)
-        let dtVolPipe = try device.makeComputePipelineState(function: dtVolFn)
-        let pfVolPipe = try device.makeComputePipelineState(function: pfVolFn)
-
-        let boundsDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: 256, height: 256, mipmapped: false)
-        boundsDesc.usage = [.shaderRead, .shaderWrite]
-        boundsDesc.storageMode = .private
-        let dtBoundsTex = try XCTUnwrap(device.makeTexture(descriptor: boundsDesc))
-        let pfBoundsTex = try XCTUnwrap(device.makeTexture(descriptor: boundsDesc))
-
-        let dtVolDesc = MTLTextureDescriptor()
-        dtVolDesc.textureType = .type3D
-        dtVolDesc.pixelFormat = .rgba8Unorm
-        dtVolDesc.width = 256; dtVolDesc.height = 64; dtVolDesc.depth = 256
-        dtVolDesc.usage = [.shaderRead, .shaderWrite]
-        dtVolDesc.storageMode = .private
-        let dtVolTex = try XCTUnwrap(device.makeTexture(descriptor: dtVolDesc))
-
-        let pfVolDesc = MTLTextureDescriptor()
-        pfVolDesc.textureType = .type3D
-        pfVolDesc.pixelFormat = .rgba8Unorm
-        pfVolDesc.width = 256; pfVolDesc.height = 32; pfVolDesc.depth = 256
-        pfVolDesc.usage = [.shaderRead, .shaderWrite]
-        pfVolDesc.storageMode = .private
-        let pfVolTex = try XCTUnwrap(device.makeTexture(descriptor: pfVolDesc))
+        // The renderer's own baker, so the test covers exactly the volumes that get drawn.
+        let volumes = try XCTUnwrap(SkyCloudVolumes(device: device, library: probeLib, queue: cmdQueue))
+        let dtVolTex = volumes.deckMacro
+        let pfVolTex = volumes.puffMacro
 
         struct CloudProbeIn {
             var posAndTime: SIMD4<Float>
-            var sunDirAndPad: SIMD4<Float>
         }
         struct CloudProbeOut {
             var macroResult: SIMD4<Float>
-            var fastResult: SIMD4<Float>
             var volResult: SIMD4<Float>
         }
 
-        let sunDir = simd_normalize(SIMD3<Float>(0.58, 0.62, -0.53))
+        let sunDir = SkyCloudVolumes.sunDirection
         var probeCoords: [(SIMD3<Float>, Float)] = [
             (SIMD3<Float>(0.0, 50.0, 0.0), 0.0),           // 0: Spawn clear air
             (SIMD3<Float>(0.0, -70.0, -340.0), 0.0),       // 1: Deep rift canyon air
@@ -2758,9 +2727,9 @@ final class SkyIslandsTests: XCTestCase {
         for tz in 1..<7 {
             for tx in 1..<7 {
                 if nonHeroTowerProbes >= 24 { break }
-                for sx in stride(from: Float(120.0), through: 680.0, by: 140.0) {
+                for sx in stride(from: Float(120.0), through: 680.0, by: 70.0) {
                     var foundInCell = false
-                    for sz in stride(from: Float(120.0), through: 680.0, by: 140.0) {
+                    for sz in stride(from: Float(120.0), through: 680.0, by: 70.0) {
                         let wx = SkyIslandsField.wrapCoord(Float(tx) * 800.0 + sx)
                         let wz = SkyIslandsField.wrapCoord(Float(tz) * 800.0 + sz)
                         let s = SkyIslandsField.sampleCloudVolume(at: SIMD3<Float>(wx, 185.0, wz), time: 0.0)
@@ -2782,37 +2751,20 @@ final class SkyIslandsTests: XCTestCase {
         var probes: [CloudProbeIn] = []
         probes.reserveCapacity(probeCoords.count)
         for (pos, t) in probeCoords {
-            probes.append(CloudProbeIn(posAndTime: SIMD4<Float>(pos, t), sunDirAndPad: SIMD4<Float>(sunDir, 0)))
+            probes.append(CloudProbeIn(posAndTime: SIMD4<Float>(pos, t)))
         }
         let inBuf = try XCTUnwrap(device.makeBuffer(bytes: probes, length: MemoryLayout<CloudProbeIn>.stride * probes.count, options: .storageModeShared))
         let outBuf = try XCTUnwrap(device.makeBuffer(length: MemoryLayout<CloudProbeOut>.stride * probes.count, options: .storageModeShared))
 
         let cmd = try XCTUnwrap(cmdQueue.makeCommandBuffer())
         let enc = try XCTUnwrap(cmd.makeComputeCommandEncoder())
-        enc.setComputePipelineState(boundsPipe)
-        enc.setTexture(dtBoundsTex, index: 0)
-        enc.setTexture(pfBoundsTex, index: 1)
-        enc.dispatchThreads(MTLSize(width: 256, height: 256, depth: 1), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
-        enc.memoryBarrier(resources: [dtBoundsTex, pfBoundsTex])
-
-        enc.setComputePipelineState(dtVolPipe)
-        enc.setTexture(dtBoundsTex, index: 0)
-        enc.setTexture(dtVolTex, index: 1)
-        enc.dispatchThreads(MTLSize(width: 256, height: 64, depth: 256), threadsPerThreadgroup: MTLSize(width: 8, height: 4, depth: 8))
-
-        enc.setComputePipelineState(pfVolPipe)
-        enc.setTexture(pfBoundsTex, index: 0)
-        enc.setTexture(pfVolTex, index: 1)
-        enc.dispatchThreads(MTLSize(width: 256, height: 32, depth: 256), threadsPerThreadgroup: MTLSize(width: 8, height: 4, depth: 8))
-        enc.memoryBarrier(resources: [dtVolTex, pfVolTex])
-
         enc.setComputePipelineState(probePipe)
         enc.setBuffer(inBuf, offset: 0, index: 0)
         enc.setBuffer(outBuf, offset: 0, index: 1)
-        enc.setTexture(dtBoundsTex, index: 0)
-        enc.setTexture(pfBoundsTex, index: 1)
-        enc.setTexture(dtVolTex, index: 2)
-        enc.setTexture(pfVolTex, index: 3)
+        enc.setTexture(volumes.deckMacro, index: 0)
+        enc.setTexture(volumes.puffMacro, index: 1)
+        enc.setTexture(volumes.deckLight, index: 2)
+        enc.setTexture(volumes.puffLight, index: 3)
         let tgW = min(64, probes.count)
         enc.dispatchThreads(MTLSize(width: probes.count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: tgW, height: 1, depth: 1))
         enc.endEncoding()
@@ -2825,7 +2777,6 @@ final class SkyIslandsTests: XCTestCase {
         for (idx, (pos, t)) in probeCoords.enumerated() {
             let cpu = SkyIslandsField.sampleCloudVolume(at: pos, time: t)
             let gpu = outPtr[idx].macroResult
-            let fast = outPtr[idx].fastResult
             let vol = outPtr[idx].volResult
             if idx >= 14 && cpu.density > 0.1 { nonEmptyProceduralCount += 1 }
             volDensityDiffSum += abs(Double(vol.x) - Double(gpu.x))
@@ -2833,11 +2784,6 @@ final class SkyIslandsTests: XCTestCase {
             XCTAssertEqual(cpu.macroMargin, gpu.y, accuracy: 2e-3, "CPU/GPU margin mismatch at probe \(idx) \(pos) t=\(t)")
             XCTAssertEqual(cpu.heightFraction, gpu.z, accuracy: 2e-3, "CPU/GPU hNorm mismatch at probe \(idx) \(pos) t=\(t)")
             XCTAssertEqual(cpu.towerUpdraftMS, gpu.w, accuracy: 2e-3, "CPU/GPU updraft mismatch at probe \(idx) \(pos) t=\(t)")
-            XCTAssertEqual(fast.x, gpu.x, accuracy: 1e-4, "Bounds-accelerated density mismatch at probe \(idx) \(pos) t=\(t)")
-            if gpu.y > -0.32 {
-                XCTAssertEqual(fast.y, gpu.y, accuracy: 1e-4, "Bounds-accelerated margin mismatch inside active cloud at probe \(idx) \(pos)")
-                XCTAssertEqual(fast.z, gpu.z, accuracy: 1e-4, "Bounds-accelerated hNorm mismatch inside active cloud at probe \(idx) \(pos)")
-            }
         }
         let meanVolDensityDiff = volDensityDiffSum / Double(max(1, probeCoords.count))
         XCTAssertLessThan(meanVolDensityDiff, 0.03,
@@ -2852,18 +2798,18 @@ final class SkyIslandsTests: XCTestCase {
         XCTAssertGreaterThan(nonEmptyProceduralCount, 20, "Procedural parity sweep must hit plenty of non-hero towers, puffs & deck cells")
         // Welcome Island 0 at t=0 sits directly in the 3D cloud shadow of hero puff (168, 136, -258),
         // while Welcome Island 1 (-96, 70, -295) sits in bright daylight sunshine!
-        let island0Shadow = outPtr[7].fastResult.w
-        let island1Shadow = outPtr[9].fastResult.w
-        let midPuffShadow = outPtr[14].fastResult.w
-        let farPuffShadow = outPtr[15].fastResult.w
+        let island0Shadow = outPtr[7].volResult.w
+        let island1Shadow = outPtr[9].volResult.w
+        let midPuffShadow = outPtr[14].volResult.w
+        let farPuffShadow = outPtr[15].volResult.w
         XCTAssertLessThan(island0Shadow, 0.55, "Overhead hero puff must cast a visible 3D cloud shadow onto Welcome Island 0 (got \(island0Shadow))")
         XCTAssertGreaterThan(island1Shadow, 0.85, "Sunlit Welcome Island 1 should remain brightly illuminated (got \(island1Shadow))")
         XCTAssertLessThan(midPuffShadow, 0.55, "Mid-distance hero puff (112 m along sun ray) must cast a visible 3D cloud shadow without falling between taps (got \(midPuffShadow))")
         XCTAssertLessThan(farPuffShadow, 0.55, "Mid-far hero puff (174 m along sun ray) must cast a visible 3D cloud shadow without falling between taps (got \(farPuffShadow))")
         // Cloud shadows must be 100% wrap-invariant across ±6400 m!
-        XCTAssertEqual(outPtr[10].fastResult.w, outPtr[11].fastResult.w, accuracy: 1e-3,
+        XCTAssertEqual(outPtr[10].volResult.w, outPtr[11].volResult.w, accuracy: 1e-3,
                        "3D cloud shadow must be wrap-invariant across ±3200 m seam")
-        XCTAssertEqual(outPtr[12].fastResult.w, outPtr[13].fastResult.w, accuracy: 1e-3,
+        XCTAssertEqual(outPtr[12].volResult.w, outPtr[13].volResult.w, accuracy: 1e-3,
                        "3D cloud shadow must be wrap-invariant at large visual times")
 
         // Part A3: Direct `skyEffectsVolumetricFragment` foreground cloud-occlusion regression on Arcade Showcase Island 40's waterfall!
@@ -2953,6 +2899,8 @@ final class SkyIslandsTests: XCTestCase {
                 rEnc.setVertexBytes(&u, length: MemoryLayout<RideUniforms>.stride, index: 1)
                 rEnc.setFragmentTexture(dtVolTex, index: 0)
                 rEnc.setFragmentTexture(pfVolTex, index: 1)
+                rEnc.setFragmentTexture(volumes.deckLight, index: 8)
+                rEnc.setFragmentTexture(volumes.puffLight, index: 9)
                 rEnc.setFragmentBytes(&u, length: MemoryLayout<RideUniforms>.stride, index: 0)
                 rEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: wfVerts.count)
                 rEnc.endEncoding()
@@ -3564,6 +3512,146 @@ final class SkyIslandsTests: XCTestCase {
             XCTAssertLessThan(inTower.minMS, limitMS, "In-tower pose must stay within 60 FPS @ 2880x1720 TAA-on (got \(inTower.minMS) ms, limit \(limitMS) ms)")
             XCTAssertLessThan(inDeck.minMS, limitMS, "In-deck pose must stay within 60 FPS @ 2880x1720 TAA-on (got \(inDeck.minMS) ms, limit \(limitMS) ms)")
         }
+    }
+
+    /// Checks the visible, detailed cloud (what the raymarch draws) against the promises the rest of the world relies on:
+    /// empty-space skipping never hides cloud, a cloud keeps its exact shape as it drifts, and the flight model's idea of being
+    /// inside a cloud agrees with what the rider sees.
+    @MainActor
+    func testVisibleCloudsMatchFlightModelDriftRigidlyAndSkipOnlyEmptyAir() throws {
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
+            throw XCTSkip("Metal GPU unavailable in this test environment")
+        }
+        let library = try device.makeLibrary(source: RideShaders.source + """
+
+        kernel void probeVisibleCloud(
+            const device float4* points [[buffer(0)]],
+            device float4* results [[buffer(1)]],
+            texture3d<float> noiseTex [[texture(0)]],
+            texture3d<float> deckVol [[texture(1)]],
+            texture3d<float> puffVol [[texture(2)]],
+            uint gid [[thread_position_in_grid]]
+        ) {
+            SkyCloudLayers l = sampleSkyCloudLayers(points[gid].xyz, points[gid].w, deckVol, puffVol);
+            float sculpted, billow;
+            float visible = skyCloudDensity(l, 1.0, -1.0, noiseTex, sculpted, billow);
+            // -1.0 disables culling, so this is the density with no shortcut taken.
+            results[gid] = float4(visible, max(l.deck.y, l.puff.y), min(l.deck.w, l.puff.w), l.puff.y - l.deck.y);
+        }
+        """, options: nil)
+        let pipe = try device.makeComputePipelineState(function: XCTUnwrap(library.makeFunction(name: "probeVisibleCloud")))
+        let volumes = try XCTUnwrap(SkyCloudVolumes(device: device, library: library, queue: queue))
+
+        func probe(_ points: [SIMD4<Float>]) throws -> [SIMD4<Float>] {
+            let stride = MemoryLayout<SIMD4<Float>>.stride
+            let inBuf = try XCTUnwrap(device.makeBuffer(bytes: points, length: stride * points.count, options: .storageModeShared))
+            let outBuf = try XCTUnwrap(device.makeBuffer(length: stride * points.count, options: .storageModeShared))
+            let cmd = try XCTUnwrap(queue.makeCommandBuffer())
+            let enc = try XCTUnwrap(cmd.makeComputeCommandEncoder())
+            enc.setComputePipelineState(pipe)
+            enc.setBuffer(inBuf, offset: 0, index: 0)
+            enc.setBuffer(outBuf, offset: 0, index: 1)
+            enc.setTexture(volumes.noise, index: 0)
+            enc.setTexture(volumes.deckMacro, index: 1)
+            enc.setTexture(volumes.puffMacro, index: 2)
+            enc.dispatchThreads(MTLSize(width: points.count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+            enc.endEncoding()
+            cmd.commit()
+            cmd.waitUntilCompleted()
+            return Array(UnsafeBufferPointer(start: outBuf.contents().bindMemory(to: SIMD4<Float>.self, capacity: points.count), count: points.count))
+        }
+
+        var seed: UInt64 = 0x5EED_C10D
+        func random(_ lo: Float, _ hi: Float) -> Float { // SplitMix64, so every run probes the same points
+            seed &+= 0x9E37_79B9_7F4A_7C15
+            var z = seed
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return lo + (hi - lo) * Float((z ^ (z >> 31)) >> 40) / Float(1 << 24)
+        }
+
+        // 1. Culling and skipping: below the cull margin nothing is visible, and no cloud lies within the baked clearance.
+        let origins = (0..<60_000).map { _ -> SIMD4<Float> in SIMD4<Float>(random(-3200, 3200), random(-195, 455), random(-3200, 3200), 40.0) }
+        let atOrigin = try probe(origins)
+        XCTAssertEqual(atOrigin.filter { $0.y < -0.22 && $0.x > 0.0 }.count, 0, "Culled samples must hold no visible cloud")
+        var steps: [SIMD4<Float>] = []
+        for (o, r) in zip(origins, atOrigin) where r.z > 1.0 {
+            var dir = SIMD3<Float>(random(-1, 1), random(-1, 1), random(-1, 1))
+            dir = simd_length(dir) > 1e-3 ? simd_normalize(dir) : SIMD3<Float>(1, 0, 0)
+            for f in [0.35, 0.7, 0.999] as [Float] { steps.append(o + SIMD4<Float>(dir * (r.z * f), 0)) }
+        }
+        XCTAssertGreaterThan(steps.count, 20_000, "The skip check needs plenty of clear air to probe")
+        XCTAssertEqual(try probe(steps).filter { $0.y >= -0.40 }.count, 0, "Baked clearance must never reach into cloud or its wisps")
+
+        // 2. Rigid drift: one layer, one speed, detail included.
+        let deckWind = SkyIslandsField.cloudWindDirXZ * SkyIslandsField.cloudDeckWindSpeedMS
+        let puffWind = SkyIslandsField.cloudWindDirXZ * SkyIslandsField.cloudPuffWindSpeedMS
+        let driftPoints = origins + (0..<60_000).map { _ -> SIMD4<Float> in SIMD4<Float>(random(-3200, 3200), random(80, 260), random(-3200, 3200), 0) }
+        let still = try probe(driftPoints.map { SIMD4<Float>($0.x, $0.y, $0.z, 0) })
+        for (wind, isPuff) in [(deckWind, false), (puffWind, true)] {
+            let t: Float = 75.0
+            let moved = try probe(driftPoints.map { SIMD4<Float>($0.x - wind.x * t, $0.y, $0.z - wind.y * t, t) })
+            var compared = 0
+            for (a, b) in zip(still, moved) where a.x > 0.05 && (a.w > 0) == isPuff && (b.w > 0) == isPuff && abs(a.w) > 0.5 && abs(b.w) > 0.5 {
+                compared += 1
+                XCTAssertEqual(a.x, b.x, accuracy: 0.06, "Cloud detail must travel with its \(isPuff ? "puff" : "deck")")
+            }
+            XCTAssertGreaterThan(compared, isPuff ? 100 : 2_000)
+        }
+
+        // 3. Flight model vs what is on screen.
+        var agree = 0, insideButClear = 0, clearButInside = 0
+        for (o, r) in zip(origins, atOrigin) {
+            let cpu = SkyIslandsField.sampleCloudVolume(at: SIMD3<Float>(o.x, o.y, o.z), time: o.w)
+            let visible = r.x > 0.15
+            if cpu.isInsideCloud == visible { agree += 1 } else if cpu.isInsideCloud { insideButClear += 1 } else { clearButInside += 1 }
+        }
+        let n = Double(origins.count)
+        print(String(format: "[Sky Islands cloud agreement] agree %.2f%% | model inside, screen clear %.2f%% | screen cloud, model clear %.2f%%",
+                     100 * Double(agree) / n, 100 * Double(insideButClear) / n, 100 * Double(clearButInside) / n))
+        XCTAssertGreaterThan(Double(agree) / n, 0.93, "Whiteout, updrafts and visible cloud must agree almost everywhere")
+
+        // 4. Near-camera pass: whenever it is switched off, the 18 m in front of the camera must hold no visible cloud.
+        // Solid in the baked grid although the analytic field is clear (canyon wall), and cloud only where a wide view bulges sideways.
+        XCTAssertTrue(SkyIslandsField.hasNearCameraCloudProximity(
+            cameraPos: SIMD3<Float>(2075.7974, -73.39988, 142.87573), forward: SIMD3<Float>(0, 0, -1), fovYRadians: 1.2, aspect: 1.78, time: 40.0))
+        XCTAssertTrue(SkyIslandsField.hasNearCameraCloudProximity(
+            cameraPos: SIMD3<Float>(2703.7832, -50.0, 1180.0), forward: SIMD3<Float>(0.7660444, 0, -0.64278764), fovYRadians: 2.0, aspect: 3.0, time: 0.0))
+        // Box faces landing one rounding step below a voxel centre once read past the end of the voxel block and crashed.
+        for line in [Float(12.5), 6.25] {
+            for steps in -4...4 {
+                var face = line
+                for _ in 0..<abs(steps) { face = steps < 0 ? face.nextDown : face.nextUp }
+                for y in [Float(50.0), 150.0] {
+                    for reach in stride(from: Float(0.0), through: 18.0, by: 0.05) {
+                        _ = SkyIslandsField.hasNearCameraCloudProximity(cameraPos: SIMD3<Float>(face - reach, y, face - reach), forward: SIMD3<Float>(0, 0, -1), time: 0.0)
+                    }
+                }
+            }
+        }
+
+        var cameras: [SIMD4<Float>] = []
+        for (o, r) in zip(origins, atOrigin) where r.y > -0.95 && r.y < -0.05 && cameras.count < 6_000 { cameras.append(o) }
+        var wedge: [SIMD4<Float>] = []
+        var switchedOff = 0
+        for (i, c) in cameras.enumerated() {
+            let (fovY, aspect) = [(Float(1.2), Float(1.78)), (1.24, 2.33), (2.0, 3.0)][i % 3]
+            let heading = random(0, 2 * .pi)
+            let forward = simd_normalize(SIMD3<Float>(sin(heading), random(-0.5, 0.5), -cos(heading)))
+            let right = simd_normalize(simd_cross(forward, SIMD3<Float>(0, 1, 0)))
+            let up = simd_cross(right, forward)
+            let camera = SIMD3<Float>(c.x, c.y, c.z)
+            if SkyIslandsField.hasNearCameraCloudProximity(cameraPos: camera, forward: forward, fovYRadians: fovY, aspect: aspect, time: c.w) { continue }
+            switchedOff += 1
+            for k in 0..<24 {
+                let dir = simd_normalize(forward + right * (random(-1, 1) * tan(fovY / 2) * aspect) + up * (random(-1, 1) * tan(fovY / 2)))
+                // Half the probes sit on the far rim, where an under-sized bound would show first.
+                wedge.append(SIMD4<Float>(camera + dir * (k % 2 == 0 ? 17.99 : random(0.4, 18)), c.w))
+            }
+        }
+        print("[Sky Islands near-camera gate] skipped for \(switchedOff) of \(cameras.count) cameras close to clouds")
+        XCTAssertGreaterThan(switchedOff, 500, "The near-camera pass must still be skipped in clear air close to clouds")
+        XCTAssertEqual(try probe(wedge).filter { $0.x > 0.0 }.count, 0, "Skipping the near-camera pass must never hide cloud")
     }
 
     /// Regression for vertical curtains that slid sideways across cumulus towers: the raymarch used to leap over empty air by a

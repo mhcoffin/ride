@@ -1265,7 +1265,7 @@ public struct SkyIslandsField: Sendable {
     public static let skyCeilingY: Float = 460.0
     /// Vertical bounds of the 3D volumetric cloud field (world Y meters).
     public static let cloudVolumeMinY: Float = -195.0
-    public static let cloudVolumeMaxY: Float = 435.0
+    public static let cloudVolumeMaxY: Float = 460.0
     /// Density threshold at which the aircraft is considered inside volumetric cloud mist.
     public static let cloudInsideDensityThreshold: Float = 0.15
     /// Default spawn clearance above the baseline cloud deck (places spawn in crisp sunny air overlooking the rift & towers).
@@ -1427,6 +1427,32 @@ public struct SkyIslandsField: Sendable {
         return b + (a - b) * h - k * h * (1.0 - h)
     }
 
+    /// Two-stage domain warp that bends the smooth macro ellipsoids into irregular cumulus masses. Horizontal wavenumbers are integer
+    /// multiples of `2π / 6400`, so the field stays exactly periodic. The warp fades to 15% around the opening vista, whose clear spawn
+    /// air, first rift, welcome islands and hero puffs were placed by hand. Mirrors Metal `skyCloudWarp` 1:1.
+    private static func cloudWarp(_ p: SIMD3<Float>) -> SIMD3<Float> {
+        let k0: Float = (.pi * 2.0) / 6400.0
+        let ax = p.x * k0
+        let az = p.z * k0
+        let w1 = SIMD3<Float>(
+            sin(ax * 17.0 + az * 9.0 + p.y * 0.021 + 0.6),
+            sin(az * 21.0 - ax * 11.0 + p.y * 0.017 + 2.1),
+            sin(az * 19.0 + ax * 14.0 - p.y * 0.023 + 4.4)
+        )
+        let bx = ax + w1.x * (26.0 * k0)
+        let bz = az + w1.z * (26.0 * k0)
+        let w2 = SIMD3<Float>(
+            sin(bz * 43.0 - bx * 18.0 + p.y * 0.041 + 1.3),
+            sin(bx * 39.0 + bz * 27.0 - p.y * 0.033 + 5.2),
+            sin(bx * 47.0 + bz * 15.0 + p.y * 0.037 + 3.7)
+        )
+        let sx = sin(ax * 0.5)
+        let sz = sin((p.z + 170.0) * (k0 * 0.5))
+        let vistaDist = sqrt(sx * sx + sz * sz) * (6400.0 / .pi)
+        let strength = 0.15 + 0.85 * smoothstepFloat(150.0, 520.0, vistaDist)
+        return (w1 * SIMD3<Float>(26.0, 8.0, 26.0) + w2 * SIMD3<Float>(13.0, 5.0, 13.0)) * strength
+    }
+
     /// Evaluates the deterministic 100% `6400×6400 m` toroidally periodic 3D volumetric cloudscape at `worldPos` & `time`:
     /// 1. Lower billowing cumulus-stratus deck (`Y ≈ -155…+38 m`) carved by deep plunging canyon rifts (`140–185 m` deep) + lower rift-floor shreds.
     /// 2. Towering multi-lobed cumulus castles (`cumulus congestus`, `Y ≈ +25…+415 m`) with buoyant convective updraft cores (`+5.6…+9.0 m/s`).
@@ -1436,17 +1462,19 @@ public struct SkyIslandsField: Sendable {
         guard worldPos.x.isFinite, worldPos.y.isFinite, worldPos.z.isFinite else {
             return SkyCloudVolumeSample(density: 0, towerUpdraftMS: 0, isInsideCloud: false, heightFraction: 0.5, macroMargin: -1.0)
         }
-        let y = worldPos.y
-        if y < -200.0 || y > 440.0 {
-            return SkyCloudVolumeSample(density: 0, towerUpdraftMS: 0, isInsideCloud: false, heightFraction: y > 0 ? 1.0 : 0.0, macroMargin: -1.0)
+        if worldPos.y < -200.0 || worldPos.y > 460.0 {
+            return SkyCloudVolumeSample(density: 0, towerUpdraftMS: 0, isInsideCloud: false, heightFraction: worldPos.y > 0 ? 1.0 : 0.0, macroMargin: -1.0)
         }
         let safeTime = time.isFinite ? time : 0.0
         let k0: Float = (.pi * 2.0) / 6400.0
 
         let deckOffX = wrap6400(cloudWindDirXZ.x * (safeTime * cloudDeckWindSpeedMS))
         let deckOffZ = wrap6400(cloudWindDirXZ.y * (safeTime * cloudDeckWindSpeedMS))
-        let pxDeck = wrap6400(worldPos.x + deckOffX)
-        let pzDeck = wrap6400(worldPos.z + deckOffZ)
+        let deckPos = SIMD3<Float>(wrap6400(worldPos.x + deckOffX), worldPos.y, wrap6400(worldPos.z + deckOffZ))
+        let deckW = deckPos + cloudWarp(deckPos)
+        let y = deckW.y
+        let pxDeck = wrap6400(deckW.x)
+        let pzDeck = wrap6400(deckW.z)
 
         var deckDens: Float = 0.0
         var deckMargin: Float = -1.0
@@ -1506,7 +1534,7 @@ public struct SkyIslandsField: Sendable {
         var towerH: Float = 0.5
         var updraftMS: Float = 0.0
 
-        if y > -20.0 && y < 435.0 {
+        if y > -20.0 {
             let cellSize: Float = 800.0
             let invCellSize: Float = 1.0 / 800.0
             let baseCX = floor(pxDeck * invCellSize - 0.5)
@@ -1617,11 +1645,15 @@ public struct SkyIslandsField: Sendable {
         var puffMargin: Float = -1.0
         var puffH: Float = 0.5
 
-        if y > 38.0 && y < 305.0 {
+        if worldPos.y > 24.0 && worldPos.y < 320.0 {
             let puffOffX = wrap6400(cloudWindDirXZ.x * (safeTime * cloudPuffWindSpeedMS))
             let puffOffZ = wrap6400(cloudWindDirXZ.y * (safeTime * cloudPuffWindSpeedMS))
-            let pxPuff = wrap6400(worldPos.x + puffOffX)
-            let pzPuff = wrap6400(worldPos.z + puffOffZ)
+            let puffPos = SIMD3<Float>(wrap6400(worldPos.x + puffOffX), worldPos.y, wrap6400(worldPos.z + puffOffZ))
+            // Puffs are only 50-110 m wide, so they take a gentler share of the warp than the towers.
+            let puffW = puffPos + cloudWarp(puffPos) * 0.42
+            let y = puffW.y
+            let pxPuff = wrap6400(puffW.x)
+            let pzPuff = wrap6400(puffW.z)
 
             let cellSize: Float = 400.0
             let invCellSize: Float = 1.0 / 400.0
@@ -1740,8 +1772,60 @@ public struct SkyIslandsField: Sendable {
         Self.sampleCloudVolume(at: worldPos, time: time)
     }
 
-    /// Conservative projection-exact frustum check for whether any volumetric cloud intersects the near-camera
-    /// `[0.4 m, 18.0 m]` full-resolution overlay wedge across arbitrary aspect ratios (including 21:9 ultrawide) and dynamic FOV.
+    /// Below this macro margin no detail lobe shows (`kSkyCloudCullMargin` in `RideShaders`, less 8-bit rounding).
+    private static let nearCloudMargin: Float = -0.23
+
+    /// Highest macro margin a trilinear lookup in one of the renderer's baked grids can return inside a world-space box. Such a blend
+    /// peaks at voxel centres or on the box faces, so testing every combination of those coordinates is exact.
+    private static func peakBakedMargin(from lo: SIMD3<Float>, to hi: SIMD3<Float>, grid: SkyCloudVolumes.MacroGrid, time: Float) -> Float {
+        if hi.y < grid.minY || lo.y > grid.minY + grid.spanY { return -1.0 }
+        let voxel = grid.voxel
+        let drift = cloudWindDirXZ * (grid.windSpeedMS * (time.isFinite ? time : 0.0))
+        let shift = SIMD3<Float>(wrap6400(drift.x), -grid.minY, wrap6400(drift.y))
+        let top = Float(grid.size.height - 1)
+        // Voxel coordinates: whole numbers are voxel centres. Y clamps at the volume's floor and ceiling like the GPU sampler.
+        var a = (lo + shift) / voxel - 0.5
+        var b = (hi + shift) / voxel - 0.5
+        a.y = max(0.0, min(top, a.y))
+        b.y = max(0.0, min(top, b.y))
+        let base = a.rounded(.down)
+        let count = b.rounded(.down) - base + 2.0
+        let nx = Int(count.x), ny = Int(count.y), nz = Int(count.z)
+        var margins = [Float](repeating: -1.0, count: nx * ny * nz)
+        for y in 0..<ny {
+            for z in 0..<nz {
+                for x in 0..<nx {
+                    var cell = base + SIMD3<Float>(Float(x), Float(y), Float(z))
+                    cell.y = min(top, cell.y)
+                    margins[(y * nz + z) * nx + x] = sampleCloudVolume(at: (cell + 0.5) * voxel - shift, time: time).macroMargin
+                }
+            }
+        }
+        func breakpoints(_ axis: Int) -> [Float] {
+            let start = a[axis] - base[axis]
+            let end = b[axis] - base[axis]
+            return [start] + stride(from: Float(1.0), through: end, by: 1.0) + [end]
+        }
+        let xs = breakpoints(0), ys = breakpoints(1), zs = breakpoints(2)
+        var peak: Float = -1.0
+        for gy in ys {
+            for gz in zs {
+                for gx in xs {
+                    // `end` can round up onto the last voxel, so the blend always starts at most one voxel before it.
+                    let x0 = min(Int(gx), nx - 2), y0 = min(Int(gy), ny - 2), z0 = min(Int(gz), nz - 2)
+                    func m(_ x: Int, _ y: Int, _ z: Int) -> Float { margins[((y0 + y) * nz + z0 + z) * nx + x0 + x] }
+                    func alongX(_ y: Int, _ z: Int) -> Float { m(0, y, z) + (m(1, y, z) - m(0, y, z)) * (gx - Float(x0)) }
+                    func alongZ(_ y: Int) -> Float { alongX(y, 0) + (alongX(y, 1) - alongX(y, 0)) * (gz - Float(z0)) }
+                    peak = max(peak, alongZ(0) + (alongZ(1) - alongZ(0)) * (gy - Float(y0)))
+                }
+            }
+        }
+        return peak
+    }
+
+    /// Conservative check for whether any visible cloud can reach the near-camera `[0.4 m, 18.0 m]` full-resolution overlay wedge
+    /// across arbitrary aspect ratios (including 21:9 ultrawide) and dynamic FOV. The renderer draws clouds from baked grids, and on
+    /// steep canyon walls a blend of coarse voxels can hold cloud where this field is clear, so it tests the baked blend.
     /// Skips the full-res overlay completely (`0.00 ms`) in clear open air while activating smoothly before any cloud enters screen!
     public static func hasNearCameraCloudProximity(
         cameraPos: SIMD3<Float>,
@@ -1750,6 +1834,7 @@ public struct SkyIslandsField: Sendable {
         aspect: Float = 1.78,
         time: Float
     ) -> Bool {
+        guard cameraPos.x.isFinite, cameraPos.y.isFinite, cameraPos.z.isFinite else { return false }
         if cameraPos.y < cloudVolumeMinY - 25.0 || cameraPos.y > cloudVolumeMaxY + 25.0 {
             return false
         }
@@ -1763,26 +1848,46 @@ public struct SkyIslandsField: Sendable {
         let tanHalfY = tan(safeFovY * 0.5)
         let tanHalfX = tanHalfY * safeAspect
 
-        // Probe origin + center + 4 corners + 4 edge midpoints of the actual view frustum at 10 m and 18 m!
-        let dirs: [SIMD3<Float>] = [
-            fwd,
-            simd_normalize(fwd + right * tanHalfX + up * tanHalfY),
-            simd_normalize(fwd - right * tanHalfX + up * tanHalfY),
-            simd_normalize(fwd + right * tanHalfX - up * tanHalfY),
-            simd_normalize(fwd - right * tanHalfX - up * tanHalfY),
-            simd_normalize(fwd + right * tanHalfX),
-            simd_normalize(fwd - right * tanHalfX),
-            simd_normalize(fwd + up * tanHalfY),
-            simd_normalize(fwd - up * tanHalfY)
-        ]
-        if sampleCloudVolume(at: cameraPos, time: time).macroMargin > -0.36 {
-            return true
+        // Directions where the view cone reaches furthest along each world axis: the axis itself when it is in view, else its
+        // projection onto a side plane, else a corner. Together they bound every ray exactly, whatever the FOV, aspect or pitch.
+        func isInView(_ d: SIMD3<Float>) -> Bool {
+            let f = simd_dot(d, fwd)
+            return f > 0.0 && abs(simd_dot(d, right)) <= tanHalfX * f + 1e-4 && abs(simd_dot(d, up)) <= tanHalfY * f + 1e-4
         }
-        for dir in dirs {
-            if sampleCloudVolume(at: cameraPos + dir * 10.0, time: time).macroMargin > -0.36 {
-                return true
+        var extremes: [SIMD3<Float>] = []
+        var sidePlanes: [SIMD3<Float>] = []
+        for side: Float in [-1, 1] {
+            sidePlanes.append(simd_normalize(right * side - fwd * tanHalfX))
+            sidePlanes.append(simd_normalize(up * side - fwd * tanHalfY))
+            for top: Float in [-1, 1] {
+                extremes.append(simd_normalize(fwd + right * (tanHalfX * side) + up * (tanHalfY * top)))
             }
-            if sampleCloudVolume(at: cameraPos + dir * 18.0, time: time).macroMargin > -0.36 {
+        }
+        for axis in 0..<3 {
+            for sign: Float in [-1, 1] {
+                var e = SIMD3<Float>(repeating: 0.0)
+                e[axis] = sign
+                if isInView(e) { extremes.append(e) }
+                for n in sidePlanes {
+                    let onPlane = e - n * simd_dot(e, n)
+                    if simd_length(onPlane) > 1e-3, isInView(simd_normalize(onPlane)) { extremes.append(simd_normalize(onPlane)) }
+                }
+            }
+        }
+
+        // Three depth slabs, each boxed on its own, hug the wedge.
+        for slab in 0..<3 {
+            var lo = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+            var hi = -lo
+            for depth in [Float(slab) * 6.0, Float(slab + 1) * 6.0] {
+                for d in extremes {
+                    lo = simd_min(lo, cameraPos + d * depth)
+                    hi = simd_max(hi, cameraPos + d * depth)
+                }
+            }
+            let rounding = SIMD3<Float>(repeating: 0.01)
+            for grid in SkyCloudVolumes.macroGrids
+            where peakBakedMargin(from: lo - rounding, to: hi + rounding, grid: grid, time: time) > nearCloudMargin {
                 return true
             }
         }

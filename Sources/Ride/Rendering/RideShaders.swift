@@ -1965,34 +1965,83 @@ public enum RideShaders {
         float updraftMS;
     };
 
-    // Single-source-of-truth periodic 3D cloud macro evaluator (shared by `evalSkyCloudMacro` and `evalSkyCloudMacroFast`):
+    // Wind drift of each cloud layer. Every property of a layer (macro shape, warp, detail noise, baked sunlight) lives in its
+    // layer frame (`worldPos + wind * t`), so a cloud travels as one rigid body and nothing slides through it.
+    constant float2 kSkyCloudWindDir = float2(0.80, -0.60);
+
+    inline float3 skyCloudDeckFrame(float3 worldPos, float t) {
+        return float3(
+            wrap6400(worldPos.x + wrap6400(kSkyCloudWindDir.x * (t * 1.6))),
+            worldPos.y,
+            wrap6400(worldPos.z + wrap6400(kSkyCloudWindDir.y * (t * 1.6)))
+        );
+    }
+
+    inline float3 skyCloudPuffFrame(float3 worldPos, float t) {
+        return float3(
+            wrap6400(worldPos.x + wrap6400(kSkyCloudWindDir.x * (t * 4.5))),
+            worldPos.y,
+            wrap6400(worldPos.z + wrap6400(kSkyCloudWindDir.y * (t * 4.5)))
+        );
+    }
+
+    // Two-stage domain warp that bends the smooth macro ellipsoids into irregular cumulus masses. All horizontal wavenumbers are
+    // integer multiples of 2*pi/6400, so the field stays exactly periodic. The warp fades to 15% around the opening vista, whose clear
+    // spawn air, first rift, welcome islands and hero puffs were placed by hand. Mirrors Swift `SkyIslandsField.cloudWarp` 1:1.
+    inline float3 skyCloudWarp(float3 p) {
+        const float k0 = 6.28318530718 / 6400.0;
+        float ax = p.x * k0;
+        float az = p.z * k0;
+        float3 w1 = float3(
+            sin(ax * 17.0 + az * 9.0 + p.y * 0.021 + 0.6),
+            sin(az * 21.0 - ax * 11.0 + p.y * 0.017 + 2.1),
+            sin(az * 19.0 + ax * 14.0 - p.y * 0.023 + 4.4)
+        );
+        float bx = ax + w1.x * (26.0 * k0);
+        float bz = az + w1.z * (26.0 * k0);
+        float3 w2 = float3(
+            sin(bz * 43.0 - bx * 18.0 + p.y * 0.041 + 1.3),
+            sin(bx * 39.0 + bz * 27.0 - p.y * 0.033 + 5.2),
+            sin(bx * 47.0 + bz * 15.0 + p.y * 0.037 + 3.7)
+        );
+        float sx = sin(ax * 0.5);
+        float sz = sin((p.z + 170.0) * (k0 * 0.5));
+        float vistaDist = sqrt(sx * sx + sz * sz) * (6400.0 / 3.14159265359);
+        float strength = mix(0.15, 1.0, smoothstep(150.0, 520.0, vistaDist));
+        return (w1 * float3(26.0, 8.0, 26.0) + w2 * float3(13.0, 5.0, 13.0)) * strength;
+    }
+
+    // Single-source-of-truth periodic 3D cloud macro evaluator (point samples and the baked volumes):
     // 1. Lower billowing cloud deck (Y ~ -155..+40 m) carved by terraced plunging canyon rifts + abyssal floor shreds.
     // 2. Towering asymmetric multi-lobed cumulus castles (cumulus congestus, Y ~ +25..+415 m) with convective updraft cores.
     // 3. Detached mid-altitude drifting cumulus puffs (Y ~ +55..+270 m).
     // Mirrors Swift `SkyIslandsField.sampleCloudVolume(at:time:)` 1:1 in float32.
-    SkyCloudMacroResult evalSkyCloudMacroMasked(
-        float3 worldPos,
-        float t,
-        float pxDeck,
-        float pzDeck,
-        bool needDeck,
-        bool needTower,
-        bool needPuff,
+    // `deckPos` / `puffPos` are the same world point expressed in the two layer frames.
+    SkyCloudMacroResult evalSkyCloudMacroLayers(
+        float3 deckPos,
+        float3 puffPos,
+        bool wantDeckTower,
+        bool wantPuff,
         bool computeUpdraft
     ) {
         SkyCloudMacroResult res;
         res.density = 0.0;
         res.margin = -1.0;
-        res.hNorm = (worldPos.y > 0.0) ? 1.0 : 0.0;
+        res.hNorm = (deckPos.y > 0.0) ? 1.0 : 0.0;
         res.updraftMS = 0.0;
-
-        float y = worldPos.y;
-        if (!needDeck && !needTower && !needPuff) {
+        if (deckPos.y < -200.0 || deckPos.y > 460.0) {
             return res;
         }
 
+        float3 deckW = deckPos + skyCloudWarp(deckPos);
+        float y = deckW.y;
+        float pxDeck = wrap6400(deckW.x);
+        float pzDeck = wrap6400(deckW.z);
+        bool needDeck  = wantDeckTower && y < 68.0;
+        bool needTower = wantDeckTower && y > -20.0;
+        bool needPuff  = wantPuff && puffPos.y > 24.0 && puffPos.y < 320.0;
+
         const float k0 = 6.28318530718 / 6400.0;
-        const float2 windDir = float2(0.80, -0.60);
 
         float deckDens = 0.0;
         float deckMargin = -1.0;
@@ -2153,10 +2202,11 @@ public enum RideShaders {
         float puffH = 0.5;
 
         if (needPuff) {
-            float puffOffX = wrap6400(windDir.x * (t * 4.5));
-            float puffOffZ = wrap6400(windDir.y * (t * 4.5));
-            float pxPuff = wrap6400(worldPos.x + puffOffX);
-            float pzPuff = wrap6400(worldPos.z + puffOffZ);
+            // Puffs are only 50-110 m wide, so they take a gentler share of the warp than the towers.
+            float3 puffW = puffPos + skyCloudWarp(puffPos) * 0.42;
+            y = puffW.y;
+            float pxPuff = wrap6400(puffW.x);
+            float pzPuff = wrap6400(puffW.z);
 
             const float cellSize = 400.0;
             const float invCellSize = 1.0 / 400.0;
@@ -2256,124 +2306,10 @@ public enum RideShaders {
     }
 
     SkyCloudMacroResult evalSkyCloudMacro(float3 worldPos, float t) {
-        float y = worldPos.y;
-        if (y < -200.0 || y > 440.0) {
-            SkyCloudMacroResult emptyRes;
-            emptyRes.density = 0.0;
-            emptyRes.margin = -1.0;
-            emptyRes.hNorm = (y > 0.0) ? 1.0 : 0.0;
-            emptyRes.updraftMS = 0.0;
-            return emptyRes;
-        }
-        const float2 windDir = float2(0.80, -0.60);
-        float pxDeck = wrap6400(worldPos.x + wrap6400(windDir.x * (t * 1.6)));
-        float pzDeck = wrap6400(worldPos.z + wrap6400(windDir.y * (t * 1.6)));
-        return evalSkyCloudMacroMasked(
-            worldPos, t, pxDeck, pzDeck,
-            y < 68.0,
-            y > -20.0 && y < 435.0,
-            y > 38.0 && y < 305.0,
-            true
-        );
+        return evalSkyCloudMacroLayers(skyCloudDeckFrame(worldPos, t), skyCloudPuffFrame(worldPos, t), true, true, true);
     }
 
-    // Physically aligned 3D volumetric cloud shadow evaluator for Sky Islands (`style == 3`).
-    // Evaluates component-selective macro-volume taps along `sunD` through the exact same periodic 6400 m 3D cloud field
-    // (deck only below 68 m, puffs at 32..52 m spacing across 42..272 m, towers across 78..355 m) with early-out at full
-    // shadow so overhead towers, mid-distance drifting puffs, and canyon walls cast crisp wrap-invariant shadows with no puff gaps!
-    float evalSkyIslandsCloudShadow(float3 worldPos, float3 sunD, float t) {
-        if (worldPos.y >= 425.0) {
-            return 1.0;
-        }
-        const float2 windDir = float2(0.80, -0.60);
-        float shiftX = wrap6400(windDir.x * (t * 1.6));
-        float shiftZ = wrap6400(windDir.y * (t * 1.6));
-        float tau = 0.0;
-
-        // Tap 0 (42 m): lower deck / canyon walls + close puffs
-        float3 p0 = worldPos + sunD * 42.0;
-        if (p0.y > -200.0 && p0.y < 305.0) {
-            bool needDeck = (p0.y < 68.0);
-            bool needPuff = (p0.y > 38.0 && p0.y < 305.0);
-            if (needDeck || needPuff) {
-                float px0 = wrap6400(p0.x + shiftX);
-                float pz0 = wrap6400(p0.z + shiftZ);
-                tau += evalSkyCloudMacroMasked(p0, t, px0, pz0, needDeck, false, needPuff, false).density * 1.12;
-            }
-        }
-        // Tap 1 (78 m): deck + towers + low-mid puffs
-        if (tau < 3.2) {
-            float3 p1 = worldPos + sunD * 78.0;
-            if (p1.y > -20.0 && p1.y < 435.0) {
-                bool needPuff = (p1.y > 38.0 && p1.y < 305.0);
-                float px1 = wrap6400(p1.x + shiftX);
-                float pz1 = wrap6400(p1.z + shiftZ);
-                tau += evalSkyCloudMacroMasked(p1, t, px1, pz1, p1.y < 68.0, true, needPuff, false).density * 1.24;
-            }
-        }
-        // Tap 2 (114 m): mid-distance puffs
-        if (tau < 3.2) {
-            float3 p2 = worldPos + sunD * 114.0;
-            if (p2.y > 38.0 && p2.y < 305.0) {
-                float px2 = wrap6400(p2.x + shiftX);
-                float pz2 = wrap6400(p2.z + shiftZ);
-                tau += evalSkyCloudMacroMasked(p2, t, px2, pz2, false, false, true, false).density * 1.34;
-            }
-        }
-        // Tap 3 (148 m): towers + mid-distance puffs
-        if (tau < 3.2) {
-            float3 p3 = worldPos + sunD * 148.0;
-            if (p3.y > -20.0 && p3.y < 435.0) {
-                bool needPuff = (p3.y > 38.0 && p3.y < 305.0);
-                float px3 = wrap6400(p3.x + shiftX);
-                float pz3 = wrap6400(p3.z + shiftZ);
-                tau += evalSkyCloudMacroMasked(p3, t, px3, pz3, false, true, needPuff, false).density * 1.40;
-            }
-        }
-        // Tap 4 (180 m): mid-far puffs (closes the 148..220 m puff gap!)
-        if (tau < 3.2) {
-            float3 p4 = worldPos + sunD * 180.0;
-            if (p4.y > 38.0 && p4.y < 305.0) {
-                float px4 = wrap6400(p4.x + shiftX);
-                float pz4 = wrap6400(p4.z + shiftZ);
-                tau += evalSkyCloudMacroMasked(p4, t, px4, pz4, false, false, true, false).density * 1.38;
-            }
-        }
-        // Tap 5 (220 m): towers + higher puffs
-        if (tau < 3.2) {
-            float3 p5 = worldPos + sunD * 220.0;
-            if (p5.y > -20.0 && p5.y < 435.0) {
-                bool needPuff = (p5.y > 38.0 && p5.y < 305.0);
-                float px5 = wrap6400(p5.x + shiftX);
-                float pz5 = wrap6400(p5.z + shiftZ);
-                tau += evalSkyCloudMacroMasked(p5, t, px5, pz5, false, true, needPuff, false).density * 1.42;
-            }
-        }
-        // Tap 6 (272 m): tall towers + upper-band puffs
-        if (tau < 3.2) {
-            float3 p6 = worldPos + sunD * 272.0;
-            if (p6.y > -20.0 && p6.y < 435.0) {
-                bool needPuff = (p6.y > 38.0 && p6.y < 305.0);
-                float px6 = wrap6400(p6.x + shiftX);
-                float pz6 = wrap6400(p6.z + shiftZ);
-                tau += evalSkyCloudMacroMasked(p6, t, px6, pz6, false, true, needPuff, false).density * 1.48;
-            }
-        }
-        // Tap 7 (355 m): soaring upper cumulus castles
-        if (tau < 3.2) {
-            float3 p7 = worldPos + sunD * 355.0;
-            if (p7.y > -20.0 && p7.y < 435.0) {
-                float px7 = wrap6400(p7.x + shiftX);
-                float pz7 = wrap6400(p7.z + shiftZ);
-                tau += evalSkyCloudMacroMasked(p7, t, px7, pz7, false, true, false, false).density * 1.56;
-            }
-        }
-
-        float rawVis = exp(-tau);
-        return mix(0.22, 1.0, rawVis);
-    }
-
-    // 3D fully-periodic value noise & Worley billow helpers used ONCE at renderer init to precompute `skyCloudNoise3DTex` (64^3).
+    // 3D fully-periodic value noise & Worley billow helpers used ONCE at renderer init to precompute `skyCloudNoise3DTex` (192^3).
     float vnoise3PeriodicXYZ(float3 p, float period) {
         float3 i = floor(p);
         float3 f = fract(p);
@@ -2397,15 +2333,16 @@ public enum RideShaders {
     }
 
     float worley3PeriodicXYZ(float3 p, float period) {
-        float3 base = floor(p - 0.5);
+        // Feature points roam their whole cell, so lumps never line up in rows; that needs the full 3x3x3 neighbourhood.
+        float3 base = floor(p) - 1.0;
         float minD = 4.0;
-        for (int z = 0; z <= 1; z++) {
-            for (int y = 0; y <= 1; y++) {
-                for (int x = 0; x <= 1; x++) {
+        for (int z = 0; z <= 2; z++) {
+            for (int y = 0; y <= 2; y++) {
+                for (int x = 0; x <= 2; x++) {
                     float3 c = base + float3(float(x), float(y), float(z));
                     float3 cw = c - floor(c / period) * period;
                     float3 h = hash33(cw + float3(1.3, 2.7, 4.1));
-                    float3 diff = (c + 0.18 + 0.64 * h) - p;
+                    float3 diff = (c + h) - p;
                     minD = min(minD, dot(diff, diff));
                 }
             }
@@ -2413,7 +2350,7 @@ public enum RideShaders {
         return clamp(1.0 - sqrt(minD) * 0.92, 0.0, 1.0);
     }
 
-    // One-time GPU compute precomputation of seamless 64^3 tileable 3D cumulus Worley + wisp noise texture (< 0.4 ms).
+    // One-time GPU compute precomputation of the seamless tileable cumulus Worley + wisp noise texture.
     kernel void generateSkyCloudNoise3D(
         texture3d<float, access::write> outNoise [[texture(0)]],
         uint3 gid [[thread_position_in_grid]]
@@ -2424,7 +2361,8 @@ public enum RideShaders {
         if (gid.x >= w || gid.y >= h || gid.z >= d) { return; }
         float3 uvw = (float3(gid) + 0.5) / float3(float(w), float(h), float(d));
         // Packed 4-scale tileable cumulus volume (sampled once at 1/640 m -> 10 exact wraps across 6400 m!):
-        // R = 80 m macro turrets, G = 40 m cauliflower domes, B = wispy FBM filaments, A = 23 m broccoli sub-lobes!
+        // R = 80 m macro turrets, G = 40 m cauliflower domes, B = wispy FBM filaments, A = 23 m lobes.
+        // A second read at 1/160 m turns R, G and A into 20, 10 and 6 m lobes.
         float bMacro = worley3PeriodicXYZ(uvw * 8.0, 8.0);
         float bMed   = worley3PeriodicXYZ(uvw * 16.0 + float3(3.7, 1.9, -5.1), 16.0);
         float wisp   = vnoise3PeriodicXYZ(uvw * 8.0 + float3(1.1, 4.3, -2.7), 8.0) * 0.62
@@ -2433,230 +2371,129 @@ public enum RideShaders {
         outNoise.write(float4(bMacro, bMed, wisp, bFine), gid);
     }
 
-    // One-time GPU compute precomputation of 256x256 conservative 2D periodic acceleration bounds maps (< 0.3 ms):
-    // - deckTowerBoundsTex: (maxDeckTopY, maxTowerTopY, minTowerClearanceXZ, 0)
-    // - puffBoundsTex:      (puffMinY, puffMaxY, minPuffClearanceXZ, 0)
-    kernel void generateSkyCloudBounds2D(
-        texture2d<float, access::write> deckTowerBoundsTex [[texture(0)]],
-        texture2d<float, access::write> puffBoundsTex [[texture(1)]],
-        uint2 gid [[thread_position_in_grid]]
-    ) {
-        uint dim = deckTowerBoundsTex.get_width();
-        if (gid.x >= dim || gid.y >= dim) { return; }
-        float texelSize = 6400.0 / float(dim);
-        float cxW = (float(gid.x) + 0.5) * texelSize;
-        float czW = (float(gid.y) + 0.5) * texelSize;
+    // MARK: Baked cloud volumes (built once at renderer init, each in its own layer frame, periodic over 6400 m in X/Z)
+    //
+    // - macro volumes  (rgba8): density, margin, hNorm, clearance. Deck + towers over Y [-200, 464] m, puffs over Y [36, 316] m.
+    // - light volumes  (r8):    how much cloud lies toward the sun. The sun never moves in this world, so sunlight can be baked.
+    constant float kSkyCloudDeckVolMinY  = -200.0;
+    constant float kSkyCloudDeckVolSpanY = 664.0;
+    constant float kSkyCloudPuffVolMinY  = 36.0;
+    constant float kSkyCloudPuffVolSpanY = 280.0;
+    constant float kSkyCloudPuffLightMinY  = -104.0;
+    constant float kSkyCloudPuffLightSpanY = 432.0;
 
-        const float k0 = 6.28318530718 / 6400.0;
-        float ax = cxW * k0;
-        float az = czW * k0;
-        float baseWave = sin(ax * 5.0 + az * 4.0 + 0.4) * cos(ax * 4.0 - az * 6.0 - 0.8);
-        float medWave  = sin(ax * 11.0 - az * 9.0 + 1.3) * 0.55 + cos(ax * 17.0 + az * 13.0 - 0.6) * 0.30;
-        float deckTopY = 18.0 + baseWave * 15.0 + medWave * 8.5;
-        float maxDeckTopY = deckTopY + 32.0;
+    // Below these macro margins even the tallest noise lobe (first) or wisp fringe (second) in `sculptSkyCloud` stays invisible.
+    constant float kSkyCloudCullMargin = -0.22;
+    constant float kSkyCloudWispCullMargin = -0.40;
+    constant float kSkyCloudMaxClearance = 400.0;
+    constant float kSkyCloudPuffLobeScale = 2.0;
+    // Sunward optical depth when every sample toward the sun is solid cloud (integral of the weights in `bakeSkyCloudSunlight`).
+    constant float kSkyCloudFullSunTau = 5.67;
 
-        // 1. Towers (8x8 grid of 800 m cells): check 3x3 neighborhood around texel center
-        float maxTowerTopY = 0.0;
-        float minTowerSD = 480.0;
-        float baseTCX = floor(cxW * (1.0 / 800.0));
-        float baseTCZ = floor(czW * (1.0 / 800.0));
-        for (int oz = -1; oz <= 1; oz++) {
-            for (int ox = -1; ox <= 1; ox++) {
-                float cx = baseTCX + float(ox);
-                float cz = baseTCZ + float(oz);
-                float wcx = cx - floor(cx * 0.125) * 8.0;
-                float wcz = cz - floor(cz * 0.125) * 8.0;
-                int icx = int(wcx + 0.5) & 7;
-                int icz = int(wcz + 0.5) & 7;
-
-                float3 h0 = skyCloudCellHash3(uint(icx), uint(icz), 17u);
-                bool active = (h0.x < 0.72);
-                float fx = 0.24 + 0.52 * h0.y;
-                float fz = 0.24 + 0.52 * h0.z;
-                bool isHero = false;
-                float rBase = 0.0, yTop = 0.0;
-                if (icx == 7 && icz == 7) {
-                    active = true; isHero = true; fx = 0.55; fz = 0.3875; rBase = 170.0; yTop = 345.0;
-                } else if (icx == 0 && icz == 7) {
-                    active = true; isHero = true; fx = 0.5375; fz = 0.2375; rBase = 185.0; yTop = 385.0;
-                } else if (icx == 7 && icz == 6) {
-                    active = true; isHero = true; fx = 0.7375; fz = 0.525; rBase = 195.0; yTop = 415.0;
-                } else if (icx == 0 && icz == 6) {
-                    active = true; isHero = true; fx = 0.35; fz = 0.3125; rBase = 175.0; yTop = 360.0;
-                } else if ((icx == 0 || icx == 7) && icz == 0) {
-                    fz = max(fz, 0.44);
-                }
-                if (!active) { continue; }
-                if (!isHero) {
-                    float3 h1 = skyCloudCellHash3(uint(icx), uint(icz), 43u);
-                    rBase = 115.0 + 75.0 * h1.x;
-                    yTop  = 215.0 + 185.0 * h1.y;
-                }
-                float dx = cxW - (cx + fx) * 800.0;
-                float dz = czW - (cz + fz) * 800.0;
-                float boundR = rBase * 1.68 + 38.0;
-                float sd = length(float2(dx, dz)) - boundR;
-                minTowerSD = min(minTowerSD, sd);
-                if (sd <= 0.0) {
-                    maxTowerTopY = max(maxTowerTopY, yTop * 1.18 + 24.0);
-                }
-            }
-        }
-        deckTowerBoundsTex.write(float4(maxDeckTopY, maxTowerTopY, max(0.0, minTowerSD), 0.0), gid);
-
-        // 2. Isolated Puffs (16x16 grid of 400 m cells): check 3x3 neighborhood around texel center
-        float puffMinY = 1000.0;
-        float puffMaxY = -1000.0;
-        float minPuffSD = 260.0;
-        float basePCX = floor(cxW * (1.0 / 400.0));
-        float basePCZ = floor(czW * (1.0 / 400.0));
-        for (int oz = -1; oz <= 1; oz++) {
-            for (int ox = -1; ox <= 1; ox++) {
-                float cx = basePCX + float(ox);
-                float cz = basePCZ + float(oz);
-                float wcx = cx - floor(cx * 0.0625) * 16.0;
-                float wcz = cz - floor(cz * 0.0625) * 16.0;
-                int icx = int(wcx + 0.5) & 15;
-                int icz = int(wcz + 0.5) & 15;
-
-                float3 h0 = skyCloudCellHash3(uint(icx), uint(icz), 71u);
-                bool active = (h0.x < 0.72);
-                float fx = 0.24 + 0.52 * h0.y;
-                float fz = 0.24 + 0.52 * h0.z;
-                bool isHero = false;
-                float rPuff = 0.0, hPuff = 0.0, yPuff = 0.0;
-                if (icx == 0 && icz == 15) {
-                    active = true; isHero = true; fx = 0.42; fz = 0.355; rPuff = 45.0; hPuff = 22.0; yPuff = 136.0;
-                } else if (icx == 15 && icz == 15) {
-                    active = true; isHero = true; fx = 0.80; fz = 0.18; rPuff = 38.0; hPuff = 18.0; yPuff = 152.0;
-                } else if (icx == 0 && icz == 14) {
-                    active = true; isHero = true; fx = 0.16; fz = 0.72; rPuff = 46.0; hPuff = 21.0; yPuff = 196.0;
-                } else if (icx == 15 && icz == 14) {
-                    active = true; isHero = true; fx = 0.74; fz = 0.38; rPuff = 48.0; hPuff = 24.0; yPuff = 185.0;
-                }
-                if (!active) { continue; }
-                if (!isHero) {
-                    float3 h1 = skyCloudCellHash3(uint(icx), uint(icz), 97u);
-                    rPuff = 26.0 + 30.0 * h1.x;
-                    hPuff = 14.0 + 15.0 * h1.y;
-                    yPuff = 76.0 + 185.0 * h1.z;
-                    if ((icx == 0 || icx == 15) && icz == 0) {
-                        yPuff = max(yPuff, 128.0);
-                    }
-                }
-                float dx = cxW - (cx + fx) * 400.0;
-                float dz = czW - (cz + fz) * 400.0;
-                float boundR = rPuff * 1.88 + 34.0;
-                float sd = length(float2(dx, dz)) - boundR;
-                minPuffSD = min(minPuffSD, sd);
-                if (sd <= 0.0) {
-                    puffMinY = min(puffMinY, yPuff - hPuff * 2.05 - 16.0);
-                    puffMaxY = max(puffMaxY, yPuff + hPuff * 2.05 + 18.0);
-                }
-            }
-        }
-        puffBoundsTex.write(float4(puffMinY, puffMaxY, max(0.0, minPuffSD), 0.0), gid);
+    inline float3 skyCloudDeckUVW(float3 deckPos) {
+        return float3(deckPos.x * (1.0 / 6400.0), (deckPos.y - kSkyCloudDeckVolMinY) * (1.0 / kSkyCloudDeckVolSpanY), deckPos.z * (1.0 / 6400.0));
     }
 
-    // Accelerated macro cloud evaluator using precomputed 256x256 bounds maps:
-    // Delegates directly to `evalSkyCloudMacroMasked` (bit-for-bit identical everywhere clouds exist, skipping ~85% of empty air!).
-    SkyCloudMacroResult evalSkyCloudMacroFast(
+    inline float3 skyCloudPuffUVW(float3 puffPos) {
+        return float3(puffPos.x * (1.0 / 6400.0), (puffPos.y - kSkyCloudPuffVolMinY) * (1.0 / kSkyCloudPuffVolSpanY), puffPos.z * (1.0 / 6400.0));
+    }
+
+    // `layer`: 0 = deck + towers, 1 = puffs.
+    kernel void bakeSkyCloudMacroVolume(
+        texture3d<float, access::write> outVol [[texture(0)]],
+        constant uint& layer [[buffer(0)]],
+        uint3 gid [[thread_position_in_grid]]
+    ) {
+        float3 dim = float3(outVol.get_width(), outVol.get_height(), outVol.get_depth());
+        float3 uvw = (float3(gid) + 0.5) / dim;
+        bool isPuff = (layer == 1u);
+        float3 pos = float3(
+            uvw.x * 6400.0,
+            isPuff ? (kSkyCloudPuffVolMinY + uvw.y * kSkyCloudPuffVolSpanY) : (kSkyCloudDeckVolMinY + uvw.y * kSkyCloudDeckVolSpanY),
+            uvw.z * 6400.0
+        );
+        SkyCloudMacroResult m = evalSkyCloudMacroLayers(pos, pos, !isPuff, isPuff, false);
+        outVol.write(float4(clamp(m.density, 0.0, 1.0), clamp((m.margin + 1.0) * 0.5, 0.0, 1.0), clamp(m.hNorm, 0.0, 1.0), 0.0), gid);
+    }
+
+    // One axis of a separable Euclidean distance transform: distance (m) from each voxel centre to the nearest voxel whose
+    // margin could hold visible cloud. `axisAndReach` = (axis, reach in voxels, 1 on the first pass), `voxel` = voxel size (m).
+    kernel void bakeSkyCloudClearanceAxis(
+        texture3d<float, access::read> macroVol [[texture(0)]],
+        texture3d<float, access::read> prevDist [[texture(1)]],
+        texture3d<float, access::write> outDist [[texture(2)]],
+        constant int4& axisAndReach [[buffer(0)]],
+        constant float4& voxel [[buffer(1)]],
+        uint3 gid [[thread_position_in_grid]]
+    ) {
+        int3 dim = int3(outDist.get_width(), outDist.get_height(), outDist.get_depth());
+        int axis = axisAndReach.x;
+        float best = kSkyCloudMaxClearance;
+        for (int k = -axisAndReach.y; k <= axisAndReach.y; k++) {
+            int3 q = int3(gid);
+            q[axis] += k;
+            if (axis == 1) {
+                if (q.y < 0 || q.y >= dim.y) { continue; }
+            } else {
+                q[axis] = (q[axis] % dim[axis] + dim[axis]) % dim[axis];
+            }
+            float along = float(k) * voxel[axis];
+            float prev;
+            if (axisAndReach.z == 1) {
+                prev = (macroVol.read(uint3(q)).g * 2.0 - 1.0 > kSkyCloudWispCullMargin - 0.01) ? 0.0 : kSkyCloudMaxClearance;
+            } else {
+                prev = prevDist.read(uint3(q)).r;
+            }
+            best = min(best, sqrt(prev * prev + along * along));
+        }
+        outDist.write(float4(best), gid);
+    }
+
+    // Packs the finished clearance into the macro volume's alpha. A trilinear lookup mixes voxels up to one voxel diagonal away and
+    // a cloud sample may sit one more diagonal from an occupied centre, so two diagonals are subtracted to stay conservative.
+    kernel void packSkyCloudMacroVolume(
+        texture3d<float, access::read> macroVol [[texture(0)]],
+        texture3d<float, access::read> distVol [[texture(1)]],
+        texture3d<float, access::write> outVol [[texture(2)]],
+        constant float4& voxel [[buffer(1)]],
+        uint3 gid [[thread_position_in_grid]]
+    ) {
+        float clearance = max(0.0, distVol.read(gid).r - 2.0 * length(voxel.xyz));
+        outVol.write(float4(macroVol.read(gid).rgb, clearance * (1.0 / kSkyCloudMaxClearance)), gid);
+    }
+
+    struct SkyCloudLayers {
+        float3 deckPos;
+        float3 puffPos;
+        float4 deck; // density, margin, hNorm, clearance (m)
+        float4 puff;
+    };
+
+    inline SkyCloudLayers sampleSkyCloudLayers(
         float3 worldPos,
         float t,
-        texture2d<float> deckTowerBoundsTex,
-        texture2d<float> puffBoundsTex,
-        thread float& outTowerClearXZ,
-        thread float& outPuffClearXZ
+        texture3d<float> deckTowerVolTex,
+        texture3d<float> puffVolTex
     ) {
-        outTowerClearXZ = 0.0;
-        outPuffClearXZ = 0.0;
-
-        float y = worldPos.y;
-        if (y < -200.0 || y > 440.0) {
-            SkyCloudMacroResult emptyRes;
-            emptyRes.density = 0.0;
-            emptyRes.margin = -1.0;
-            emptyRes.hNorm = (y > 0.0) ? 1.0 : 0.0;
-            emptyRes.updraftMS = 0.0;
-            return emptyRes;
+        constexpr sampler volSampler(coord::normalized, filter::linear, s_address::repeat, t_address::clamp_to_edge, r_address::repeat);
+        SkyCloudLayers l;
+        l.deckPos = skyCloudDeckFrame(worldPos, t);
+        l.puffPos = skyCloudPuffFrame(worldPos, t);
+        l.deck = deckTowerVolTex.sample(volSampler, skyCloudDeckUVW(l.deckPos), level(0.0));
+        l.deck.y = l.deck.y * 2.0 - 1.0;
+        l.deck.w *= kSkyCloudMaxClearance;
+        float offBand = max(kSkyCloudPuffVolMinY - worldPos.y, worldPos.y - (kSkyCloudPuffVolMinY + kSkyCloudPuffVolSpanY));
+        if (offBand > 0.0) {
+            l.puff = float4(0.0, -1.0, 0.5, offBand);
+        } else {
+            l.puff = puffVolTex.sample(volSampler, skyCloudPuffUVW(l.puffPos), level(0.0));
+            l.puff.y = l.puff.y * 2.0 - 1.0;
+            l.puff.w *= kSkyCloudMaxClearance;
         }
-
-        const float2 windDir = float2(0.80, -0.60);
-        float pxDeck = wrap6400(worldPos.x + wrap6400(windDir.x * (t * 1.6)));
-        float pzDeck = wrap6400(worldPos.z + wrap6400(windDir.y * (t * 1.6)));
-        uint2 dtPx = uint2(uint(pxDeck * (256.0 / 6400.0)) & 255u, uint(pzDeck * (256.0 / 6400.0)) & 255u);
-        float4 dtB = deckTowerBoundsTex.read(dtPx);
-        outTowerClearXZ = dtB.z;
-
-        float pxPuff = wrap6400(worldPos.x + wrap6400(windDir.x * (t * 4.5)));
-        float pzPuff = wrap6400(worldPos.z + wrap6400(windDir.y * (t * 4.5)));
-        uint2 pfPx = uint2(uint(pxPuff * (256.0 / 6400.0)) & 255u, uint(pzPuff * (256.0 / 6400.0)) & 255u);
-        float4 pfB = puffBoundsTex.read(pfPx);
-        outPuffClearXZ = pfB.z;
-
-        bool needDeck  = (y < dtB.x);
-        bool needTower = (dtB.y > 0.5 && y > -20.0 && y < dtB.y);
-        bool needPuff  = (y >= pfB.x && y <= pfB.y);
-        return evalSkyCloudMacroMasked(worldPos, t, pxDeck, pzDeck, needDeck, needTower, needPuff, false);
+        return l;
     }
 
-    // One-time GPU compute precomputation of 3D periodic macro cloud volumes (single source of truth via `evalSkyCloudMacroMasked`):
-    // - `deckTowerVolTex` (256x64x256 rgba8Unorm): deck + rifts + towers over X,Z in [0,6400) repeating, Y in [-200, 464] m (25x10.375x25 m)
-    // - `puffVolTex`      (256x32x256 rgba8Unorm): isolated drifting puffs over X,Z in [0,6400) repeating, Y in [36, 316] m (25x8.75x25 m)
-    // Hardware-trilinear sampling replaces hundreds of ALU/loop instructions per raymarch step with 1-2 L1-cached texture fetches!
-    kernel void generateSkyCloudDeckTowerVol3D(
-        texture2d<float, access::read> deckTowerBoundsTex [[texture(0)]],
-        texture3d<float, access::write> outVol [[texture(1)]],
-        uint3 gid [[thread_position_in_grid]]
-    ) {
-        uint w = outVol.get_width();
-        uint h = outVol.get_height();
-        uint d = outVol.get_depth();
-        if (gid.x >= w || gid.y >= h || gid.z >= d) { return; }
-
-        float px = (float(gid.x) + 0.5) * (6400.0 / float(w));
-        float y  = -200.0 + (float(gid.y) + 0.5) * (664.0 / float(h));
-        float pz = (float(gid.z) + 0.5) * (6400.0 / float(d));
-
-        float4 dtB = deckTowerBoundsTex.read(uint2(gid.x, gid.z));
-        bool needDeck  = (y < dtB.x);
-        bool needTower = (dtB.y > 0.5 && y > -20.0 && y < dtB.y);
-        if (!needDeck && !needTower) {
-            outVol.write(float4(0.0, 0.0, (y > 0.0) ? 1.0 : 0.0, 1.0), gid);
-            return;
-        }
-        SkyCloudMacroResult m = evalSkyCloudMacroMasked(float3(px, y, pz), 0.0, px, pz, needDeck, needTower, false, false);
-        float marginEnc = clamp((m.margin + 1.0) * 0.5, 0.0, 1.0);
-        outVol.write(float4(clamp(m.density, 0.0, 1.0), marginEnc, clamp(m.hNorm, 0.0, 1.0), 1.0), gid);
-    }
-
-    kernel void generateSkyCloudPuffVol3D(
-        texture2d<float, access::read> puffBoundsTex [[texture(0)]],
-        texture3d<float, access::write> outVol [[texture(1)]],
-        uint3 gid [[thread_position_in_grid]]
-    ) {
-        uint w = outVol.get_width();
-        uint h = outVol.get_height();
-        uint d = outVol.get_depth();
-        if (gid.x >= w || gid.y >= h || gid.z >= d) { return; }
-
-        float px = (float(gid.x) + 0.5) * (6400.0 / float(w));
-        float y  = 36.0 + (float(gid.y) + 0.5) * (280.0 / float(h));
-        float pz = (float(gid.z) + 0.5) * (6400.0 / float(d));
-
-        float4 pfB = puffBoundsTex.read(uint2(gid.x, gid.z));
-        bool needPuff = (y >= pfB.x && y <= pfB.y);
-        if (!needPuff) {
-            outVol.write(float4(0.0, 0.0, 0.5, 1.0), gid);
-            return;
-        }
-        SkyCloudMacroResult m = evalSkyCloudMacroMasked(float3(px, y, pz), 0.0, px, pz, false, false, true, false);
-        float marginEnc = clamp((m.margin + 1.0) * 0.5, 0.0, 1.0);
-        outVol.write(float4(clamp(m.density, 0.0, 1.0), marginEnc, clamp(m.hNorm, 0.0, 1.0), 1.0), gid);
-    }
-
-    // Ultra-fast hardware-trilinear 3D macro volume lookup for real-time volumetric cloud raymarching & near whiteout.
-    // Strictly periodic mod 6400 m in X/Z (`s_address::repeat, r_address::repeat`) with exact time-advected wind drift!
+    // Merged macro lookup for callers that only need the smooth field (ribbons, waterfalls).
     inline SkyCloudMacroResult evalSkyCloudMacroVol(
         float3 worldPos,
         float t,
@@ -2664,119 +2501,210 @@ public enum RideShaders {
         texture3d<float> puffVolTex
     ) {
         SkyCloudMacroResult res;
-        float y = worldPos.y;
-        if (y < -200.0 || y > 460.0) {
-            res.density = 0.0;
-            res.margin = -1.0;
-            res.hNorm = (y > 0.0) ? 1.0 : 0.0;
-            res.updraftMS = 0.0;
+        res.density = 0.0;
+        res.margin = -1.0;
+        res.hNorm = (worldPos.y > 0.0) ? 1.0 : 0.0;
+        res.updraftMS = 0.0;
+        if (worldPos.y < -200.0 || worldPos.y > 460.0) {
             return res;
         }
-        constexpr sampler volSampler(coord::normalized, filter::linear, s_address::repeat, t_address::clamp_to_edge, r_address::repeat);
-        const float2 windDir = float2(0.80, -0.60);
-        float pxDeck = wrap6400(worldPos.x + wrap6400(windDir.x * (t * 1.6)));
-        float pzDeck = wrap6400(worldPos.z + wrap6400(windDir.y * (t * 1.6)));
-        float4 dt = deckTowerVolTex.sample(
-            volSampler,
-            float3(pxDeck * (1.0 / 6400.0), (y + 200.0) * (1.0 / 664.0), pzDeck * (1.0 / 6400.0))
-        );
-        float dtDens   = dt.x;
-        float dtMargin = dt.y * 2.0 - 1.0;
-        float dtH      = dt.z;
-
-        float pfDens = 0.0;
-        float pfMargin = -1.0;
-        float pfH = 0.5;
-        if (y > 38.0 && y < 312.0) {
-            float pxPuff = wrap6400(worldPos.x + wrap6400(windDir.x * (t * 4.5)));
-            float pzPuff = wrap6400(worldPos.z + wrap6400(windDir.y * (t * 4.5)));
-            float4 pf = puffVolTex.sample(
-                volSampler,
-                float3(pxPuff * (1.0 / 6400.0), (y - 36.0) * (1.0 / 280.0), pzPuff * (1.0 / 6400.0))
-            );
-            pfDens   = pf.x;
-            pfMargin = pf.y * 2.0 - 1.0;
-            pfH      = pf.z;
-        }
-
-        res.density   = max(dtDens, pfDens);
-        res.margin    = max(dtMargin, pfMargin);
-        float wPuff   = smoothstep(-0.12, 0.12, pfMargin - dtMargin);
-        res.hNorm     = mix(dtH, pfH, wPuff);
-        res.updraftMS = 0.0;
+        SkyCloudLayers l = sampleSkyCloudLayers(worldPos, t, deckTowerVolTex, puffVolTex);
+        res.density = max(l.deck.x, l.puff.x);
+        res.margin  = max(l.deck.y, l.puff.y);
+        res.hNorm   = mix(l.deck.z, l.puff.z, smoothstep(-0.12, 0.12, l.puff.y - l.deck.y));
         return res;
     }
 
-    // Hardware-trilinear multi-scale 3D Worley cauliflower dome (80 m + 40 m + 23 m) & wind-feathered edge wisp
-    // detail sculpted onto the shared macro cloud volume in a SINGLE 3D texture fetch! Strictly periodic mod 6400 m!
-    float sampleSkyCloud3DDensity(
-        float3 worldPos,
-        SkyCloudMacroResult m,
-        float t,
-        float viewDist,
-        bool allowWisps,
+    // Carves cauliflower lobes (80, 40, 20, 10 and 6 m) into one layer's macro shape. `footprint` is the size (m) of the region this
+    // sample stands for; it picks the noise mip, so lobes too small for the step or pixel fade out instead of shimmering.
+    // `lobeScale` 2 halves every lobe, which suits the small puffs (both tile sizes still divide 6400 m).
+    inline float sculptSkyCloud(
+        float3 layerPos,
+        float4 macro,
+        float lobeScale,
+        float footprint,
         texture3d<float> cloudNoise3DTex,
-        thread float& outCreviceAO,
-        thread float& outPrimaryBillow,
-        float wispOffset = 0.0,
-        float cloudEnergy = 0.0
+        thread float& outSculpted,
+        thread float& outBillow
     ) {
-        if (m.margin < -0.30) {
-            outCreviceAO = 1.0;
-            outPrimaryBillow = 0.5;
-            return 0.0;
+        constexpr sampler noiseSampler(coord::normalized, filter::linear, mip_filter::linear, address::repeat);
+        float3 lobePos = layerPos * lobeScale;
+        footprint *= lobeScale;
+        float4 broad = cloudNoise3DTex.sample(noiseSampler, lobePos * float3(1.0 / 640.0, 1.0 / 560.0, 1.0 / 640.0), level(log2(max(footprint, 0.1) * (192.0 / 640.0))));
+        float3 fine = float3(0.5);
+        if (footprint < 24.0) {
+            fine = cloudNoise3DTex.sample(noiseSampler, lobePos * (1.0 / 160.0), level(log2(max(footprint, 0.1) * (192.0 / 160.0)))).rga;
         }
-
-        constexpr sampler cloud3DSampler(coord::normalized, filter::linear, address::repeat);
-        const float2 windDir  = float2(0.80, -0.60);
-        const float2 windPerp = float2(0.60,  0.80);
-        float3 qPos = float3(
-            wrap6400(worldPos.x + wrap6400(windDir.x * (t * 2.0))),
-            worldPos.y,
-            wrap6400(worldPos.z + wrap6400(windDir.y * (t * 2.0)))
-        );
-        qPos.xz -= windDir * (m.hNorm * m.hNorm * 9.0);
-
-        // Single L1-cached hardware-trilinear read (6400 / 640 = 10 exact wraps) delivers 80 m (R), 40 m (G) & 23 m (A) turrets!
-        float4 n3 = cloudNoise3DTex.sample(cloud3DSampler, qPos * float3(1.0 / 640.0, 1.0 / 560.0, 1.0 / 640.0));
-        float bMacro = n3.r;
-        float bMed   = n3.g;
-        float fineW = 1.0 - smoothstep(260.0, 1050.0, viewDist);
-        float billow = clamp(bMacro * 0.44 + bMed * (0.56 - 0.24 * fineW) + n3.a * (0.28 * fineW), 0.0, 1.0);
-        billow = smoothstep(0.08, 0.92, billow);
-        outPrimaryBillow = bMacro * 0.45 + bMed * 0.55;
-
-        float coreSolid = smoothstep(0.48, 0.88, m.density);
-        float sculpted = m.margin + (billow - 0.45) * mix(0.60, 0.32, coreSolid);
-        float baseDens = smoothstep(-0.07, 0.35, sculpted);
-        baseDens = max(baseDens, coreSolid * (0.64 + 0.36 * billow));
-
-        if (worldPos.y < -122.0 && m.density < 0.48) {
-            baseDens *= 0.42;
+        float billow = smoothstep(0.22, 0.78, broad.r * 0.36 + broad.g * 0.24 + fine.r * 0.19 + fine.g * 0.13 + fine.b * 0.08);
+        // Lobes bulge most around the macro surface. They calm down inside, and outside so that no loose balls float off the edge.
+        float amplitude = mix(mix(0.58, 0.95, smoothstep(-0.28, 0.02, macro.y)), 0.45, smoothstep(0.15, 0.60, macro.y));
+        float sculpted = macro.y - 0.10 + (billow - 0.52) * amplitude;
+        // Crisp edges on sunlit crowns, softer ones on the flat bases.
+        float dens = smoothstep(0.0, mix(0.22, 0.10, smoothstep(0.12, 0.38, macro.z)), sculpted);
+        if (layerPos.y < -122.0 && macro.x < 0.48) {
+            dens *= 0.42; // thin shreds on the rift floor
         }
+        outSculpted = sculpted;
+        outBillow = billow;
+        return dens;
+    }
 
-        // Directional wind-feathered edge wisps (exact integer torus wraps under (0.8,-0.6) basis: 5120*3/1280=12, 3840*11/1280=33!)
-        // Monotonic `wispOffset` livens edge-filament wind travel on hard intervals without ever shifting macro cloud bounds!
-        if (allowWisps && sculpted > -0.22 && baseDens < 0.84) {
-            float wispW = 1.0 - smoothstep(200.0, 440.0, viewDist);
-            if (wispW > 0.02) {
-                float2 wf = float2(
-                    (dot(qPos.xz, windDir) + wispOffset * 3.4) * (3.0 / 1280.0),
-                    dot(qPos.xz, windPerp) * (11.0 / 1280.0)
-                );
-                float streak3D = cloudNoise3DTex.sample(cloud3DSampler, float3(wf.x, qPos.y * (1.0 / 110.0), wf.y)).b;
-                float filament = smoothstep(0.24, 0.82, streak3D);
-                filament *= filament;
-                float wispAmp = mix(1.0, 1.24, clamp(cloudEnergy, 0.0, 1.0));
-                float edgeMask = 1.0 - smoothstep(0.18, 0.80, baseDens);
-                baseDens = max(0.0, baseDens - (1.0 - filament) * 0.26 * wispW * edgeMask * wispAmp);
-                float fringe = smoothstep(-0.20, 0.04, sculpted) * (1.0 - smoothstep(0.08, 0.35, sculpted));
-                baseDens += filament * fringe * wispW * 0.32 * wispAmp;
+    // Full cloud density at a point: both layers sculpted in their own frames, denser one wins.
+    inline float skyCloudDensity(
+        SkyCloudLayers l,
+        float footprint,
+        float cullMargin,
+        texture3d<float> cloudNoise3DTex,
+        thread float& outSculpted,
+        thread float& outBillow
+    ) {
+        float dens = 0.0;
+        outSculpted = -1.0;
+        outBillow = 0.5;
+        if (l.deck.y > cullMargin) {
+            dens = sculptSkyCloud(l.deckPos, l.deck, 1.0, footprint, cloudNoise3DTex, outSculpted, outBillow);
+        }
+        if (l.puff.y > cullMargin) {
+            float sculpted, billow;
+            float puffDens = sculptSkyCloud(l.puffPos, l.puff, kSkyCloudPuffLobeScale, footprint, cloudNoise3DTex, sculpted, billow);
+            dens = max(dens, puffDens);
+            if (sculpted > outSculpted) {
+                outSculpted = sculpted;
+                outBillow = billow;
             }
         }
+        return dens;
+    }
 
-        outCreviceAO = clamp(0.16 + 0.84 * smoothstep(0.08, 0.88, billow) * (0.28 + 0.72 * m.hNorm), 0.14, 1.0);
-        return clamp(baseDens, 0.0, 1.0);
+    // Wind-feathered edge wisps near the camera (exact integer torus wraps under the (0.8,-0.6) basis: 5120*3/1280=12, 3840*11/1280=33).
+    // `wispOffset` only grows, so workouts can liven the filaments without ever moving a cloud.
+    inline float feathersSkyCloudEdge(
+        float dens,
+        float sculpted,
+        float3 layerPos,
+        float viewDist,
+        float wispOffset,
+        float cloudEnergy,
+        texture3d<float> cloudNoise3DTex
+    ) {
+        float wispW = 1.0 - smoothstep(200.0, 440.0, viewDist);
+        if (wispW <= 0.02 || sculpted <= -0.22 || dens >= 0.84) {
+            return dens;
+        }
+        constexpr sampler noiseSampler(coord::normalized, filter::linear, mip_filter::linear, address::repeat);
+        const float2 windPerp = float2(0.60, 0.80);
+        float2 wf = float2(
+            (dot(layerPos.xz, kSkyCloudWindDir) + wispOffset * 3.4) * (3.0 / 1280.0),
+            dot(layerPos.xz, windPerp) * (11.0 / 1280.0)
+        );
+        float streak = cloudNoise3DTex.sample(noiseSampler, float3(wf.x, layerPos.y * (1.0 / 110.0), wf.y), level(0.0)).b;
+        float filament = smoothstep(0.24, 0.82, streak);
+        filament *= filament;
+        float wispAmp = mix(1.0, 1.24, clamp(cloudEnergy, 0.0, 1.0));
+        float edgeMask = 1.0 - smoothstep(0.18, 0.80, dens);
+        dens = max(0.0, dens - (1.0 - filament) * 0.26 * wispW * edgeMask * wispAmp);
+        float fringe = smoothstep(-0.20, 0.04, sculpted) * (1.0 - smoothstep(0.08, 0.35, sculpted));
+        return clamp(dens + filament * fringe * wispW * 0.32 * wispAmp, 0.0, 1.0);
+    }
+
+    inline float skyCloudCreviceAO(float billow, float hNorm) {
+        return clamp(0.16 + 0.84 * smoothstep(0.08, 0.88, billow) * (0.28 + 0.72 * hNorm), 0.14, 1.0);
+    }
+
+    // Weighted share of cloud on the 400 m toward the sun, detail included. The weight 0.055 / (1 + d/45) per metre fades with distance,
+    // standing in for light scattered back into the beam. Samples are spaced so each carries the same weight, so the result is a plain mean.
+    kernel void bakeSkyCloudSunlight(
+        texture3d<float> macroVol [[texture(0)]],
+        texture3d<float> cloudNoise3DTex [[texture(1)]],
+        texture3d<float, access::write> outLight [[texture(2)]],
+        constant uint& layer [[buffer(0)]],
+        constant float4& sunDir [[buffer(1)]],
+        uint3 gid [[thread_position_in_grid]]
+    ) {
+        constexpr sampler volSampler(coord::normalized, filter::linear, s_address::repeat, t_address::clamp_to_edge, r_address::repeat);
+        float3 uvw = (float3(gid) + 0.5) / float3(outLight.get_width(), outLight.get_height(), outLight.get_depth());
+        bool isPuff = (layer == 1u);
+        float3 pos = float3(
+            uvw.x * 6400.0,
+            isPuff ? (kSkyCloudPuffLightMinY + uvw.y * kSkyCloudPuffLightSpanY) : (kSkyCloudDeckVolMinY + uvw.y * kSkyCloudDeckVolSpanY),
+            uvw.z * 6400.0
+        );
+        const int kSteps = 24;
+        const float kLogSpan = 2.2907; // ln(1 + 400/45)
+        float sum = 0.0;
+        for (int i = 0; i < kSteps; i++) {
+            float d = 45.0 * (exp((float(i) + 0.5) * (kLogSpan / float(kSteps))) - 1.0);
+            float3 q = pos + sunDir.xyz * d;
+            float3 quvw = isPuff ? skyCloudPuffUVW(q) : skyCloudDeckUVW(q);
+            if (quvw.y < 0.0 || quvw.y > 1.0) { continue; }
+            float4 macro = macroVol.sample(volSampler, quvw, level(0.0));
+            macro.y = macro.y * 2.0 - 1.0;
+            if (macro.y > kSkyCloudCullMargin) {
+                float sculpted, billow;
+                sum += sculptSkyCloud(q, macro, isPuff ? kSkyCloudPuffLobeScale : 1.0, 4.0 + d * 0.08, cloudNoise3DTex, sculpted, billow);
+            }
+        }
+        outLight.write(float4(sum / float(kSteps)), gid);
+    }
+
+    // Optical depth from a point toward the sun through both layers.
+    inline float skyCloudSunTau(
+        float3 deckPos,
+        float3 puffPos,
+        texture3d<float> deckLightTex,
+        texture3d<float> puffLightTex
+    ) {
+        constexpr sampler volSampler(coord::normalized, filter::linear, s_address::repeat, t_address::clamp_to_edge, r_address::repeat);
+        float tau = 0.0;
+        if (deckPos.y < kSkyCloudDeckVolMinY + kSkyCloudDeckVolSpanY) {
+            tau += deckLightTex.sample(volSampler, skyCloudDeckUVW(deckPos), level(0.0)).r;
+        }
+        if (puffPos.y < kSkyCloudPuffLightMinY + kSkyCloudPuffLightSpanY) {
+            float3 uvw = float3(puffPos.x * (1.0 / 6400.0), (puffPos.y - kSkyCloudPuffLightMinY) * (1.0 / kSkyCloudPuffLightSpanY), puffPos.z * (1.0 / 6400.0));
+            tau += puffLightTex.sample(volSampler, uvw, level(0.0)).r;
+        }
+        return min(tau, 1.0) * kSkyCloudFullSunTau;
+    }
+
+    // Cloud shadow on islands, wildlife and the aircraft: the same baked sunlight that shades the clouds, so shadows always match them.
+    float evalSkyIslandsCloudShadow(float3 worldPos, float t, texture3d<float> deckLightTex, texture3d<float> puffLightTex) {
+        float tau = skyCloudSunTau(skyCloudDeckFrame(worldPos, t), skyCloudPuffFrame(worldPos, t), deckLightTex, puffLightTex);
+        return mix(0.22, 1.0, exp(-tau * 2.4));
+    }
+
+    // Distance between consecutive rungs of the ladder every cloud ray samples on. It depends on distance alone.
+    inline float skyCloudRung(float s, float scale) {
+        return clamp((1.5 + s * 0.0125) * scale, 1.5, 48.0);
+    }
+
+    // Sunward optical depth for shading a visible cloud sample: one detailed tap close by keeps each lobe crisp, and the baked
+    // light volume supplies everything further along the beam.
+    inline float skyCloudShadingSunTau(
+        SkyCloudLayers l,
+        float billowHere,
+        float3 worldPos,
+        float t,
+        float3 sunD,
+        float footprint,
+        float viewDist,
+        texture3d<float> cloudNoise3DTex,
+        texture3d<float> deckTowerVolTex,
+        texture3d<float> puffVolTex,
+        texture3d<float> deckLightTex,
+        texture3d<float> puffLightTex
+    ) {
+        const float kNearTap = 9.0;
+        const float kNearSpan = 20.0;
+        float farTau = skyCloudSunTau(l.deckPos + sunD * kNearSpan, l.puffPos + sunD * kNearSpan, deckLightTex, puffLightTex);
+        float nearW = 1.0 - smoothstep(1200.0, 2000.0, viewDist);
+        float nearTau = 0.45;
+        if (nearW > 0.0) {
+            SkyCloudLayers ln = sampleSkyCloudLayers(worldPos + sunD * kNearTap, t, deckTowerVolTex, puffVolTex);
+            float sculpted, billow;
+            float dens = skyCloudDensity(ln, footprint, kSkyCloudCullMargin, cloudNoise3DTex, sculpted, billow);
+            nearTau = mix(nearTau, dens * (0.90 + 2.2 * max(0.0, billow - billowHere)), nearW);
+        }
+        return nearTau + farTau;
     }
 
     // Physically-inspired multiple-scattering daylight shading for 3D volumetric clouds:
@@ -2790,10 +2718,7 @@ public enum RideShaders {
         float stepTau,
         float viewDist,
         float camImmersion,
-        float d0,
-        float d1,
-        float d2,
-        float billowSlopeShadow,
+        float sunTau,
         float sunDot,
         float phasePrimary,
         float phaseMulti,
@@ -2803,7 +2728,7 @@ public enum RideShaders {
     ) {
         float e = clamp(cloudEnergy, 0.0, 1.15);
         float macroSelfShadow = (1.0 - m.hNorm) * 1.10 + (1.0 - creviceAO) * 1.15;
-        float lightTau = d0 * 1.35 + d1 * 1.72 + d2 * 1.80 + billowSlopeShadow + macroSelfShadow;
+        float lightTau = sunTau + macroSelfShadow;
 
         float attenPrimary = exp(-lightTau);
         float attenMulti   = exp(-lightTau * 0.38) * 0.34;
@@ -3490,7 +3415,9 @@ public enum RideShaders {
         texture2d_array<float> worldAlbedoArray [[texture(1)]],
         texture2d_array<float> worldNormalArray [[texture(2)]],
         texture2d_array<float> worldArmArray [[texture(3)]],
-        texture2d<float> customJerseyTex [[texture(7)]]
+        texture2d<float> customJerseyTex [[texture(7)]],
+        texture3d<float> skyCloudDeckLightTex [[texture(8)]],
+        texture3d<float> skyCloudPuffLightTex [[texture(9)]]
     ) {
         int style = int(round(u.forwardDir.w));
         int matID = int(round(in.extra.x));
@@ -3804,7 +3731,7 @@ public enum RideShaders {
                 float rawShadow = sampleShadow(in.worldPos, n, sunD, in.viewDist, u, shadowMap, 0.055);
                 // Skip 3D cloud-shadow volume taps on already-shadowed surfaces and downward-facing cliff undersides
                 bool canReceiveSun = (rawShadow > 0.015) && (isCliff < 0.5 ? (dot(n, sunD) > -0.18) : (dot(n, sunD) > -0.45));
-                float cloudShadow = canReceiveSun ? evalSkyIslandsCloudShadow(in.worldPos, sunD, t) : 1.0;
+                float cloudShadow = canReceiveSun ? evalSkyIslandsCloudShadow(in.worldPos, t, skyCloudDeckLightTex, skyCloudPuffLightTex) : 1.0;
                 float shadow = rawShadow * cloudShadow;
                 // Floating Sky Island: use wrap-invariant canonical `in.localPos` for all procedural detail & PBR UVs!
                 float2 wp = in.localPos.xz;
@@ -4033,7 +3960,7 @@ public enum RideShaders {
                 }
             } else {
                 // Gossamer cyclist & aircraft PBR under crisp bright high-altitude daylight sunshine + real 3D cloud shadows!
-                float cloudShadow = evalSkyIslandsCloudShadow(in.worldPos, sunD, t);
+                float cloudShadow = evalSkyIslandsCloudShadow(in.worldPos, t, skyCloudDeckLightTex, skyCloudPuffLightTex);
                 float shadow = sampleShadow(in.worldPos, n, sunD, in.viewDist, u, shadowMap, (matID == 5) ? 0.036 : 0.055);
                 col = evalCyclistPBR(in, n, viewDir, sunD, sunLight, shadow, cloudShadow, activeZoneCol, u, customJerseyTex, true);
             }
@@ -4821,7 +4748,9 @@ public enum RideShaders {
         texture2d_array<float> worldArmArray [[texture(3)]],
         texture2d_array<float> foliageAlbedoArray [[texture(4)]],
         texture2d_array<float> foliageNormalArray [[texture(5)]],
-        texture2d_array<float> foliageArmArray [[texture(6)]]
+        texture2d_array<float> foliageArmArray [[texture(6)]],
+        texture3d<float> skyCloudDeckLightTex [[texture(8)]],
+        texture3d<float> skyCloudPuffLightTex [[texture(9)]]
     ) {
         int style = int(round(u.forwardDir.w));
         bool isAlpine = (style == 1);
@@ -4844,7 +4773,7 @@ public enum RideShaders {
         bool useAlpineIBL = isAlpine || isSkyIslands;
         float3 sunLight = isSkyIslands ? float3(3.45, 3.36, 3.12) : (isAlpine ? float3(3.35, 3.18, 2.82) : float3(3.25, 2.92, 2.24));
         float3 skyAmb = isSkyIslands ? (evalDiffuseIBL(n, true) * float3(1.02, 1.06, 1.12)) : evalDiffuseIBL(n, isAlpine);
-        float dapple = isSkyIslands ? evalSkyIslandsCloudShadow(in.worldPos, sunD, t) : evalWorldCloudShadow(in.worldPos, sunD, t, isAlpine);
+        float dapple = isSkyIslands ? evalSkyIslandsCloudShadow(in.worldPos, t, skyCloudDeckLightTex, skyCloudPuffLightTex) : evalWorldCloudShadow(in.worldPos, sunD, t, isAlpine);
         // Foliage gets softer normal-offset shadow lookup so translucent leaves/needles never self-shadow harshly
         float shadowNormOff = (matID == 11 || matID == 12 || matID == 13 || matID == 15) ? 0.06 : 0.16;
         float rawShadow = sampleShadow(in.worldPos, (matID == 11 || matID == 12 || matID == 13 || matID == 15) ? float3(0, 1, 0) : n, sunD, in.viewDist, u, shadowMap, shadowNormOff);
@@ -6599,7 +6528,9 @@ public enum RideShaders {
         WildlifeOut in [[stage_in]],
         bool isFrontFacing [[front_facing]],
         constant RideUniforms& u [[buffer(0)]],
-        depth2d_array<float> shadowMap [[texture(0)]]
+        depth2d_array<float> shadowMap [[texture(0)]],
+        texture3d<float> skyCloudDeckLightTex [[texture(8)]],
+        texture3d<float> skyCloudPuffLightTex [[texture(9)]]
     ) {
         if (in.distFade <= 0.004) { discard_fragment(); }
         if (in.distFade < 0.995) {
@@ -6654,7 +6585,7 @@ public enum RideShaders {
             shadow = sampleShadow(in.worldPos, nGeom, sunD, in.viewDist, u, shadowMap, 0.065);
         }
         if (isSkyIslands) {
-            shadow *= evalSkyIslandsCloudShadow(in.worldPos, sunD, u.cameraPos.w);
+            shadow *= evalSkyIslandsCloudShadow(in.worldPos, u.cameraPos.w, skyCloudDeckLightTex, skyCloudPuffLightTex);
         }
         float riderShadow = mix(0.40, 1.0, shadow);
 
@@ -8059,7 +7990,9 @@ public enum RideShaders {
         texture2d<float> normalTex [[texture(2)]],
         texture2d<float> metallicRoughnessTex [[texture(3)]],
         texture2d<float> occlusionTex [[texture(4)]],
-        texture2d<float> emissiveTex [[texture(5)]]
+        texture2d<float> emissiveTex [[texture(5)]],
+        texture3d<float> skyCloudDeckLightTex [[texture(8)]],
+        texture3d<float> skyCloudPuffLightTex [[texture(9)]]
     ) {
         float fade = clamp(in.distFade, 0.0, 1.0);
         if (fade <= 0.004) { discard_fragment(); }
@@ -8119,7 +8052,7 @@ public enum RideShaders {
         float3 sunLight = isSkyIslands ? float3(3.45, 3.36, 3.12) : (isAlpine ? float3(3.35, 3.18, 2.82) : float3(3.25, 2.92, 2.24));
         float shadow = sampleShadow(in.worldPos, geomN, sunD, in.viewDist, u, shadowMap, 0.052);
         if (isSkyIslands) {
-            shadow *= evalSkyIslandsCloudShadow(in.worldPos, sunD, u.cameraPos.w);
+            shadow *= evalSkyIslandsCloudShadow(in.worldPos, u.cameraPos.w, skyCloudDeckLightTex, skyCloudPuffLightTex);
         }
 
         // Cook-Torrance GGX Direct Sun BRDF (calibrated to match Ride's linear HDR irradiance scale!)
@@ -8174,7 +8107,7 @@ public enum RideShaders {
         float4x4 invViewProjection; // Camera-relative inverse VP (camera at origin -> exact float32 ray reconstruction!)
         float4 cameraPosAndTime;    // xyz = camera world pos, w = visualTime
         float4 sunDirAndNearSplit;  // xyz = normalized sunDir, w = nearSplitDist (18.0 m)
-        float4 fullResAndFrame;     // xy = fullW, fullH, z = frameIndex (0 when TAA off), w = maxSteps (20/28/36)
+        float4 fullResAndFrame;     // xy = fullW, fullH, z = frameIndex (0 when TAA off), w = ladder scale (1 = finest)
         float4 halfResAndFarZ;      // xy = halfW, halfH, z = farZ (4500.0 m), w = enableTAA (0 or 1)
         float4 cloudImmersion;      // x = camImmersion [0..1], y = workoutEffort [0..1], z = signed transitionPulse (+swell/-calm), w = wispPhaseOffset
     };
@@ -8192,6 +8125,8 @@ public enum RideShaders {
         texture3d<float> cloudNoise3DTex [[texture(1)]],
         texture3d<float> deckTowerVolTex [[texture(2)]],
         texture3d<float> puffVolTex [[texture(3)]],
+        texture3d<float> deckLightTex [[texture(4)]],
+        texture3d<float> puffLightTex [[texture(5)]],
         constant SkyCloudVolumeParams& p [[buffer(0)]]
     ) {
         SkyCloudHalfOut out;
@@ -8222,6 +8157,7 @@ public enum RideShaders {
 
         float3 farRel = reconstructCamRelFromDepth(in.uv, 0.0, p.invViewProjection);
         float3 rayDir = normalize(farRel);
+        float pixelAngle = length(dfdy(rayDir));
         float sceneDist = farZ;
         if (chosenZ > 1e-6) {
             float3 sceneRel = reconstructCamRelFromDepth(in.uv, chosenZ, p.invViewProjection);
@@ -8259,9 +8195,6 @@ public enum RideShaders {
             return out;
         }
 
-        int maxCloudSteps = clamp(int(round(p.fullResAndFrame.w)), 16, 64);
-        int maxIter = max(112, maxCloudSteps * 4);
-        float stepScale = 36.0 / float(maxCloudSteps);
         float cosTheta = dot(rayDir, sunD);
         float sunDot = max(0.0, cosTheta);
         float phaseFwd  = hgPhase(cosTheta, 0.70);
@@ -8281,86 +8214,69 @@ public enum RideShaders {
         float distWeightSum = 0.0;
         float avgDist = 0.0;
 
-        float firstDt = clamp((4.6 + tEnter * 0.044) * stepScale, 4.6, 105.0);
-        float s = tEnter + ign * min(firstDt, tExit - tEnter);
+        float rungScale = clamp(p.fullResAndFrame.w, 0.5, 4.0);
+        float s = tEnter + ign * min(skyCloudRung(tEnter, rungScale), tExit - tEnter);
         const float sigmaExt = 0.056;
         float camImmersion = p.cloudImmersion.x;
         float cloudEnergy = clamp(p.cloudImmersion.y + max(0.0, p.cloudImmersion.z) * 0.28 - max(0.0, -p.cloudImmersion.z) * 0.22, 0.0, 1.15);
         float wispOffset = p.cloudImmersion.w;
-        constexpr sampler cloud3DSampler(coord::normalized, filter::linear, address::repeat);
-        const float2 windDir = float2(0.80, -0.60);
 
-        // Count ONLY contributing cloud integration steps (`dens > 0.004`) against `maxCloudSteps`, with a bounded
-        // `maxIter` traversal budget so grazing-deck transparent skirts NEVER exhaust the budget before distant towers!
-        int cloudStepsUsed = 0;
-        for (int iter = 0; iter < maxIter && cloudStepsUsed < maxCloudSteps && s < tExit; iter++) {
-            float baseDt = clamp((4.6 + s * 0.044) * stepScale, 4.6, 105.0);
-            float dt = min(baseDt, tExit - s);
+        // Every ray samples the same distance ladder (plus its own jitter). Clear air may only skip whole rungs, never move them, and only
+        // rungs the baked clearance proves empty. The image is therefore the same with or without skipping; jumping to arbitrary
+        // distances instead makes neighbouring columns sample a tower at different depths and draws sliding vertical curtains.
+        const int kMaxSamples = 320; // 18 m to 4400 m is 282 rungs at the finest scale, even if nothing is skipped
+        for (int i = 0; i < kMaxSamples && s < tExit; i++) {
+            float rung = skyCloudRung(s, rungScale);
+            float dt = min(rung, tExit - s);
             float sampleDist = s + 0.5 * dt;
             float3 sampleP = camPos + rayDir * sampleDist;
+            s += rung;
 
-            SkyCloudMacroResult m = evalSkyCloudMacroVol(sampleP, t, deckTowerVolTex, puffVolTex);
-            if (m.margin < -0.32) {
-                // Every ray walks the same distance ladder (jitter aside), so neighbouring pixels sample a cloud at matching depths.
-                // Variable-length empty-space jumps broke that: a 2D clearance map made adjacent columns land at different
-                // depths, which showed up as vertical curtains sliding across the towers.
-                s += dt;
+            SkyCloudLayers l = sampleSkyCloudLayers(sampleP, t, deckTowerVolTex, puffVolTex);
+            bool allowWisps = (camImmersion < 0.55 && sampleDist < 440.0);
+            float cullMargin = allowWisps ? kSkyCloudWispCullMargin : kSkyCloudCullMargin;
+            if (max(l.deck.y, l.puff.y) < cullMargin) {
+                float clearUntil = sampleDist + min(l.deck.w, l.puff.w);
+                float next = skyCloudRung(s, rungScale);
+                while (s + 0.5 * next < clearUntil && s < tExit) {
+                    s += next;
+                    next = skyCloudRung(s, rungScale);
+                }
                 continue;
             }
 
-            float creviceAO = 1.0;
-            float b0Here = 0.5;
-            bool allowWisps = (camImmersion < 0.55 && sampleDist < 420.0);
-            float dens = sampleSkyCloud3DDensity(sampleP, m, t, sampleDist, allowWisps, cloudNoise3DTex, creviceAO, b0Here, wispOffset, cloudEnergy);
-            if (dens > 0.004) {
-                cloudStepsUsed++;
-                float stepTau = dens * dt * sigmaExt;
-                float stepTrans = exp(-stepTau);
-                float contribW = transmittance * (1.0 - stepTrans);
-                float distLod = smoothstep(180.0, 1800.0, sampleDist);
+            float footprint = max(sampleDist * pixelAngle, 0.35 * dt);
+            float sculpted, billow;
+            float dens = skyCloudDensity(l, footprint, cullMargin, cloudNoise3DTex, sculpted, billow);
+            bool puffWins = (l.puff.y > l.deck.y);
+            if (allowWisps) {
+                dens = feathersSkyCloudEdge(dens, sculpted, puffWins ? l.puffPos : l.deckPos, sampleDist, wispOffset, cloudEnergy, cloudNoise3DTex);
+            }
+            if (dens <= 0.004) { continue; }
 
-                float l0 = mix(14.0, 30.0, distLod);
-                float l1 = mix(46.0, 92.0, distLod);
-                float l2 = mix(135.0, 235.0, distLod);
-                float3 p0 = sampleP + sunD * l0;
-                SkyCloudMacroResult m0 = evalSkyCloudMacroVol(p0, t, deckTowerVolTex, puffVolTex);
-                float d0 = m0.density;
-                float billowSlopeShadow = 0.0;
-                if (distLod < 0.86) {
-                    float3 q0 = float3(
-                        wrap6400(p0.x + wrap6400(windDir.x * (t * 2.0))),
-                        p0.y,
-                        wrap6400(p0.z + wrap6400(windDir.y * (t * 2.0)))
-                    );
-                    float4 nSun = cloudNoise3DTex.sample(cloud3DSampler, q0 * float3(1.0 / 640.0, 1.0 / 560.0, 1.0 / 640.0));
-                    float bCombSun = nSun.r * 0.45 + nSun.g * 0.55;
-                    if (m0.margin > -0.30) {
-                        float sc0 = m0.margin + (smoothstep(0.08, 0.92, bCombSun) - 0.45) * 0.56;
-                        d0 = mix(smoothstep(-0.07, 0.35, sc0), d0, distLod);
-                    }
-                    billowSlopeShadow = max(0.0, bCombSun - b0Here) * 2.30 * (1.0 - distLod * 0.35);
-                }
-                float d1 = evalSkyCloudMacroVol(sampleP + sunD * l1, t, deckTowerVolTex, puffVolTex).density;
-                float d2 = evalSkyCloudMacroVol(sampleP + sunD * l2, t, deckTowerVolTex, puffVolTex).density;
+            SkyCloudMacroResult m;
+            m.density = dens;
+            m.margin = max(l.deck.y, l.puff.y);
+            m.hNorm = mix(l.deck.z, l.puff.z, smoothstep(-0.12, 0.12, l.puff.y - l.deck.y));
+            m.updraftMS = 0.0;
 
-                float3 stepRad = evalSkyCloudShading(
-                    m, dens, creviceAO, b0Here, stepTau, sampleDist, camImmersion,
-                    d0, d1, d2, billowSlopeShadow,
-                    sunDot, phasePrimary, phaseMulti, sunGlowPow, rimSunPow,
-                    cloudEnergy
-                );
-                accumLight += contribW * stepRad;
-                avgDist += sampleDist * contribW;
-                distWeightSum += contribW;
-                transmittance *= stepTrans;
-                if (transmittance < 0.025) {
-                    transmittance = 0.0;
-                    break;
-                }
-                s += dt;
-            } else {
-                // Transparent cloud-skirt air: keep exact step spacing without burning contributing step budget
-                s += dt;
+            float stepTau = dens * dt * sigmaExt;
+            float stepTrans = exp(-stepTau);
+            float contribW = transmittance * (1.0 - stepTrans);
+            float sunTau = skyCloudShadingSunTau(l, billow, sampleP, t, sunD, footprint, sampleDist, cloudNoise3DTex, deckTowerVolTex, puffVolTex, deckLightTex, puffLightTex);
+            float3 stepRad = evalSkyCloudShading(
+                m, dens, skyCloudCreviceAO(billow, m.hNorm), billow, stepTau, sampleDist, camImmersion,
+                sunTau,
+                sunDot, phasePrimary, phaseMulti, sunGlowPow, rimSunPow,
+                cloudEnergy
+            );
+            accumLight += contribW * stepRad;
+            avgDist += sampleDist * contribW;
+            distWeightSum += contribW;
+            transmittance *= stepTrans;
+            if (transmittance < 0.025) {
+                transmittance = 0.0;
+                break;
             }
         }
 
@@ -8564,6 +8480,8 @@ public enum RideShaders {
         texture3d<float> cloudNoise3DTex [[texture(1)]],
         texture3d<float> deckTowerVolTex [[texture(2)]],
         texture3d<float> puffVolTex [[texture(3)]],
+        texture3d<float> deckLightTex [[texture(4)]],
+        texture3d<float> puffLightTex [[texture(5)]],
         constant SkyCloudVolumeParams& p [[buffer(0)]]
     ) {
         uint2 fullDim = uint2(max(1u, fullDepthTex.get_width()), max(1u, fullDepthTex.get_height()));
@@ -8590,38 +8508,8 @@ public enum RideShaders {
             return float4(0.0, 0.0, 0.0, 1.0);
         }
 
-        // Fast 3-point hardware-trilinear 3D macro volume evaluation across the <= 17.6 m near wedge
-        float tMid = 0.5 * (tStart + tEnd);
-        float3 midP = camPos + rayDir * tMid;
-        SkyCloudMacroResult mStart = evalSkyCloudMacroVol(camPos + rayDir * tStart, t, deckTowerVolTex, puffVolTex);
-        SkyCloudMacroResult mMid   = evalSkyCloudMacroVol(midP,                     t, deckTowerVolTex, puffVolTex);
-        SkyCloudMacroResult mEnd   = evalSkyCloudMacroVol(camPos + rayDir * tEnd,   t, deckTowerVolTex, puffVolTex);
-        if (max(mStart.margin, max(mMid.margin, mEnd.margin)) < -0.34) {
-            return float4(0.0, 0.0, 0.0, 1.0);
-        }
-
-        // Evaluate directional sun-shadow optical depth ONCE per ray at the midpoint via 3D LUT (barely varies across <= 17.6 m!)
-        constexpr sampler cloud3DSampler(coord::normalized, filter::linear, address::repeat);
-        const float2 windDir = float2(0.80, -0.60);
-        float3 p0 = midP + sunD * 14.0;
-        SkyCloudMacroResult m0 = evalSkyCloudMacroVol(p0, t, deckTowerVolTex, puffVolTex);
-        float d0 = m0.density;
-        float3 q0 = float3(
-            wrap6400(p0.x + wrap6400(windDir.x * (t * 2.0))),
-            p0.y,
-            wrap6400(p0.z + wrap6400(windDir.y * (t * 2.0)))
-        );
-        float4 nSun = cloudNoise3DTex.sample(cloud3DSampler, q0 * float3(1.0 / 640.0, 1.0 / 560.0, 1.0 / 640.0));
-        float bCombSun = nSun.r * 0.45 + nSun.g * 0.55;
-        if (m0.margin > -0.30) {
-            float sc0 = m0.margin + (smoothstep(0.08, 0.92, bCombSun) - 0.45) * 0.56;
-            d0 = smoothstep(-0.07, 0.35, sc0);
-        }
         float camImmersion = p.cloudImmersion.x;
         float cloudEnergy = clamp(p.cloudImmersion.y + max(0.0, p.cloudImmersion.z) * 0.28 - max(0.0, -p.cloudImmersion.z) * 0.22, 0.0, 1.15);
-        float wispOffset = p.cloudImmersion.w;
-        float d1 = evalSkyCloudMacroVol(midP + sunD * 46.0, t, deckTowerVolTex, puffVolTex).density;
-        float d2 = evalSkyCloudMacroVol(midP + sunD * 135.0, t, deckTowerVolTex, puffVolTex).density;
 
         float cosTheta = dot(rayDir, sunD);
         float sunDot = max(0.0, cosTheta);
@@ -8637,7 +8525,7 @@ public enum RideShaders {
             ? fract(ignBase + 0.61803399 * p.fullResAndFrame.z)
             : ignBase;
 
-        const int NEAR_STEPS = 6;
+        const int NEAR_STEPS = 8;
         float span = tEnd - tStart;
         float dt = span / float(NEAR_STEPS);
         float s = tStart + ign * dt;
@@ -8645,45 +8533,35 @@ public enum RideShaders {
 
         float3 accumLight = float3(0.0);
         float transmittance = 1.0;
+        float sunTau = -1.0; // sunlight barely varies across this short wedge: evaluated once, at the first cloudy sample
 
         for (int i = 0; i < NEAR_STEPS; i++) {
-            float u = clamp((s - tStart) / max(span, 1e-4), 0.0, 1.0);
-            SkyCloudMacroResult m;
-            if (u < 0.5) {
-                float k = u * 2.0;
-                m.density   = mix(mStart.density, mMid.density, k);
-                m.margin    = mix(mStart.margin,  mMid.margin,  k);
-                m.hNorm     = mix(mStart.hNorm,   mMid.hNorm,   k);
+            float3 sampleP = camPos + rayDir * s;
+            SkyCloudLayers l = sampleSkyCloudLayers(sampleP, t, deckTowerVolTex, puffVolTex);
+            float sculpted, billow;
+            float dens = skyCloudDensity(l, 1.2, kSkyCloudCullMargin, cloudNoise3DTex, sculpted, billow);
+            if (dens > 0.004) {
+                if (sunTau < 0.0) {
+                    sunTau = skyCloudShadingSunTau(l, billow, sampleP, t, sunD, 1.2, s, cloudNoise3DTex, deckTowerVolTex, puffVolTex, deckLightTex, puffLightTex);
+                }
+                SkyCloudMacroResult m;
+                m.density = dens;
+                m.margin = max(l.deck.y, l.puff.y);
+                m.hNorm = mix(l.deck.z, l.puff.z, smoothstep(-0.12, 0.12, l.puff.y - l.deck.y));
                 m.updraftMS = 0.0;
-            } else {
-                float k = (u - 0.5) * 2.0;
-                m.density   = mix(mMid.density, mEnd.density, k);
-                m.margin    = mix(mMid.margin,  mEnd.margin,  k);
-                m.hNorm     = mix(mMid.hNorm,   mEnd.hNorm,   k);
-                m.updraftMS = 0.0;
-            }
-            if (m.margin > -0.30) {
-                float3 sampleP = camPos + rayDir * s;
-                float creviceAO = 1.0;
-                float b0Here = 0.5;
-                float dens = sampleSkyCloud3DDensity(sampleP, m, t, s, false, cloudNoise3DTex, creviceAO, b0Here, wispOffset, cloudEnergy);
-                if (dens > 0.004) {
-                    float stepTau = dens * dt * sigmaExt;
-                    float billowSlopeShadow = max(0.0, bCombSun - b0Here) * 2.30;
-                    float3 stepRad = evalSkyCloudShading(
-                        m, dens, creviceAO, b0Here, stepTau, s, camImmersion,
-                        d0, d1, d2, billowSlopeShadow,
-                        sunDot, phasePrimary, phaseMulti, sunGlowPow, rimSunPow,
-                        cloudEnergy
-                    );
-
-                    float stepTrans = exp(-stepTau);
-                    accumLight += transmittance * stepRad * (1.0 - stepTrans);
-                    transmittance *= stepTrans;
-                    if (transmittance < 0.03) {
-                        transmittance = 0.0;
-                        break;
-                    }
+                float stepTau = dens * dt * sigmaExt;
+                float3 stepRad = evalSkyCloudShading(
+                    m, dens, skyCloudCreviceAO(billow, m.hNorm), billow, stepTau, s, camImmersion,
+                    sunTau,
+                    sunDot, phasePrimary, phaseMulti, sunGlowPow, rimSunPow,
+                    cloudEnergy
+                );
+                float stepTrans = exp(-stepTau);
+                accumLight += transmittance * stepRad * (1.0 - stepTrans);
+                transmittance *= stepTrans;
+                if (transmittance < 0.03) {
+                    transmittance = 0.0;
+                    break;
                 }
             }
             s += dt;
@@ -8713,6 +8591,8 @@ public enum RideShaders {
         WorldOut in,
         constant RideUniforms& u,
         bool applyCloudShadow,
+        texture3d<float> skyCloudDeckLightTex,
+        texture3d<float> skyCloudPuffLightTex,
         thread float3& outCol,
         thread float& outAlpha
     ) {
@@ -8729,7 +8609,7 @@ public enum RideShaders {
         float alpha = 0.0;
         float currentProminence = clamp(u.shadowCascadeParams.w > 0.0 ? u.shadowCascadeParams.w : 1.0, 0.5, 2.5);
         float currentBoost = clamp((currentProminence - 1.0) / 1.5, 0.0, 1.0);
-        float cloudShadow = applyCloudShadow ? evalSkyIslandsCloudShadow(in.worldPos, sunD, t) : 1.0;
+        float cloudShadow = applyCloudShadow ? evalSkyIslandsCloudShadow(in.worldPos, t, skyCloudDeckLightTex, skyCloudPuffLightTex) : 1.0;
 
         if (kind == 0) {
             // Plunging Sky Island Waterfall Curtain: bright daylight turquoise aerated plumes & sparkling white spray!
@@ -8968,12 +8848,14 @@ public enum RideShaders {
     // Main-pass Sky Islands pond/brook shader & direct unit-test entrypoint (preserves exact prominence/alpha contract).
     fragment SceneFragOut skyEffectsFragment(
         WorldOut in [[stage_in]],
-        constant RideUniforms& u [[buffer(0)]]
+        constant RideUniforms& u [[buffer(0)]],
+        texture3d<float> skyCloudDeckLightTex [[texture(8)]],
+        texture3d<float> skyCloudPuffLightTex [[texture(9)]]
     ) {
         float3 col = float3(0.0);
         float alpha = 0.0;
         int kind = int(round(in.extra.x));
-        if (!evalSkyEffectsRaw(in, u, kind == 6, col, alpha)) {
+        if (!evalSkyEffectsRaw(in, u, kind == 6, skyCloudDeckLightTex, skyCloudPuffLightTex, col, alpha)) {
             discard_fragment();
         }
         SceneFragOut out;
@@ -8991,11 +8873,13 @@ public enum RideShaders {
         WorldOut in [[stage_in]],
         texture3d<float> deckTowerVolTex [[texture(0)]],
         texture3d<float> puffVolTex [[texture(1)]],
-        constant RideUniforms& u [[buffer(0)]]
+        constant RideUniforms& u [[buffer(0)]],
+        texture3d<float> skyCloudDeckLightTex [[texture(8)]],
+        texture3d<float> skyCloudPuffLightTex [[texture(9)]]
     ) {
         float3 col = float3(0.0);
         float alpha = 0.0;
-        if (!evalSkyEffectsRaw(in, u, true, col, alpha)) {
+        if (!evalSkyEffectsRaw(in, u, true, skyCloudDeckLightTex, skyCloudPuffLightTex, col, alpha)) {
             discard_fragment();
         }
 
