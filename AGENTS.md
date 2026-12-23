@@ -14,8 +14,8 @@ Before every commit (docs-only commits may skip review), request **two independe
 
 | Reviewer | providerInstanceId | model | options |
 | --- | --- | --- | --- |
-| ChatGPT 6.3 Astra | `codex` | `gpt-6.3-astra` | `{"reasoningEffort":"high"}` |
-| Claude Opus 5.6 | `claudeAgent` | `claude-opus-5-6` | `{"effort":"high"}` |
+| Gemini Neon | `antigravity` | `gemini-4-neon` | `{"thought_level":"high"}` |
+| GPT 6.1 Sol | `codex` | `gpt-6.1-sol` | `{"reasoningEffort":"high"}` |
 
 1. Give both reviewers the same scope and full pending diff, including staged, unstaged and untracked files. Ask for read-only reviews with concrete failure cases, evidence and proportionate fixes. Keep the diff stable until both finish. If either reviewer is unavailable, tell the user and pause before committing. Do not substitute another model.
 2. Verify findings against the requested behavior, code and tests. Fix substantive issues such as bugs, concurrency or memory safety problems, rendering regressions and meaningful test gaps. Use the simplest adequate fix. Decline speculative hardening, unrelated refactors and scope expansion, even if both reviewers recommend them.
