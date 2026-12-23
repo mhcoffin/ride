@@ -929,6 +929,11 @@ public enum RiderMeshBuilder {
         return SIMD3<Float>(side * xMag, y, z)
     }
 
+    /// Returns the exact outer trailing wingtip position (scaled aircraft-local meters) for wingtip airflow slipstreams.
+    public static func gossamerWingtipLocalPosition(side: Float, wingFlex: Float) -> SIMD3<Float> {
+        gossamerWingPoint(side: side >= 0.0 ? 1.0 : -1.0, u: 0.99, v: 0.80, wingFlex: wingFlex) * riderScale
+    }
+
     /// Builds a complete Gossamer human-powered aircraft with a reclining pedaling pilot, minimalist carbon-tube
     /// fuselage & flying wires, broad 10 m parasol wing structure, tail empennage, and pedal-driven pusher propeller.
     private static func buildGossamerAirplane(

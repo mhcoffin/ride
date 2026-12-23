@@ -213,7 +213,9 @@ enum SnapshotRunner {
                 wildlifeDensities: engine.wildlifeDensities,
                 sectionMarkerStyle: shot.markerStyle,
                 ergControlMode: shot.ergMode,
-                intensityBias: engine.intensityBias
+                intensityBias: engine.intensityBias,
+                skyFlight: engine.skyFlightState,
+                skyWorkoutCue: engine.skyWorkoutCueState
             )
 
             guard let metalImage = renderer.renderSnapshot(course: course, snapshot: snap, width: width, height: height) else {
@@ -292,7 +294,8 @@ enum SnapshotRunner {
                 sectionMarkerStyle: .roadSign,
                 ergControlMode: .strictERG,
                 intensityBias: engine.intensityBias,
-                skyFlight: engine.skyFlightState
+                skyFlight: engine.skyFlightState,
+                skyWorkoutCue: engine.skyWorkoutCueState
             )
             guard let metalImage = renderer.renderSnapshot(course: course, snapshot: snap, width: width, height: height) else { continue }
             let fileURL = dirURL.appendingPathComponent(String(format: "shot_%@_%03d_f%02d.png", styleName, Int(elapsed), f))

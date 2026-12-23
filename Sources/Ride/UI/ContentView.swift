@@ -155,8 +155,14 @@ public struct ContentView: View {
                         Text("/ \(Int(engine.targetWatts.rounded()))W")
                             .font(.system(size: 16, weight: .bold, design: .monospaced))
                             .foregroundStyle(engine.currentZone.swiftUIColor)
-                        Text(formatGrade(engine.currentGrade))
-                            .font(.system(size: 15, weight: .bold, design: .monospaced))
+                        if engine.visualStyle == .skyIslands {
+                            Text(engine.currentZone.shortCode)
+                                .font(.system(size: 14, weight: .black, design: .rounded))
+                                .foregroundStyle(engine.currentZone.swiftUIColor)
+                        } else {
+                            Text(formatGrade(engine.currentGrade))
+                                .font(.system(size: 15, weight: .bold, design: .monospaced))
+                        }
                         Text(formatTime(engine.intervalRemaining))
                             .font(.system(size: 16, weight: .bold, design: .monospaced))
                     }

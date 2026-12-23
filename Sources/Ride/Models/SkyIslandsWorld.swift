@@ -2355,6 +2355,653 @@ public struct SkyFlightRenderState: Sendable, Equatable {
     )
 }
 
+/// One upcoming meaningful interval power step within the Sky Islands 25 s forecast horizon.
+public struct SkyWorkoutTransition: Sendable, Equatable {
+    /// Seconds ahead of the current workout position (`(0...25 s]`).
+    public var seconds: Float
+    /// Effective target power fraction immediately before the step.
+    public var prePowerFraction: Float
+    /// Effective target power fraction immediately after the step.
+    public var postPowerFraction: Float
+    /// Signed effective power-fraction delta (`postPowerFraction - prePowerFraction`).
+    public var delta: Float
+
+    public init(seconds: Float, prePowerFraction: Float, postPowerFraction: Float, delta: Float) {
+        self.seconds = seconds
+        self.prePowerFraction = prePowerFraction
+        self.postPowerFraction = postPowerFraction
+        self.delta = delta
+    }
+}
+
+/// Deterministic workout-effort & upcoming-interval telemetry driving Sky Islands' dynamic atmosphere,
+/// kinetic aircraft feel, wingtip airflow slipstreams, and organic ahead-of-nose wind-stream forecast.
+public struct SkyWorkoutCueState: Sendable, Equatable {
+    /// Horizon covered by the ahead-of-nose wind-stream forecast (seconds).
+    public static let lookaheadHorizonSeconds: Float = 25.0
+    /// Number of evenly spaced lookahead samples from `0 s` through `25 s` (`0.5 s` spacing).
+    public static let lookaheadSampleCount: Int = 51
+    /// Minimum power-fraction change (`>= 6% FTP`) treated as a meaningful interval transition for wavefront & swell cues.
+    public static let transitionStepThreshold: Float = 0.06
+    /// Exponential smoothing time constant (seconds) for live effort changes (`~1.75 s` feels organic without popping).
+    public static let effortSmoothingTauSeconds: Float = 1.75
+    /// Faster smoothing time constant (seconds) for pre-transition countdown anticipation so it releases cleanly across boundaries.
+    public static let anticipationSmoothingTauSeconds: Float = 0.45
+    /// Smoothing time constant (seconds) for forecast ribbon transition prominence so boundary crossings stay silky smooth.
+    public static let prominenceSmoothingTauSeconds: Float = 0.50
+    /// Smoothing time constant (seconds) for easing forecast ribbon prominence into calm extended post-workout flight.
+    public static let extendedBlendSmoothingTauSeconds: Float = 0.85
+    /// Countdown window (seconds) before a meaningful interval step where anticipation swell / calming builds smoothly.
+    public static let transitionSwellWindowSeconds: Float = 5.5
+
+    /// True when populated for an active Sky Islands workout timeline (`false` for default / non-Sky worlds).
+    public var isInitialized: Bool
+    /// Smoothly filtered effective target power fraction (accounting for `intensityBias`, 30 W floor, and `isExtendedRide`).
+    public var currentPowerFraction: Float
+    /// Instantaneous (unsmoothed) effective target power fraction at the current workout position.
+    public var rawPowerFraction: Float
+    /// Smoothly filtered normalized workout effort `[0...1]` (Recovery `<= 0.55` -> `0.0`, VO2/Anaerobic `>= 1.10` -> `1.0`).
+    public var workoutEffort: Float
+    /// Smoothly filtered anticipation energy swell `[0...1]` during the final ~5.5 s before a meaningful easy->hard step.
+    public var transitionSwell: Float
+    /// Smoothly filtered calming anticipation `[0...1]` during the final ~5.5 s before a meaningful hard->easy recovery step.
+    public var recoveryCalm: Float
+    /// Smoothly filtered forecast-ribbon transition prominence boost `[0...1]` (0 at horizon entry/exit & steady cruising).
+    public var transitionProminence: Float
+    /// Smoothly filtered blend `[0...1]` into calm extended post-workout riding (`0` during structured workout, easing to `1` after finish).
+    public var extendedBlend: Float
+    /// Signed direction of the next meaningful transition within `0...25 s`: `+1` harder, `-1` easier, `0` steady/none.
+    public var nextTransitionDirection: Float
+    /// Exact seconds until the next meaningful interval power step within `0...25 s` (`nil` if steady or extended ride).
+    public var nextTransitionSeconds: Float?
+    /// Signed effective power-fraction delta across the next transition (`0` if none).
+    public var nextTransitionDelta: Float
+    /// Effective target power fraction immediately after the next transition (or current raw fraction if steady).
+    public var nextPowerFraction: Float
+    /// Power zone corresponding to `nextPowerFraction`.
+    public var nextZone: PowerZone
+    /// Effective target power fractions sampled evenly from `0 s` to `25 s` ahead (`lookaheadSampleCount` entries when initialized).
+    public var lookaheadPowerFractions: [Float]
+    /// All meaningful interval power steps inside `(0...25 s]` in ascending `seconds` order so multi-step horizons stay crisp.
+    public var upcomingTransitions: [SkyWorkoutTransition]
+    /// True when the structured workout has completed and entered extended post-workout riding.
+    public var isExtendedRide: Bool
+    /// Seconds until the structured workout finish line if within `0...25 s` (and not yet extended), else `nil`.
+    public var finishWithinHorizonSeconds: Float?
+    /// Monotonically integrated extra atmospheric wisp/cirrus travel offset (unwrapped seconds) for zero-jump speed modulation.
+    public var wispPhaseOffset: Float
+
+    public init(
+        isInitialized: Bool,
+        currentPowerFraction: Float,
+        rawPowerFraction: Float,
+        workoutEffort: Float,
+        transitionSwell: Float,
+        recoveryCalm: Float,
+        transitionProminence: Float = 0.0,
+        extendedBlend: Float = 0.0,
+        nextTransitionDirection: Float,
+        nextTransitionSeconds: Float?,
+        nextTransitionDelta: Float,
+        nextPowerFraction: Float,
+        nextZone: PowerZone,
+        lookaheadPowerFractions: [Float],
+        upcomingTransitions: [SkyWorkoutTransition] = [],
+        isExtendedRide: Bool,
+        finishWithinHorizonSeconds: Float?,
+        wispPhaseOffset: Float = 0.0
+    ) {
+        self.isInitialized = isInitialized
+        self.currentPowerFraction = currentPowerFraction
+        self.rawPowerFraction = rawPowerFraction
+        self.workoutEffort = workoutEffort
+        self.transitionSwell = transitionSwell
+        self.recoveryCalm = recoveryCalm
+        self.transitionProminence = transitionProminence
+        self.extendedBlend = extendedBlend
+        self.nextTransitionDirection = nextTransitionDirection
+        self.nextTransitionSeconds = nextTransitionSeconds
+        self.nextTransitionDelta = nextTransitionDelta
+        self.nextPowerFraction = nextPowerFraction
+        self.nextZone = nextZone
+        self.lookaheadPowerFractions = lookaheadPowerFractions
+        self.upcomingTransitions = upcomingTransitions
+        self.isExtendedRide = isExtendedRide
+        self.finishWithinHorizonSeconds = finishWithinHorizonSeconds
+        self.wispPhaseOffset = wispPhaseOffset
+    }
+
+    public static let `default` = SkyWorkoutCueState(
+        isInitialized: false,
+        currentPowerFraction: 0.55,
+        rawPowerFraction: 0.55,
+        workoutEffort: 0.0,
+        transitionSwell: 0.0,
+        recoveryCalm: 0.0,
+        transitionProminence: 0.0,
+        extendedBlend: 0.0,
+        nextTransitionDirection: 0.0,
+        nextTransitionSeconds: nil,
+        nextTransitionDelta: 0.0,
+        nextPowerFraction: 0.55,
+        nextZone: .recovery,
+        lookaheadPowerFractions: [],
+        upcomingTransitions: [],
+        isExtendedRide: false,
+        finishWithinHorizonSeconds: nil,
+        wispPhaseOffset: 0.0
+    )
+
+    /// Smooth C1 mapping from effective FTP power fraction to normalized workout effort `[0...1]`:
+    /// Recovery (`<= 0.55`) -> `0.0`, Endurance/Tempo -> `~0.30–0.65`, Threshold/VO2/Anaerobic (`>= 1.10`) -> `1.0`.
+    @inline(__always)
+    public static func normalizedEffort(forPowerFraction powerFraction: Float) -> Float {
+        guard powerFraction.isFinite else { return 0.0 }
+        return smoothstepFloat(0.55, 1.10, powerFraction)
+    }
+
+    /// Sky-harmonized sRGB color palette for the organic ahead-of-nose wind-stream forecast:
+    /// Recovery -> serene sky-aqua, Endurance/Tempo -> sunlit emerald-gold, Threshold/VO2/Anaerobic -> solar amber-coral.
+    /// Tuned with clean chroma so streamlines read crisply against both azure sky and sunlit white cloud decks without neon harshness.
+    public static func windStreamColor(forPowerFraction powerFraction: Float) -> SIMD3<Float> {
+        let p = powerFraction.isFinite ? clampFloat(powerFraction, 0.35, 1.40) : 0.55
+        let stops: [(p: Float, c: SIMD3<Float>)] = [
+            (0.52, SIMD3<Float>(0.18, 0.74, 0.94)), // Recovery: serene glacial sky-aqua
+            (0.68, SIMD3<Float>(0.16, 0.80, 0.64)), // Endurance: luminous sunlit mint-emerald
+            (0.82, SIMD3<Float>(0.94, 0.78, 0.18)), // Tempo: warm sunlit honey-gold breeze
+            (0.92, SIMD3<Float>(1.00, 0.58, 0.10)), // Sweet Spot: radiant sunlit amber-gold
+            (1.02, SIMD3<Float>(1.00, 0.38, 0.08)), // Threshold: vibrant warm solar-tangerine
+            (1.15, SIMD3<Float>(1.00, 0.22, 0.16)), // VO2 Max: energetic sunlit solar-coral
+            (1.30, SIMD3<Float>(0.96, 0.14, 0.34))  // Anaerobic: vivid sunset coral-rose
+        ]
+        if p <= stops[0].p { return stops[0].c }
+        for i in 0..<(stops.count - 1) {
+            let a = stops[i]
+            let b = stops[i + 1]
+            if p <= b.p {
+                let t = (p - a.p) / max(1e-5, b.p - a.p)
+                return a.c + (b.c - a.c) * t
+            }
+        }
+        return stops[stops.count - 1].c
+    }
+
+    /// Evaluates the lookahead effective target power fraction at `seconds` in `[0...25 s]`.
+    /// Preserves crisp step fidelity across every discontinuity in `upcomingTransitions` while smoothly interpolating ramps.
+    public func powerFraction(atLookaheadSeconds seconds: Float) -> Float {
+        guard !lookaheadPowerFractions.isEmpty else { return currentPowerFraction }
+        let s = seconds.isFinite ? clampFloat(seconds, 0.0, Self.lookaheadHorizonSeconds) : 0.0
+        let count = lookaheadPowerFractions.count
+        if count == 1 { return lookaheadPowerFractions[0] }
+        let stepSec = Self.lookaheadHorizonSeconds / Float(count - 1)
+        let exact = s / stepSec
+        let i0 = max(0, min(count - 1, Int(floor(exact))))
+        let i1 = min(count - 1, i0 + 1)
+        if i0 == i1 {
+            if let lastTr = upcomingTransitions.last, lastTr.seconds >= Self.lookaheadHorizonSeconds - 1e-5 {
+                return lastTr.postPowerFraction
+            }
+            return lookaheadPowerFractions[i0]
+        }
+
+        let t0 = Float(i0) * stepSec
+        let t1 = Float(i1) * stepSec
+
+        // Preserve every sharp step discontinuity inside [t0, t1] while interpolating any adjacent ramps linearly.
+        if !upcomingTransitions.isEmpty {
+            var segStartT = t0
+            var segStartP = lookaheadPowerFractions[i0]
+            var matchedAny = false
+            for tr in upcomingTransitions {
+                if tr.seconds < t0 - 1e-5 { continue }
+                if tr.seconds > t1 { break }
+                matchedAny = true
+                if tr.seconds <= t0 {
+                    // Boundary rounded onto t0 in Float while Double sample[i0] may still have evaluated pre-step: seed post-step!
+                    segStartT = t0
+                    segStartP = tr.postPowerFraction
+                    continue
+                }
+                if s < tr.seconds {
+                    let span = tr.seconds - segStartT
+                    if span <= 1e-5 { return segStartP }
+                    let f = (s - segStartT) / span
+                    return segStartP + (tr.prePowerFraction - segStartP) * f
+                }
+                segStartT = tr.seconds
+                segStartP = tr.postPowerFraction
+            }
+            if matchedAny {
+                let span = t1 - segStartT
+                if span <= 1e-5 { return segStartP }
+                let f = (s - segStartT) / span
+                return segStartP + (lookaheadPowerFractions[i1] - segStartP) * f
+            }
+        } else if let tTrans = nextTransitionSeconds, tTrans > t0 && tTrans <= t1 {
+            return (s < tTrans) ? lookaheadPowerFractions[i0] : nextPowerFraction
+        }
+        let frac = exact - Float(i0)
+        return lookaheadPowerFractions[i0] + (lookaheadPowerFractions[i1] - lookaheadPowerFractions[i0]) * frac
+    }
+
+    /// Computes continuous transition-prominence boost `[0...1]` across all upcoming transitions in `[0...25 s]`.
+    /// Fades smoothly from `0` at horizon entry (`25 s`), scales by step magnitude, and hands off smoothly to steady effort at `0 s`.
+    private static func computeRawTransitionProminence(transitions: [SkyWorkoutTransition]) -> Float {
+        var best: Float = 0.0
+        for tr in transitions {
+            let uT = clampFloat(tr.seconds / lookaheadHorizonSeconds, 0.0, 1.0)
+            let jMag = smoothstepFloat(transitionStepThreshold, 0.35, abs(tr.delta))
+            let enterFade = 1.0 - smoothstepFloat(0.82, 1.0, uT)
+            let exitFade = smoothstepFloat(0.0, 0.08, uT)
+            let approachCurve: Float = 0.52 + 0.48 * (1.0 - smoothstepFloat(0.10, 0.88, uT))
+            let cand = jMag * enterFade * exitFade * approachCurve
+            if cand > best { best = cand }
+        }
+        return clampFloat(best, 0.0, 1.0)
+    }
+
+    /// Pure deterministic evaluator computing an immediately snapped `SkyWorkoutCueState` for both
+    /// Strict ERG (time-based) and Soft-ERG (distance-based) workout modes, including `intensityBias`,
+    /// 30 W ERG floor, ramps, `isExtendedRide`, and end-of-workout finish lookahead.
+    public static func evaluate(
+        course: Course,
+        elapsed: TimeInterval,
+        distance: Double,
+        ergControlMode: ErgControlMode,
+        effectiveSpeedMS: Double,
+        ftp: Double,
+        intensityBias: Double,
+        isExtendedRide: Bool,
+        wispPhaseOffset: Float = 0.0
+    ) -> SkyWorkoutCueState {
+        let safeFTP = (ftp.isFinite && ftp > 1.0) ? ftp : CourseGenerator.defaultFTP
+        let safeBias = intensityBias.isFinite ? max(0.50, min(2.00, intensityBias)) : 1.0
+        let floorFrac = 30.0 / safeFTP
+        let stepThresholdD = Double(transitionStepThreshold) - 1e-6
+        @inline(__always)
+        func effectiveFracD(_ raw: Double) -> Double {
+            let r = raw.isFinite ? raw : 0.5
+            return max(floorFrac, r * safeBias)
+        }
+
+        let workout = course.workout
+        let finalRawFrac = workout.intervals.last?.endPowerFraction ?? 0.5
+        let finalEffFracD = effectiveFracD(finalRawFrac)
+        let finalEffFrac = Float(finalEffFracD)
+        let sampleCount = lookaheadSampleCount
+        let stepSec = Double(lookaheadHorizonSeconds) / Double(max(1, sampleCount - 1))
+        let safeWisp = wispPhaseOffset.isFinite ? wispPhaseOffset : 0.0
+
+        // Extended post-workout riding: steady final target, zero upcoming transitions, calm atmosphere.
+        if isExtendedRide || workout.intervals.isEmpty {
+            let effort = normalizedEffort(forPowerFraction: finalEffFrac)
+            return SkyWorkoutCueState(
+                isInitialized: true,
+                currentPowerFraction: finalEffFrac,
+                rawPowerFraction: finalEffFrac,
+                workoutEffort: effort,
+                transitionSwell: 0.0,
+                recoveryCalm: 0.0,
+                transitionProminence: 0.0,
+                extendedBlend: isExtendedRide ? 1.0 : 0.0,
+                nextTransitionDirection: 0.0,
+                nextTransitionSeconds: nil,
+                nextTransitionDelta: 0.0,
+                nextPowerFraction: finalEffFrac,
+                nextZone: PowerZone.from(ftpFraction: finalEffFracD),
+                lookaheadPowerFractions: [Float](repeating: finalEffFrac, count: sampleCount),
+                upcomingTransitions: [],
+                isExtendedRide: isExtendedRide,
+                finishWithinHorizonSeconds: nil,
+                wispPhaseOffset: safeWisp
+            )
+        }
+
+        var samples = [Float](repeating: finalEffFrac, count: sampleCount)
+        var transitions: [SkyWorkoutTransition] = []
+        let rawCurrentFracD: Double
+        var nextTransSec: Float? = nil
+        var nextTransDelta: Float = 0.0
+        var nextTransPowerD: Double = finalEffFracD
+        var nextTransDir: Float = 0.0
+        var finishSec: Float? = nil
+
+        if ergControlMode == .softERG {
+            let safeDist = distance.isFinite ? max(0.0, distance) : 0.0
+            let sampleAtPos = course.sampleForRide(atDistance: safeDist)
+            let speedForETA = max(
+                CyclingPhysics.minimumSpeedMS,
+                (effectiveSpeedMS.isFinite && effectiveSpeedMS > 0.5) ? effectiveSpeedMS : sampleAtPos.speed
+            )
+            if let seg = course.segment(atDistance: safeDist) {
+                rawCurrentFracD = effectiveFracD(seg.targetPowerFraction(atDistance: safeDist))
+                nextTransPowerD = rawCurrentFracD
+
+                for i in 0..<sampleCount {
+                    let dt = Double(i) * stepSec
+                    let dAhead = safeDist + speedForETA * dt
+                    if dAhead >= course.workoutEndDistance {
+                        samples[i] = finalEffFrac
+                    } else if let sAhead = course.segment(atDistance: dAhead) {
+                        samples[i] = Float(effectiveFracD(sAhead.targetPowerFraction(atDistance: dAhead)))
+                    } else {
+                        samples[i] = finalEffFrac
+                    }
+                }
+
+                let remToFinish = max(0.0, course.workoutEndDistance - safeDist)
+                let etaFinish = remToFinish / speedForETA
+                if etaFinish > 1e-3 && etaFinish <= Double(lookaheadHorizonSeconds) {
+                    finishSec = Float(etaFinish)
+                }
+
+                // Exact scan of ALL subsequent segment boundaries within (0...25 s]
+                if seg.id + 1 < course.segments.count {
+                    for bIdx in (seg.id + 1)..<course.segments.count {
+                        let boundaryDist = course.segments[bIdx].startDistance
+                        let dtBoundary = max(0.0, boundaryDist - safeDist) / speedForETA
+                        if dtBoundary > Double(lookaheadHorizonSeconds) + 1e-6 { break }
+                        let prevEndD = effectiveFracD(course.segments[bIdx - 1].interval.endPowerFraction)
+                        let nextStartD = effectiveFracD(course.segments[bIdx].interval.startPowerFraction)
+                        let deltaD = nextStartD - prevEndD
+                        if abs(deltaD) >= stepThresholdD && dtBoundary > 0.0 {
+                            let clampedDt = Float(min(Double(lookaheadHorizonSeconds), dtBoundary))
+                            let tr = SkyWorkoutTransition(
+                                seconds: clampedDt,
+                                prePowerFraction: Float(prevEndD),
+                                postPowerFraction: Float(nextStartD),
+                                delta: Float(deltaD)
+                            )
+                            transitions.append(tr)
+                            if nextTransSec == nil {
+                                nextTransSec = tr.seconds
+                                nextTransDelta = tr.delta
+                                nextTransPowerD = nextStartD
+                                nextTransDir = deltaD > 0.0 ? 1.0 : -1.0
+                            }
+                        }
+                    }
+                }
+            } else {
+                // At or past Soft-ERG workout finish line
+                rawCurrentFracD = finalEffFracD
+                nextTransPowerD = finalEffFracD
+                samples = [Float](repeating: finalEffFrac, count: sampleCount)
+            }
+        } else {
+            let totalDur = workout.totalDuration
+            let safeElapsed = elapsed.isFinite ? max(0.0, min(totalDur, elapsed)) : 0.0
+            rawCurrentFracD = effectiveFracD(workout.targetPowerFraction(at: safeElapsed))
+            nextTransPowerD = rawCurrentFracD
+
+            for i in 0..<sampleCount {
+                let dt = Double(i) * stepSec
+                let tAhead = safeElapsed + dt
+                if tAhead >= totalDur {
+                    samples[i] = finalEffFrac
+                } else {
+                    samples[i] = Float(effectiveFracD(workout.targetPowerFraction(at: tAhead)))
+                }
+            }
+
+            let remToFinish = max(0.0, totalDur - safeElapsed)
+            if remToFinish > 1e-3 && remToFinish <= Double(lookaheadHorizonSeconds) {
+                finishSec = Float(remToFinish)
+            }
+
+            if let activeInfo = workout.interval(at: safeElapsed), safeElapsed < totalDur {
+                // Compute start time of `activeInfo.index + 1` and scan ALL boundaries inside (0...25 s]
+                var boundaryTime: TimeInterval = 0.0
+                for idx in 0...activeInfo.index {
+                    boundaryTime += workout.intervals[idx].duration
+                }
+                for bIdx in (activeInfo.index + 1)..<workout.intervals.count {
+                    let dtBoundary = max(0.0, boundaryTime - safeElapsed)
+                    if dtBoundary > Double(lookaheadHorizonSeconds) + 1e-6 { break }
+                    let prevEndD = effectiveFracD(workout.intervals[bIdx - 1].endPowerFraction)
+                    let nextStartD = effectiveFracD(workout.intervals[bIdx].startPowerFraction)
+                    let deltaD = nextStartD - prevEndD
+                    if abs(deltaD) >= stepThresholdD && dtBoundary > 0.0 {
+                        let clampedDt = Float(min(Double(lookaheadHorizonSeconds), dtBoundary))
+                        let tr = SkyWorkoutTransition(
+                            seconds: clampedDt,
+                            prePowerFraction: Float(prevEndD),
+                            postPowerFraction: Float(nextStartD),
+                            delta: Float(deltaD)
+                        )
+                        transitions.append(tr)
+                        if nextTransSec == nil {
+                            nextTransSec = tr.seconds
+                            nextTransDelta = tr.delta
+                            nextTransPowerD = nextStartD
+                            nextTransDir = deltaD > 0.0 ? 1.0 : -1.0
+                        }
+                    }
+                    boundaryTime += workout.intervals[bIdx].duration
+                }
+            }
+        }
+
+        // Countdown anticipation swell (final ~5.5 s before easy->hard surge) vs calming opening (hard->easy recovery)
+        var rawSwell: Float = 0.0
+        var rawCalm: Float = 0.0
+        if let tNext = nextTransSec, tNext <= transitionSwellWindowSeconds {
+            let countdownFrac = 1.0 - smoothstepFloat(0.0, transitionSwellWindowSeconds, tNext)
+            let jumpMag = smoothstepFloat(transitionStepThreshold, 0.35, abs(nextTransDelta))
+            if nextTransDir > 0.0 {
+                rawSwell = countdownFrac * jumpMag
+            } else if nextTransDir < 0.0 {
+                rawCalm = countdownFrac * jumpMag
+            }
+        }
+
+        let rawCurrentFrac = Float(rawCurrentFracD)
+        let rawTransProm = computeRawTransitionProminence(transitions: transitions)
+        let effort = normalizedEffort(forPowerFraction: rawCurrentFrac)
+        return SkyWorkoutCueState(
+            isInitialized: true,
+            currentPowerFraction: rawCurrentFrac,
+            rawPowerFraction: rawCurrentFrac,
+            workoutEffort: effort,
+            transitionSwell: rawSwell,
+            recoveryCalm: rawCalm,
+            transitionProminence: rawTransProm,
+            extendedBlend: 0.0,
+            nextTransitionDirection: nextTransDir,
+            nextTransitionSeconds: nextTransSec,
+            nextTransitionDelta: nextTransDelta,
+            nextPowerFraction: Float(nextTransPowerD),
+            nextZone: PowerZone.from(ftpFraction: nextTransPowerD),
+            lookaheadPowerFractions: samples,
+            upcomingTransitions: transitions,
+            isExtendedRide: false,
+            finishWithinHorizonSeconds: finishSec,
+            wispPhaseOffset: safeWisp
+        )
+    }
+}
+
+/// Stateful exponential smoother for `SkyWorkoutCueState` during live Sky Islands riding:
+/// smoothly filters effort transitions over `~1.75 s` while snapping immediately on seek, reset, or offline snapshot.
+public struct SkyWorkoutCueController: Sendable {
+    public private(set) var isInitialized: Bool = false
+    public private(set) var smoothedPowerFraction: Float = 0.55
+    public private(set) var smoothedEffort: Float = 0.0
+    public private(set) var smoothedTransitionSwell: Float = 0.0
+    public private(set) var smoothedRecoveryCalm: Float = 0.0
+    public private(set) var smoothedTransitionProminence: Float = 0.0
+    public private(set) var smoothedExtendedBlend: Float = 0.0
+    public private(set) var wispPhaseOffset: Float = 0.0
+
+    public init() {}
+
+    /// Resets atmospheric wisp phase and snaps immediately to the evaluated workout state.
+    @discardableResult
+    public mutating func snap(
+        course: Course,
+        elapsed: TimeInterval,
+        distance: Double,
+        ergControlMode: ErgControlMode,
+        effectiveSpeedMS: Double,
+        ftp: Double,
+        intensityBias: Double,
+        isExtendedRide: Bool,
+        resetWispPhase: Bool = false
+    ) -> SkyWorkoutCueState {
+        if resetWispPhase {
+            wispPhaseOffset = 0.0
+        }
+        let raw = SkyWorkoutCueState.evaluate(
+            course: course,
+            elapsed: elapsed,
+            distance: distance,
+            ergControlMode: ergControlMode,
+            effectiveSpeedMS: effectiveSpeedMS,
+            ftp: ftp,
+            intensityBias: intensityBias,
+            isExtendedRide: isExtendedRide,
+            wispPhaseOffset: wispPhaseOffset
+        )
+        isInitialized = true
+        smoothedPowerFraction = raw.rawPowerFraction
+        smoothedEffort = raw.workoutEffort
+        smoothedTransitionSwell = raw.transitionSwell
+        smoothedRecoveryCalm = raw.recoveryCalm
+        smoothedTransitionProminence = raw.transitionProminence
+        smoothedExtendedBlend = raw.extendedBlend
+        return raw
+    }
+
+    /// Advances smooth effort & anticipation filtering by `dt` seconds (or snaps if uninitialized).
+    @discardableResult
+    public mutating func step(
+        dt: Float,
+        isPaused: Bool,
+        course: Course,
+        elapsed: TimeInterval,
+        distance: Double,
+        ergControlMode: ErgControlMode,
+        effectiveSpeedMS: Double,
+        ftp: Double,
+        intensityBias: Double,
+        isExtendedRide: Bool
+    ) -> SkyWorkoutCueState {
+        if !isInitialized {
+            return snap(
+                course: course,
+                elapsed: elapsed,
+                distance: distance,
+                ergControlMode: ergControlMode,
+                effectiveSpeedMS: effectiveSpeedMS,
+                ftp: ftp,
+                intensityBias: intensityBias,
+                isExtendedRide: isExtendedRide
+            )
+        }
+        let clampedDt = dt.isFinite ? max(0.0, min(4.0, dt)) : 0.0
+        let raw = SkyWorkoutCueState.evaluate(
+            course: course,
+            elapsed: elapsed,
+            distance: distance,
+            ergControlMode: ergControlMode,
+            effectiveSpeedMS: effectiveSpeedMS,
+            ftp: ftp,
+            intensityBias: intensityBias,
+            isExtendedRide: isExtendedRide,
+            wispPhaseOffset: wispPhaseOffset
+        )
+        if !isPaused && clampedDt > 1e-6 {
+            let effortAlpha = 1.0 - exp(-clampedDt / SkyWorkoutCueState.effortSmoothingTauSeconds)
+            smoothedPowerFraction += (raw.rawPowerFraction - smoothedPowerFraction) * effortAlpha
+            smoothedEffort += (raw.workoutEffort - smoothedEffort) * effortAlpha
+
+            let antAlpha = 1.0 - exp(-clampedDt / SkyWorkoutCueState.anticipationSmoothingTauSeconds)
+            smoothedTransitionSwell += (raw.transitionSwell - smoothedTransitionSwell) * antAlpha
+            smoothedRecoveryCalm += (raw.recoveryCalm - smoothedRecoveryCalm) * antAlpha
+            if raw.transitionSwell < 1e-4 && smoothedTransitionSwell < 1e-4 { smoothedTransitionSwell = 0.0 }
+            if raw.recoveryCalm < 1e-4 && smoothedRecoveryCalm < 1e-4 { smoothedRecoveryCalm = 0.0 }
+
+            let promAlpha = 1.0 - exp(-clampedDt / SkyWorkoutCueState.prominenceSmoothingTauSeconds)
+            smoothedTransitionProminence += (raw.transitionProminence - smoothedTransitionProminence) * promAlpha
+            if raw.transitionProminence < 1e-4 && smoothedTransitionProminence < 1e-4 { smoothedTransitionProminence = 0.0 }
+
+            let extAlpha = 1.0 - exp(-clampedDt / SkyWorkoutCueState.extendedBlendSmoothingTauSeconds)
+            smoothedExtendedBlend += (raw.extendedBlend - smoothedExtendedBlend) * extAlpha
+            if raw.extendedBlend < 1e-4 && smoothedExtendedBlend < 1e-4 { smoothedExtendedBlend = 0.0 }
+            if raw.extendedBlend > 0.9999 && smoothedExtendedBlend > 0.9999 { smoothedExtendedBlend = 1.0 }
+
+            // Monotonic unwrapped wisp phase integration (strictly non-decreasing, matching unwrapped visual clock -> zero jumps!)
+            let wispRate = 0.65 * smoothedEffort + 0.30 * smoothedTransitionSwell
+            wispPhaseOffset += clampedDt * wispRate
+        }
+        return SkyWorkoutCueState(
+            isInitialized: true,
+            currentPowerFraction: smoothedPowerFraction,
+            rawPowerFraction: raw.rawPowerFraction,
+            workoutEffort: clampFloat(smoothedEffort, 0.0, 1.0),
+            transitionSwell: clampFloat(smoothedTransitionSwell, 0.0, 1.0),
+            recoveryCalm: clampFloat(smoothedRecoveryCalm, 0.0, 1.0),
+            transitionProminence: clampFloat(smoothedTransitionProminence, 0.0, 1.0),
+            extendedBlend: clampFloat(smoothedExtendedBlend, 0.0, 1.0),
+            nextTransitionDirection: raw.nextTransitionDirection,
+            nextTransitionSeconds: raw.nextTransitionSeconds,
+            nextTransitionDelta: raw.nextTransitionDelta,
+            nextPowerFraction: raw.nextPowerFraction,
+            nextZone: raw.nextZone,
+            lookaheadPowerFractions: raw.lookaheadPowerFractions,
+            upcomingTransitions: raw.upcomingTransitions,
+            isExtendedRide: raw.isExtendedRide,
+            finishWithinHorizonSeconds: raw.finishWithinHorizonSeconds,
+            wispPhaseOffset: wispPhaseOffset
+        )
+    }
+
+    /// Returns a cue state preserving current smoothed effort while updating live lookahead samples (e.g. mid-ride intensity bias change).
+    public func currentStateWithRefreshedLookahead(
+        course: Course,
+        elapsed: TimeInterval,
+        distance: Double,
+        ergControlMode: ErgControlMode,
+        effectiveSpeedMS: Double,
+        ftp: Double,
+        intensityBias: Double,
+        isExtendedRide: Bool
+    ) -> SkyWorkoutCueState {
+        let raw = SkyWorkoutCueState.evaluate(
+            course: course,
+            elapsed: elapsed,
+            distance: distance,
+            ergControlMode: ergControlMode,
+            effectiveSpeedMS: effectiveSpeedMS,
+            ftp: ftp,
+            intensityBias: intensityBias,
+            isExtendedRide: isExtendedRide,
+            wispPhaseOffset: wispPhaseOffset
+        )
+        guard isInitialized else { return raw }
+        return SkyWorkoutCueState(
+            isInitialized: true,
+            currentPowerFraction: smoothedPowerFraction,
+            rawPowerFraction: raw.rawPowerFraction,
+            workoutEffort: clampFloat(smoothedEffort, 0.0, 1.0),
+            transitionSwell: clampFloat(smoothedTransitionSwell, 0.0, 1.0),
+            recoveryCalm: clampFloat(smoothedRecoveryCalm, 0.0, 1.0),
+            transitionProminence: clampFloat(smoothedTransitionProminence, 0.0, 1.0),
+            extendedBlend: clampFloat(smoothedExtendedBlend, 0.0, 1.0),
+            nextTransitionDirection: raw.nextTransitionDirection,
+            nextTransitionSeconds: raw.nextTransitionSeconds,
+            nextTransitionDelta: raw.nextTransitionDelta,
+            nextPowerFraction: raw.nextPowerFraction,
+            nextZone: raw.nextZone,
+            lookaheadPowerFractions: raw.lookaheadPowerFractions,
+            upcomingTransitions: raw.upcomingTransitions,
+            isExtendedRide: raw.isExtendedRide,
+            finishWithinHorizonSeconds: raw.finishWithinHorizonSeconds,
+            wispPhaseOffset: wispPhaseOffset
+        )
+    }
+}
+
 /// Stateful, pure open-3D aerodynamic flight controller for Sky Islands:
 /// handles true heading + coordinated bank-to-turn flight across a seamless 6400×6400 m toroidal world,
 /// tap-to-set bank trim (`-3...3` notches = `-30°...+30°`), thermal updrafts/downdrafts,
@@ -2604,6 +3251,24 @@ public struct SkyFlightController: Sendable {
         )
     }
 
+    /// Maps virtual road speed + smoothed workout effort into Sky Islands' kinetic visual airspeed (m/s)
+    /// so hard intervals feel brisk and exhilarating instead of slowing to a steep-road climb crawl,
+    /// while easy recovery feels tranquil and coasting/pausing settles smoothly to `0 m/s`.
+    /// Never alters ERG target watts, workout timers, or Soft-ERG physical course distance!
+    @inline(__always)
+    public static func skyAirspeedMS(
+        roadSpeedMS: Float,
+        workoutEffort: Float,
+        transitionSwell: Float = 0.0
+    ) -> Float {
+        guard roadSpeedMS.isFinite && roadSpeedMS > 0.05 else { return 0.0 }
+        let e = clampFloat(workoutEffort.isFinite ? workoutEffort : 0.0, 0.0, 1.0)
+        let s = clampFloat(transitionSwell.isFinite ? transitionSwell : 0.0, 0.0, 1.0)
+        let coastBlend = min(1.0, roadSpeedMS / 4.0)
+        let effortCruise: Float = 9.2 + 6.8 * e + 1.0 * s
+        return max(0.0, (effortCruise * 0.80 + roadSpeedMS * 0.20) * coastBlend)
+    }
+
     /// Advances open-3D Sky Islands flight physics by `dt` seconds using bounded substeps so 4x/12x playback
     /// and temporary frame hitches never discard simulation time or tunnel through islands.
     public mutating func step(
@@ -2618,7 +3283,9 @@ public struct SkyFlightController: Sendable {
         preferredCadenceRPM: Double = RideEngine.defaultPreferredCadenceRPM,
         standingThresholdRPM: Double = RideEngine.defaultStandingCadenceThresholdRPM,
         worldTime: Float = 0.0,
-        unscaledCloudDt: Float? = nil
+        unscaledCloudDt: Float? = nil,
+        workoutEffort: Float = 0.0,
+        transitionSwell: Float = 0.0
     ) {
         if let overrideNotch {
             bankTrimNotch = Self.clampedBankTrimNotch(overrideNotch)
@@ -2647,6 +3314,8 @@ public struct SkyFlightController: Sendable {
         let cloudRate = (totalDt > 1e-6) ? (safeCloudSpan / totalDt) : 0.0
         let maxSubstep: Float = 0.05
         var simTime = safeTime
+        let clampedEffort = clampFloat(workoutEffort.isFinite ? workoutEffort : 0.0, 0.0, 1.0)
+        let clampedSwell = clampFloat(transitionSwell.isFinite ? transitionSwell : 0.0, 0.0, 1.0)
         while remaining > 1e-6 {
             let h = min(maxSubstep, remaining)
             stepSubstep(
@@ -2658,7 +3327,9 @@ public struct SkyFlightController: Sendable {
                 ftpWatts: ftpWatts,
                 preferredCadenceRPM: preferredCadenceRPM,
                 standingThresholdRPM: standingThresholdRPM,
-                worldTime: simTime
+                worldTime: simTime,
+                workoutEffort: clampedEffort,
+                transitionSwell: clampedSwell
             )
             simTime += h * cloudRate
             remaining -= h
@@ -2674,7 +3345,9 @@ public struct SkyFlightController: Sendable {
         ftpWatts: Double,
         preferredCadenceRPM: Double,
         standingThresholdRPM: Double,
-        worldTime: Float
+        worldTime: Float,
+        workoutEffort: Float,
+        transitionSwell: Float
     ) {
         let safeBaseSpeed = max(0.0, baseForwardSpeedMS.isFinite ? baseForwardSpeedMS : 0.0)
 
@@ -2771,7 +3444,13 @@ public struct SkyFlightController: Sendable {
         // Soft abyssal buoyancy cushion only in the bottom 18 m above the deep rift floor (-162..-180 m)
         let minAllowedY = SkyIslandsField.abyssFloorY
         let maxAllowedY = SkyIslandsField.skyCeilingY
-        var targetVertVel: Float = thermalEval.verticalSpeedMS + cloudUpdraftMS + cadenceClimbMS
+        // Heightened convective buoyancy responsiveness inside rising thermals & cumulus towers during hard efforts
+        let convectiveEnergy = clampFloat(workoutEffort + transitionSwell * 0.25, 0.0, 1.0)
+        let thermalVert = thermalEval.verticalSpeedMS > 0.0
+            ? thermalEval.verticalSpeedMS * (1.0 + 0.14 * convectiveEnergy)
+            : thermalEval.verticalSpeedMS
+        let cloudVert = cloudUpdraftMS * (1.0 + 0.16 * convectiveEnergy)
+        var targetVertVel: Float = thermalVert + cloudVert + cadenceClimbMS
         if worldPosition.y < minAllowedY + 18.0 && targetVertVel < 0.0 {
             let cushionFrac = max(0.0, min(1.0, (worldPosition.y - minAllowedY) / 18.0))
             targetVertVel *= cushionFrac * cushionFrac
@@ -3356,8 +4035,13 @@ public struct SkyFlightController: Sendable {
         lastWorldY = nextWorldY
         lastAltitudeAboveClouds = nextWorldY - finalDeckY
 
-        // 6. Smooth aerodynamic pitch & shear telemetry
-        let targetPitch = max(-0.34, min(0.36, verticalVelocity * 0.030))
+        // 6. Smooth aerodynamic pitch & shear telemetry (subtle zero-mean convective air-ripple during hard efforts)
+        let airEnergy = max(0.0, (convectiveEnergy - 0.25) / 0.75) * min(1.0, effectiveSpeed / 4.0)
+        let convectivePitchRipple: Float = airEnergy > 0.001
+            ? (sin(worldTime * 2.7 + Float(flightDistanceMeters) * 0.030) * 0.65
+                + cos(worldTime * 4.3 - Float(flightDistanceMeters) * 0.021) * 0.35) * 0.012 * airEnergy
+            : 0.0
+        let targetPitch = max(-0.34, min(0.36, verticalVelocity * 0.030 + convectivePitchRipple))
         pitchAngle += (targetPitch - pitchAngle) * (1.0 - exp(-clampedDt * 5.5))
 
         let shearBlend = 1.0 - exp(-clampedDt * (shearPeak > shearIntensity ? 10.0 : 4.5))

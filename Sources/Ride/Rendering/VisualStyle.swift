@@ -276,6 +276,8 @@ public struct RideRenderSnapshot: Sendable {
     public var unitSystem: MeasurementUnitSystem = .metric
     /// Sky Islands flight telemetry (used only when `style == .skyIslands`).
     public var skyFlight: SkyFlightRenderState = .default
+    /// Sky Islands workout-effort & upcoming-interval forecast telemetry (used only when `style == .skyIslands`).
+    public var skyWorkoutCue: SkyWorkoutCueState = .default
     /// Per-machine Sky Islands air-current visibility multiplier (`0.50...2.50`, default `1.00`).
     public var skyCurrentsProminence: Double = 1.0
     /// Active pedaling cadence threshold (RPM) below which the rider avatar stands out of the saddle.

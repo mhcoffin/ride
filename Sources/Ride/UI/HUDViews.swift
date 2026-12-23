@@ -470,18 +470,33 @@ public struct IntervalBannerHUD: View {
                         .foregroundStyle(.white)
                 }
 
-                // Road Grade pill synced to power output
-                HStack(spacing: 4) {
-                    Image(systemName: engine.currentGrade >= 0.005 ? "arrow.up.right" : (engine.currentGrade <= -0.005 ? "arrow.down.right" : "arrow.right"))
-                        .font(.system(size: 11, weight: .bold))
-                    Text(formatGrade(engine.currentGrade))
-                        .font(.system(size: 15, weight: .heavy, design: .monospaced))
-                        .monospacedDigit()
+                if engine.visualStyle == .skyIslands {
+                    // Target wattage pill in Sky Islands (where there is no virtual road grade)
+                    HStack(spacing: 4) {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 11, weight: .bold))
+                        Text("\(Int(engine.targetWatts.rounded()))W")
+                            .font(.system(size: 15, weight: .heavy, design: .monospaced))
+                            .monospacedDigit()
+                    }
+                    .foregroundStyle(engine.currentZone.swiftUIColor)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(.white.opacity(0.10), in: Capsule())
+                } else {
+                    // Road Grade pill synced to power output
+                    HStack(spacing: 4) {
+                        Image(systemName: engine.currentGrade >= 0.005 ? "arrow.up.right" : (engine.currentGrade <= -0.005 ? "arrow.down.right" : "arrow.right"))
+                            .font(.system(size: 11, weight: .bold))
+                        Text(formatGrade(engine.currentGrade))
+                            .font(.system(size: 15, weight: .heavy, design: .monospaced))
+                            .monospacedDigit()
+                    }
+                    .foregroundStyle(gradeColor(engine.currentGrade))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(.white.opacity(0.10), in: Capsule())
                 }
-                .foregroundStyle(gradeColor(engine.currentGrade))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(.white.opacity(0.10), in: Capsule())
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)

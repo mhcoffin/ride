@@ -2293,6 +2293,788 @@ public enum SkyIslandsMeshBuilder {
         }
     }
 
+    // MARK: - Dynamic Workout Forecast Wind-Stream (effectKind = 7) & Wingtip Slipstreams (effectKind = 8)
+
+    /// Temporal low-pass filter for the uniform base-station terrain-clearance lift offsets and pitch slope of the
+    /// ahead-of-nose forecast wind-stream so moving past island rims, thermals, or steep slopes glides smoothly without vertical frame twitching.
+    public struct SkyForecastLiftFilter: Sendable {
+        public static let baseStationCount: Int = 49
+        public static let smoothingTauUpSeconds: Float = 0.20
+        public static let smoothingTauDownSeconds: Float = 0.42
+        public static let slopeSmoothingTauSeconds: Float = 0.28
+
+        private var isInitialized: Bool = false
+        private var smoothedLiftLeft: [Float] = [Float](repeating: 0.0, count: baseStationCount)
+        private var smoothedLiftRight: [Float] = [Float](repeating: 0.0, count: baseStationCount)
+        private var smoothedVertSlope: Float = 0.0
+        private var lastWorldPosition: SIMD3<Float> = .zero
+        private var lastHeading: Float = 0.0
+
+        public init() {}
+
+        public mutating func reset() {
+            isInitialized = false
+            smoothedVertSlope = 0.0
+            for i in 0..<Self.baseStationCount {
+                smoothedLiftLeft[i] = 0.0
+                smoothedLiftRight[i] = 0.0
+            }
+        }
+
+        fileprivate func shouldSnap(worldPosition: SIMD3<Float>, heading: Float, dt: Float?) -> (snap: Bool, safeDt: Float) {
+            guard isInitialized, let dt, dt.isFinite, dt > 1e-6, dt <= 0.35 else {
+                return (true, 0.0)
+            }
+            let dXZ = SkyIslandsField.wrapDeltaXZ(
+                from: SIMD2<Float>(lastWorldPosition.x, lastWorldPosition.z),
+                to: SIMD2<Float>(worldPosition.x, worldPosition.z)
+            )
+            let movedXZ = simd_length(dXZ)
+            let movedY = abs(worldPosition.y - lastWorldPosition.y)
+            let dHeading = abs(atan2(sin(heading - lastHeading), cos(heading - lastHeading)))
+            if movedXZ > 45.0 || movedY > 25.0 || dHeading > 0.85 {
+                return (true, 0.0)
+            }
+            return (false, dt)
+        }
+
+        fileprivate mutating func filterVerticalSlope(_ rawSlope: Float, snap: Bool, safeDt: Float) -> Float {
+            if snap {
+                smoothedVertSlope = rawSlope
+            } else {
+                let alpha = 1.0 - exp(-safeDt / Self.slopeSmoothingTauSeconds)
+                smoothedVertSlope += (rawSlope - smoothedVertSlope) * alpha
+            }
+            return smoothedVertSlope
+        }
+
+        fileprivate mutating func filterFrame(
+            targetLeft: [Float],
+            targetRight: [Float],
+            worldPosition: SIMD3<Float>,
+            heading: Float,
+            snap: Bool,
+            safeDt: Float
+        ) -> (left: [Float], right: [Float]) {
+            guard targetLeft.count == Self.baseStationCount,
+                  targetRight.count == Self.baseStationCount else {
+                return (targetLeft, targetRight)
+            }
+            if snap {
+                smoothedLiftLeft = targetLeft
+                smoothedLiftRight = targetRight
+                isInitialized = true
+            } else {
+                let alphaUp = 1.0 - exp(-safeDt / Self.smoothingTauUpSeconds)
+                let alphaDown = 1.0 - exp(-safeDt / Self.smoothingTauDownSeconds)
+                for i in 0..<Self.baseStationCount {
+                    let aL = targetLeft[i] > smoothedLiftLeft[i] ? alphaUp : alphaDown
+                    smoothedLiftLeft[i] += (targetLeft[i] - smoothedLiftLeft[i]) * aL
+                    if targetLeft[i] < 1e-4 && smoothedLiftLeft[i] < 1e-4 { smoothedLiftLeft[i] = 0.0 }
+                    let aR = targetRight[i] > smoothedLiftRight[i] ? alphaUp : alphaDown
+                    smoothedLiftRight[i] += (targetRight[i] - smoothedLiftRight[i]) * aR
+                    if targetRight[i] < 1e-4 && smoothedLiftRight[i] < 1e-4 { smoothedLiftRight[i] = 0.0 }
+                }
+            }
+            lastWorldPosition = worldPosition
+            lastHeading = heading
+            return (smoothedLiftLeft, smoothedLiftRight)
+        }
+
+        fileprivate mutating func syncFinalLifts(left: [Float], right: [Float]) {
+            guard left.count == Self.baseStationCount, right.count == Self.baseStationCount else { return }
+            smoothedLiftLeft = left
+            smoothedLiftRight = right
+        }
+    }
+
+    /// Evaluates the exact predicted horizontal circular turning arc point & heading `arcDist` meters ahead of the aircraft.
+    private static func predictedArcPoint(
+        origin: SIMD3<Float>,
+        heading0: Float,
+        curvature kappa: Float,
+        verticalSlope: Float,
+        arcDist s: Float,
+        clampAltitude: Bool = true
+    ) -> (position: SIMD3<Float>, heading: Float) {
+        let h = heading0 + kappa * s
+        let dx: Float
+        let dz: Float
+        if abs(kappa) > 1e-5 {
+            dx = (cos(heading0) - cos(h)) / kappa
+            dz = (sin(heading0) - sin(h)) / kappa
+        } else {
+            dx = sin(heading0) * s
+            dz = -cos(heading0) * s
+        }
+        // Symmetrically damped vertical pitch climb/dive so forward forecast & backward wake stay smoothly bounded
+        let absS = abs(s)
+        let dy = (s >= 0.0 ? 1.0 : -1.0) * verticalSlope * 160.0 * (1.0 - exp(-absS / 160.0))
+        let rawY = origin.y + dy
+        let y = clampAltitude
+            ? max(SkyIslandsField.abyssFloorY + 6.0, min(SkyIslandsField.skyCeilingY - 6.0, rawY))
+            : rawY
+        return (SIMD3<Float>(origin.x + dx, y, origin.z + dz), h)
+    }
+
+    @inline(__always)
+    private static func meshSmoothstep(_ edge0: Float, _ edge1: Float, _ x: Float) -> Float {
+        let denom = max(1e-6, edge1 - edge0)
+        let t = max(0.0, min(1.0, (x - edge0) / denom))
+        return t * t * (3.0 - 2.0 * t)
+    }
+
+    /// Builds a delicate, organic dual-strand atmospheric wind-stream (`effectKind = 7`) sweeping `24 m → 240 m`
+    /// ahead of the Gossamer aircraft along its live predicted flight arc, time-mapped across the next `25 s` of the workout
+    /// with terrain-clearance lifting over grazed valley passes & mega-island ridges (stateless snapped variant for offline snapshots & tests).
+    public static func appendForecastWindStream(
+        flight: SkyFlightRenderState,
+        cue: SkyWorkoutCueState,
+        field: SkyIslandsField?,
+        baseSpeedMS: Float,
+        cameraPos: SIMD3<Float>,
+        isPaused: Bool,
+        into out: inout [RideVertex]
+    ) {
+        var ephemeral = SkyForecastLiftFilter()
+        appendForecastWindStream(
+            flight: flight,
+            cue: cue,
+            field: field,
+            baseSpeedMS: baseSpeedMS,
+            cameraPos: cameraPos,
+            isPaused: isPaused,
+            frameDelta: nil,
+            liftFilter: &ephemeral,
+            into: &out
+        )
+    }
+
+    /// Builds the dual-strand ahead-of-nose forecast wind-stream (`effectKind = 7`) with optional temporal terrain-lift
+    /// smoothing across consecutive live frames (`frameDelta != nil`).
+    public static func appendForecastWindStream(
+        flight: SkyFlightRenderState,
+        cue: SkyWorkoutCueState,
+        field: SkyIslandsField?,
+        baseSpeedMS: Float,
+        cameraPos: SIMD3<Float>,
+        isPaused: Bool,
+        frameDelta: Float?,
+        liftFilter: inout SkyForecastLiftFilter,
+        into out: inout [RideVertex]
+    ) {
+        guard cue.isInitialized && !isPaused else { return }
+        guard flight.worldPosition.x.isFinite,
+              flight.worldPosition.y.isFinite,
+              flight.worldPosition.z.isFinite,
+              cameraPos.x.isFinite,
+              cameraPos.y.isFinite,
+              cameraPos.z.isFinite else { return }
+
+        let startDist: Float = 24.0
+        let endDist: Float = 240.0
+        let arcSpan: Float = endDist - startDist
+        let safeBaseSpeed = max(0.0, baseSpeedMS.isFinite ? baseSpeedMS : 10.0)
+        let safeJetMult = max(1.0, flight.jetStreamMultiplier.isFinite ? flight.jetStreamMultiplier : 1.0)
+        let effectiveSpeed = max(7.5, safeBaseSpeed * safeJetMult)
+        let safeBank = flight.bankAngle.isFinite ? max(-0.60, min(0.60, flight.bankAngle)) : 0.0
+        let safeHeading = flight.headingRadians.isFinite ? flight.headingRadians : 0.0
+        let safeVertVel = flight.verticalSpeedMS.isFinite ? flight.verticalSpeedMS : 0.0
+
+        let speedTurnScale = min(1.0, effectiveSpeed / 2.5)
+        let yawRate = SkyFlightController.turnRateScale * tan(safeBank) * speedTurnScale
+        let kappa = yawRate / max(1.0, effectiveSpeed)
+        let rawVertSlope = max(-0.16, min(0.16, safeVertVel / max(4.0, effectiveSpeed)))
+        let filterStep = liftFilter.shouldSnap(worldPosition: flight.worldPosition, heading: safeHeading, dt: frameDelta)
+        let vertSlope = liftFilter.filterVerticalSlope(rawVertSlope, snap: filterStep.snap, safeDt: filterStep.safeDt)
+
+        // Resolve active upcoming transitions inside [0...25 s] (falling back to single-transition fields if constructed manually)
+        let activeTransitions: [SkyWorkoutTransition]
+        if cue.isExtendedRide {
+            activeTransitions = []
+        } else if !cue.upcomingTransitions.isEmpty {
+            activeTransitions = cue.upcomingTransitions
+        } else if let tNext = cue.nextTransitionSeconds, tNext.isFinite {
+            activeTransitions = [
+                SkyWorkoutTransition(
+                    seconds: tNext,
+                    prePowerFraction: cue.rawPowerFraction,
+                    postPowerFraction: cue.nextPowerFraction,
+                    delta: cue.nextTransitionDelta
+                )
+            ]
+        } else {
+            activeTransitions = []
+        }
+
+        let extBlend = max(0.0, min(1.0, cue.extendedBlend))
+        let transPromWeight = max(0.0, min(1.0, cue.transitionProminence)) * (1.0 - extBlend)
+
+        // Uniform base grid (`baseSteps = 48`, 49 stations) for terrain queries, upward-envelope slope limiting & temporal smoothing
+        let baseSteps = SkyForecastLiftFilter.baseStationCount - 1
+        let baseCount = SkyForecastLiftFilter.baseStationCount
+        var baseCenterPts = [SIMD3<Float>](repeating: .zero, count: baseCount)
+        var baseHeadings = [Float](repeating: 0.0, count: baseCount)
+        for k in 0..<baseCount {
+            let u = Float(k) / Float(baseSteps)
+            let s = startDist + u * arcSpan
+            let sample = predictedArcPoint(
+                origin: flight.worldPosition,
+                heading0: safeHeading,
+                curvature: kappa,
+                verticalSlope: vertSlope,
+                arcDist: s
+            )
+            baseCenterPts[k] = sample.position
+            baseHeadings[k] = sample.heading
+        }
+
+        // Pre-filter nearby islands once per frame for fast valley-pass & ridge terrain-clearance lifting
+        let midArc = baseCenterPts[baseSteps / 2]
+        let midXZ = SIMD2<Float>(midArc.x, midArc.z)
+        var nearbyIslands: [SkyIsland] = []
+        if let field {
+            let searchPad: Float = 165.0
+            for isl in field.islands {
+                let islXZ = SIMD2<Float>(isl.worldPosition.x, isl.worldPosition.z)
+                let d = SkyIslandsField.wrapDeltaXZ(from: islXZ, to: midXZ)
+                let reach = isl.maxHullRadius + searchPad
+                if simd_length_squared(d) <= reach * reach {
+                    nearbyIslands.append(isl)
+                }
+            }
+        }
+
+        @inline(__always)
+        func strandBasePoint(center: SIMD3<Float>, heading: Float, u: Float, side: Float) -> SIMD3<Float> {
+            let right = SkyFlightController.rightVector(forHeading: heading)
+            let flankOffset = (5.8 + 4.8 * pow(u, 0.85)) * side
+            // Gently cradle with aircraft bank near the nose, relaxing smoothly toward horizon in the distance
+            let bankTilt = safeBank * (0.50 * (1.0 - 0.70 * u))
+            let latY = -sin(bankTilt) * flankOffset
+            // Frame cleanly near the wingtip sightline (0.35 m -> 1.85 m) so ribbons sweep gracefully across the sky
+            // vista rather than sinking flat into the bright cloud deck while leaving the cyclist & center peaks wide open!
+            let cradleY = 0.35 + 1.50 * u
+            return center + right * (cos(bankTilt) * flankOffset) + SIMD3<Float>(0, latY + cradleY, 0)
+        }
+
+        // Compute regularized spatial target lift AND minimum gentle-ridge clearance floor on the uniform base grid
+        // for both strands before temporal filtering. Upward-only outward propagation preserves gentle terrain targets
+        // as lower bounds while bounding vertical slope <= 0.40!
+        let maxGlideSlope: Float = 0.40
+        var baseStrandPtsBySide = [[SIMD3<Float>]](repeating: [SIMD3<Float>](repeating: .zero, count: baseCount), count: 2)
+        var horizDsBySide = [[Float]](repeating: [Float](repeating: arcSpan / Float(baseSteps), count: baseSteps), count: 2)
+        var targetLiftBySide = [[Float]](repeating: [Float](repeating: 0.0, count: baseCount), count: 2)
+        var minSafeLiftBySide = [[Float]](repeating: [Float](repeating: 0.0, count: baseCount), count: 2)
+
+        for sideIdx in 0..<2 {
+            let side: Float = (sideIdx == 0) ? -1.0 : 1.0
+            var basePts = [SIMD3<Float>](repeating: .zero, count: baseCount)
+            var rawLifts = [Float](repeating: 0.0, count: baseCount)
+            var minSafeLifts = [Float](repeating: 0.0, count: baseCount)
+            var anyLift = false
+
+            for k in 0..<baseCount {
+                let u = Float(k) / Float(baseSteps)
+                let basePt = strandBasePoint(center: baseCenterPts[k], heading: baseHeadings[k], u: u, side: side)
+                basePts[k] = basePt
+
+                if !nearbyIslands.isEmpty {
+                    var bestLift: Float = 0.0
+                    var bestMinSafeLift: Float = 0.0
+                    let ptXZ = SIMD2<Float>(basePt.x, basePt.z)
+                    for isl in nearbyIslands {
+                        let islXZ = SIMD2<Float>(isl.worldPosition.x, isl.worldPosition.z)
+                        let relXZ = SkyIslandsField.wrapDeltaXZ(from: islXZ, to: ptXZ)
+                        let r = simd_length(relXZ)
+                        let rimR = isl.rimEnvelopeRadius(atAngle: atan2(relXZ.y, relXZ.x))
+                        let inward = rimR - r
+                        if inward > 0.0 {
+                            let localY = basePt.y - isl.worldPosition.y
+                            let aboveRimGate = meshSmoothstep(
+                                SkyIsland.rimClearanceSplitLocalY - 3.0,
+                                SkyIsland.rimClearanceSplitLocalY + 4.5,
+                                localY
+                            )
+                            if aboveRimGate > 1e-4 {
+                                let surf = isl.topSurfaceDetails(localX: relXZ.x, localZ: relXZ.y)
+                                // Extra +1.0 m headroom over +6.5 m keeps gentle crests >= +6 m clear even after contour smoothing
+                                let clearY = isl.worldPosition.y + surf.y + 7.5
+                                let pen = clearY - basePt.y
+                                if pen > 0.0 && pen <= 23.5 {
+                                    // Compute true local finite-difference terrain slope so steep cliffs never falsely
+                                    // trigger gentle-ridge lifting or floor jumps!
+                                    let hEps: Float = 2.0
+                                    let yPx = isl.topSurfaceSample(localX: relXZ.x + hEps, localZ: relXZ.y).y
+                                    let yMx = isl.topSurfaceSample(localX: relXZ.x - hEps, localZ: relXZ.y).y
+                                    let yPz = isl.topSurfaceSample(localX: relXZ.x, localZ: relXZ.y + hEps).y
+                                    let yMz = isl.topSurfaceSample(localX: relXZ.x, localZ: relXZ.y - hEps).y
+                                    let gx = (yPx - yMx) / (2.0 * hEps)
+                                    let gz = (yPz - yMz) / (2.0 * hEps)
+                                    let trueNormalY = 1.0 / sqrt(1.0 + gx * gx + gz * gz)
+                                    // Feather over the outer rim margin and sheer cliff walls so moving flights never twitch vertically
+                                    let rimBand = min(20.0, max(4.0, rimR * 0.25))
+                                    let rimFeather = meshSmoothstep(0.0, rimBand, inward)
+                                    let wallFade = (1.0 - meshSmoothstep(13.5, 23.5, pen))
+                                        * meshSmoothstep(0.62, 0.82, trueNormalY)
+                                        * rimFeather
+                                        * aboveRimGate
+                                    let maxAvail = max(0.0, (SkyIslandsField.skyCeilingY - 6.0) - basePt.y)
+                                    let liftAmt = pen * wallFade
+                                    if liftAmt > 0.05 {
+                                        bestLift = max(bestLift, min(maxAvail, liftAmt))
+                                    }
+                                    // Minimum gentle-terrain rock clearance floor (+1.5 m above surface) enforced even under temporal filtering
+                                    let rockPen = (isl.worldPosition.y + surf.y + 1.5) - basePt.y
+                                    if rockPen > 0.0 {
+                                        let minAmt = rockPen * wallFade
+                                        if minAmt > 0.05 {
+                                            bestMinSafeLift = max(bestMinSafeLift, min(maxAvail, minAmt))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if bestLift > 0.0 {
+                        rawLifts[k] = bestLift
+                        anyLift = true
+                    }
+                    if bestMinSafeLift > 0.0 {
+                        minSafeLifts[k] = bestMinSafeLift
+                    }
+                }
+            }
+
+            baseStrandPtsBySide[sideIdx] = basePts
+            minSafeLiftBySide[sideIdx] = minSafeLifts
+            var horizDs = [Float](repeating: arcSpan / Float(baseSteps), count: baseSteps)
+            for k in 0..<baseSteps {
+                let dx = basePts[k + 1].x - basePts[k].x
+                let dz = basePts[k + 1].z - basePts[k].z
+                horizDs[k] = max(0.5, sqrt(dx * dx + dz * dz))
+            }
+            horizDsBySide[sideIdx] = horizDs
+
+            if anyLift {
+                var liftedY = [Float](repeating: 0.0, count: baseCount)
+                for k in 0..<baseCount {
+                    liftedY[k] = basePts[k].y + rawLifts[k]
+                }
+                // Single forward + backward upward envelope: lifts neighbors up to meet ridge crests
+                // so gentle terrain targets are preserved as lower bounds AND |dy| / horizDs <= maxGlideSlope everywhere!
+                for k in 1..<baseCount {
+                    let minFromPrev = liftedY[k - 1] - horizDs[k - 1] * maxGlideSlope
+                    if liftedY[k] < minFromPrev { liftedY[k] = minFromPrev }
+                }
+                for k in stride(from: baseCount - 2, through: 0, by: -1) {
+                    let minFromNext = liftedY[k + 1] - horizDs[k] * maxGlideSlope
+                    if liftedY[k] < minFromNext { liftedY[k] = minFromNext }
+                }
+                for k in 0..<baseCount {
+                    liftedY[k] = min(SkyIslandsField.skyCeilingY - 6.0, liftedY[k])
+                }
+                // Distance-weighted contour polish (convex combination preserves exact maxGlideSlope bound!)
+                for _ in 0..<2 {
+                    var smoothedY = liftedY
+                    for k in 1..<(baseCount - 1) {
+                        let dL = horizDs[k - 1]
+                        let dR = horizDs[k]
+                        let lin = (liftedY[k - 1] * dR + liftedY[k + 1] * dL) / max(1e-4, dL + dR)
+                        smoothedY[k] = 0.50 * liftedY[k] + 0.50 * lin
+                    }
+                    liftedY = smoothedY
+                }
+                for k in 0..<baseCount {
+                    targetLiftBySide[sideIdx][k] = max(0.0, liftedY[k] - basePts[k].y)
+                }
+            }
+        }
+
+        // Apply temporal low-pass smoothing on live frames (`frameDelta != nil`), or snap immediately on offline snapshots
+        let filteredLifts = liftFilter.filterFrame(
+            targetLeft: targetLiftBySide[0],
+            targetRight: targetLiftBySide[1],
+            worldPosition: flight.worldPosition,
+            heading: safeHeading,
+            snap: filterStep.snap,
+            safeDt: filterStep.safeDt
+        )
+        var finalLiftsBySide = [filteredLifts.left, filteredLifts.right]
+
+        // Enforce rate-limited gentle-terrain rock clearance AND unconditional glide-slope envelope AFTER temporal
+        // filtering so live banking over mega-island valleys neither dips underground nor pops vertically or exceeds 0.40 slope!
+        if !filterStep.snap {
+            let maxFloorStep = 40.0 * filterStep.safeDt
+            var anyAdjusted = false
+            for sideIdx in 0..<2 {
+                let minSafe = minSafeLiftBySide[sideIdx]
+                var hasAnyLift = false
+                for k in 0..<baseCount {
+                    if minSafe[k] > finalLiftsBySide[sideIdx][k] {
+                        finalLiftsBySide[sideIdx][k] = min(minSafe[k], finalLiftsBySide[sideIdx][k] + maxFloorStep)
+                        anyAdjusted = true
+                    }
+                    if finalLiftsBySide[sideIdx][k] > 1e-4 {
+                        hasAnyLift = true
+                    }
+                }
+                if hasAnyLift {
+                    let basePts = baseStrandPtsBySide[sideIdx]
+                    let horizDs = horizDsBySide[sideIdx]
+                    var liftedY = [Float](repeating: 0.0, count: baseCount)
+                    for k in 0..<baseCount {
+                        liftedY[k] = basePts[k].y + finalLiftsBySide[sideIdx][k]
+                    }
+                    var slopeAdjusted = false
+                    for k in 1..<baseCount {
+                        let minFromPrev = liftedY[k - 1] - horizDs[k - 1] * maxGlideSlope
+                        if liftedY[k] < minFromPrev {
+                            liftedY[k] = minFromPrev
+                            slopeAdjusted = true
+                        }
+                    }
+                    for k in stride(from: baseCount - 2, through: 0, by: -1) {
+                        let minFromNext = liftedY[k + 1] - horizDs[k] * maxGlideSlope
+                        if liftedY[k] < minFromNext {
+                            liftedY[k] = minFromNext
+                            slopeAdjusted = true
+                        }
+                    }
+                    if slopeAdjusted {
+                        anyAdjusted = true
+                        for k in 0..<baseCount {
+                            liftedY[k] = min(SkyIslandsField.skyCeilingY - 6.0, liftedY[k])
+                            finalLiftsBySide[sideIdx][k] = max(0.0, liftedY[k] - basePts[k].y)
+                        }
+                    }
+                }
+            }
+            if anyAdjusted {
+                liftFilter.syncFinalLifts(left: finalLiftsBySide[0], right: finalLiftsBySide[1])
+            }
+        }
+
+        // Build final arc stations `u in [0...1]`, inserting tight pairs around EVERY transition inside [0...25 s]
+        // so all visible step-color boundaries glide smoothly at 60 FPS with zero 0.5-second quantization!
+        var us: [Float] = []
+        us.reserveCapacity(baseCount + activeTransitions.count * 2)
+        for k in 0..<baseCount {
+            us.append(Float(k) / Float(baseSteps))
+        }
+        if !activeTransitions.isEmpty {
+            let epsU: Float = 0.004
+            for tr in activeTransitions {
+                let uT = max(0.0, min(1.0, tr.seconds / SkyWorkoutCueState.lookaheadHorizonSeconds))
+                us.append(max(0.0, uT - epsU))
+                us.append(min(1.0, uT + epsU))
+            }
+            us.sort()
+            var dedup: [Float] = []
+            dedup.reserveCapacity(us.count)
+            for val in us {
+                if let last = dedup.last, abs(val - last) < 1e-4 { continue }
+                dedup.append(val)
+            }
+            us = dedup
+        }
+        guard us.count >= 2 else { return }
+
+        // Precompute exact horizontal centerline positions & headings for final station list `us`
+        var centerPts = [SIMD3<Float>](repeating: .zero, count: us.count)
+        var headings = [Float](repeating: 0.0, count: us.count)
+        for i in 0..<us.count {
+            let s = startDist + us[i] * arcSpan
+            let sample = predictedArcPoint(
+                origin: flight.worldPosition,
+                heading0: safeHeading,
+                curvature: kappa,
+                verticalSlope: vertSlope,
+                arcDist: s
+            )
+            centerPts[i] = sample.position
+            headings[i] = sample.heading
+        }
+
+        var strandPts = [SIMD3<Float>](repeating: .zero, count: us.count)
+
+        for sideIdx in 0..<2 {
+            let side: Float = (sideIdx == 0) ? -1.0 : 1.0
+            let basePts = baseStrandPtsBySide[sideIdx]
+            let lifts = finalLiftsBySide[sideIdx]
+            var hasAnyFilteredLift = false
+            var regularizedY = [Float](repeating: 0.0, count: baseCount)
+            var regBasePts = [SIMD3<Float>](repeating: .zero, count: baseCount)
+            for k in 0..<baseCount {
+                if lifts[k] > 1e-4 { hasAnyFilteredLift = true }
+                regularizedY[k] = basePts[k].y + lifts[k]
+                regBasePts[k] = SIMD3<Float>(basePts[k].x, regularizedY[k], basePts[k].z)
+            }
+
+            // Compute continuous parallel-transported camera billboard frames on the FIXED 49-station uniform grid
+            // (smooth under normal viewing; can still rotate faster when viewed nearly end-on) so inserting or
+            // deduplicating moving transition stations can NEVER perturb downstream ribbon orientations for 1 frame!
+            var baseSideDirs = [SIMD3<Float>](repeating: SIMD3<Float>(1, 0, 0), count: baseCount)
+            var baseTangents = [SIMD3<Float>](repeating: SIMD3<Float>(0, 0, -1), count: baseCount)
+            var prevBaseSide = SkyFlightController.rightVector(forHeading: baseHeadings[0])
+            for k in 0..<baseCount {
+                let pt = regBasePts[k]
+                let tanRaw: SIMD3<Float>
+                if k == 0 {
+                    tanRaw = regBasePts[1] - regBasePts[0]
+                } else if k == baseCount - 1 {
+                    tanRaw = regBasePts[k] - regBasePts[k - 1]
+                } else {
+                    tanRaw = regBasePts[k + 1] - regBasePts[k - 1]
+                }
+                let tanLenSq = simd_length_squared(tanRaw)
+                let tangent = tanLenSq > 1e-8 ? (tanRaw / sqrt(tanLenSq)) : SkyFlightController.forwardVector(forHeading: baseHeadings[k])
+                baseTangents[k] = tangent
+
+                let toCam = cameraPos - pt
+                let toCamLenSq = simd_length_squared(toCam)
+                let viewDir = toCamLenSq > 1e-8 ? (toCam / sqrt(toCamLenSq)) : SIMD3<Float>(0, 0.2, 1)
+                let hRight = SkyFlightController.rightVector(forHeading: baseHeadings[k])
+                let uRightRaw = hRight - tangent * simd_dot(hRight, tangent)
+                let uRightLenSq = simd_length_squared(uRightRaw)
+                let uRight = uRightLenSq > 1e-6 ? (uRightRaw / sqrt(uRightLenSq)) : hRight
+
+                let prevProjRaw = prevBaseSide - tangent * simd_dot(prevBaseSide, tangent)
+                let prevProjLenSq = simd_length_squared(prevProjRaw)
+                let fallbackDir = (k > 0 && prevProjLenSq > 1e-6) ? (prevProjRaw / sqrt(prevProjLenSq)) : uRight
+                let bbRaw = simd_cross(tangent, viewDir)
+                let bbLen = sqrt(simd_length_squared(bbRaw))
+                let rawSide = bbLen > 1e-5 ? (bbRaw / bbLen) : fallbackDir
+                let alignDot: Float = (k > 0) ? simd_dot(rawSide, fallbackDir) : 1.0
+                let bbWeight = meshSmoothstep(0.02, 0.14, bbLen)
+                let blendedSide = rawSide * (bbWeight * alignDot) + fallbackDir * (1.0 - bbWeight * abs(alignDot))
+                let sideLenSq = simd_length_squared(blendedSide)
+                let sideDir = sideLenSq > 1e-8 ? (blendedSide / sqrt(sideLenSq)) : fallbackDir
+                baseSideDirs[k] = sideDir
+                prevBaseSide = sideDir
+            }
+
+            // Interpolate every station's vertical elevation from the regularized uniform grid so closely-spaced
+            // inserted transition stations can never kink or violate the aerodynamic glide-slope bound!
+            for i in 0..<us.count {
+                let u = us[i]
+                var pt = strandBasePoint(center: centerPts[i], heading: headings[i], u: u, side: side)
+                if hasAnyFilteredLift {
+                    let posF = max(0.0, min(Float(baseSteps), u * Float(baseSteps)))
+                    let k0 = min(baseSteps - 1, Int(floor(posF)))
+                    let k1 = k0 + 1
+                    let frac = posF - Float(k0)
+                    pt.y = regularizedY[k0] + (regularizedY[k1] - regularizedY[k0]) * frac
+                }
+                strandPts[i] = pt
+            }
+
+            var prevA = SIMD3<Float>.zero
+            var prevB = SIMD3<Float>.zero
+            var prevN = SIMD3<Float>(0, 1, 0)
+            var prevCol = SIMD4<Float>.zero
+            var prevExtra = SIMD4<Float>.zero
+            var prevU: Float = 0.0
+
+            for i in 0..<us.count {
+                let u = us[i]
+                let pt = strandPts[i]
+                let posF = max(0.0, min(Float(baseSteps), u * Float(baseSteps)))
+                let k0 = min(baseSteps - 1, Int(floor(posF)))
+                let k1 = k0 + 1
+                let frac = posF - Float(k0)
+
+                let interpTanRaw = baseTangents[k0] + (baseTangents[k1] - baseTangents[k0]) * frac
+                let tanLenSq = simd_length_squared(interpTanRaw)
+                let tangent = tanLenSq > 1e-8 ? (interpTanRaw / sqrt(tanLenSq)) : baseTangents[k0]
+
+                let interpSideRaw = baseSideDirs[k0] + (baseSideDirs[k1] - baseSideDirs[k0]) * frac
+                let orthoSideRaw = interpSideRaw - tangent * simd_dot(interpSideRaw, tangent)
+                let sideLenSq = simd_length_squared(orthoSideRaw)
+                let sideDir = sideLenSq > 1e-8 ? (orthoSideRaw / sqrt(sideLenSq)) : baseSideDirs[k0]
+
+                let normRaw = simd_cross(sideDir, tangent)
+                let normLenSq = simd_length_squared(normRaw)
+                let n = normLenSq > 1e-8 ? (normRaw / sqrt(normLenSq)) : SIMD3<Float>(0, 1, 0)
+
+                let lookSec = u * SkyWorkoutCueState.lookaheadHorizonSeconds
+                let localPower = cue.powerFraction(atLookaheadSeconds: lookSec)
+                let localEffort = SkyWorkoutCueState.normalizedEffort(forPowerFraction: localPower)
+                let rgb = SkyWorkoutCueState.windStreamColor(forPowerFraction: localPower)
+
+                // Smoothly blend steady visibility, transition prominence, and calm extended-ride easing (zero finish pop!)
+                let steadyProm = 0.26 + 0.44 * localEffort
+                let activeProm = steadyProm + (1.02 - steadyProm) * transPromWeight
+                let prominence = activeProm + (0.16 - activeProm) * extBlend
+
+                // Multi-transition wavefront crest with C1 entry (uT: 1.0 -> 0.82) & exit (uT: 0.09 -> 0.0) envelopes
+                var waveSum: Float = 0.0
+                for tr in activeTransitions {
+                    let uT = max(0.0, min(1.0, tr.seconds / SkyWorkoutCueState.lookaheadHorizonSeconds))
+                    let jMag = meshSmoothstep(SkyWorkoutCueState.transitionStepThreshold, 0.35, abs(tr.delta))
+                    let enterFade = 1.0 - meshSmoothstep(0.82, 1.0, uT)
+                    let exitFade = meshSmoothstep(0.0, 0.09, uT)
+                    let amp = jMag * enterFade * exitFade
+                    if amp <= 1e-4 { continue }
+                    let du = u - uT
+                    let asymW: Float = (du < 0.0) ? 0.046 : 0.076
+                    let g = exp(-(du * du) / (asymW * asymW))
+                    let dir: Float = tr.delta > 0.0 ? 1.0 : -1.0
+                    waveSum += dir * amp * g
+                }
+                let waveSigned = max(-1.0, min(1.0, waveSum))
+
+                let halfW = (0.48 + 0.96 * pow(u, 0.78)) * (0.86 + 0.24 * max(localEffort, transPromWeight))
+                let pA = pt - sideDir * halfW
+                let pB = pt + sideDir * halfW
+                let col = SIMD4<Float>(rgb.x, rgb.y, rgb.z, localEffort)
+                let extra = SIMD4<Float>(7.0, prominence, transPromWeight, waveSigned)
+
+                if i > 0 {
+                    out.append(RideVertex(position: prevA, normal: prevN, color: prevCol, uv: SIMD2(0.0, prevU), extra: prevExtra))
+                    out.append(RideVertex(position: pA,    normal: n,     color: col,     uv: SIMD2(0.0, u),     extra: extra))
+                    out.append(RideVertex(position: prevB, normal: prevN, color: prevCol, uv: SIMD2(1.0, prevU), extra: prevExtra))
+                    out.append(RideVertex(position: prevB, normal: prevN, color: prevCol, uv: SIMD2(1.0, prevU), extra: prevExtra))
+                    out.append(RideVertex(position: pA,    normal: n,     color: col,     uv: SIMD2(0.0, u),     extra: extra))
+                    out.append(RideVertex(position: pB,    normal: n,     color: col,     uv: SIMD2(1.0, u),     extra: extra))
+                }
+                prevA = pA
+                prevB = pB
+                prevN = n
+                prevCol = col
+                prevExtra = extra
+                prevU = u
+            }
+        }
+    }
+
+    /// Builds graceful translucent aerodynamic wingtip slipstream ribbons (`effectKind = 8`) trailing behind both
+    /// outer Gossamer wingtips along the aircraft's curving reverse wake: strictly zero (`0` verts) at or below 65% FTP,
+    /// building into delicate sunlit aerodynamic trails during Endurance / Tempo / Threshold / VO2 / Anaerobic efforts.
+    public static func appendWingtipSlipstreams(
+        aircraftModelMatrix: simd_float4x4,
+        flight: SkyFlightRenderState,
+        cue: SkyWorkoutCueState,
+        baseSpeedMS: Float,
+        wingFlex: Float,
+        cameraPos: SIMD3<Float>,
+        isPaused: Bool,
+        into out: inout [RideVertex]
+    ) {
+        guard cue.isInitialized && !isPaused else { return }
+        guard cameraPos.x.isFinite, cameraPos.y.isFinite, cameraPos.z.isFinite else { return }
+
+        // Gate strictly on current effective power fraction (> 65% FTP) before applying any anticipation boost
+        let effortTrail = meshSmoothstep(0.65, 1.12, cue.currentPowerFraction)
+        guard effortTrail > 0.005 else { return }
+        let swellBoost = cue.transitionSwell * 0.16 * meshSmoothstep(0.85, 1.10, cue.nextPowerFraction) * meshSmoothstep(0.65, 0.80, cue.currentPowerFraction)
+        let trailStrength = min(1.0, effortTrail + swellBoost)
+
+        let safeBaseSpeed = max(0.0, baseSpeedMS.isFinite ? baseSpeedMS : 10.0)
+        let safeJetMult = max(1.0, flight.jetStreamMultiplier.isFinite ? flight.jetStreamMultiplier : 1.0)
+        let effectiveSpeed = max(6.5, safeBaseSpeed * safeJetMult)
+        let safeBank = flight.bankAngle.isFinite ? max(-0.60, min(0.60, flight.bankAngle)) : 0.0
+        let safeHeading = flight.headingRadians.isFinite ? flight.headingRadians : 0.0
+        let safeVertVel = flight.verticalSpeedMS.isFinite ? flight.verticalSpeedMS : 0.0
+
+        let speedTurnScale = min(1.0, effectiveSpeed / 2.5)
+        let yawRate = SkyFlightController.turnRateScale * tan(safeBank) * speedTurnScale
+        let kappa = yawRate / max(1.0, effectiveSpeed)
+        let vertSlope = max(-0.32, min(0.32, safeVertVel / max(4.0, effectiveSpeed)))
+
+        let trailLength: Float = 13.0 + 13.0 * trailStrength
+        let steps = 18
+        var wakePts = [SIMD3<Float>](repeating: .zero, count: steps + 1)
+
+        for side: Float in [-1.0, 1.0] {
+            let tipLocal = RiderMeshBuilder.gossamerWingtipLocalPosition(side: side, wingFlex: wingFlex)
+            let tipWorld4 = aircraftModelMatrix * SIMD4<Float>(tipLocal, 1.0)
+            let tipWorld = SIMD3<Float>(tipWorld4.x, tipWorld4.y, tipWorld4.z)
+            guard tipWorld.x.isFinite, tipWorld.y.isFinite, tipWorld.z.isFinite else { continue }
+
+            for i in 0...steps {
+                let u = Float(i) / Float(steps)
+                let backDist = u * trailLength
+                // Exact analytical reverse turning arc (`s = -backDist`), preserving exact transformed wingtip attachment at u = 0!
+                let arc = predictedArcPoint(
+                    origin: tipWorld,
+                    heading0: safeHeading,
+                    curvature: kappa,
+                    verticalSlope: vertSlope,
+                    arcDist: -backDist,
+                    clampAltitude: false
+                )
+                let hRight = SkyFlightController.rightVector(forHeading: arc.heading)
+                // Subtle real aerodynamic wingtip-vortex gentle downwash + tight corkscrew curl
+                let vortexR = (0.04 + 0.14 * u) * u
+                let vortexAng = side * u * 5.2
+                let vortexOff = hRight * (cos(vortexAng) * vortexR) + SIMD3<Float>(0, sin(vortexAng) * vortexR - 0.16 * u * u, 0)
+                wakePts[i] = arc.position + vortexOff
+            }
+
+            let col = SIMD4<Float>(1.0, 0.98, 0.94, trailStrength)
+            let phase: Float = side > 0.0 ? 1.73 : 0.0
+            let extraBase = SIMD4<Float>(8.0, trailStrength, phase, trailLength)
+
+            var prevA = SIMD3<Float>.zero
+            var prevB = SIMD3<Float>.zero
+            var prevN = SIMD3<Float>(0, 1, 0)
+            var prevSideDir = SkyFlightController.rightVector(forHeading: safeHeading)
+            var prevU: Float = 0.0
+
+            for i in 0...steps {
+                let u = Float(i) / Float(steps)
+                let pt = wakePts[i]
+                let tanRaw: SIMD3<Float>
+                if i == 0 {
+                    tanRaw = wakePts[1] - wakePts[0]
+                } else if i == steps {
+                    tanRaw = wakePts[i] - wakePts[i - 1]
+                } else {
+                    tanRaw = wakePts[i + 1] - wakePts[i - 1]
+                }
+                let tanLenSq = simd_length_squared(tanRaw)
+                let tangent = tanLenSq > 1e-8 ? (tanRaw / sqrt(tanLenSq)) : -SkyFlightController.forwardVector(forHeading: safeHeading)
+
+                let toCam = cameraPos - pt
+                let toCamLenSq = simd_length_squared(toCam)
+                let viewDir = toCamLenSq > 1e-8 ? (toCam / sqrt(toCamLenSq)) : SIMD3<Float>(0, 0.2, 1)
+                let prevProjRaw = prevSideDir - tangent * simd_dot(prevSideDir, tangent)
+                let prevProjLenSq = simd_length_squared(prevProjRaw)
+                let fallbackDir = prevProjLenSq > 1e-6 ? (prevProjRaw / sqrt(prevProjLenSq)) : SIMD3<Float>(1, 0, 0)
+                let bbRaw = simd_cross(tangent, viewDir)
+                let bbLen = sqrt(simd_length_squared(bbRaw))
+                let rawSide = bbLen > 1e-5 ? (bbRaw / bbLen) : fallbackDir
+                let alignDot: Float = (i > 0) ? simd_dot(rawSide, fallbackDir) : 1.0
+                let bbWeight = meshSmoothstep(0.02, 0.14, bbLen)
+                let blendedSide = rawSide * (bbWeight * alignDot) + fallbackDir * (1.0 - bbWeight * abs(alignDot))
+                let sideLenSq = simd_length_squared(blendedSide)
+                let sideDir = sideLenSq > 1e-8 ? (blendedSide / sqrt(sideLenSq)) : fallbackDir
+                prevSideDir = sideDir
+                let normRaw = simd_cross(sideDir, tangent)
+                let normLenSq = simd_length_squared(normRaw)
+                let n = normLenSq > 1e-8 ? (normRaw / sqrt(normLenSq)) : SIMD3<Float>(0, 1, 0)
+
+                let halfW = (0.14 + 0.30 * u) * (0.82 + 0.36 * trailStrength)
+                let pA = pt - sideDir * halfW
+                let pB = pt + sideDir * halfW
+
+                if i > 0 {
+                    out.append(RideVertex(position: prevA, normal: prevN, color: col, uv: SIMD2(0.0, prevU), extra: extraBase))
+                    out.append(RideVertex(position: pA,    normal: n,     color: col, uv: SIMD2(0.0, u),     extra: extraBase))
+                    out.append(RideVertex(position: prevB, normal: prevN, color: col, uv: SIMD2(1.0, prevU), extra: extraBase))
+                    out.append(RideVertex(position: prevB, normal: prevN, color: col, uv: SIMD2(1.0, prevU), extra: extraBase))
+                    out.append(RideVertex(position: pA,    normal: n,     color: col, uv: SIMD2(0.0, u),     extra: extraBase))
+                    out.append(RideVertex(position: pB,    normal: n,     color: col, uv: SIMD2(1.0, u),     extra: extraBase))
+                }
+                prevA = pA
+                prevB = pB
+                prevN = n
+                prevU = u
+            }
+        }
+    }
+
     // MARK: - Geometry Helpers
 
     @inline(__always)

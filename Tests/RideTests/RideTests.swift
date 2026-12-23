@@ -766,12 +766,13 @@ final class RideTests: XCTestCase {
     }
 
     func testCascadedShadowMapSpecsAndTexelSnapping() {
-        // 1. Verify exact Swift <-> MSL uniform layout parity (7 float4x4 = 448B, 10 float4 = 160B, total 608B)
-        XCTAssertEqual(MemoryLayout<RideUniforms>.stride, 608)
+        // 1. Verify exact Swift <-> MSL uniform layout parity (7 float4x4 = 448B, 11 float4 = 176B, total 624B)
+        XCTAssertEqual(MemoryLayout<RideUniforms>.stride, 624)
         XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.shadowCascadeParams), 448)
         XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.cameraPos), 464)
         XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.wildlifeLegIK), 576)
         XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.wildlifeGaitParams), 592)
+        XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.skyWorkoutParams), 608)
         XCTAssertTrue(ShadowCascadeBuilder.usesDepthClamp, "Shadow passes must enable hardware depth clamping for tall up-sun peaks")
 
         // 2. Verify 3 cascades with strictly increasing extents, split distances, and caster reach covering full shadow throw!

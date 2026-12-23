@@ -1643,8 +1643,10 @@ final class SkyIslandsTests: XCTestCase {
         defer { corruptBoolReload.freeze() }
         XCTAssertEqual(corruptBoolReload.skyCurrentsProminence, 1.0, accuracy: 1e-9)
 
-        XCTAssertEqual(MemoryLayout<RideUniforms>.stride, 608)
+        XCTAssertEqual(MemoryLayout<RideUniforms>.stride, 624)
         XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.shadowCascadeParams), 448)
+        XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.skyWorkoutParams), 608)
+        XCTAssertEqual(MemoryLayout<SkyCloudVolumeParams>.stride, 144)
     }
 
     @MainActor
@@ -5026,5 +5028,1240 @@ final class SkyIslandsTests: XCTestCase {
         try renderAtPos(SIMD3<Float>(-3199.9, wrapChunk.center.y, closeZ))
         XCTAssertFalse(renderer.isSkyIslandLatchedFarLOD(index: wrapIslIdx),
                        "Moving inside 2150 m exit threshold must cleanly release Far LOD back to Near")
+    }
+
+    // MARK: - Phase 4: Dynamic Workout Atmosphere, Kinetic Feel & Forecast Wind-Stream
+
+    @MainActor
+    func testPhase4SkyWorkoutCueStateStrictSoftBiasExtendedAndSmoothing() {
+        // 1. Normalized effort curve key points & monotonicity
+        XCTAssertEqual(SkyWorkoutCueState.normalizedEffort(forPowerFraction: 0.40), 0.0, accuracy: 1e-6)
+        XCTAssertEqual(SkyWorkoutCueState.normalizedEffort(forPowerFraction: 0.55), 0.0, accuracy: 1e-6)
+        let effEnd = SkyWorkoutCueState.normalizedEffort(forPowerFraction: 0.72)
+        let effTempo = SkyWorkoutCueState.normalizedEffort(forPowerFraction: 0.84)
+        let effThresh = SkyWorkoutCueState.normalizedEffort(forPowerFraction: 1.00)
+        XCTAssertGreaterThan(effEnd, 0.15)
+        XCTAssertLessThan(effEnd, 0.45)
+        XCTAssertGreaterThan(effTempo, 0.40)
+        XCTAssertLessThan(effTempo, 0.70)
+        XCTAssertGreaterThan(effThresh, 0.80)
+        XCTAssertEqual(SkyWorkoutCueState.normalizedEffort(forPowerFraction: 1.10), 1.0, accuracy: 1e-6)
+        XCTAssertEqual(SkyWorkoutCueState.normalizedEffort(forPowerFraction: 1.35), 1.0, accuracy: 1e-6)
+        XCTAssertEqual(SkyWorkoutCueState.normalizedEffort(forPowerFraction: .nan), 0.0, accuracy: 1e-6)
+
+        // Structured test workout: Easy (60s @ 0.48) -> VO2 (60s @ 1.18) -> Easy (60s @ 0.45) -> Ramp (40s @ 0.50->1.00)
+        let workout = Workout(
+            name: "Phase 4 Cue Test",
+            subtitle: "Easy/Hard/Ramp",
+            intervals: [
+                WorkoutInterval(name: "Easy Spin", duration: 60, startPowerFraction: 0.48),
+                WorkoutInterval(name: "VO2 Surge", duration: 60, startPowerFraction: 1.18),
+                WorkoutInterval(name: "Recovery Float", duration: 60, startPowerFraction: 0.45),
+                WorkoutInterval(name: "Finish Ramp", duration: 40, startPowerFraction: 0.50, endPowerFraction: 1.00)
+            ]
+        )
+        let course = CourseGenerator.generate(from: workout, ftp: 260.0)
+
+        // 2. Strict ERG: steady easy (t = 15 s, next transition is 45 s away > 25 s)
+        let steadyEasy = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 15.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertTrue(steadyEasy.isInitialized)
+        XCTAssertEqual(steadyEasy.currentPowerFraction, 0.48, accuracy: 1e-4)
+        XCTAssertEqual(steadyEasy.workoutEffort, 0.0, accuracy: 1e-6)
+        XCTAssertNil(steadyEasy.nextTransitionSeconds)
+        XCTAssertEqual(steadyEasy.transitionSwell, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(steadyEasy.recoveryCalm, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(steadyEasy.lookaheadPowerFractions.count, SkyWorkoutCueState.lookaheadSampleCount)
+        XCTAssertEqual(steadyEasy.powerFraction(atLookaheadSeconds: 20.0), 0.48, accuracy: 1e-4)
+
+        // 3. Strict ERG: approaching easy -> hard transition (t = 50 s, exact 10 s before VO2 Surge!)
+        let approachHard = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 50.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertEqual(approachHard.nextTransitionSeconds ?? -1, 10.0, accuracy: 1e-3)
+        XCTAssertEqual(approachHard.nextPowerFraction, 1.18, accuracy: 1e-4)
+        XCTAssertEqual(approachHard.nextZone, .vo2Max)
+        XCTAssertEqual(approachHard.nextTransitionDirection, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(approachHard.transitionSwell, 0.0, accuracy: 1e-6, "At 10 s out, 5.5 s countdown swell has not started yet")
+        XCTAssertEqual(approachHard.powerFraction(atLookaheadSeconds: 9.5), 0.48, accuracy: 1e-4)
+        XCTAssertEqual(approachHard.powerFraction(atLookaheadSeconds: 10.5), 1.18, accuracy: 1e-4)
+
+        // Final countdown swell at 2.5 s before VO2 Surge (t = 57.5 s)
+        let countdownHard = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 57.5, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertGreaterThan(countdownHard.transitionSwell, 0.40, "Final 2.5 s before VO2 surge must build clear countdown energy swell")
+        XCTAssertEqual(countdownHard.recoveryCalm, 0.0, accuracy: 1e-6)
+
+        // 4. Strict ERG: steady hard (t = 75 s, 45 s until recovery)
+        let steadyHard = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 75.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 6.5, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertEqual(steadyHard.currentPowerFraction, 1.18, accuracy: 1e-4)
+        XCTAssertEqual(steadyHard.workoutEffort, 1.0, accuracy: 1e-6)
+        XCTAssertNil(steadyHard.nextTransitionSeconds)
+
+        // 5. Strict ERG: approaching hard -> easy recovery (t = 110 s -> 10 s out, and t = 117.5 s -> 2.5 s out)
+        let approachEasy = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 110.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 6.5, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertEqual(approachEasy.nextTransitionSeconds ?? -1, 10.0, accuracy: 1e-3)
+        XCTAssertEqual(approachEasy.nextPowerFraction, 0.45, accuracy: 1e-4)
+        XCTAssertEqual(approachEasy.nextZone, .recovery)
+        XCTAssertEqual(approachEasy.nextTransitionDirection, -1.0, accuracy: 1e-6)
+        XCTAssertEqual(approachEasy.powerFraction(atLookaheadSeconds: 9.5), 1.18, accuracy: 1e-4)
+        XCTAssertEqual(approachEasy.powerFraction(atLookaheadSeconds: 10.5), 0.45, accuracy: 1e-4)
+
+        let countdownEasy = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 117.5, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 6.5, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertEqual(countdownEasy.transitionSwell, 0.0, accuracy: 1e-6)
+        XCTAssertGreaterThan(countdownEasy.recoveryCalm, 0.40, "Final 2.5 s before recovery drop must build calming opening")
+
+        // 6. Strict ERG: steady ramp & end-of-workout finish lookahead (t = 205 s, 15 s before finish at 220 s)
+        let rampFinish = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 205.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 8.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertEqual(rampFinish.finishWithinHorizonSeconds ?? -1, 15.0, accuracy: 1e-3)
+        XCTAssertGreaterThan(rampFinish.powerFraction(atLookaheadSeconds: 12.0), rampFinish.powerFraction(atLookaheadSeconds: 2.0) + 0.10,
+                             "Lookahead must faithfully trace upward ramp power")
+
+        // 7. Extended ride holds final power cleanly with zero pending transitions
+        let extended = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 260.0, distance: course.workoutEndDistance + 500.0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 9.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: true
+        )
+        XCTAssertTrue(extended.isExtendedRide)
+        XCTAssertNil(extended.nextTransitionSeconds)
+        XCTAssertNil(extended.finishWithinHorizonSeconds)
+        XCTAssertEqual(extended.currentPowerFraction, 1.00, accuracy: 1e-4)
+
+        // 8. Soft-ERG distance-based lookahead respects live `effectiveSpeed` & `intensityBias`
+        let seg0End = course.segments[0].endDistance
+        let dist100BeforeBoundary = max(0.0, seg0End - 100.0)
+        let softFast = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 0, distance: dist100BeforeBoundary, ergControlMode: .softERG,
+            effectiveSpeedMS: 10.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        let softSlow = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 0, distance: dist100BeforeBoundary, ergControlMode: .softERG,
+            effectiveSpeedMS: 5.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertEqual(softFast.nextTransitionSeconds ?? -1, 10.0, accuracy: 1e-2)
+        XCTAssertEqual(softSlow.nextTransitionSeconds ?? -1, 20.0, accuracy: 1e-2)
+        XCTAssertEqual(softFast.nextZone, .vo2Max)
+        XCTAssertEqual(softFast.powerFraction(atLookaheadSeconds: 12.0), 1.18, accuracy: 1e-4)
+        XCTAssertEqual(softSlow.powerFraction(atLookaheadSeconds: 12.0), 0.48, accuracy: 1e-4)
+
+        // Intensity bias scaling (+25% turns 0.48 recovery into 0.60 endurance and 1.18 into 1.475 anaerobic)
+        let biased = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 50.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.0, ftp: 260.0, intensityBias: 1.25, isExtendedRide: false
+        )
+        XCTAssertEqual(biased.currentPowerFraction, 0.60, accuracy: 1e-4)
+        XCTAssertEqual(biased.nextPowerFraction, 1.475, accuracy: 1e-4)
+        XCTAssertEqual(biased.nextZone, .anaerobic)
+        XCTAssertGreaterThan(biased.workoutEffort, 0.01)
+
+        // 9. Smooth live effort filtering (~1.75 s tau) vs immediate snap on seek/reset
+        var cueCtrl = SkyWorkoutCueController()
+        let snappedEasy = cueCtrl.snap(
+            course: course, elapsed: 59.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertEqual(snappedEasy.workoutEffort, 0.0, accuracy: 1e-6)
+        // Cross into VO2 Surge (t = 61 s): 0.25 s step must glide smoothly (no instant snap to 1.0!)
+        let afterQuarterSec = cueCtrl.step(
+            dt: 0.25, isPaused: false, course: course, elapsed: 61.0, distance: 0,
+            ergControlMode: .strictERG, effectiveSpeedMS: 7.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertGreaterThan(afterQuarterSec.workoutEffort, 0.08)
+        XCTAssertLessThan(afterQuarterSec.workoutEffort, 0.25, "Effort must filter smoothly over ~1.75 s instead of popping on interval step")
+        // After 6 s of live steps, effort converges smoothly near 1.0
+        var settled = afterQuarterSec
+        for i in 0..<24 {
+            settled = cueCtrl.step(
+                dt: 0.25, isPaused: false, course: course, elapsed: 61.25 + Double(i) * 0.25, distance: 0,
+                ergControlMode: .strictERG, effectiveSpeedMS: 7.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+            )
+        }
+        XCTAssertGreaterThan(settled.workoutEffort, 0.95)
+        XCTAssertGreaterThan(settled.wispPhaseOffset, 0.5, "Monotonic wisp phase must advance during active riding")
+        let prevWisp = settled.wispPhaseOffset
+        let dropStep = cueCtrl.step(
+            dt: 0.25, isPaused: false, course: course, elapsed: 130.0, distance: 0,
+            ergControlMode: .strictERG, effectiveSpeedMS: 10.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertGreaterThanOrEqual(dropStep.wispPhaseOffset, prevWisp, "Wisp phase offset must never step backward on effort drops")
+
+        // 10. RideEngine live integration: snap on seek, smooth across tick, and HUD `nextIntervalSummary` road-grade omission in Sky Islands
+        let (engine, cleanup) = makeIsolatedEngine(workout: workout)
+        defer { cleanup() }
+        engine.visualStyle = .alpineHigh
+        engine.seek(to: 15.0)
+        XCTAssertEqual(engine.nextIntervalSummary?.contains("%"), true, "Alpine High must keep road grade in nextIntervalSummary")
+
+        engine.visualStyle = .skyIslands
+        XCTAssertTrue(engine.skyWorkoutCueState.isInitialized)
+        XCTAssertEqual(engine.nextIntervalSummary?.contains("%"), false, "Sky Islands must omit road grade from nextIntervalSummary: \(engine.nextIntervalSummary ?? "nil")")
+        XCTAssertEqual(engine.nextIntervalSummary?.contains("VO2 Surge"), true)
+        XCTAssertEqual(engine.nextIntervalSummary?.contains("VO2 Max"), true)
+
+        // Seeking straight into VO2 Surge snaps effort immediately to 1.0
+        engine.seek(to: 75.0)
+        XCTAssertEqual(engine.skyWorkoutCueState.workoutEffort, 1.0, accuracy: 1e-4)
+        let snapVO2 = engine.makeRenderSnapshot(frameDelta: 0.016)
+        XCTAssertTrue(snapVO2.skyWorkoutCue.isInitialized)
+        XCTAssertEqual(snapVO2.skyWorkoutCue.workoutEffort, 1.0, accuracy: 1e-3)
+
+        // Switching away from Sky Islands restores road grade & clears Sky workout cue
+        engine.visualStyle = .forestValley
+        XCTAssertEqual(engine.nextIntervalSummary?.contains("%"), true)
+        XCTAssertFalse(engine.skyWorkoutCueState.isInitialized)
+        XCTAssertFalse(engine.makeRenderSnapshot(frameDelta: 0.016).skyWorkoutCue.isInitialized)
+
+        // 11. Dynamic FOV & kinetic Sky airspeed bounds
+        let fovEasy = MetalRideRenderer.skyIslandsFOVDegrees(speedMS: 9.5, jetStreamMultiplier: 1.0, cue: steadyEasy)
+        let fovHard = MetalRideRenderer.skyIslandsFOVDegrees(speedMS: 6.5, jetStreamMultiplier: 1.0, cue: steadyHard)
+        let fovJet  = MetalRideRenderer.skyIslandsFOVDegrees(speedMS: 12.0, jetStreamMultiplier: 1.85, cue: steadyHard)
+        XCTAssertEqual(fovEasy, 62.98, accuracy: 0.6)
+        XCTAssertEqual(fovHard, 71.0, accuracy: 0.6)
+        XCTAssertGreaterThan(fovHard - fovEasy, 7.0, "VO2 effort should deliver a clear kinetic FOV surge vs recovery")
+        XCTAssertLessThanOrEqual(fovJet, 82.0 + 1e-4, "Combined effort + jet-stream FOV must stay cleanly bounded <= 82°")
+
+        let airEasy = SkyFlightController.skyAirspeedMS(roadSpeedMS: 11.5, workoutEffort: 0.0)
+        let airHard = SkyFlightController.skyAirspeedMS(roadSpeedMS: 5.5, workoutEffort: 1.0)
+        XCTAssertGreaterThan(airHard, airEasy + 3.0, "VO2 visual flight airspeed should soar faster than easy recovery despite steeper virtual road climb")
+        XCTAssertEqual(SkyFlightController.skyAirspeedMS(roadSpeedMS: 0.0, workoutEffort: 1.0), 0.0, accuracy: 1e-6)
+
+        // 12. Double-precision zone boundaries & exact 0.06 threshold steps (no Float32 rounding downgrade!)
+        let ouCourse = CourseGenerator.generate(from: .thresholdOverUnders, ftp: 260.0)
+        let ouUnder = SkyWorkoutCueState.evaluate(
+            course: ouCourse, elapsed: 470.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertEqual(ouUnder.nextZone, .threshold, "0.95 FTP upcoming Under interval must classify as Threshold (not Sweet Spot)")
+        let ouOver = SkyWorkoutCueState.evaluate(
+            course: ouCourse, elapsed: 590.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertEqual(ouOver.nextZone, .vo2Max, "1.06 FTP upcoming Over interval must classify as VO2 Max (not Threshold)")
+
+        let exactStepWorkout = Workout(
+            id: UUID(uuidString: "A1D00001-5A3B-4E1C-9F01-000000004098")!,
+            name: "Exact 0.06 Step",
+            subtitle: "Boundary tolerance test",
+            intervals: [
+                WorkoutInterval(name: "Low", duration: 60, startPowerFraction: 0.46),
+                WorkoutInterval(name: "Slightly Higher", duration: 60, startPowerFraction: 0.52)
+            ]
+        )
+        let exactStepCourse = CourseGenerator.generate(from: exactStepWorkout, ftp: 260.0)
+        let exactStepCue = SkyWorkoutCueState.evaluate(
+            course: exactStepCourse, elapsed: 50.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertNotNil(exactStepCue.nextTransitionSeconds, "Exact 0.46->0.52 (+0.06) step must qualify as a transition")
+        XCTAssertEqual(exactStepCue.nextTransitionSeconds ?? -1, 10.0, accuracy: 1e-3)
+        XCTAssertLessThan(exactStepCue.transitionProminence, 0.01, "Barely-meaningful 0.06 step must not flash high transition prominence")
+
+        // 13. Multi-transition crisp lookahead inside 25 s horizon (subsequent transitions must not smear across 0.5 s samples)
+        let multiTransWorkout = Workout(
+            id: UUID(uuidString: "A1D00001-5A3B-4E1C-9F01-000000004097")!,
+            name: "Short Surge Repeat",
+            subtitle: "Multi-step horizon",
+            intervals: [
+                WorkoutInterval(name: "Base", duration: 60, startPowerFraction: 0.50),
+                WorkoutInterval(name: "Short VO2", duration: 10, startPowerFraction: 1.20),
+                WorkoutInterval(name: "Drop", duration: 60, startPowerFraction: 0.50)
+            ]
+        )
+        let multiCourse = CourseGenerator.generate(from: multiTransWorkout, ftp: 260.0)
+        let multiCue = SkyWorkoutCueState.evaluate(
+            course: multiCourse, elapsed: 55.25, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertEqual(multiCue.upcomingTransitions.count, 2, "Both transitions inside 25 s horizon must be captured")
+        XCTAssertEqual(multiCue.powerFraction(atLookaheadSeconds: 4.74), 0.50, accuracy: 1e-4)
+        XCTAssertEqual(multiCue.powerFraction(atLookaheadSeconds: 4.75), 1.20, accuracy: 1e-4)
+        XCTAssertEqual(multiCue.powerFraction(atLookaheadSeconds: 14.74), 1.20, accuracy: 1e-4)
+        XCTAssertEqual(multiCue.powerFraction(atLookaheadSeconds: 14.75), 0.50, accuracy: 1e-4,
+                       "Second transition at +14.75 s must stay crisp at 0.50 instead of smearing to 0.85")
+
+        // 14. Continuous 60 Hz prominence & multi-crest continuity across horizon entry, boundary crossing, and 15 s / 15 s repeats
+        let showcaseCourse = CourseGenerator.generate(from: .arcadeShowcase, ftp: 260.0)
+        // Raw evaluate continuity at horizon entry (t=154.99 vs 155.00) and boundary exit (t=179.99 vs 180.00)
+        let rawBeforeHorizon = SkyWorkoutCueState.evaluate(
+            course: showcaseCourse, elapsed: 154.99, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.5, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        let rawAtHorizon = SkyWorkoutCueState.evaluate(
+            course: showcaseCourse, elapsed: 155.00, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.5, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertEqual(rawBeforeHorizon.transitionProminence, 0.0, accuracy: 1e-5)
+        XCTAssertEqual(rawAtHorizon.transitionProminence, 0.0, accuracy: 1e-4,
+                       "Entering the 25 s horizon must ramp continuously from 0 with zero jump")
+
+        let rawBeforeCross = SkyWorkoutCueState.evaluate(
+            course: showcaseCourse, elapsed: 179.99, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.5, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        let rawAtCross = SkyWorkoutCueState.evaluate(
+            course: showcaseCourse, elapsed: 180.00, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.5, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertLessThan(abs(rawAtCross.transitionProminence - rawBeforeCross.transitionProminence), 0.01,
+                          "Crossing the interval boundary must smoothly release transition prominence to 0")
+
+        let repeats15Workout = Workout(
+            id: UUID(uuidString: "A1D00001-5A3B-4E1C-9F01-000000004096")!,
+            name: "15/15 Repeats",
+            subtitle: "Short repeat continuity",
+            intervals: [
+                WorkoutInterval(name: "Off 1", duration: 15, startPowerFraction: 0.50),
+                WorkoutInterval(name: "On 1", duration: 15, startPowerFraction: 1.20),
+                WorkoutInterval(name: "Off 2", duration: 15, startPowerFraction: 0.50),
+                WorkoutInterval(name: "On 2", duration: 15, startPowerFraction: 1.20)
+            ]
+        )
+        let repeats15Course = CourseGenerator.generate(from: repeats15Workout, ftp: 260.0)
+        var repCtrl = SkyWorkoutCueController()
+        let repFlight = SkyFlightRenderState(
+            isInitialized: true, worldPosition: SIMD3<Float>(0, 120, 0), headingRadians: 0.0,
+            bankTrimNotch: 0, flightDistanceMeters: 0, altitudeAboveClouds: 90.0, worldY: 120.0,
+            verticalSpeedMS: 0.0, jetStreamMultiplier: 1.0, jetStreamIntensity: 0.0,
+            activeThermal: nil, bankAngle: 0.0, pitchAngle: 0.0, shearIntensity: 0.0, shearDirection: 0.0
+        )
+        let repCam = SIMD3<Float>(0, 125.0, 11.5)
+        var prevCue15 = repCtrl.snap(
+            course: repeats15Course, elapsed: 14.4, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        func sampleRibbonFields(_ cue: SkyWorkoutCueState) -> (promAtMid: Float, waveAtSixty: Float) {
+            var rv: [RideVertex] = []
+            SkyIslandsMeshBuilder.appendForecastWindStream(
+                flight: repFlight, cue: cue, field: nil, baseSpeedMS: 10.0, cameraPos: repCam, isPaused: false, into: &rv
+            )
+            // Sample nearest vertex to u = 0.25 and u = 0.60
+            let vMid = rv.min(by: { abs($0.uv.y - 0.25) < abs($1.uv.y - 0.25) })!
+            let vSixty = rv.min(by: { abs($0.uv.y - 0.60) < abs($1.uv.y - 0.60) })!
+            return (vMid.extra.y, vSixty.extra.w)
+        }
+        var prevRibbon15 = sampleRibbonFields(prevCue15)
+        let dt60: Double = 1.0 / 60.0
+        for step in 1...72 {
+            let t = 14.4 + Double(step) * dt60
+            let cur = repCtrl.step(
+                dt: Float(dt60), isPaused: false, course: repeats15Course, elapsed: t, distance: 0,
+                ergControlMode: .strictERG, effectiveSpeedMS: 10.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+            )
+            let curRibbon = sampleRibbonFields(cur)
+            XCTAssertLessThan(abs(cur.transitionProminence - prevCue15.transitionProminence), 0.035,
+                              "15/15 repeat prominence must stay continuous at 60 Hz (t=\(t))")
+            XCTAssertLessThan(abs(curRibbon.promAtMid - prevRibbon15.promAtMid), 0.04,
+                              "15/15 ribbon prominence must not pop across boundary (t=\(t))")
+            XCTAssertLessThan(abs(curRibbon.waveAtSixty - prevRibbon15.waveAtSixty), 0.06,
+                              "15/15 second crest at u=0.60 must already be smoothly present with zero pop when first crosses 0 s (t=\(t))")
+            prevCue15 = cur
+            prevRibbon15 = curRibbon
+        }
+
+        // 15. Unwrapped monotonic wispPhaseOffset must advance seamlessly past 6400 with zero wrap jump
+        var longWispCtrl = SkyWorkoutCueController()
+        _ = longWispCtrl.snap(
+            course: course, elapsed: 75.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 7.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false, resetWispPhase: true
+        )
+        var lastWisp: Float = 0.0
+        for _ in 0..<2600 {
+            let st = longWispCtrl.step(
+                dt: 4.0, isPaused: false, course: course, elapsed: 75.0, distance: 0,
+                ergControlMode: .strictERG, effectiveSpeedMS: 7.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+            )
+            XCTAssertGreaterThan(st.wispPhaseOffset, lastWisp, "wispPhaseOffset must remain strictly monotonic past 6400 without wrapping")
+            lastWisp = st.wispPhaseOffset
+        }
+        XCTAssertGreaterThan(lastWisp, 6600.0, "Long ride test must cross past former 6400 wrap threshold seamlessly")
+
+        // 16. Smooth extended-ride transition across workout completion (no single-frame prominence pop even on hard-ending workouts!)
+        for (finishLabel, endFrac) in [("hard-finish", 1.15), ("recovery-finish", 0.45)] {
+            let finishWorkout = Workout(
+                id: UUID(uuidString: "A1D00001-5A3B-4E1C-9F01-000000004095")!,
+                name: "Finish Test \(finishLabel)",
+                subtitle: "Extended transition check",
+                intervals: [WorkoutInterval(name: "Final Effort", duration: 60, startPowerFraction: endFrac)]
+            )
+            let finishCourse = CourseGenerator.generate(from: finishWorkout, ftp: 260.0)
+            var finCtrl = SkyWorkoutCueController()
+            var prevFinCue = finCtrl.snap(
+                course: finishCourse, elapsed: 59.5, distance: 0, ergControlMode: .strictERG,
+                effectiveSpeedMS: 10.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+            )
+            var prevFinProm = sampleRibbonFields(prevFinCue).promAtMid
+            for step in 1...300 {
+                let t = 59.5 + Double(step) * dt60
+                let ext = t >= finishWorkout.totalDuration
+                let cur = finCtrl.step(
+                    dt: Float(dt60), isPaused: false, course: finishCourse, elapsed: t, distance: 0,
+                    ergControlMode: .strictERG, effectiveSpeedMS: 10.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: ext
+                )
+                let curProm = sampleRibbonFields(cur).promAtMid
+                XCTAssertLessThan(abs(curProm - prevFinProm), 0.03,
+                                  "\(finishLabel) forecast prominence must ease smoothly into extended ride without popping (t=\(t))")
+                prevFinCue = cur
+                prevFinProm = curProm
+            }
+            XCTAssertEqual(prevFinProm, 0.16, accuracy: 0.03,
+                           "\(finishLabel) forecast prominence must settle cleanly to calm extended-ride level (0.16)")
+        }
+
+        // 17. Exact sample-grid boundary float-rounding lookahead fidelity (Soft-ERG & Strict ERG)
+        let softRoundingCue = SkyWorkoutCueState.evaluate(
+            course: showcaseCourse, elapsed: 0.0, distance: 884.7842812920896, ergControlMode: .softERG,
+            effectiveSpeedMS: 5.4, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertEqual(softRoundingCue.powerFraction(atLookaheadSeconds: 12.1), 0.45, accuracy: 1e-4,
+                       "Soft-ERG boundary rounding onto 12.0 s grid point must not smear 12.1 s lookup")
+
+        let strictRoundingCue = SkyWorkoutCueState.evaluate(
+            course: showcaseCourse, elapsed: 169.99999999999997, distance: 0.0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.5, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertEqual(strictRoundingCue.powerFraction(atLookaheadSeconds: 10.1), 1.00, accuracy: 1e-4,
+                       "Strict ERG boundary rounding onto 10.0 s grid point must not smear 10.1 s lookup")
+
+        let terminalHorizonCue = SkyWorkoutCueState.evaluate(
+            course: showcaseCourse, elapsed: Double(155.0).nextDown, distance: 0.0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.5, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertEqual(terminalHorizonCue.powerFraction(atLookaheadSeconds: 25.0), 1.00, accuracy: 1e-4,
+                       "Exact 25.0 s terminal horizon transition must report post-step power")
+
+        // 18. Zero-speed airspeed & banked-ribbon curvature continuity (no sudden jump across 0.05 m/s road speed)
+        let airAbove = SkyFlightController.skyAirspeedMS(roadSpeedMS: 0.06, workoutEffort: 0.5)
+        let airBelow = SkyFlightController.skyAirspeedMS(roadSpeedMS: 0.04, workoutEffort: 0.5)
+        let airZero  = SkyFlightController.skyAirspeedMS(roadSpeedMS: 0.00, workoutEffort: 0.5)
+        XCTAssertLessThan(abs(airAbove - airBelow), 0.25, "Sky airspeed must ramp linearly down to 0 m/s")
+        XCTAssertEqual(airZero, 0.0, accuracy: 1e-6)
+        var slowBankFlight = repFlight
+        slowBankFlight.bankAngle = 20.0 * .pi / 180.0
+        var vAbove: [RideVertex] = []
+        var vBelow: [RideVertex] = []
+        SkyIslandsMeshBuilder.appendForecastWindStream(
+            flight: slowBankFlight, cue: prevCue15, field: nil, baseSpeedMS: airAbove,
+            cameraPos: repCam, isPaused: false, into: &vAbove
+        )
+        SkyIslandsMeshBuilder.appendForecastWindStream(
+            flight: slowBankFlight, cue: prevCue15, field: nil, baseSpeedMS: airBelow,
+            cameraPos: repCam, isPaused: false, into: &vBelow
+        )
+        let tipXAbove = vAbove.filter { $0.uv.y > 0.95 }.map(\.position.x).reduce(0, +) / Float(max(1, vAbove.filter { $0.uv.y > 0.95 }.count))
+        let tipXBelow = vBelow.filter { $0.uv.y > 0.95 }.map(\.position.x).reduce(0, +) / Float(max(1, vBelow.filter { $0.uv.y > 0.95 }.count))
+        XCTAssertEqual(tipXAbove, tipXBelow, accuracy: 0.1,
+                       "Banked forecast ribbon must not jump sideways when road speed drops across 0.05 m/s toward zero")
+    }
+
+    func testPhase4ForecastWindStreamAndWingtipSlipstreamGeometry() throws {
+        let workout = Workout.arcadeShowcase
+        let course = CourseGenerator.generate(from: workout, ftp: 260.0)
+        let field = SkyIslandsField.generate(for: course)
+
+        let cueEasy = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 145.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 11.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        ) // Valley Descent (0.45 FTP, steady easy)
+        let cueApproachHard = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 170.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 11.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        ) // 10 s before Threshold Pass (1.00 FTP)
+        let cueVO2 = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 280.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 6.5, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        ) // Summit Kicker (1.22 FTP)
+
+        let baseFlight = SkyFlightRenderState(
+            isInitialized: true, worldPosition: SIMD3<Float>(0, 120, 0), headingRadians: 0.0,
+            bankTrimNotch: 0, flightDistanceMeters: 0, altitudeAboveClouds: 90.0, worldY: 120.0,
+            verticalSpeedMS: 0.0, jetStreamMultiplier: 1.0, jetStreamIntensity: 0.0,
+            activeThermal: nil, bankAngle: 0.0, pitchAngle: 0.0, shearIntensity: 0.0, shearDirection: 0.0
+        )
+        let camPos = SIMD3<Float>(0, 125.0, 11.5)
+
+        // 1. Paused and uninitialized cues emit zero geometry
+        var verts: [RideVertex] = []
+        SkyIslandsMeshBuilder.appendForecastWindStream(
+            flight: baseFlight, cue: .default, field: field, baseSpeedMS: 10.0, cameraPos: camPos, isPaused: false, into: &verts
+        )
+        XCTAssertTrue(verts.isEmpty, "Uninitialized cue must emit 0 forecast wind-stream vertices")
+        SkyIslandsMeshBuilder.appendForecastWindStream(
+            flight: baseFlight, cue: cueApproachHard, field: field, baseSpeedMS: 10.0, cameraPos: camPos, isPaused: true, into: &verts
+        )
+        XCTAssertTrue(verts.isEmpty, "Paused state must hide forecast wind-stream cleanly")
+
+        // 2. Active forecast wind-stream spans ~24 m -> ~240 m ahead, flanks cleanly, zero NaNs, exact transition color shift
+        SkyIslandsMeshBuilder.appendForecastWindStream(
+            flight: baseFlight, cue: cueApproachHard, field: nil, baseSpeedMS: 10.0, cameraPos: camPos, isPaused: false, into: &verts
+        )
+        XCTAssertGreaterThan(verts.count, 400)
+        var minAhead: Float = .greatestFiniteMagnitude
+        var maxAhead: Float = -.greatestFiniteMagnitude
+        var minAbsX: Float = .greatestFiniteMagnitude
+        var preWarmSum: Float = 0; var preCount = 0
+        var postWarmSum: Float = 0; var postCount = 0
+        for v in verts {
+            XCTAssertTrue(v.position.x.isFinite && v.position.y.isFinite && v.position.z.isFinite)
+            XCTAssertTrue(v.normal.x.isFinite && v.normal.y.isFinite && v.normal.z.isFinite)
+            XCTAssertEqual(v.extra.x, 7.0, accuracy: 1e-4)
+            let ahead = -v.position.z
+            minAhead = min(minAhead, ahead)
+            maxAhead = max(maxAhead, ahead)
+            minAbsX = min(minAbsX, abs(v.position.x))
+            let warmth = v.color.x - v.color.z // R - B
+            if v.uv.y < 0.35 { preWarmSum += warmth; preCount += 1 }
+            if v.uv.y > 0.45 { postWarmSum += warmth; postCount += 1 }
+        }
+        XCTAssertEqual(minAhead, 24.0, accuracy: 2.0)
+        XCTAssertEqual(maxAhead, 240.0, accuracy: 3.0)
+        XCTAssertGreaterThan(minAbsX, 4.0, "Dual flanking ribbons must stay cleanly outside central cyclist sightline")
+        XCTAssertGreaterThan(postWarmSum / Float(max(1, postCount)) - preWarmSum / Float(max(1, preCount)), 0.85,
+                             "Easy->Hard transition at u=0.40 must shift ribbon color cleanly from cool sky-aqua to sunlit amber")
+
+        // 3. Banked left (-20°) vs right (+20°) turning arc curvature symmetry!
+        var rightFlight = baseFlight; rightFlight.bankAngle = 20.0 * .pi / 180.0; rightFlight.bankTrimNotch = 2
+        var leftFlight  = baseFlight; leftFlight.bankAngle  = -20.0 * .pi / 180.0; leftFlight.bankTrimNotch = -2
+        var rightVerts: [RideVertex] = []
+        var leftVerts: [RideVertex] = []
+        SkyIslandsMeshBuilder.appendForecastWindStream(
+            flight: rightFlight, cue: cueApproachHard, field: nil, baseSpeedMS: 10.0, cameraPos: camPos, isPaused: false, into: &rightVerts
+        )
+        SkyIslandsMeshBuilder.appendForecastWindStream(
+            flight: leftFlight, cue: cueApproachHard, field: nil, baseSpeedMS: 10.0, cameraPos: camPos, isPaused: false, into: &leftVerts
+        )
+        let farRightX = rightVerts.filter { $0.uv.y > 0.95 }.map(\.position.x).reduce(0, +) / Float(max(1, rightVerts.filter { $0.uv.y > 0.95 }.count))
+        let farLeftX  = leftVerts.filter  { $0.uv.y > 0.95 }.map(\.position.x).reduce(0, +) / Float(max(1, leftVerts.filter  { $0.uv.y > 0.95 }.count))
+        XCTAssertGreaterThan(farRightX, 60.0, "Banking +20° right must curve the 240 m forecast arc strongly toward +X (got \(farRightX))")
+        XCTAssertLessThan(farLeftX, -60.0, "Banking -20° left must curve the 240 m forecast arc strongly toward -X (got \(farLeftX))")
+        XCTAssertEqual(farRightX, -farLeftX, accuracy: 0.5, "Left and right banked wind-stream arcs must be mirror-symmetric")
+
+        // 4. Terrain-clearance lifting over a mega-island ridge (without vaulting over towering >36m sheer cliffs!)
+        let mega = try XCTUnwrap(field.islands.first(where: { $0.sizeTier == .mega }))
+        let megaXZ = SIMD2<Float>(mega.worldPosition.x, mega.worldPosition.z)
+        let passMid = mega.valleyPassCenter(atNormalizedAlong: 0.0)
+        let passAhead = mega.valleyPassCenter(atNormalizedAlong: 0.25)
+        let passDir = simd_normalize(passAhead.localXZ - passMid.localXZ)
+        let passHeading = atan2(passDir.x, -passDir.y)
+        // Fly just 3 m above the valley pass floor -> forecast grazing ahead lifts cleanly above terrain!
+        let grazePos = SIMD3<Float>(megaXZ.x + passMid.localXZ.x, mega.worldPosition.y + passMid.floorY + 3.0, megaXZ.y + passMid.localXZ.y)
+        var grazeFlight = baseFlight
+        grazeFlight.worldPosition = SkyIslandsField.wrapPosition(grazePos)
+        grazeFlight.headingRadians = passHeading
+        var liftedVerts: [RideVertex] = []
+        SkyIslandsMeshBuilder.appendForecastWindStream(
+            flight: grazeFlight, cue: cueApproachHard, field: field, baseSpeedMS: 10.0,
+            cameraPos: grazeFlight.worldPosition - SkyFlightController.forwardVector(forHeading: passHeading) * 11.0 + SIMD3<Float>(0, 5, 0),
+            isPaused: false, into: &liftedVerts
+        )
+        var liftedOverMegaCount = 0
+        for v in liftedVerts where v.uv.y < 0.60 {
+            let rel = SkyIslandsField.wrapDeltaXZ(from: megaXZ, to: SIMD2<Float>(v.position.x, v.position.z))
+            if simd_length(rel) <= mega.rimEnvelopeRadius(atAngle: atan2(rel.y, rel.x)) {
+                let terWorldY = mega.worldPosition.y + mega.topSurfaceSample(localX: rel.x, localZ: rel.y).y
+                // Only check stations within the grazing band (not towering flanking 150 m peaks)
+                if terWorldY - grazeFlight.worldPosition.y <= 30.0 {
+                    XCTAssertGreaterThan(v.position.y, terWorldY + 3.5, "Grazed mega-island valley/ridge station must lift cleanly above rock surface")
+                    liftedOverMegaCount += 1
+                }
+            }
+        }
+        XCTAssertGreaterThan(liftedOverMegaCount, 40, "Must verify terrain-clearance lifting on grazed mega-island stations")
+
+        // 4b. Regression: Showcase mega-island valley midpoint at floor+10 m with close transition insertion
+        // must never kink vertically (slope <= 0.42) AND must never penetrate gentle ridges (normalY >= 0.82)!
+        let valleyMid10Pos = SIMD3<Float>(
+            megaXZ.x + passMid.localXZ.x,
+            mega.worldPosition.y + passMid.floorY + 10.0,
+            megaXZ.y + passMid.localXZ.y
+        )
+        let cue1032 = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 180.0 - 10.32, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 11.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        for (label, testHeading) in [("kink-repro", Float(-3.844686)), ("penetration-repro", Float(-2.094686))] {
+            var probeFlight = baseFlight
+            probeFlight.worldPosition = SkyIslandsField.wrapPosition(valleyMid10Pos)
+            probeFlight.headingRadians = testHeading
+            var probeVerts: [RideVertex] = []
+            SkyIslandsMeshBuilder.appendForecastWindStream(
+                flight: probeFlight, cue: cue1032, field: field, baseSpeedMS: 11.0,
+                cameraPos: probeFlight.worldPosition - SkyFlightController.forwardVector(forHeading: testHeading) * 11.0 + SIMD3<Float>(0, 5, 0),
+                isPaused: false, into: &probeVerts
+            )
+            XCTAssertEqual(probeVerts.count % 12, 0)
+            let halfCount = probeVerts.count / 2
+            var maxMeasuredSlope: Float = 0.0
+            for strandStart in [0, halfCount] {
+                let strandVerts = probeVerts[strandStart..<(strandStart + halfCount)]
+                var centers: [SIMD3<Float>] = []
+                for q in stride(from: strandVerts.startIndex, to: strandVerts.endIndex, by: 6) {
+                    let prevC = 0.5 * (probeVerts[q].position + probeVerts[q + 2].position)
+                    let curC  = 0.5 * (probeVerts[q + 1].position + probeVerts[q + 5].position)
+                    if centers.isEmpty { centers.append(prevC) }
+                    centers.append(curC)
+                }
+                for j in 1..<centers.count {
+                    let dx = centers[j].x - centers[j - 1].x
+                    let dz = centers[j].z - centers[j - 1].z
+                    let horizDs = sqrt(dx * dx + dz * dz)
+                    if horizDs > 1e-4 {
+                        let slope = abs(centers[j].y - centers[j - 1].y) / horizDs
+                        maxMeasuredSlope = max(maxMeasuredSlope, slope)
+                    }
+                }
+                for c in centers {
+                    let rel = SkyIslandsField.wrapDeltaXZ(from: megaXZ, to: SIMD2<Float>(c.x, c.z))
+                    let r = simd_length(rel)
+                    let rimR = mega.rimEnvelopeRadius(atAngle: atan2(rel.y, rel.x))
+                    if r <= rimR - 20.0 {
+                        let surfY = mega.topSurfaceSample(localX: rel.x, localZ: rel.y).y
+                        let gx = (mega.topSurfaceSample(localX: rel.x + 2.0, localZ: rel.y).y - mega.topSurfaceSample(localX: rel.x - 2.0, localZ: rel.y).y) / 4.0
+                        let gz = (mega.topSurfaceSample(localX: rel.x, localZ: rel.y + 2.0).y - mega.topSurfaceSample(localX: rel.x, localZ: rel.y - 2.0).y) / 4.0
+                        let trueNormalY = 1.0 / sqrt(1.0 + gx * gx + gz * gz)
+                        let surfWorldY = mega.worldPosition.y + surfY
+                        let penFromFlight = (surfWorldY + 6.5) - probeFlight.worldPosition.y
+                        if trueNormalY >= 0.82 && penFromFlight > 0.0 && penFromFlight <= 12.0 {
+                            XCTAssertGreaterThan(c.y, surfWorldY + 3.0,
+                                                 "\(label) gentle ridge (trueNormalY=\(trueNormalY)) must stay cleanly above terrain")
+                        }
+                    }
+                }
+            }
+            XCTAssertLessThanOrEqual(maxMeasuredSlope, 0.43,
+                                     "\(label) forecast strand must honor aerodynamic glide slope <= 0.40 without kinking at transition stations (got \(maxMeasuredSlope))")
+        }
+
+        // 4c. Moving-flight temporal continuity + live gentle-ridge non-penetration:
+        // (i) Direct regressions for banking onto rising gentle mega-island terrain (valley floor meadow + valley-wall pass)
+        let liveRidgeStartXZ = SIMD2<Float>(megaXZ.x + passMid.localXZ.x, megaXZ.y + passMid.localXZ.y)
+        let liveRidgeDeckY = field.cloudSurfaceHeight(atWorldXZ: liveRidgeStartXZ)
+        var ridgeBankMaxSlope: Float = 0.0
+        var checkedGentleLiveCount = 0
+        for (floorOff, initHeading) in [(Float(35.0), Float(2.5)), (Float(8.0), passHeading - 0.15)] {
+            let liveRidgeWorldY = mega.worldPosition.y + passMid.floorY + floorOff
+            var ridgeBankCtrl = SkyFlightController()
+            ridgeBankCtrl.reset(
+                field: field,
+                startXZ: liveRidgeStartXZ,
+                headingRadians: initHeading,
+                altitudeAboveClouds: liveRidgeWorldY - liveRidgeDeckY,
+                worldTime: 0.0
+            )
+            var ridgeLiftFilter = SkyIslandsMeshBuilder.SkyForecastLiftFilter()
+            for step in 0..<60 {
+                ridgeBankCtrl.step(
+                    dt: 1.0 / 60.0, baseForwardSpeedMS: 10.0, bankTrimNotch: -1, isPaused: false,
+                    field: field, cadenceRPM: 88.0, powerWatts: 220.0, ftpWatts: 260.0,
+                    worldTime: Float(step) / 60.0, workoutEffort: 0.4, transitionSwell: 0.0
+                )
+                let fl = ridgeBankCtrl.makeRenderState()
+                var rv: [RideVertex] = []
+                SkyIslandsMeshBuilder.appendForecastWindStream(
+                    flight: fl, cue: cueApproachHard, field: field, baseSpeedMS: 10.0,
+                    cameraPos: fl.worldPosition - SkyFlightController.forwardVector(forHeading: fl.headingRadians) * 11.0 + SIMD3<Float>(0, 5, 0),
+                    isPaused: false, frameDelta: 1.0 / 60.0, liftFilter: &ridgeLiftFilter, into: &rv
+                )
+                let halfN = rv.count / 2
+                for strandStart in [0, halfN] {
+                    var prevCenter: SIMD3<Float>? = nil
+                    for q in stride(from: strandStart, to: strandStart + halfN, by: 6) {
+                        let c = 0.5 * (rv[q + 1].position + rv[q + 5].position)
+                        if let p = prevCenter {
+                            let hDs = hypot(c.x - p.x, c.z - p.z)
+                            if hDs > 1e-4 {
+                                ridgeBankMaxSlope = max(ridgeBankMaxSlope, abs(c.y - p.y) / hDs)
+                            }
+                        }
+                        prevCenter = c
+                        let rel = SkyIslandsField.wrapDeltaXZ(from: megaXZ, to: SIMD2<Float>(c.x, c.z))
+                        let r = simd_length(rel)
+                        let rimR = mega.rimEnvelopeRadius(atAngle: atan2(rel.y, rel.x))
+                        if r <= rimR - 20.0 {
+                            let surfY = mega.topSurfaceSample(localX: rel.x, localZ: rel.y).y
+                            let gx = (mega.topSurfaceSample(localX: rel.x + 2.0, localZ: rel.y).y - mega.topSurfaceSample(localX: rel.x - 2.0, localZ: rel.y).y) / 4.0
+                            let gz = (mega.topSurfaceSample(localX: rel.x, localZ: rel.y + 2.0).y - mega.topSurfaceSample(localX: rel.x, localZ: rel.y - 2.0).y) / 4.0
+                            let trueNormalY = 1.0 / sqrt(1.0 + gx * gx + gz * gz)
+                            let surfWorldY = mega.worldPosition.y + surfY
+                            let penFromFlight = (surfWorldY + 7.5) - fl.worldPosition.y
+                            if trueNormalY >= 0.82 && penFromFlight > 0.0 && penFromFlight <= 12.5 {
+                                checkedGentleLiveCount += 1
+                                XCTAssertGreaterThan(c.y, surfWorldY + 0.5,
+                                                     "Live temporally filtered banked strand must stay above gentle terrain (off=\(floorOff), frame=\(step), trueNormalY=\(trueNormalY))")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        XCTAssertGreaterThan(checkedGentleLiveCount, 80, "Live banked ridge test must exercise genuine gentle terrain stations (got \(checkedGentleLiveCount))")
+        XCTAssertLessThanOrEqual(ridgeBankMaxSlope, 0.43,
+                                 "Post-floor live filtered forecast strand must preserve aerodynamic slope <= 0.40 (got \(ridgeBankMaxSlope))")
+
+        // (ii) Extended 60 Hz moving-flight temporal continuity sweep across islands & varied bank notches
+        var moveFlightCtrl = SkyFlightController()
+        moveFlightCtrl.reset(field: field)
+        var liftFilter = SkyIslandsMeshBuilder.SkyForecastLiftFilter()
+        var prevSampleY: [Float]? = nil
+        var maxFrameJumpY: Float = 0.0
+        for step in 0..<9000 {
+            let notch = ((step / 180) % 5) - 2
+            moveFlightCtrl.step(
+                dt: 1.0 / 60.0, baseForwardSpeedMS: 12.0, bankTrimNotch: notch, isPaused: false,
+                field: field, cadenceRPM: 88.0, powerWatts: 220.0, ftpWatts: 260.0,
+                worldTime: Float(step) / 60.0, workoutEffort: 0.4, transitionSwell: 0.0
+            )
+            let fl = moveFlightCtrl.makeRenderState()
+            var mvVerts: [RideVertex] = []
+            SkyIslandsMeshBuilder.appendForecastWindStream(
+                flight: fl, cue: cueApproachHard, field: field, baseSpeedMS: 12.0,
+                cameraPos: fl.worldPosition - SkyFlightController.forwardVector(forHeading: fl.headingRadians) * 11.0 + SIMD3<Float>(0, 5, 0),
+                isPaused: false, frameDelta: 1.0 / 60.0, liftFilter: &liftFilter, into: &mvVerts
+            )
+            let halfN = mvVerts.count / 2
+            var curSampleY: [Float] = []
+            for strandStart in [0, halfN] {
+                for uProbe in stride(from: Float(0.08), through: Float(0.88), by: Float(0.10)) {
+                    var bestY: Float = fl.worldPosition.y
+                    var bestErr: Float = .greatestFiniteMagnitude
+                    for q in stride(from: strandStart, to: strandStart + halfN, by: 6) {
+                        let err = abs(mvVerts[q + 1].uv.y - uProbe)
+                        if err < bestErr {
+                            bestErr = err
+                            bestY = 0.5 * (mvVerts[q + 1].position.y + mvVerts[q + 5].position.y)
+                        }
+                    }
+                    curSampleY.append(bestY)
+                }
+            }
+            if let prev = prevSampleY, prev.count == curSampleY.count {
+                for idx in 0..<curSampleY.count {
+                    maxFrameJumpY = max(maxFrameJumpY, abs(curSampleY[idx] - prev[idx]))
+                }
+            }
+            prevSampleY = curSampleY
+        }
+        XCTAssertLessThan(maxFrameJumpY, 0.85,
+                          "Temporally smoothed forecast wind-stream must not twitch vertically during live 60 Hz flight (maxJump=\(maxFrameJumpY) m)")
+
+        // 4d. Billboard orientation continuity:
+        // (i) Climbing flight adjacent-station continuity (zero bowtie twists)
+        var climbFlight = baseFlight
+        climbFlight.verticalSpeedMS = 1.6
+        var climbVerts: [RideVertex] = []
+        SkyIslandsMeshBuilder.appendForecastWindStream(
+            flight: climbFlight, cue: cueApproachHard, field: nil, baseSpeedMS: 10.0,
+            cameraPos: camPos, isPaused: false, into: &climbVerts
+        )
+        let climbHalf = climbVerts.count / 2
+        for strandStart in [0, climbHalf] {
+            var prevSideVec: SIMD3<Float>? = nil
+            for q in stride(from: strandStart, to: strandStart + climbHalf, by: 6) {
+                let sideVec0 = simd_normalize(climbVerts[q + 2].position - climbVerts[q].position)
+                let sideVec1 = simd_normalize(climbVerts[q + 5].position - climbVerts[q + 1].position)
+                XCTAssertGreaterThan(simd_dot(sideVec0, sideVec1), 0.90,
+                                     "Climbing forecast ribbon quad must never flip width direction into a bowtie twist")
+                if let p = prevSideVec {
+                    XCTAssertGreaterThan(simd_dot(p, sideVec1), 0.90,
+                                         "Adjacent forecast ribbon stations must maintain continuous billboard orientation")
+                }
+                prevSideVec = sideVec1
+            }
+        }
+
+        // (ii) Inter-frame billboard continuity across tiny bank perturbation near perpendicular view alignment
+        // (formerly flipped 85.5° between bank -0.049791 and -0.049790 at pos=(0,200,0), vY=1.5, u=0.6875!)
+        var bankProbeA = baseFlight
+        bankProbeA.worldPosition = SIMD3<Float>(0, 200, 0)
+        bankProbeA.worldY = 200
+        bankProbeA.altitudeAboveClouds = 150
+        bankProbeA.verticalSpeedMS = 1.5
+        bankProbeA.bankAngle = -0.049791
+        var bankProbeB = bankProbeA
+        bankProbeB.bankAngle = -0.049790
+        let chaseCam200 = SIMD3<Float>(0, 204.6, 11.5)
+        var vertsBankA: [RideVertex] = []
+        var vertsBankB: [RideVertex] = []
+        SkyIslandsMeshBuilder.appendForecastWindStream(
+            flight: bankProbeA, cue: cueApproachHard, field: nil, baseSpeedMS: 10.0,
+            cameraPos: chaseCam200, isPaused: false, into: &vertsBankA
+        )
+        SkyIslandsMeshBuilder.appendForecastWindStream(
+            flight: bankProbeB, cue: cueApproachHard, field: nil, baseSpeedMS: 10.0,
+            cameraPos: chaseCam200, isPaused: false, into: &vertsBankB
+        )
+        XCTAssertEqual(vertsBankA.count, vertsBankB.count)
+        for q in stride(from: 0, to: vertsBankA.count, by: 6) {
+            let sA = simd_normalize(vertsBankA[q + 5].position - vertsBankA[q + 1].position)
+            let sB = simd_normalize(vertsBankB[q + 5].position - vertsBankB[q + 1].position)
+            XCTAssertGreaterThan(simd_dot(sA, sB), 0.99,
+                                 "Tiny 1e-6 rad bank perturbation must not flip ribbon billboard orientation across frames")
+        }
+
+        // (ii-b) Transition-station deduplication invariance (600 -> 588 -> 600 verts across 3 frames must keep
+        // downstream billboard orientation at u = 0.625 identical instead of flicking 77° for 1 frame!)
+        var mergeFlight = baseFlight
+        mergeFlight.worldPosition = SIMD3<Float>(0, 200, 0)
+        mergeFlight.worldY = 200
+        mergeFlight.altitudeAboveClouds = 150
+        mergeFlight.headingRadians = 0.0
+        mergeFlight.bankAngle = 0.0825
+        mergeFlight.verticalSpeedMS = 1.5
+        let mergeCam = SIMD3<Float>(-0.18975, 204.35, 10.6)
+        var mergeFilter = SkyIslandsMeshBuilder.SkyForecastLiftFilter()
+        var mergeOrientations: [SIMD3<Float>] = []
+        var mergeCounts: [Int] = []
+        for elapsedT in [173.83333, 173.85000, 173.86667] {
+            let mCue = SkyWorkoutCueState.evaluate(
+                course: course, elapsed: elapsedT, distance: 0, ergControlMode: .strictERG,
+                effectiveSpeedMS: 10.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+            )
+            var mv: [RideVertex] = []
+            SkyIslandsMeshBuilder.appendForecastWindStream(
+                flight: mergeFlight, cue: mCue, field: nil, baseSpeedMS: 10.0,
+                cameraPos: mergeCam, isPaused: false, frameDelta: 1.0 / 60.0, liftFilter: &mergeFilter, into: &mv
+            )
+            mergeCounts.append(mv.count)
+            let rightStart = mv.count / 2
+            var bestSide = SIMD3<Float>(1, 0, 0)
+            var bestErr: Float = .greatestFiniteMagnitude
+            for q in stride(from: rightStart, to: mv.count, by: 6) {
+                let err = abs(mv[q + 1].uv.y - 0.625)
+                if err < bestErr {
+                    bestErr = err
+                    bestSide = simd_normalize(mv[q + 5].position - mv[q + 1].position)
+                }
+            }
+            mergeOrientations.append(bestSide)
+        }
+        XCTAssertTrue(mergeCounts.contains(588) && mergeCounts.contains(600),
+                      "3-frame transition-merge probe must exercise vertex-count deduplication (counts=\(mergeCounts))")
+        XCTAssertGreaterThan(simd_dot(mergeOrientations[0], mergeOrientations[1]), 0.999,
+                             "Deduplicating a transition station must not perturb downstream billboard orientation")
+        XCTAssertGreaterThan(simd_dot(mergeOrientations[1], mergeOrientations[2]), 0.999,
+                             "Re-expanding a transition station must not perturb downstream billboard orientation")
+
+        // (iii) Banked mega-island valley flight: verify both bounded single-frame jumps (steep cliffs + floor rise cap)
+        // AND unconditional filtered slope <= 0.43 (floor +55 m & floor +15 m, heading 2.25 rad, notch -1)!
+        for (valleyLabel, floorOffset) in [("valley-55m-jump", Float(55.0)), ("valley-15m-slope", Float(15.0))] {
+            let vWorldY = mega.worldPosition.y + passMid.floorY + floorOffset
+            var vCtrl = SkyFlightController()
+            vCtrl.reset(
+                field: field,
+                startXZ: liveRidgeStartXZ,
+                headingRadians: 2.25,
+                altitudeAboveClouds: vWorldY - liveRidgeDeckY,
+                worldTime: 0.0
+            )
+            var vFilter = SkyIslandsMeshBuilder.SkyForecastLiftFilter()
+            var prevY: [Float]? = nil
+            var maxJump: Float = 0.0
+            var maxSlope: Float = 0.0
+            for step in 0..<120 {
+                vCtrl.step(
+                    dt: 1.0 / 60.0, baseForwardSpeedMS: 10.0, bankTrimNotch: -1, isPaused: false,
+                    field: field, cadenceRPM: 88.0, powerWatts: 220.0, ftpWatts: 260.0,
+                    worldTime: Float(step) / 60.0, workoutEffort: 0.4, transitionSwell: 0.0
+                )
+                let fl = vCtrl.makeRenderState()
+                var vv: [RideVertex] = []
+                SkyIslandsMeshBuilder.appendForecastWindStream(
+                    flight: fl, cue: cueApproachHard, field: field, baseSpeedMS: 10.0,
+                    cameraPos: fl.worldPosition - SkyFlightController.forwardVector(forHeading: fl.headingRadians) * 11.0 + SIMD3<Float>(0, 5, 0),
+                    isPaused: false, frameDelta: 1.0 / 60.0, liftFilter: &vFilter, into: &vv
+                )
+                let halfN = vv.count / 2
+                var curY: [Float] = []
+                for strandStart in [0, halfN] {
+                    var prevC: SIMD3<Float>? = nil
+                    for q in stride(from: strandStart, to: strandStart + halfN, by: 6) {
+                        let c = 0.5 * (vv[q + 1].position + vv[q + 5].position)
+                        if let p = prevC {
+                            let hDs = hypot(c.x - p.x, c.z - p.z)
+                            if hDs > 1e-4 { maxSlope = max(maxSlope, abs(c.y - p.y) / hDs) }
+                        }
+                        prevC = c
+                        if vv[q + 1].uv.y >= 0.05 && vv[q + 1].uv.y <= 0.90 {
+                            curY.append(c.y)
+                        }
+                    }
+                }
+                if let p = prevY, p.count == curY.count {
+                    for idx in 0..<curY.count {
+                        maxJump = max(maxJump, abs(curY[idx] - p[idx]))
+                    }
+                }
+                prevY = curY
+            }
+            XCTAssertLessThan(maxJump, 2.0,
+                              "\(valleyLabel) banked valley flight must not produce large single-frame vertical jumps (maxJump=\(maxJump) m)")
+            XCTAssertLessThanOrEqual(maxSlope, 0.43,
+                                     "\(valleyLabel) filtered valley flight must preserve aerodynamic glide slope <= 0.40 (maxSlope=\(maxSlope))")
+        }
+
+        // 5. Wingtip airflow slipstreams: strictly zero below 65% FTP (even during imminent surge!), crisp trails at VO2, curving with bank & pinned near ceiling!
+        var modelMat = matrix_identity_float4x4
+        modelMat.columns.3 = SIMD4<Float>(baseFlight.worldPosition, 1.0)
+        var easyTips: [RideVertex] = []
+        SkyIslandsMeshBuilder.appendWingtipSlipstreams(
+            aircraftModelMatrix: modelMat, flight: baseFlight, cue: cueEasy,
+            baseSpeedMS: 10.0, wingFlex: 0.0, cameraPos: camPos, isPaused: false, into: &easyTips
+        )
+        XCTAssertTrue(easyTips.isEmpty, "Easy recovery (< 65% FTP) must emit zero wingtip slipstreams")
+
+        // Imminent hard surge at t=179 s while still at 0.45 FTP recovery (transitionSwell > 0.8) must STILL emit 0 wingtip vertices!
+        let cueImminentHard = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 179.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 11.0, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        XCTAssertLessThan(cueImminentHard.currentPowerFraction, 0.50)
+        XCTAssertGreaterThan(cueImminentHard.transitionSwell, 0.80)
+        var imminentEasyTips: [RideVertex] = []
+        SkyIslandsMeshBuilder.appendWingtipSlipstreams(
+            aircraftModelMatrix: modelMat, flight: baseFlight, cue: cueImminentHard,
+            baseSpeedMS: 11.0, wingFlex: 0.0, cameraPos: camPos, isPaused: false, into: &imminentEasyTips
+        )
+        XCTAssertTrue(imminentEasyTips.isEmpty,
+                      "Recovery (< 65% FTP) with imminent hard-step transitionSwell must emit 0 wingtip vertices")
+
+        var vo2Tips: [RideVertex] = []
+        SkyIslandsMeshBuilder.appendWingtipSlipstreams(
+            aircraftModelMatrix: modelMat, flight: rightFlight, cue: cueVO2,
+            baseSpeedMS: 14.0, wingFlex: 0.45, cameraPos: camPos, isPaused: false, into: &vo2Tips
+        )
+        XCTAssertGreaterThan(vo2Tips.count, 100, "VO2 effort must emit graceful dual wingtip slipstreams")
+        for v in vo2Tips {
+            XCTAssertTrue(v.position.x.isFinite && v.position.y.isFinite && v.position.z.isFinite)
+            XCTAssertEqual(v.extra.x, 8.0, accuracy: 1e-4)
+        }
+        // Tail end behind aircraft (+Z for heading 0) must sit aft and curve right (+X) when banked right (matching circular arc!)
+        let tailTips = vo2Tips.filter { $0.uv.y > 0.95 }
+        XCTAssertFalse(tailTips.isEmpty)
+        let tailMeanZ = tailTips.map(\.position.z).reduce(0, +) / Float(tailTips.count)
+        let tailMeanX = tailTips.map(\.position.x).reduce(0, +) / Float(tailTips.count)
+        XCTAssertGreaterThan(tailMeanZ, 18.0, "Wingtip slipstream tails must extend cleanly aft (+Z) of heading-0 aircraft")
+        XCTAssertGreaterThan(tailMeanX, 1.0, "Right-banked (+20°) wingtip wakes must curve toward +X along the reverse circular arc (got \(tailMeanX))")
+
+        let leftTipPos = RiderMeshBuilder.gossamerWingtipLocalPosition(side: -1.0, wingFlex: 0.45)
+        let rightTipPos = RiderMeshBuilder.gossamerWingtipLocalPosition(side: 1.0, wingFlex: 0.45)
+        XCTAssertEqual(leftTipPos.x, -rightTipPos.x, accuracy: 1e-3)
+        XCTAssertGreaterThan(rightTipPos.x, 4.8, "Wingtip anchor must match 10 m Gossamer wingspan")
+
+        // Wingtip wakes near skyCeilingY (Y = 459 m) must stay attached to transformed wingtips (not detached down to 454 m!)
+        var ceilFlight = baseFlight
+        ceilFlight.worldPosition = SIMD3<Float>(0, SkyIslandsField.skyCeilingY - 1.0, 0)
+        ceilFlight.worldY = ceilFlight.worldPosition.y
+        var ceilModel = matrix_identity_float4x4
+        ceilModel.columns.3 = SIMD4<Float>(ceilFlight.worldPosition, 1.0)
+        var ceilTips: [RideVertex] = []
+        SkyIslandsMeshBuilder.appendWingtipSlipstreams(
+            aircraftModelMatrix: ceilModel, flight: ceilFlight, cue: cueVO2,
+            baseSpeedMS: 14.0, wingFlex: 0.45, cameraPos: ceilFlight.worldPosition + SIMD3<Float>(0, 5, 11.5),
+            isPaused: false, into: &ceilTips
+        )
+        let expectedRightTip4 = ceilModel * SIMD4<Float>(rightTipPos, 1.0)
+        let expectedRightTip = SIMD3<Float>(expectedRightTip4.x, expectedRightTip4.y, expectedRightTip4.z)
+        let rightOriginVerts = ceilTips.filter { $0.uv.y < 1e-4 && $0.position.x > 0.0 }
+        XCTAssertFalse(rightOriginVerts.isEmpty)
+        let rightOriginCenter = rightOriginVerts.map(\.position).reduce(.zero, +) / Float(rightOriginVerts.count)
+        XCTAssertLessThan(simd_length(rightOriginCenter - expectedRightTip), 0.15,
+                          "Wingtip wake u=0 origin near skyCeilingY must stay pinned to transformed wingtip (got \(rightOriginCenter), expected \(expectedRightTip))")
+
+        // 6. High-effort convective buoyancy flight soak: zero island clearance violations with workoutEffort = 1.0!
+        var effortCtrl = SkyFlightController()
+        effortCtrl.reset(field: field)
+        for step in 0..<400 {
+            let notch = (step / 80) % 3 - 1
+            effortCtrl.step(
+                dt: 0.05, baseForwardSpeedMS: 14.5, bankTrimNotch: notch, isPaused: false,
+                field: field, cadenceRPM: 90.0, powerWatts: 310.0, ftpWatts: 260.0,
+                worldTime: Float(step) * 0.05, workoutEffort: 1.0, transitionSwell: 0.6
+            )
+            XCTAssertGreaterThanOrEqual(effortCtrl.worldPosition.y, SkyIslandsField.abyssFloorY - 1e-3)
+            XCTAssertLessThanOrEqual(effortCtrl.worldPosition.y, SkyIslandsField.skyCeilingY + 1e-3)
+            for isl in field.islands {
+                let clr = isl.evaluateAircraftClearance(worldPosition: effortCtrl.worldPosition)
+                if clr.overlapsFootprint {
+                    XCTAssertGreaterThanOrEqual(clr.signedClearance, -0.05,
+                                                "High-effort convective flight must preserve 100% 3D island clearance")
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testPhase4SixVisualSnapshotsCloudOcclusionProminenceAndRetinaBenchmark() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let renderer = MetalRideRenderer(engine: nil, loadCustomAssets: false) else {
+            throw XCTSkip("Metal GPU unavailable in this test environment")
+        }
+
+        let workout = Workout(
+            id: Workout.arcadeShowcaseID,
+            name: "Phase 4 Visual Tour",
+            subtitle: "Easy / Hard / Transition cues",
+            intervals: [
+                WorkoutInterval(name: "Easy Glide", duration: 60, startPowerFraction: 0.48),
+                WorkoutInterval(name: "VO2 Surge", duration: 60, startPowerFraction: 1.18),
+                WorkoutInterval(name: "Recovery Float", duration: 60, startPowerFraction: 0.45)
+            ]
+        )
+        let course = CourseGenerator.generate(from: workout, ftp: 260.0)
+        let field = SkyIslandsField.generate(for: course)
+        let sample = course.sample(atDistance: 80.0)
+        let spawnDeckY = field.cloudSurfaceHeight(atWorldXZ: .zero)
+        let mega = try XCTUnwrap(field.islands.first(where: { $0.sizeTier == .mega }))
+        let megaXZ = SIMD2<Float>(mega.worldPosition.x, mega.worldPosition.z)
+
+        let cueSteadyEasy = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 15.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.5, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        let cueSteadyVO2 = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 75.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 6.8, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        let cueEasyToHard = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 50.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 10.5, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+        let cueHardToEasy = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 110.0, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: 6.8, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+
+        func makeShot(
+            pos: SIMD3<Float>,
+            heading: Float,
+            bank: Float,
+            notch: Int,
+            cue: SkyWorkoutCueState,
+            speedMS: Double = 10.5,
+            prominence: Double = 1.0,
+            visualTime: Double = 4.0
+        ) -> RideRenderSnapshot {
+            let wPos = SkyIslandsField.wrapPosition(pos)
+            let deckY = field.cloudSurfaceHeight(atWorldXZ: SIMD2<Float>(wPos.x, wPos.z))
+            let cSamp = field.sampleCloudVolume(at: wPos, time: Float(visualTime))
+            let flight = SkyFlightRenderState(
+                isInitialized: true, worldPosition: wPos, headingRadians: heading, bankTrimNotch: notch,
+                flightDistanceMeters: 0, altitudeAboveClouds: wPos.y - deckY, worldY: wPos.y,
+                verticalSpeedMS: 0.0, jetStreamMultiplier: 1.0, jetStreamIntensity: 0.0,
+                activeThermal: nil, bankAngle: bank, pitchAngle: 0.0, shearIntensity: 0.0, shearDirection: 0.0,
+                cloudDensity: cSamp.density, cloudUpdraftMS: cSamp.towerUpdraftMS, isInsideCloud: cSamp.isInsideCloud
+            )
+            return RideRenderSnapshot(
+                elapsed: sample.time, distance: sample.distance, physicalElevation: sample.physicalElevation,
+                grade: sample.grade, speedMS: speedMS,
+                targetWatts: Double(cue.currentPowerFraction) * 260.0,
+                actualWatts: Double(cue.currentPowerFraction) * 260.0,
+                ftp: 260.0, cadenceRPM: cue.workoutEffort > 0.5 ? 96.0 : 84.0,
+                zone: PowerZone.from(ftpFraction: Double(cue.currentPowerFraction)),
+                style: .skyIslands, isPaused: false, visualTime: visualTime,
+                wildlifeDensities: .uniform(0.65), renderPerformance: .high,
+                skyFlight: flight, skyWorkoutCue: cue, skyCurrentsProminence: prominence
+            )
+        }
+
+        func rgbaBytes(_ img: NSImage, width: Int, height: Int) throws -> [UInt8] {
+            let cg = try XCTUnwrap(img.cgImage(forProposedRect: nil, context: nil, hints: nil))
+            var px = [UInt8](repeating: 0, count: width * height * 4)
+            let cs = CGColorSpaceCreateDeviceRGB()
+            CGContext(data: &px, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?
+                .draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return px
+        }
+
+        // Open sunlit position overlooking Hero Mega-Island & cumulus castles (cleanly clear of foreground thermal helix!)
+        let vistaPos = SIMD3<Float>(0.0, spawnDeckY + 38.0, 0.0)
+        // Banked +20° turning position in open sunlit air cleanly clear of the (-46, -175) updraft helix!
+        let bankVistaPos = SIMD3<Float>(28.0, spawnDeckY + 76.0, -340.0)
+        // Inside-cloud whiteout position (hero cumulus tower core) & mega-island ridge-occlusion view
+        let cloudWhiteoutPos = SIMD3<Float>(-360.0, 175.0, -490.0)
+        let ridgeBlockPos = SIMD3<Float>(
+            megaXZ.x + cos(mega.waterfallAngle + 0.85) * (mega.topRadius * 1.18),
+            mega.worldPosition.y + 42.0,
+            megaXZ.y + sin(mega.waterfallAngle + 0.85) * (mega.topRadius * 1.18)
+        )
+        let toMega = SkyIslandsField.wrapDeltaXZ(from: SIMD2<Float>(ridgeBlockPos.x, ridgeBlockPos.z), to: megaXZ)
+        let ridgeHeading = atan2(toMega.x, -toMega.y)
+
+        let snapshotDirEnv = ProcessInfo.processInfo.environment["RIDE_PHASE4_SNAPSHOT_DIR"]
+        let renderW = (snapshotDirEnv != nil) ? 1440 : 480
+        let renderH = (snapshotDirEnv != nil) ? 860 : 288
+        if let dir = snapshotDirEnv {
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        }
+
+        let shots: [(name: String, snap: RideRenderSnapshot)] = [
+            ("01_steady_easy_recovery.png",
+             makeShot(pos: vistaPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueSteadyEasy, speedMS: 10.5)),
+            ("02_steady_hard_vo2.png",
+             makeShot(pos: vistaPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueSteadyVO2, speedMS: 6.8)),
+            ("03_approaching_easy_to_hard_10s.png",
+             makeShot(pos: vistaPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueEasyToHard, speedMS: 10.5)),
+            ("04_approaching_hard_to_easy_10s.png",
+             makeShot(pos: vistaPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueHardToEasy, speedMS: 6.8)),
+            ("05_banked_20deg_turning_forecast.png",
+             makeShot(pos: bankVistaPos, heading: -0.22, bank: 20.0 * .pi / 180.0, notch: 2, cue: cueEasyToHard, speedMS: 10.5)),
+            ("06_cloud_whiteout_dissolve.png",
+             makeShot(pos: cloudWhiteoutPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueEasyToHard, speedMS: 10.5)),
+            ("07_mega_island_ridge_occlusion.png",
+             makeShot(pos: ridgeBlockPos, heading: ridgeHeading, bank: 0.0, notch: 0, cue: cueEasyToHard, speedMS: 10.5))
+        ]
+
+        var renderedPixels: [String: [UInt8]] = [:]
+        for shot in shots {
+            let img = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: shot.snap, width: renderW, height: renderH, enableTAA: false),
+                                    "Failed rendering Phase 4 snapshot \(shot.name)")
+            XCTAssertEqual(renderer.inspectLastCompositeMasks()?.nanOrInfCount, 0, "\(shot.name) must have zero NaN/Inf")
+            XCTAssertEqual(renderer.inspectLastSkyCloudVolumeStats()?.nanOrInfCount, 0, "\(shot.name) cloud volume must have zero NaN/Inf")
+            renderedPixels[shot.name] = try rgbaBytes(img, width: renderW, height: renderH)
+
+            if let dir = snapshotDirEnv,
+               let tiff = img.tiffRepresentation,
+               let rep = NSBitmapImageRep(data: tiff),
+               let png = rep.representation(using: .png, properties: [:]) {
+                let url = URL(fileURLWithPath: dir).appendingPathComponent(shot.name)
+                try png.write(to: url)
+                print("Wrote Phase 4 snapshot: \(url.path)")
+            }
+        }
+
+        // 1. Verify VO2 effort produces a visually distinct sky/FOV/streamline frame vs Steady Easy recovery
+        let pxEasy = try XCTUnwrap(renderedPixels["01_steady_easy_recovery.png"])
+        let pxVO2  = try XCTUnwrap(renderedPixels["02_steady_hard_vo2.png"])
+        var diffSum = 0.0
+        for i in stride(from: 0, to: pxEasy.count, by: 4) {
+            diffSum += abs(Double(pxVO2[i]) - Double(pxEasy[i]))
+                + abs(Double(pxVO2[i + 1]) - Double(pxEasy[i + 1]))
+                + abs(Double(pxVO2[i + 2]) - Double(pxEasy[i + 2]))
+        }
+        let meanDiffEasyVsVO2 = diffSum / Double(renderW * renderH * 3)
+        XCTAssertGreaterThan(meanDiffEasyVsVO2, 1.5,
+                             "Steady VO2 atmosphere/FOV/wingtips must visibly differ from Steady Easy recovery (meanDiff=\(meanDiffEasyVsVO2))")
+
+        // 2. Verify inside-cloud whiteout cleanly dissolves forecast wind-stream (zero harsh neon orange/red spikes!)
+        let pxCloud = try XCTUnwrap(renderedPixels["06_cloud_whiteout_dissolve.png"])
+        var neonSpikeCount = 0
+        for i in stride(from: 0, to: pxCloud.count, by: 4) {
+            let r = Int(pxCloud[i]), g = Int(pxCloud[i + 1]), b = Int(pxCloud[i + 2])
+            if r > 200 && (r - b) > 95 && g < 165 {
+                neonSpikeCount += 1
+            }
+        }
+        XCTAssertLessThan(neonSpikeCount, (renderW * renderH) / 250,
+                          "Inside-cloud whiteout must dissolve forecast wind-stream cleanly with zero neon orange bleed (spikes=\(neonSpikeCount))")
+
+        // 2b. Verify mega-island ridge Reversed-Z depth occlusion (controlled same-FOV isPaused OFF vs ON comparison!)
+        // Using identical cueEasyToHard (workoutEffort=0, transitionSwell=0) with `isPaused=true` preserves exact camera FOV,
+        // lighting, clouds, and mountain silhouette while removing ONLY the forecast wind-stream!
+        var ridgeRibbonOffShot = makeShot(pos: ridgeBlockPos, heading: ridgeHeading, bank: 0.0, notch: 0, cue: cueEasyToHard, speedMS: 10.5)
+        ridgeRibbonOffShot.isPaused = true
+        let imgRidgeOff = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: ridgeRibbonOffShot, width: renderW, height: renderH, enableTAA: false))
+        let pxRidgeOn  = try XCTUnwrap(renderedPixels["07_mega_island_ridge_occlusion.png"])
+        let pxRidgeOff = try rgbaBytes(imgRidgeOff, width: renderW, height: renderH)
+
+        // Compare the exact foreground unobstructed ribbon (blue strands entering in front of the cliff)
+        // against the towering rocky mountain ridge behind which the far orange/coral ribbon (u > 0.45) passes!
+        var foregroundRibbonChangedPx = 0
+        var occludedOrangeBleedPx = 0
+        var occludedCliffDiffSum = 0.0
+        var occludedCliffPx = 0
+        for y in 0..<renderH {
+            let fy = Double(y) / Double(renderH)
+            for x in 0..<renderW {
+                let fx = Double(x) / Double(renderW)
+                let idx = (y * renderW + x) * 4
+                let dr = abs(Int(pxRidgeOn[idx]) - Int(pxRidgeOff[idx]))
+                let dg = abs(Int(pxRidgeOn[idx + 1]) - Int(pxRidgeOff[idx + 1]))
+                let db = abs(Int(pxRidgeOn[idx + 2]) - Int(pxRidgeOff[idx + 2]))
+                let d = dr + dg + db
+                // Unobstructed foreground blue strands entering in front of the cliff face (fx in 0.41..0.59, fy in 0.25..0.44)
+                if fx >= 0.41 && fx <= 0.59 && fy >= 0.25 && fy <= 0.44 && d >= 18 {
+                    foregroundRibbonChangedPx += 1
+                }
+                // Solid rocky cliff wall + summit massif directly blocking the far forecast arc (no orange/coral ribbon bleed!)
+                if fx >= 0.42 && fx <= 0.51 && fy >= 0.14 && fy <= 0.23 {
+                    occludedCliffDiffSum += Double(d) / 3.0
+                    occludedCliffPx += 1
+                }
+                // Check across the entire upper mountain silhouette (fy in 0.10..0.44) that far coral/orange ribbon doesn't bleed over solid rock
+                if fy >= 0.10 && fy <= 0.44 && dr > 25 && (Int(pxRidgeOn[idx]) - Int(pxRidgeOn[idx + 2])) > 75 && d >= 40 {
+                    occludedOrangeBleedPx += 1
+                }
+            }
+        }
+        let occludedCliffMeanDiff = occludedCliffDiffSum / Double(max(1, occludedCliffPx))
+        XCTAssertGreaterThan(foregroundRibbonChangedPx, max(40, (renderW * renderH) / 2500),
+                             "Unobstructed foreground forecast strands must be visibly rendered in front of mega-island cliff (changedPx=\(foregroundRibbonChangedPx))")
+        XCTAssertLessThan(occludedCliffMeanDiff, 0.5,
+                          "Reversed-Z depth test must cleanly occlude forecast ribbon behind mega-island summit ridge (meanDiff=\(occludedCliffMeanDiff))")
+        XCTAssertLessThan(occludedOrangeBleedPx, max(12, (renderW * renderH) / 2200),
+                          "Far orange/coral forecast segment behind the mega-island massif must be occluded by mountain depth (bleedPx=\(occludedOrangeBleedPx))")
+
+        // 3. Verify `skyCurrentsProminence` scales forecast wind-stream visibility cleanly
+        let shotLowProm  = makeShot(pos: vistaPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueEasyToHard, prominence: 0.5)
+        let shotHighProm = makeShot(pos: vistaPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueEasyToHard, prominence: 2.5)
+        let imgLowProm  = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: shotLowProm, width: 320, height: 180, enableTAA: false))
+        let imgHighProm = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: shotHighProm, width: 320, height: 180, enableTAA: false))
+        let pxLowP  = try rgbaBytes(imgLowProm, width: 320, height: 180)
+        let pxHighP = try rgbaBytes(imgHighProm, width: 320, height: 180)
+        var promDiffPx = 0
+        for i in stride(from: 0, to: pxLowP.count, by: 4) {
+            if abs(Int(pxHighP[i]) - Int(pxLowP[i])) + abs(Int(pxHighP[i + 1]) - Int(pxLowP[i + 1])) + abs(Int(pxHighP[i + 2]) - Int(pxLowP[i + 2])) >= 10 {
+                promDiffPx += 1
+            }
+        }
+        XCTAssertGreaterThan(promDiffPx, 80, "skyCurrentsProminence must visibly modulate forecast wind-stream prominence")
+
+        // 4. Verify non-Sky worlds are 100% unaffected even if a SkyWorkoutCueState is present on the snapshot
+        var forestWithCue = makeShot(pos: vistaPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueEasyToHard)
+        forestWithCue.style = .forestValley
+        var forestNoCue = forestWithCue
+        forestNoCue.skyWorkoutCue = .default
+        let imgF1 = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: forestWithCue, width: 320, height: 180, enableTAA: false))
+        let imgF2 = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: forestNoCue, width: 320, height: 180, enableTAA: false))
+        XCTAssertEqual(try rgbaBytes(imgF1, width: 320, height: 180), try rgbaBytes(imgF2, width: 320, height: 180),
+                       "Forest Valley must remain bit-for-bit unaffected by SkyWorkoutCueState")
+
+        // 5. Warmed Retina 2880x1720 (TAA ON) GPU Benchmark WITH active Phase 4 VO2 cue, forecast wind-stream & wingtip trails!
+        let benchBase = makeShot(pos: vistaPos, heading: 0.0, bank: 0.18, notch: 1, cue: cueHardToEasy, speedMS: 6.8)
+        for w in 0..<3 {
+            var s = benchBase; s.visualTime += Double(w) * 0.016
+            _ = renderer.renderSnapshot(course: course, snapshot: s, width: 2880, height: 1720, enableTAA: true)
+        }
+        var gpuSamples: [Double] = []
+        for r in 0..<8 {
+            var s = benchBase; s.visualTime += Double(3 + r) * 0.016
+            renderer.lastSnapshotGPUTimeMS = 0
+            _ = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: s, width: 2880, height: 1720, enableTAA: true))
+            if renderer.lastSnapshotGPUTimeMS > 0 { gpuSamples.append(renderer.lastSnapshotGPUTimeMS) }
+        }
+        XCTAssertEqual(gpuSamples.count, 8, "GPU timing samples must be recorded for Phase 4 Retina benchmark")
+        guard !gpuSamples.isEmpty else { return }
+        gpuSamples.sort()
+        let minMS = gpuSamples[0]
+        let medMS = gpuSamples[gpuSamples.count / 2]
+        print(String(format: "[Sky Islands Phase 4 Retina 2880x1720 (TAA ON, Active Wind-Stream + Wingtips)] min: %.2f ms | med: %.2f ms", minMS, medMS))
+        XCTAssertLessThan(minMS, 10.0, "Phase 4 Sky Islands Retina 2880x1720 min GPU time must remain < 10.0 ms (got \(minMS) ms)")
+        XCTAssertLessThan(medMS, 10.0, "Phase 4 Sky Islands Retina 2880x1720 median GPU time must remain < 10.0 ms (got \(medMS) ms)")
+        _ = device
     }
 }

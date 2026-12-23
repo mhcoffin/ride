@@ -215,6 +215,13 @@ public final class RideEngine: ObservableObject {
                 return
             }
             updateDerivedState()
+            if visualStyle == .skyIslands {
+                if isEffectivelyPaused || isFrozen {
+                    snapSkyWorkoutCueIfActive()
+                } else {
+                    refreshSkyWorkoutCueLookaheadIfActive()
+                }
+            }
             if ergControlMode == .softERG {
                 softErgController.retarget(
                     targetWatts: targetWatts,
@@ -232,11 +239,15 @@ public final class RideEngine: ObservableObject {
             skyBankTrimNotch = 0
             resetSkyBankTimeline()
             updateLookYawFromButtons(at: switchNow, allowSkyRisingEdge: false)
+            updateDerivedState()
             if visualStyle == .skyIslands {
                 skyVisualClockOrigin = visualClock
                 let field = ensureSkyIslandsField()
                 skyFlightController.reset(field: field, worldTime: 0.0)
                 skyFlightState = skyFlightController.makeRenderState()
+                snapSkyWorkoutCueIfActive(resetWispPhase: true)
+            } else {
+                skyWorkoutCueState = .default
             }
         }
     }
@@ -392,6 +403,7 @@ public final class RideEngine: ObservableObject {
             }
             // Rebase recorder altitude baseline so mode switching never logs fictitious FIT ascent.
             activityRecorder.rebaseAltitude(to: currentElevationMeters)
+            snapSkyWorkoutCueIfActive()
             syncAudioCueBaseline()
             pushTrainerControl()
         }
@@ -550,8 +562,11 @@ public final class RideEngine: ObservableObject {
     @Published public private(set) var skyBankTrimNotch: Int = 0
     /// Live Sky Islands flight telemetry published for the subtle HUD variometer & wind pill.
     @Published public private(set) var skyFlightState: SkyFlightRenderState = .default
+    /// Live Sky Islands workout-effort & upcoming-interval forecast telemetry.
+    @Published public private(set) var skyWorkoutCueState: SkyWorkoutCueState = .default
     private var skyIslandsFieldCache: (version: Int, field: SkyIslandsField)?
     private var skyFlightController = SkyFlightController()
+    private var skyWorkoutCueController = SkyWorkoutCueController()
     private var skyBankNotchAtTickStart: Int = 0
     private var pendingSkyBankTransitions: [(date: Date, notch: Int)] = []
     private var skyLeftWasHeld: Bool = false
@@ -832,7 +847,9 @@ public final class RideEngine: ObservableObject {
         preferredCadenceRPM: Double = RideEngine.defaultPreferredCadenceRPM,
         standingThresholdRPM: Double = RideEngine.defaultStandingCadenceThresholdRPM,
         worldTime: Float = 0.0,
-        unscaledCloudDt: Float = 0.0
+        unscaledCloudDt: Float = 0.0,
+        workoutEffort: Float = 0.0,
+        transitionSwell: Float = 0.0
     ) {
         let wallSpan = endDate.timeIntervalSince(startDate)
         let safeCloudDt = unscaledCloudDt.isFinite ? max(0.0, unscaledCloudDt) : 0.0
@@ -849,7 +866,9 @@ public final class RideEngine: ObservableObject {
                 preferredCadenceRPM: preferredCadenceRPM,
                 standingThresholdRPM: standingThresholdRPM,
                 worldTime: worldTime,
-                unscaledCloudDt: safeCloudDt
+                unscaledCloudDt: safeCloudDt,
+                workoutEffort: workoutEffort,
+                transitionSwell: transitionSwell
             )
             return
         }
@@ -884,7 +903,9 @@ public final class RideEngine: ObservableObject {
                     preferredCadenceRPM: preferredCadenceRPM,
                     standingThresholdRPM: standingThresholdRPM,
                     worldTime: worldTime + accumCloudDt,
-                    unscaledCloudDt: segCloudDt
+                    unscaledCloudDt: segCloudDt,
+                    workoutEffort: workoutEffort,
+                    transitionSwell: transitionSwell
                 )
                 accumScaledDt += segDt
                 accumCloudDt += segCloudDt
@@ -908,7 +929,9 @@ public final class RideEngine: ObservableObject {
                 preferredCadenceRPM: preferredCadenceRPM,
                 standingThresholdRPM: standingThresholdRPM,
                 worldTime: worldTime + accumCloudDt,
-                unscaledCloudDt: remCloudDt
+                unscaledCloudDt: remCloudDt,
+                workoutEffort: workoutEffort,
+                transitionSwell: transitionSwell
             )
         }
         controller.setBankTrimNotch(activeNotch)
@@ -999,11 +1022,55 @@ public final class RideEngine: ObservableObject {
     private func resetSkyFlightIfActive() {
         skyBankTrimNotch = 0
         resetSkyBankTimeline()
-        guard visualStyle == .skyIslands else { return }
+        guard visualStyle == .skyIslands else {
+            skyWorkoutCueState = .default
+            return
+        }
         skyVisualClockOrigin = visualClock
         let field = ensureSkyIslandsField()
         skyFlightController.reset(field: field, worldTime: 0.0)
         skyFlightState = skyFlightController.makeRenderState()
+        snapSkyWorkoutCueIfActive(resetWispPhase: true)
+    }
+
+    private func skyWorkoutCueReferenceSpeedMS() -> Double {
+        if ergControlMode == .softERG {
+            let sampleSpeed = course.sampleForRide(atDistance: rideDistanceMeters).speed
+            return max(CyclingPhysics.minimumSpeedMS, liveRoadSpeedMS > 0.5 ? liveRoadSpeedMS : sampleSpeed)
+        }
+        return max(CyclingPhysics.minimumSpeedMS, currentSpeedKmh / 3.6)
+    }
+
+    private func snapSkyWorkoutCueIfActive(resetWispPhase: Bool = false) {
+        guard visualStyle == .skyIslands else {
+            skyWorkoutCueState = .default
+            return
+        }
+        skyWorkoutCueState = skyWorkoutCueController.snap(
+            course: course,
+            elapsed: elapsed,
+            distance: rideDistanceMeters,
+            ergControlMode: ergControlMode,
+            effectiveSpeedMS: skyWorkoutCueReferenceSpeedMS(),
+            ftp: ftp,
+            intensityBias: intensityBias,
+            isExtendedRide: isExtendedRide,
+            resetWispPhase: resetWispPhase
+        )
+    }
+
+    private func refreshSkyWorkoutCueLookaheadIfActive() {
+        guard visualStyle == .skyIslands else { return }
+        skyWorkoutCueState = skyWorkoutCueController.currentStateWithRefreshedLookahead(
+            course: course,
+            elapsed: elapsed,
+            distance: rideDistanceMeters,
+            ergControlMode: ergControlMode,
+            effectiveSpeedMS: skyWorkoutCueReferenceSpeedMS(),
+            ftp: ftp,
+            intensityBias: intensityBias,
+            isExtendedRide: isExtendedRide
+        )
     }
     /// True when a newly loaded workout is paused at the start line waiting for the rider to pedal (or press Space).
     @Published public private(set) var isWaitingToStart: Bool = false
@@ -2057,6 +2124,7 @@ public final class RideEngine: ObservableObject {
         lastTickDate = Date()
         recomputeElevationGain(upTo: min(elapsed, currentWorkout.totalDuration))
         updateDerivedState()
+        snapSkyWorkoutCueIfActive()
         syncAudioCueBaseline()
         softErgController.resetForSegment(targetWatts: targetWatts)
         syncSoftErgPublishedState()
@@ -2211,6 +2279,7 @@ public final class RideEngine: ObservableObject {
         }
 
         updateDerivedState()
+        refreshSkyWorkoutCueLookaheadIfActive()
         // Rebase recorder altitude baseline so rebuilding geometry mid-ride never logs fictitious FIT ascent.
         // Open-3D Sky Islands is keyed solely by workout ID, so physics-profile edits preserve live flight position & bank.
         activityRecorder.rebaseAltitude(to: currentElevationMeters)
@@ -2320,12 +2389,37 @@ public final class RideEngine: ObservableObject {
         let effectiveCadence = effectivelyPaused ? 0.0 : cadenceRPM
         let skyWorldTime = activeSkyWorldTime
         let snapshotSkyFlight: SkyFlightRenderState
+        let snapshotSkyWorkoutCue: SkyWorkoutCueState
         if visualStyle == .skyIslands {
             let field = ensureSkyIslandsField()
             let skyDtSinceTick = effectivelyPaused ? 0.0 : max(0, min(0.25, now.timeIntervalSince(lastTickDate)))
             if effectivelyPaused && !isFrozen {
                 refreshPausedSkyCloudTelemetry()
             }
+            let liveExtended: Bool = (ergControlMode == .softERG)
+                ? (liveDistance >= course.workoutEndDistance && course.workoutEndDistance > 1.0)
+                : (liveElapsed >= currentWorkout.totalDuration && currentWorkout.totalDuration > 0)
+            let cueRefSpeed: Double = (ergControlMode == .softERG)
+                ? max(CyclingPhysics.minimumSpeedMS, liveRoadSpeedMS > 0.5 ? liveRoadSpeedMS : s.speed)
+                : max(CyclingPhysics.minimumSpeedMS, effectiveSpeedMS > 0.5 ? effectiveSpeedMS : s.speed)
+            var cuePreview = skyWorkoutCueController
+            snapshotSkyWorkoutCue = cuePreview.step(
+                dt: Float(skyDtSinceTick * speedMultiplier),
+                isPaused: effectivelyPaused,
+                course: course,
+                elapsed: liveElapsed,
+                distance: liveDistance,
+                ergControlMode: ergControlMode,
+                effectiveSpeedMS: cueRefSpeed,
+                ftp: ftp,
+                intensityBias: intensityBias,
+                isExtendedRide: liveExtended
+            )
+            let previewSkyAirspeed = SkyFlightController.skyAirspeedMS(
+                roadSpeedMS: Float(effectiveSpeedMS),
+                workoutEffort: snapshotSkyWorkoutCue.workoutEffort,
+                transitionSwell: snapshotSkyWorkoutCue.transitionSwell
+            )
             var preview = skyFlightController
             if !effectivelyPaused && skyDtSinceTick > 0 {
                 let previewCloudStart = max(0.0, skyWorldTime - skyDtSinceTick)
@@ -2335,7 +2429,7 @@ public final class RideEngine: ObservableObject {
                     startDate: lastTickDate,
                     endDate: lastTickDate.addingTimeInterval(skyDtSinceTick),
                     totalScaledDt: Float(skyDtSinceTick * speedMultiplier),
-                    baseForwardSpeedMS: Float(effectiveSpeedMS),
+                    baseForwardSpeedMS: previewSkyAirspeed,
                     isPaused: false,
                     field: field,
                     cadenceRPM: effectiveCadence,
@@ -2344,7 +2438,9 @@ public final class RideEngine: ObservableObject {
                     preferredCadenceRPM: softErgPreferredCadence,
                     standingThresholdRPM: standingCadenceThresholdRPM,
                     worldTime: Float(previewCloudStart),
-                    unscaledCloudDt: Float(previewCloudSpan)
+                    unscaledCloudDt: Float(previewCloudSpan),
+                    workoutEffort: snapshotSkyWorkoutCue.workoutEffort,
+                    transitionSwell: snapshotSkyWorkoutCue.transitionSwell
                 )
             } else {
                 preview.refreshCloudSample(field: field, worldTime: Float(skyWorldTime))
@@ -2361,6 +2457,7 @@ public final class RideEngine: ObservableObject {
             snapshotSkyFlight = preview.makeRenderState()
         } else {
             snapshotSkyFlight = .default
+            snapshotSkyWorkoutCue = .default
         }
         return RideRenderSnapshot(
             elapsed: liveElapsed,
@@ -2386,6 +2483,7 @@ public final class RideEngine: ObservableObject {
             renderPerformance: renderPerformance,
             unitSystem: unitSystem,
             skyFlight: snapshotSkyFlight,
+            skyWorkoutCue: snapshotSkyWorkoutCue,
             skyCurrentsProminence: skyCurrentsProminence,
             standingCadenceThresholdRPM: standingCadenceThresholdRPM
         )
@@ -2586,16 +2684,34 @@ public final class RideEngine: ObservableObject {
             let scaledDt = Float(dt * speedMultiplier)
             let distDelta = max(0.0, currentDistanceMeters - prevDistanceMeters)
             let didAdvanceThisTick = distDelta > 1e-4
-            let baseFlightSpeedMS: Float
+            let baseRoadSpeedMS: Float
             if !isEffectivelyPaused {
-                baseFlightSpeedMS = Float(currentSpeedKmh / 3.6)
+                baseRoadSpeedMS = Float(currentSpeedKmh / 3.6)
             } else if didAdvanceThisTick && scaledDt > 1e-5 {
                 // Final workout tick when `!continueAfterWorkout` paused playback right at the finish line
-                baseFlightSpeedMS = Float(distDelta / Double(scaledDt))
+                baseRoadSpeedMS = Float(distDelta / Double(scaledDt))
             } else {
-                baseFlightSpeedMS = 0.0
+                baseRoadSpeedMS = 0.0
             }
             let skyIsPaused = isEffectivelyPaused && !didAdvanceThisTick
+            let cueState = skyWorkoutCueController.step(
+                dt: scaledDt,
+                isPaused: skyIsPaused,
+                course: course,
+                elapsed: elapsed,
+                distance: rideDistanceMeters,
+                ergControlMode: ergControlMode,
+                effectiveSpeedMS: skyWorkoutCueReferenceSpeedMS(),
+                ftp: ftp,
+                intensityBias: intensityBias,
+                isExtendedRide: isExtendedRide
+            )
+            skyWorkoutCueState = cueState
+            let baseFlightSpeedMS = SkyFlightController.skyAirspeedMS(
+                roadSpeedMS: baseRoadSpeedMS,
+                workoutEffort: cueState.workoutEffort,
+                transitionSwell: cueState.transitionSwell
+            )
             stepSkyFlightWithTransitions(
                 controller: &skyFlightController,
                 startDate: skyStartDate,
@@ -2610,7 +2726,9 @@ public final class RideEngine: ObservableObject {
                 preferredCadenceRPM: softErgPreferredCadence,
                 standingThresholdRPM: standingCadenceThresholdRPM,
                 worldTime: Float(activeSkyWorldTime),
-                unscaledCloudDt: 0.0
+                unscaledCloudDt: 0.0,
+                workoutEffort: cueState.workoutEffort,
+                transitionSwell: cueState.transitionSwell
             )
         }
         if !pendingSkyBankTransitions.isEmpty {
@@ -2907,14 +3025,19 @@ public final class RideEngine: ObservableObject {
             if seg.id + 1 < currentWorkout.intervals.count {
                 let next = currentWorkout.intervals[seg.id + 1]
                 let nextW = max(30, Int((next.startPowerFraction * ftp * intensityBias).rounded()))
-                let nextGrade = CourseGenerator.constrainedGrade(
-                    forFTPFraction: next.startPowerFraction,
-                    ftp: ftp,
-                    riderWeightKg: riderWeightKg,
-                    drivetrain: drivetrainPreset
-                ) * 100
-                let sign = nextGrade >= 0 ? "+" : ""
-                nextIntervalSummary = "\(next.name) · \(nextW)W · \(sign)\(String(format: "%.1f", nextGrade))%"
+                if visualStyle == .skyIslands {
+                    let nextZone = PowerZone.from(ftpFraction: max(floorFrac, next.startPowerFraction * intensityBias))
+                    nextIntervalSummary = "\(next.name) · \(nextW)W · \(nextZone.label)"
+                } else {
+                    let nextGrade = CourseGenerator.constrainedGrade(
+                        forFTPFraction: next.startPowerFraction,
+                        ftp: ftp,
+                        riderWeightKg: riderWeightKg,
+                        drivetrain: drivetrainPreset
+                    ) * 100
+                    let sign = nextGrade >= 0 ? "+" : ""
+                    nextIntervalSummary = "\(next.name) · \(nextW)W · \(sign)\(String(format: "%.1f", nextGrade))%"
+                }
             } else {
                 nextIntervalSummary = continueAfterWorkout ? "Finish · Continue at Final ERG" : "Finish Line"
             }
@@ -2935,14 +3058,19 @@ public final class RideEngine: ObservableObject {
             if info.index + 1 < currentWorkout.intervals.count {
                 let next = currentWorkout.intervals[info.index + 1]
                 let nextW = max(30, Int((next.startPowerFraction * ftp * intensityBias).rounded()))
-                let nextGrade = CourseGenerator.constrainedGrade(
-                    forFTPFraction: next.startPowerFraction,
-                    ftp: ftp,
-                    riderWeightKg: riderWeightKg,
-                    drivetrain: drivetrainPreset
-                ) * 100
-                let sign = nextGrade >= 0 ? "+" : ""
-                nextIntervalSummary = "\(next.name) · \(nextW)W · \(sign)\(String(format: "%.1f", nextGrade))%"
+                if visualStyle == .skyIslands {
+                    let nextZone = PowerZone.from(ftpFraction: max(floorFrac, next.startPowerFraction * intensityBias))
+                    nextIntervalSummary = "\(next.name) · \(nextW)W · \(nextZone.label)"
+                } else {
+                    let nextGrade = CourseGenerator.constrainedGrade(
+                        forFTPFraction: next.startPowerFraction,
+                        ftp: ftp,
+                        riderWeightKg: riderWeightKg,
+                        drivetrain: drivetrainPreset
+                    ) * 100
+                    let sign = nextGrade >= 0 ? "+" : ""
+                    nextIntervalSummary = "\(next.name) · \(nextW)W · \(sign)\(String(format: "%.1f", nextGrade))%"
+                }
             } else {
                 nextIntervalSummary = continueAfterWorkout ? "Finish · Continue at Final ERG" : "Finish Line"
             }
