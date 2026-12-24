@@ -7,4 +7,5 @@
 # That defines DEBUG: app and test code must not branch on it, or the tests would check something that never ships.
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)" # as run_tests.py resolves it: another spelling of the path would rebuild everything
+unset NO_COLOR # Codex sets it. It becomes a compiler flag, so every switch between shells with and without it would rebuild.
 exec swift "$@" --package-path "$ROOT_DIR" -c debug -Xswiftc -O --scratch-path "$ROOT_DIR/.build/tests"
