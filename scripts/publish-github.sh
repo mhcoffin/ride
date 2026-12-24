@@ -300,7 +300,7 @@ fi
 
 if [[ "$SKIP_TESTS" != true ]]; then
     echo "Running release tests..."
-    "$ROOT_DIR/scripts/test.sh" --release
+    "$ROOT_DIR/scripts/test.sh" --release --force
 fi
 
 STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ride-github-release.XXXXXX")"

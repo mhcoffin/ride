@@ -7,12 +7,16 @@ By default the tests are built file by file with optimization on, in their own f
 affects. run.sh packages the app from the same build. --release builds them the way the app ships, which recompiles everything.
 
 A full run that builds first fails if any app function or expression takes too long to type-check; see docs/swift-build-performance.md.
+
+A clean full run is recorded for the exact code it tested. A later full run of the same code, in any folder on this Mac, reports
+that pass instead of running the tests again, unless --force is given. See pass_records.py.
 """
 import argparse
 import filecmp
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -22,6 +26,10 @@ from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+sys.dont_write_bytecode = True  # leave no __pycache__ in the checkout
+import pass_records
+from type_check_time import check_type_checking_time
+
 ROOT = Path(__file__).resolve().parent.parent
 LOG_DIR = ROOT / ".build" / "test-logs"
 DURATIONS = LOG_DIR / "durations.json"
@@ -30,11 +38,6 @@ TIMING_NAME = re.compile(r"TimingTests/")
 TEST_TIMEOUT_SECONDS = 900
 
 release_build = False  # otherwise the incremental build that scripts/swift-incremental.sh defines and run.sh also uses
-
-# On an M2 Ultra the slowest function takes about 1500 ms (1900 ms with every core busy) and the slowest expression 250 ms.
-FUNCTION_LIMIT_MS = 2500
-EXPRESSION_LIMIT_MS = 1000  # also covers property initializers, which belong to no function
-SLOW_CODE = re.compile(r"^(.+?\.swift:\d+):\d+: warning: (.+) took (\d+)ms to type-check", re.MULTILINE)
 
 Result = namedtuple("Result", "name status seconds output problem")
 running = set()  # live test processes, so an interrupted run leaves none behind
@@ -89,61 +92,11 @@ def check_shaders(products):
         sys.exit(f"Error: no built shader files found in {products}.")
 
 
-def app_targets():
-    """Returns every target except the tests, each after the targets it imports, so that a new one is never left unchecked."""
-    description = subprocess.run(["swift", "package", "--package-path", str(ROOT), "describe", "--type", "json"],
-                                 stdout=subprocess.PIPE, text=True)
-    if description.returncode != 0:
-        sys.exit(description.stdout + "\nError: could not list the package's targets.")
-    waiting = [target for target in json.loads(description.stdout)["targets"] if target["type"] != "test"]
-    ordered = []
-    while waiting:
-        names = {target["name"] for target in waiting}
-        ready = [target for target in waiting if names.isdisjoint(target.get("target_dependencies", []))]
-        ordered += ready
-        waiting = [target for target in waiting if target not in ready]
-    return ordered
-
-
-def time_type_checking():
-    """Returns {code: milliseconds} for app code over a limit. A separate pass, as builds only warn about files they recompile."""
-    output = ""
-    with tempfile.TemporaryDirectory() as modules:
-        for target in app_targets():  # emitting a module type-checks it in full, and the targets that import it need the result
-            name = target["name"]
-            sources = [str(ROOT / target["path"] / source) for source in target["sources"]]
-            check = subprocess.run(["swiftc", "-emit-module", "-emit-module-path", f"{modules}/{name}.swiftmodule", "-I", modules,
-                                    "-enable-batch-mode", "-j", str(os.cpu_count() or 1), "-module-name", name,
-                                    "-package-name", "ride", "-swift-version", "5", "-target", "arm64-apple-macos14.0",
-                                    "-Xfrontend", f"-warn-long-function-bodies={FUNCTION_LIMIT_MS}",
-                                    "-Xfrontend", f"-warn-long-expression-type-checking={EXPRESSION_LIMIT_MS}", *sources],
-                                   cwd=modules, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)  # swiftc leaves files in cwd
-            if check.returncode != 0:
-                sys.exit(check.stdout + f"\nError: the type-checking time check could not compile the target {name}. If it needs "
-                         "other compiler settings than the rest, time_type_checking() in scripts/run_tests.py must use them.")
-            output += check.stdout.replace(f"{ROOT}/", "")
-    slow = {}
-    for place, code, ms in SLOW_CODE.findall(output):  # one expression can be timed several times
-        slow[f"{place} {code}"] = max(int(ms), slow.get(f"{place} {code}", 0))
-    return slow
-
-
-def check_type_checking_time():
-    slow = time_type_checking()
-    if slow:  # measure again, so that only code that is slow both times counts
-        again = time_type_checking()
-        slow = {code: min(ms, again[code]) for code, ms in slow.items() if code in again}
-    if slow:
-        listing = "\n".join(f"  {ms} ms  {code}" for code, ms in sorted(slow.items(), key=lambda item: -item[1]))
-        sys.exit(f"Error: this code is too slow to type-check (limits: {FUNCTION_LIMIT_MS} ms per function, {EXPRESSION_LIMIT_MS} ms per "
-                 f"expression), which slows every build:\n{listing}\n"
-                 "See docs/swift-build-performance.md for the usual causes and fixes. Do not raise the limits.\n"
-                 "If your change did not touch this code, run again when the machine is less busy.")
-
-
 def run_one(name, bundle):
     started = time.monotonic()
-    process = subprocess.Popen(["xcrun", "xctest", "-XCTest", name, str(bundle)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    home = tempfile.mkdtemp()  # so that no test depends on this user's files
+    process = subprocess.Popen(["xcrun", "xctest", "-XCTest", name, str(bundle)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               env={**os.environ, "CFFIXED_USER_HOME": home})
     running.add(process)
     if stopping:
         process.kill()
@@ -156,6 +109,7 @@ def run_one(name, bundle):
         output = process.communicate()[0]
     finally:
         running.discard(process)
+        shutil.rmtree(home, ignore_errors=True)
     output = output.decode(errors="replace")
     seconds = time.monotonic() - started
     # XCTest exits 0 when nothing matched, so only an explicit result line for this very test counts.
@@ -198,24 +152,59 @@ def failure_excerpt(result):
     return "\n".join((errors or lines)[-20:] + ([result.problem] if result.problem else []))
 
 
+def report_earlier_pass(key):
+    """Exits successfully if this exact code already passed."""
+    record = pass_records.find(key)
+    if record:
+        when = time.strftime("%Y-%m-%d at %H:%M", time.localtime(record["passed_at"]))
+        print(f"ALREADY PASSED on {when}: {record['summary']}\n"
+              "No tests ran now, because exactly this code, with the same settings, tools and system, passed the full suite then.\n"
+              f"Results by test: {pass_records.record_path(key)}\n"
+              f"Full output: {record['logs']} (unless a later run there replaced it)\n"
+              "To run the tests anyway, add --force.")
+        sys.exit(0)
+
+
+def record_pass(key, code, summary, results):
+    if any(result.status != "passed" for result in results):
+        reason = "some tests were skipped"  # as GPU tests are in some sandboxes, which must not vouch for a normal run
+    elif not code.is_unchanged():
+        reason = "files changed during the run"
+    else:
+        reason = pass_records.save(key, summary=summary, logs=str(LOG_DIR), seconds={result.name: round(result.seconds, 2) for result in results})
+    print(f"This pass was not recorded: {reason}." if reason else "Recorded: test.sh will report this pass while the code stays the same.")
+
+
 def main():
     global release_build
     parser = argparse.ArgumentParser(prog="scripts/test.sh", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--filter", metavar="REGEX", help="only run tests whose Module.Class/method name matches (a partial run)")
     parser.add_argument("--skip-build", action="store_true", help="use the existing test build, even if Swift files changed since (refused if shaders did)")
     parser.add_argument("--release", action="store_true", help="test with the shipped app's compiler settings (slow to build; used for releases)")
+    parser.add_argument("--force", action="store_true", help="run everything even if this exact code already passed")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="parallel tests (default: one per CPU core)")
     options = parser.parse_args()
     release_build = options.release
     for interrupt in (signal.SIGINT, signal.SIGTERM):  # unwind on either, so running tests are stopped
         signal.signal(interrupt, lambda number, _: sys.exit(128 + number))
 
+    pass_records.limit_environment()
+    code = None
+    if options.filter is None and not options.skip_build:  # only a full run of a fresh build can give or use a record
+        try:
+            code = pass_records.Code(ROOT)
+            key = code.key("tests", "release" if options.release else "default")
+        except pass_records.Unrecordable as reason:
+            print(f"This run cannot use or record passes: {reason}.", flush=True)
+    if code and not options.force:
+        report_earlier_pass(key)
+
     started = time.monotonic()
     listed = build_and_list(options.skip_build)
     bundle = find_bundle()
     check_shaders(bundle.parent)
     if not (options.filter or options.release or options.skip_build):
-        check_type_checking_time()
+        check_type_checking_time(code, options.force)
     build_seconds = time.monotonic() - started
     selected = [name for name in listed if not options.filter or re.search(options.filter, name)]
     if not selected:
@@ -265,8 +254,11 @@ def main():
     if len(selected) < len(listed):
         print(f"PARTIAL RUN: {len(selected)} of {len(listed)} tests selected.")
     ok = not failed and not missing
-    print(f"{'PASSED' if ok else 'FAILED'}: {len(results) - len(failed) - len(skipped)} passed, "
-          f"{len(failed)} failed, {len(skipped)} skipped, of {len(listed)} tests.")
+    summary = (f"{len(results) - len(failed) - len(skipped)} passed, {len(failed)} failed, {len(skipped)} skipped, "
+               f"of {len(listed)} tests.")
+    print(f"{'PASSED' if ok else 'FAILED'}: {summary}")
+    if ok and code:
+        record_pass(key, code, summary, results)
     sys.exit(0 if ok else 1)
 
 

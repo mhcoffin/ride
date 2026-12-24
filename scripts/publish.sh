@@ -186,7 +186,7 @@ fi
 
 if [[ "$SKIP_TESTS" != true ]]; then
     echo "Running release tests..."
-    "$ROOT_DIR/scripts/test.sh" --release
+    "$ROOT_DIR/scripts/test.sh" --release --force
 fi
 
 APP_DIR="$ROOT_DIR/build/Ride.app"

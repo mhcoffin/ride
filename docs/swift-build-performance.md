@@ -155,7 +155,7 @@ Run-time speed did not change. In release settings the 62 slowest ordinary tests
 
 A full `./scripts/test.sh` type-checks every target except the tests in a separate pass of about 9 s, using the target list from `swift package describe`. It fails if a function takes over 2.5 s or an expression takes over 1 s, twice in a row. The slowest function today takes 1.5 s, or 1.9 s with every core busy. The compiler also has limits based on step counts, which do not depend on machine speed, but they missed both of the slow views above.
 
-`--filter`, `--release` and `--skip-build` runs skip the check. A new target is covered automatically. The check does not cover the test code, or the rules about files and modules; those rely on reviews.
+`--filter`, `--release` and `--skip-build` runs skip the check. So does a full run whose app code already passed it on this Mac, unless `--force` is given. A new target is covered automatically. The check does not cover the test code, or the rules about files and modules; those rely on reviews.
 
 ## Finding slow code
 
