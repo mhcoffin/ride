@@ -11,7 +11,7 @@
 ## Testing
 
 - Run the suite with `./scripts/test.sh`. It builds, runs ordinary tests in parallel (one process each), then runs the timing tests alone, and fails if any test in the build reports no result. Use `--filter REGEX` while working; that is a partial run and never counts as a full pass. Plain `swift test -c release` still works but runs everything serially.
-- Tests build incrementally in `.build/tests`, apart from the app's build, so `run.sh` does not slow the next test run. An edit inside a function rebuilds in about 20-30 s; adding or changing a declaration can take about 70 s. `./scripts/test.sh --release` uses the shipped app's compiler settings instead; the publish scripts run it, so it is not needed for ordinary commits. Do not use `#if DEBUG` in app or test code: the default test build defines it and the shipped app does not.
+- Tests build incrementally in `.build/tests`, apart from the app's build, so `run.sh` does not slow the next test run. An edit inside a function rebuilds in about 6-24 s, depending on the size of its file; adding or changing a declaration can take about 45 s. A full run adds about 9 s of checks. `./scripts/test.sh --release` uses the shipped app's compiler settings instead; the publish scripts run it, so it is not needed for ordinary commits. Do not use `#if DEBUG` in app or test code: the default test build defines it and the shipped app does not.
 - Put anything that asserts on elapsed or GPU time, or depends on real-time sleeps, in a class named `*TimingTests` so it runs alone. Keep slow scenarios (one world, one seed) in separate tests so they can run in parallel.
 - Get a clean full pass of `./scripts/test.sh` before requesting reviews, and again before committing if any code changed since that pass. Changes to docs or `REVIEW_LOG.md` alone do not need a re-run.
 - Shaders live in `Sources/Ride/Resources/Shaders/*.metal`, joined in the order listed in `RideShaders.fileNames` and compiled at runtime. Editing one needs no Swift rebuild: run `./scripts/test.sh --filter testMetalShadersCompileCleanly` (about 3 s; errors name the file and line), then the tests or snapshots for that effect. Do not use `--skip-build` after a shader edit. Adding, removing or renaming a file means updating `fileNames`; packaging fails if the app's copies are missing or differ.
@@ -36,10 +36,13 @@ Follow these in new and changed code. Do not refactor unrelated code to match. R
 - A file is the smallest unit of work. Keep new files under about 1,000 lines, and do not add new features to files over 2,000; start a new file. Put new tests in a file for their topic, not in `RideTests.swift` or `SkyIslandsTests.swift`.
 
 **Access control and modules**
-- Use `private` by default, `fileprivate` only when another type in the same file needs access, and no modifier for the rest of the module. Do not add `public` inside the app module: it has no use there and keeps dead code in the app. Between modules use `package`.
+- There are three app targets: `RideWorld` (workouts, courses, physics, units, and Forest Valley and Alpine High terrain, plants and wildlife), `Ride` (engine, rendering, UI, Sky Islands, River Valley and all resources) and `RideApp` (a `main.swift` that starts `Ride`; put nothing else there).
+- Put a new file in `RideWorld` if it extends what is there and needs nothing from `Ride`; otherwise in `Ride`. `RideWorld` cannot import `Ride`. Files in `Ride` see `RideWorld` without an import; tests that use its internals need `@testable import RideWorld`.
+- Use `private` by default, `fileprivate` only when another type in the same file needs access, and no modifier for the rest of the module. Between modules use `package`, not `public`, which keeps dead code in the app.
+- Do not rename the `Ride` target or product: saved window positions, resource lookup and packaging depend on the name.
 - Mark every class `final` unless it is subclassed. This helps run-time speed, not build time.
-- Keep dependencies pointing one way: models, then world generation (terrain, nature, wildlife), then engine, then rendering, then UI. Lower layers must not refer to higher ones, so that they can become separate modules.
-- Put a large new subsystem that needs little of the app in its own SwiftPM target. Do not create small targets, and do not add package dependencies or macros without asking the user.
+- Keep dependencies pointing one way: models, then world generation (terrain, nature, wildlife), then engine, then rendering, then UI. Lower layers must not refer to higher ones.
+- Put a large new subsystem that needs little of the app in its own SwiftPM target, following "Adding a target" in the build performance doc. Do not create small targets, and do not add package dependencies or macros without asking the user.
 
 ## Pre-Checkin Code Review
 

@@ -94,6 +94,30 @@ public struct NatureCourseData {
     public let groundCoverInstances: [NatureInstance]
     public let boulderInstances: [NatureInstance]
     public let wildlife: WildlifeCourseData
+
+    package init(
+        worldVertices: [RideVertex], terrainMesh: IndexedTerrainMesh, roadMesh: IndexedTerrainMesh, waterMesh: IndexedWaterMesh,
+        coniferInstances: [NatureInstance], broadleafInstances: [NatureInstance], birchInstances: [NatureInstance],
+        fernInstances: [NatureInstance], grassInstances: [NatureInstance], lupineInstances: [NatureInstance],
+        wildflowerInstances: [NatureInstance], shrubInstances: [NatureInstance], groundCoverInstances: [NatureInstance],
+        boulderInstances: [NatureInstance], wildlife: WildlifeCourseData
+    ) {
+        self.worldVertices = worldVertices
+        self.terrainMesh = terrainMesh
+        self.roadMesh = roadMesh
+        self.waterMesh = waterMesh
+        self.coniferInstances = coniferInstances
+        self.broadleafInstances = broadleafInstances
+        self.birchInstances = birchInstances
+        self.fernInstances = fernInstances
+        self.grassInstances = grassInstances
+        self.lupineInstances = lupineInstances
+        self.wildflowerInstances = wildflowerInstances
+        self.shrubInstances = shrubInstances
+        self.groundCoverInstances = groundCoverInstances
+        self.boulderInstances = boulderInstances
+        self.wildlife = wildlife
+    }
 }
 
 public enum NatureMaterialID: Float {
@@ -324,7 +348,7 @@ public enum NatureMeshBuilder {
 
     // MARK: - Natural Country Road
 
-    static func buildNaturalRoad(samples: [CourseSample], into out: inout [RideVertex]) {
+    package static func buildNaturalRoad(samples: [CourseSample], into out: inout [RideVertex]) {
         guard samples.count >= 2 else { return }
         let halfRoad: Float = 4.45
         let shoulderOuter: Float = 5.65
@@ -386,7 +410,7 @@ public enum NatureMeshBuilder {
         }
     }
 
-    static func buildNaturalRoadsidePosts(samples: [CourseSample], into out: inout [RideVertex]) {
+    package static func buildNaturalRoadsidePosts(samples: [CourseSample], into out: inout [RideVertex]) {
         var nextPostDist: Double = 22.0
         for s in samples {
             if s.distance >= nextPostDist {
@@ -439,7 +463,7 @@ public enum NatureMeshBuilder {
         addFlatQuad(t0, t1, t2, t3, color: color, uv0: SIMD2<Float>(0, dist), uv1: SIMD2<Float>(1, dist), e0: extraHi, e1: extraHi, into: &out)
     }
 
-    static func buildNaturalGates(gates: [CourseGate], into out: inout [RideVertex]) {
+    package static func buildNaturalGates(gates: [CourseGate], into out: inout [RideVertex]) {
         let up = SIMD3<Float>(0, 1, 0)
         for gate in gates {
             let col = SIMD4<Float>(gate.zone.rgb, 1.0)

@@ -6,6 +6,7 @@ import ImageIO
 import UniformTypeIdentifiers
 import simd
 @testable import Ride
+@testable import RideWorld
 
 final class RideTests: XCTestCase {
     private func makeIsolatedDefaults() -> UserDefaults {

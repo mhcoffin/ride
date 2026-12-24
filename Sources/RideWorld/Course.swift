@@ -14,6 +14,25 @@ public struct CourseSample: Sendable {
     public let powerFraction: Double       // target %FTP
     public let zone: PowerZone
     public let mountainScale: Float        // procedural terrain drama multiplier (0.5..2.0)
+
+    package init(
+        time: TimeInterval, distance: Double, physicalElevation: Double, position: SIMD3<Float>, tangent: SIMD3<Float>,
+        right: SIMD3<Float>, up: SIMD3<Float>, grade: Double, speed: Double, powerFraction: Double, zone: PowerZone,
+        mountainScale: Float
+    ) {
+        self.time = time
+        self.distance = distance
+        self.physicalElevation = physicalElevation
+        self.position = position
+        self.tangent = tangent
+        self.right = right
+        self.up = up
+        self.grade = grade
+        self.speed = speed
+        self.powerFraction = powerFraction
+        self.zone = zone
+        self.mountainScale = mountainScale
+    }
 }
 
 public struct CourseGate: Identifiable, Sendable {
@@ -33,6 +52,29 @@ public struct CourseGate: Identifiable, Sendable {
     public let nextEndPowerFraction: Double
     public let nextDuration: TimeInterval
     public let nextSegmentDistance: Double
+
+    package init(
+        id: Int, time: TimeInterval, distance: Double, position: SIMD3<Float>, tangent: SIMD3<Float>, right: SIMD3<Float>,
+        label: String, zone: PowerZone, nextZone: PowerZone, isSummit: Bool, isFinish: Bool, targetPowerFraction: Double,
+        nextStartPowerFraction: Double, nextEndPowerFraction: Double, nextDuration: TimeInterval, nextSegmentDistance: Double
+    ) {
+        self.id = id
+        self.time = time
+        self.distance = distance
+        self.position = position
+        self.tangent = tangent
+        self.right = right
+        self.label = label
+        self.zone = zone
+        self.nextZone = nextZone
+        self.isSummit = isSummit
+        self.isFinish = isFinish
+        self.targetPowerFraction = targetPowerFraction
+        self.nextStartPowerFraction = nextStartPowerFraction
+        self.nextEndPowerFraction = nextEndPowerFraction
+        self.nextDuration = nextDuration
+        self.nextSegmentDistance = nextSegmentDistance
+    }
 
     /// True when the upcoming interval is a power ramp (start and end power differ meaningfully).
     public var isRamp: Bool {

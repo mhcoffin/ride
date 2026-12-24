@@ -3,6 +3,7 @@ import Metal
 import XCTest
 import simd
 @testable import Ride
+@testable import RideWorld
 
 final class SkyIslandsTests: XCTestCase {
 

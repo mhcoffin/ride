@@ -1,5 +1,6 @@
 import XCTest
 @testable import Ride
+@testable import RideWorld
 
 private extension XCTestCase {
     func makeIsolatedDefaults() -> UserDefaults {

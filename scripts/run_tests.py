@@ -16,6 +16,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -89,19 +90,41 @@ def check_shaders(products):
         sys.exit(f"Error: no built shader files found in {products}.")
 
 
+def app_targets():
+    """Returns every target except the tests, each after the targets it imports, so that a new one is never left unchecked."""
+    description = subprocess.run(["swift", "package", "--package-path", str(ROOT), "describe", "--type", "json"],
+                                 stdout=subprocess.PIPE, text=True)
+    if description.returncode != 0:
+        sys.exit(description.stdout + "\nError: could not list the package's targets.")
+    waiting = [target for target in json.loads(description.stdout)["targets"] if target["type"] != "test"]
+    ordered = []
+    while waiting:
+        names = {target["name"] for target in waiting}
+        ready = [target for target in waiting if names.isdisjoint(target.get("target_dependencies", []))]
+        ordered += ready
+        waiting = [target for target in waiting if target not in ready]
+    return ordered
+
+
 def time_type_checking():
     """Returns {code: milliseconds} for app code over a limit. A separate pass, as builds only warn about files they recompile."""
-    sources = sorted(str(path.relative_to(ROOT)) for path in (ROOT / "Sources/Ride").rglob("*.swift"))
-    check = subprocess.run(["swiftc", "-typecheck", "-enable-batch-mode", "-j", str(os.cpu_count() or 1), "-module-name", "Ride",
-                            "-package-name", "ride", "-swift-version", "5", "-target", "arm64-apple-macos14.0",
-                            "-Xfrontend", f"-warn-long-function-bodies={FUNCTION_LIMIT_MS}",
-                            "-Xfrontend", f"-warn-long-expression-type-checking={EXPRESSION_LIMIT_MS}", *sources],
-                           cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    if check.returncode != 0:
-        sys.exit(check.stdout + "\nError: the type-checking time check could not compile the app's sources. "
-                 "If a new SwiftPM target was added, time_type_checking() in scripts/run_tests.py must cover it.")
+    output = ""
+    with tempfile.TemporaryDirectory() as modules:
+        for target in app_targets():  # emitting a module type-checks it in full, and the targets that import it need the result
+            name = target["name"]
+            sources = [str(ROOT / target["path"] / source) for source in target["sources"]]
+            check = subprocess.run(["swiftc", "-emit-module", "-emit-module-path", f"{modules}/{name}.swiftmodule", "-I", modules,
+                                    "-enable-batch-mode", "-j", str(os.cpu_count() or 1), "-module-name", name,
+                                    "-package-name", "ride", "-swift-version", "5", "-target", "arm64-apple-macos14.0",
+                                    "-Xfrontend", f"-warn-long-function-bodies={FUNCTION_LIMIT_MS}",
+                                    "-Xfrontend", f"-warn-long-expression-type-checking={EXPRESSION_LIMIT_MS}", *sources],
+                                   cwd=modules, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)  # swiftc leaves files in cwd
+            if check.returncode != 0:
+                sys.exit(check.stdout + f"\nError: the type-checking time check could not compile the target {name}. If it needs "
+                         "other compiler settings than the rest, time_type_checking() in scripts/run_tests.py must use them.")
+            output += check.stdout.replace(f"{ROOT}/", "")
     slow = {}
-    for place, code, ms in SLOW_CODE.findall(check.stdout):  # one expression can be timed several times
+    for place, code, ms in SLOW_CODE.findall(output):  # one expression can be timed several times
         slow[f"{place} {code}"] = max(int(ms), slow.get(f"{place} {code}", 0))
     return slow
 

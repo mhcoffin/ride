@@ -1,5 +1,6 @@
 import XCTest
 @testable import Ride
+@testable import RideWorld
 
 final class WorkoutLibraryTests: XCTestCase {
     private var tempDirs: [URL] = []

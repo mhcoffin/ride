@@ -1,6 +1,7 @@
 import XCTest
 import SwiftUI
 @testable import Ride
+@testable import RideWorld
 
 final class CyclingPhysicsTests: XCTestCase {
     private func makeIsolatedDefaults() -> (UserDefaults, String) {

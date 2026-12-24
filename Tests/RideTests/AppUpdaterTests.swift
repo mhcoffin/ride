@@ -1,6 +1,7 @@
 import AppKit
 import XCTest
 @testable import Ride
+@testable import RideWorld
 
 final class AppUpdaterTests: XCTestCase {
     private var tempRoot: URL!

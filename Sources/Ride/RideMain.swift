@@ -1,71 +1,76 @@
 import SwiftUI
 import AppKit
 
-// Check for CLI TrainerRoad JSON parse check: `Ride --parse-tr <path>`
-if let flagIdx = CommandLine.arguments.firstIndex(of: "--parse-tr"),
-   flagIdx + 1 < CommandLine.arguments.count {
-    let path = CommandLine.arguments[flagIdx + 1]
-    do {
-        let data = try Data(contentsOf: URL(fileURLWithPath: path))
-        let w = try WorkoutShorthandParser.parseTrainerRoadJSON(data)
-        print("Workout: \(w.name) | \(formatTime(w.totalDuration)) | \(w.intervals.count) intervals")
-        for (i, iv) in w.intervals.enumerated() {
-            let p0 = Int((iv.startPowerFraction * 100).rounded())
-            let p1 = Int((iv.endPowerFraction * 100).rounded())
-            let pStr = p0 == p1 ? "\(p0)%" : "\(p0)%->\(p1)%"
-            print("  \(i + 1). \(iv.name) | \(formatTime(iv.duration)) | \(pStr) FTP")
+/// Everything the app does at launch, called by the `RideApp` executable target.
+package enum RideMain {
+    @MainActor package static func run() {
+        // Check for CLI TrainerRoad JSON parse check: `Ride --parse-tr <path>`
+        if let flagIdx = CommandLine.arguments.firstIndex(of: "--parse-tr"),
+           flagIdx + 1 < CommandLine.arguments.count {
+            let path = CommandLine.arguments[flagIdx + 1]
+            do {
+                let data = try Data(contentsOf: URL(fileURLWithPath: path))
+                let w = try WorkoutShorthandParser.parseTrainerRoadJSON(data)
+                print("Workout: \(w.name) | \(formatTime(w.totalDuration)) | \(w.intervals.count) intervals")
+                for (i, iv) in w.intervals.enumerated() {
+                    let p0 = Int((iv.startPowerFraction * 100).rounded())
+                    let p1 = Int((iv.endPowerFraction * 100).rounded())
+                    let pStr = p0 == p1 ? "\(p0)%" : "\(p0)%->\(p1)%"
+                    print("  \(i + 1). \(iv.name) | \(formatTime(iv.duration)) | \(pStr) FTP")
+                }
+                exit(0)
+            } catch {
+                fputs("Parse error: \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
         }
-        exit(0)
-    } catch {
-        fputs("Parse error: \(error.localizedDescription)\n", stderr)
-        exit(1)
-    }
-}
 
-// Check for single-scene/sequence debug capture: `Ride --snapshot-at <style> <elapsedSec> <outputDir> [frameCount] [visualTime]`
-if let flagIdx = CommandLine.arguments.firstIndex(of: "--snapshot-at") {
-    guard flagIdx + 3 < CommandLine.arguments.count else {
-        fputs("Usage: Ride --snapshot-at <style> <elapsedSec> <outputDir> [frameCount] [visualTime]\n", stderr)
-        exit(1)
-    }
-    let styleArg = CommandLine.arguments[flagIdx + 1]
-    let elapsedArg = Double(CommandLine.arguments[flagIdx + 2]) ?? 143.0
-    let outDir = CommandLine.arguments[flagIdx + 3]
-    let frameCount = (flagIdx + 4 < CommandLine.arguments.count) ? (Int(CommandLine.arguments[flagIdx + 4]) ?? 1) : 1
-    let startVisualTime = (flagIdx + 5 < CommandLine.arguments.count) ? (Double(CommandLine.arguments[flagIdx + 5]) ?? 12.0) : 12.0
-    MainActor.assumeIsolated {
-        SnapshotRunner.runAt(styleName: styleArg, elapsed: elapsedArg, outputDirectory: outDir, frameCount: frameCount, startVisualTime: startVisualTime)
-    }
-    exit(0)
-}
-
-// Check for headless Metal snapshot mode: `Ride --snapshot <output-dir>`
-if let flagIdx = CommandLine.arguments.firstIndex(of: "--snapshot") {
-    let outDir: String
-    if flagIdx + 1 < CommandLine.arguments.count {
-        outDir = CommandLine.arguments[flagIdx + 1]
-    } else {
-        outDir = FileManager.default.currentDirectoryPath
-    }
-    MainActor.assumeIsolated {
-        SnapshotRunner.run(outputDirectory: outDir)
-    }
-    exit(0)
-} else {
-    if case .failure(let error) = RideShaders.bundled {
-        fputs("Error: \(error.localizedDescription)\n", stderr)
-        MainActor.assumeIsolated {
-            NSApplication.shared.setActivationPolicy(.regular)
-            NSApp.activate(ignoringOtherApps: true)
-            let alert = NSAlert()
-            alert.alertStyle = .critical
-            alert.messageText = "Ride can’t start"
-            alert.informativeText = error.localizedDescription
-            alert.runModal()
+        // Check for single-scene/sequence debug capture: `Ride --snapshot-at <style> <elapsedSec> <outputDir> [frameCount] [visualTime]`
+        if let flagIdx = CommandLine.arguments.firstIndex(of: "--snapshot-at") {
+            guard flagIdx + 3 < CommandLine.arguments.count else {
+                fputs("Usage: Ride --snapshot-at <style> <elapsedSec> <outputDir> [frameCount] [visualTime]\n", stderr)
+                exit(1)
+            }
+            let styleArg = CommandLine.arguments[flagIdx + 1]
+            let elapsedArg = Double(CommandLine.arguments[flagIdx + 2]) ?? 143.0
+            let outDir = CommandLine.arguments[flagIdx + 3]
+            let frameCount = (flagIdx + 4 < CommandLine.arguments.count) ? (Int(CommandLine.arguments[flagIdx + 4]) ?? 1) : 1
+            let startVisualTime = (flagIdx + 5 < CommandLine.arguments.count) ? (Double(CommandLine.arguments[flagIdx + 5]) ?? 12.0) : 12.0
+            MainActor.assumeIsolated {
+                SnapshotRunner.runAt(styleName: styleArg, elapsed: elapsedArg, outputDirectory: outDir, frameCount: frameCount, startVisualTime: startVisualTime)
+            }
+            exit(0)
         }
-        exit(1)
+
+        // Check for headless Metal snapshot mode: `Ride --snapshot <output-dir>`
+        if let flagIdx = CommandLine.arguments.firstIndex(of: "--snapshot") {
+            let outDir: String
+            if flagIdx + 1 < CommandLine.arguments.count {
+                outDir = CommandLine.arguments[flagIdx + 1]
+            } else {
+                outDir = FileManager.default.currentDirectoryPath
+            }
+            MainActor.assumeIsolated {
+                SnapshotRunner.run(outputDirectory: outDir)
+            }
+            exit(0)
+        } else {
+            if case .failure(let error) = RideShaders.bundled {
+                fputs("Error: \(error.localizedDescription)\n", stderr)
+                MainActor.assumeIsolated {
+                    NSApplication.shared.setActivationPolicy(.regular)
+                    NSApp.activate(ignoringOtherApps: true)
+                    let alert = NSAlert()
+                    alert.alertStyle = .critical
+                    alert.messageText = "Ride can’t start"
+                    alert.informativeText = error.localizedDescription
+                    alert.runModal()
+                }
+                exit(1)
+            }
+            RideGUIApp.main()
+        }
     }
-    RideGUIApp.main()
 }
 
 struct RideGUIApp: App {

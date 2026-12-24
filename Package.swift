@@ -7,11 +7,27 @@ let package = Package(
         .macOS(.v14)
     ],
     products: [
-        .executable(name: "Ride", targets: ["Ride"])
+        .executable(name: "Ride", targets: ["RideApp"]) // run.sh packages the file with this name
     ],
     targets: [
         .executableTarget(
-            name: "Ride",
+            name: "RideApp", // only starts the app: SwiftPM compiles an executable target twice in a test build
+            dependencies: ["Ride"],
+            path: "Sources/RideApp",
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
+            ]
+        ),
+        .target(
+            name: "RideWorld",
+            path: "Sources/RideWorld",
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
+            ]
+        ),
+        .target(
+            name: "Ride", // saved window positions and Ride_Ride.bundle depend on this name
+            dependencies: ["RideWorld"],
             path: "Sources/Ride",
             resources: [
                 .copy("Resources/Shaders"), // compiled at runtime, so copied verbatim
@@ -35,7 +51,7 @@ let package = Package(
         ),
         .testTarget(
             name: "RideTests",
-            dependencies: ["Ride"],
+            dependencies: ["Ride", "RideWorld"],
             path: "Tests/RideTests",
             swiftSettings: [
                 .swiftLanguageMode(.v5)

@@ -3,6 +3,7 @@ import XCTest
 import MetalKit
 import simd
 @testable import Ride
+@testable import RideWorld
 
 final class ActivityAndStravaTests: XCTestCase {
     private var tempRoot: URL!
