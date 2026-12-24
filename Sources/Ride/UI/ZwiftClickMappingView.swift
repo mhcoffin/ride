@@ -216,26 +216,21 @@ struct ZwiftClickMappingCard: View {
         let action = engine.clickButtonMapping.action(for: button)
         let isAssigned = (action != .none)
         let cornerRadius: CGFloat = isCircular ? size.height / 2 : (isPill ? size.height / 2 : 7)
+        let labelColor: Color = isPressed ? .black : (isAssigned ? .white : .white.opacity(0.72))
+        let fillColor: Color = isPressed ? .green : (isAssigned ? .accentColor.opacity(0.85) : .white.opacity(0.16))
+        let borderColor: Color = isPressed ? .green.opacity(0.95) : .white.opacity(isAssigned ? 0.40 : 0.22)
 
         return Menu {
             actionMenuItems(for: button)
         } label: {
             Text(button.capLabel)
                 .font(.system(size: isPill ? 16 : 12.5, weight: .bold, design: .rounded))
-                .foregroundStyle(isPressed ? Color.black : (isAssigned ? Color.white : Color.white.opacity(0.72)))
+                .foregroundStyle(labelColor)
                 .frame(width: size.width, height: size.height)
-                .background(
-                    isPressed
-                        ? Color.green
-                        : (isAssigned ? Color.accentColor.opacity(0.85) : Color.white.opacity(0.16)),
-                    in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                )
+                .background(fillColor, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .strokeBorder(
-                            isPressed ? Color.green.opacity(0.95) : Color.white.opacity(isAssigned ? 0.40 : 0.22),
-                            lineWidth: 1
-                        )
+                        .strokeBorder(borderColor, lineWidth: 1)
                 )
         }
         .menuStyle(.button)

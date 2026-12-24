@@ -18,6 +18,29 @@
 - When reporting back, give the commit hash the pass applies to and confirm that the committed code is what was tested, with nothing left uncommitted.
 - If only a timing test fails, re-run it with Ride closed and no other tests running (`./scripts/test.sh --skip-build --filter TimingTests/`, plus `--release` if that was the failed run) before treating it as a real slowdown. Any thread may quit Ride for this unless a real trainer session is active. If the check then passes, count the suite as passed and mention the re-run in the report.
 
+## Keeping Swift Builds Fast
+
+Follow these in new and changed code. Do not refactor unrelated code to match. Reasons, measurements and profiling commands are in [docs/swift-build-performance.md](docs/swift-build-performance.md). A full `./scripts/test.sh` fails if a function takes over 2.5 s or an expression over 1 s to type-check; fix the code, never the limit.
+
+**Expressions and types**
+- In SwiftUI, compute conditional colors, sizes and styles as `let` constants with explicit types (`let fill: Color = isOn ? .green : .white.opacity(0.1)`) before the view chain. Do not put several ternaries, or nested ones, inside one chain; a single simple one such as `.opacity(isOn ? 1 : 0)` is fine.
+- Split a view `body` into smaller `View` structs or `private var` sections once it holds more than a few rows of styled content.
+- Give every property (stored, `static` or global) an explicit type unless its value is a plain literal or a direct initializer call such as `Foo(...)`. An inferred type is worked out again in every file of the module that uses the property.
+- Annotate locals only when the value mixes numeric literals, ternaries or `min`/`max`. Simple locals gain nothing. Break long arithmetic into named, typed steps.
+- In `map`/`filter`/`reduce` chains that do arithmetic, give the closures explicit parameter and result types, or use a loop. Use string interpolation, not `+`.
+
+**What an edit recompiles**
+- Changing any declaration in a widely used type (`RideEngine`, `VisualStyle`, `RideRenderSnapshot`, `Course`) recompiles every file that uses it, even if the declaration is `private` or only a stored constant's value changed. Editing inside a function recompiles one file.
+- So put new behavior in a new type in its own file and pass it the values it needs, not a `RideEngine`. Avoid adding methods or extensions to the widely used types. Add a property to them when the state truly belongs there; do not work around this with globals or duplicate state.
+- Put numbers likely to be tuned inside the function that uses them, or in a computed property (`static var gain: Double { 0.4 }`), not in a stored `static let`.
+- A file is the smallest unit of work. Keep new files under about 1,000 lines, and do not add new features to files over 2,000; start a new file. Put new tests in a file for their topic, not in `RideTests.swift` or `SkyIslandsTests.swift`.
+
+**Access control and modules**
+- Use `private` by default, `fileprivate` only when another type in the same file needs access, and no modifier for the rest of the module. Do not add `public` inside the app module: it has no use there and keeps dead code in the app. Between modules use `package`.
+- Mark every class `final` unless it is subclassed. This helps run-time speed, not build time.
+- Keep dependencies pointing one way: models, then world generation (terrain, nature, wildlife), then engine, then rendering, then UI. Lower layers must not refer to higher ones, so that they can become separate modules.
+- Put a large new subsystem that needs little of the app in its own SwiftPM target. Do not create small targets, and do not add package dependencies or macros without asking the user.
+
 ## Pre-Checkin Code Review
 
 Before every commit (docs-only commits may skip review), request **two independent reviews** via `delegate_task` with `role: "review"` and `isolation: "shared"` (which shares the current thread's worktree). Use these targets at high effort.

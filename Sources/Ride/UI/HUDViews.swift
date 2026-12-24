@@ -1241,6 +1241,9 @@ public struct SimulatedCadenceCard: View {
                         }
                         return engine.simulatedCadenceOverrideRPM == nil
                     }()
+                    let fillColor: Color = isSelected ? accentColor.opacity(0.30) : .white.opacity(0.08)
+                    let borderColor: Color = isSelected ? accentColor.opacity(0.85) : .white.opacity(0.12)
+                    let labelColor: Color = isSelected ? .white : .white.opacity(0.78)
                     Button {
                         withAnimation(.easeOut(duration: 0.14)) {
                             if let rpm = preset.rpm {
@@ -1256,17 +1259,9 @@ public struct SimulatedCadenceCard: View {
                             .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
-                            .background(
-                                isSelected ? accentColor.opacity(0.30) : Color.white.opacity(0.08),
-                                in: Capsule()
-                            )
-                            .overlay(
-                                Capsule().strokeBorder(
-                                    isSelected ? accentColor.opacity(0.85) : Color.white.opacity(0.12),
-                                    lineWidth: 0.8
-                                )
-                            )
-                            .foregroundStyle(isSelected ? .white : .white.opacity(0.78))
+                            .background(fillColor, in: Capsule())
+                            .overlay(Capsule().strokeBorder(borderColor, lineWidth: 0.8))
+                            .foregroundStyle(labelColor)
                     }
                     .buttonStyle(.plain)
                 }

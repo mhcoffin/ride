@@ -5,6 +5,8 @@ run one at a time afterwards. Every test the build contains must report a result
 
 By default the tests are built file by file with optimization on, in their own folder, so an edit recompiles only what it
 affects and never disturbs the app's build. --release builds them the way the app ships, which recompiles everything.
+
+A full run that builds first fails if any app function or expression takes too long to type-check; see docs/swift-build-performance.md.
 """
 import argparse
 import filecmp
@@ -31,6 +33,11 @@ TEST_TIMEOUT_SECONDS = 900
 INCREMENTAL_BUILD = ["-c", "debug", "-Xswiftc", "-O", "--scratch-path", str(ROOT / ".build" / "tests")]
 RELEASE_BUILD = ["-c", "release"]
 build_settings = INCREMENTAL_BUILD
+
+# On an M2 Ultra the slowest function takes about 1500 ms (1900 ms with every core busy) and the slowest expression 250 ms.
+FUNCTION_LIMIT_MS = 2500
+EXPRESSION_LIMIT_MS = 1000  # also covers property initializers, which belong to no function
+SLOW_CODE = re.compile(r"^(.+?\.swift:\d+):\d+: warning: (.+) took (\d+)ms to type-check", re.MULTILINE)
 
 Result = namedtuple("Result", "name status seconds output problem")
 running = set()  # live test processes, so an interrupted run leaves none behind
@@ -80,6 +87,36 @@ def check_shaders(products):
                      "Run without --skip-build; if this persists, delete that folder and build again.")
     if not copies:
         sys.exit(f"Error: no built shader files found in {products}.")
+
+
+def time_type_checking():
+    """Returns {code: milliseconds} for app code over a limit. A separate pass, as builds only warn about files they recompile."""
+    sources = sorted(str(path.relative_to(ROOT)) for path in (ROOT / "Sources/Ride").rglob("*.swift"))
+    check = subprocess.run(["swiftc", "-typecheck", "-enable-batch-mode", "-j", str(os.cpu_count() or 1), "-module-name", "Ride",
+                            "-package-name", "ride", "-swift-version", "5", "-target", "arm64-apple-macos14.0",
+                            "-Xfrontend", f"-warn-long-function-bodies={FUNCTION_LIMIT_MS}",
+                            "-Xfrontend", f"-warn-long-expression-type-checking={EXPRESSION_LIMIT_MS}", *sources],
+                           cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if check.returncode != 0:
+        sys.exit(check.stdout + "\nError: the type-checking time check could not compile the app's sources. "
+                 "If a new SwiftPM target was added, time_type_checking() in scripts/run_tests.py must cover it.")
+    slow = {}
+    for place, code, ms in SLOW_CODE.findall(check.stdout):  # one expression can be timed several times
+        slow[f"{place} {code}"] = max(int(ms), slow.get(f"{place} {code}", 0))
+    return slow
+
+
+def check_type_checking_time():
+    slow = time_type_checking()
+    if slow:  # measure again, so that only code that is slow both times counts
+        again = time_type_checking()
+        slow = {code: min(ms, again[code]) for code, ms in slow.items() if code in again}
+    if slow:
+        listing = "\n".join(f"  {ms} ms  {code}" for code, ms in sorted(slow.items(), key=lambda item: -item[1]))
+        sys.exit(f"Error: this code is too slow to type-check (limits: {FUNCTION_LIMIT_MS} ms per function, {EXPRESSION_LIMIT_MS} ms per "
+                 f"expression), which slows every build:\n{listing}\n"
+                 "See docs/swift-build-performance.md for the usual causes and fixes. Do not raise the limits.\n"
+                 "If your change did not touch this code, run again when the machine is less busy.")
 
 
 def run_one(name, bundle):
@@ -156,6 +193,8 @@ def main():
     listed = build_and_list(options.skip_build)
     bundle = find_bundle()
     check_shaders(bundle.parent)
+    if not (options.filter or options.release or options.skip_build):
+        check_type_checking_time()
     build_seconds = time.monotonic() - started
     selected = [name for name in listed if not options.filter or re.search(options.filter, name)]
     if not selected:
@@ -201,7 +240,7 @@ def main():
                   f"./scripts/test.sh {'--release ' if options.release else ''}--skip-build --filter TimingTests/")
     if missing:
         print("\nError: no result for " + ", ".join(missing))
-    print(f"\nBuild {build_seconds:.0f} s, parallel tests {parallel_seconds:.0f} s, timing tests {timing_seconds:.0f} s.")
+    print(f"\nBuild and checks {build_seconds:.0f} s, parallel tests {parallel_seconds:.0f} s, timing tests {timing_seconds:.0f} s.")
     if len(selected) < len(listed):
         print(f"PARTIAL RUN: {len(selected)} of {len(listed)} tests selected.")
     ok = not failed and not missing
