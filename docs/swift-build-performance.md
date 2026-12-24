@@ -178,3 +178,19 @@ Show the time per compiler phase, as one JSON file per job:
 mkdir -p /tmp/ride-stats
 swift build -c release --scratch-path /tmp/ride-build -Xswiftc -stats-output-dir -Xswiftc /tmp/ride-stats
 ```
+
+## Warm copies
+
+`scripts/warm-copy.py` hands out private copies of a checkout that are already compiled; its header explains how it works. These are times from the request to the end of a first filtered test, measured on 2026-12-24 at `290f156` with other builds running. A fresh copy of `main` takes 47-50 s.
+
+| Difference from the compiled copy of `main` | Warm copy |
+| --- | ---: |
+| None | 4 s |
+| A new test file | 7 s |
+| The same, and an edit inside a `RideEngine` function | 11 s |
+| The same, and a new `RideEngine` method | 45 s |
+| An older commit, from before the split into modules | about 55 s |
+
+- The builds are correct, not just fast. With edits, deletions, renames, new and ignored files, and shader and texture changes together, and with the older commit, every object file and resource was identical to that of a clean build.
+- A build is only reused at the path where it was made. A `.build` folder cloned to another path recompiles everything, so a new worktree cannot use one. For a quick test there, claim a warm copy of it.
+- Swift's compile cache (`-cache-compile-job` with `-cas-path`) might remove that limit, but with SwiftPM in Swift 6.4.4 it fails because the compiler cannot find SwiftPM's SDK stat cache file, and SwiftPM has no option to turn that file off.
