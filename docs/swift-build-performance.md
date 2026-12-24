@@ -4,10 +4,35 @@ This is the evidence behind "Keeping Swift Builds Fast" in [AGENTS.md](../AGENTS
 
 ## How Swift spends the time
 
-- **Tests** build file by file, in parallel. An edit recompiles that file, plus every file that depends on a declaration it changed. ([Swift: compilation modes](https://github.com/swiftlang/swift/blob/main/docs/CompilerPerformance.md))
-- **The app** builds in release mode, which compiles a whole module as one job. Any edit recompiles its whole module. Type-checking and Swift's own optimizer run on one core; only the last phase uses several.
+- **Tests, and the everyday app**, build file by file, in parallel. An edit recompiles that file, plus every file that depends on a declaration it changed. ([Swift: compilation modes](https://github.com/swiftlang/swift/blob/main/docs/CompilerPerformance.md))
+- **Published apps** build in release mode, which compiles a whole module as one job. Any edit recompiles its whole module. Type-checking and Swift's own optimizer run on one core; only the last phase uses several.
 - When Ride was one module, its release build was one 99 s job: 42 s of type-checking, 43 s of optimization, and the rest smaller phases.
 - Type-checking looks at one expression at a time, and a whole SwiftUI modifier chain is one expression. Each overloaded function, operator or literal multiplies the combinations to try, so the worst case is exponential. ([Type checker roadmap](https://forums.swift.org/t/roadmap-for-improving-the-type-checker/82952), [Swift 6.4 changes](https://forums.swift.org/t/recent-improvements-to-the-type-checker/87048))
+
+## Packaging the app
+
+`run.sh` and `test.sh` share one build in `.build/tests`, with the settings in `scripts/swift-incremental.sh`, so whichever runs second compiles nothing. Measured on 2026-12-24 with `./scripts/run.sh --build-only`:
+
+| Situation | Release build (before) | Incremental build |
+| --- | ---: | ---: |
+| Right after a test run | 83 s | 3 s |
+| Nothing compiled yet | 83 s | 34 s |
+| After an edit inside a renderer / wildlife function | 49 s / 24 s | 12 s / 17 s |
+| After fast-forwarding to a commit that adds a method to `RideEngine` | not measured | 14 s |
+| The same, with `--from` the worktree that tested it | not possible | 3 s |
+
+**It runs as fast as the release build.** Riding the showcase workout at full quality, three 12 s samples per world with each build in turn (frame rate is limited by the GPU, whose work is the same):
+
+| World | Frames per second: release, incremental | CPU time per frame: release, incremental |
+| --- | ---: | ---: |
+| Forest Valley | 58.5, 58.6 | 7.8 ms, 7.4 ms |
+| Alpine High | 52.4, 52.9 | 8.5 ms, 7.6 ms |
+| River Valley | 48.7, 48.8 | 8.7 ms, 8.5 ms |
+| Sky Islands | 59.0, 59.0 | 8.0 ms, 7.6 ms |
+
+To repeat this, open each app with `open --env MTL_HUD_ENABLED=1 --env MTL_HUD_LOG_ENABLED=1 --stdout <file> --stderr <file>`, which logs every frame.
+
+**Only release builds are published.** The publish scripts pass `--release`, then `scripts/check-release-build.sh` fails if the app is marked `RideBuildKind` in `Info.plist` or if its executable is not the one in the release build folder.
 
 ## Expressions and types
 
@@ -54,7 +79,7 @@ These made no useful difference, so do not bother with them:
 
 ## What an edit recompiles
 
-These are single edits to `RideEngine` unless noted, using the settings in `scripts/test.sh`. "Files" counts recompiled files in `RideWorld`, `Ride` and the tests.
+These are single edits to `RideEngine` unless noted, using the settings in `scripts/swift-incremental.sh`. "Files" counts recompiled files in `RideWorld`, `Ride` and the tests.
 
 | Edit | Files | Time |
 | --- | ---: | ---: |

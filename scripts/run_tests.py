@@ -4,7 +4,7 @@ Each test runs in its own process. Ordinary tests run in parallel; classes named
 run one at a time afterwards. Every test the build contains must report a result, or the run fails.
 
 By default the tests are built file by file with optimization on, in their own folder, so an edit recompiles only what it
-affects and never disturbs the app's build. --release builds them the way the app ships, which recompiles everything.
+affects. run.sh packages the app from the same build. --release builds them the way the app ships, which recompiles everything.
 
 A full run that builds first fails if any app function or expression takes too long to type-check; see docs/swift-build-performance.md.
 """
@@ -29,11 +29,7 @@ XCTEST_NAME = re.compile(r"^\w+\.\w+/\w+$")
 TIMING_NAME = re.compile(r"TimingTests/")
 TEST_TIMEOUT_SECONDS = 900
 
-# SwiftPM's release configuration always compiles a module as one unit, so optimized incremental builds start from debug.
-# That defines DEBUG: app and test code must not branch on it, or these tests would check something that never ships.
-INCREMENTAL_BUILD = ["-c", "debug", "-Xswiftc", "-O", "--scratch-path", str(ROOT / ".build" / "tests")]
-RELEASE_BUILD = ["-c", "release"]
-build_settings = INCREMENTAL_BUILD
+release_build = False  # otherwise the incremental build that scripts/swift-incremental.sh defines and run.sh also uses
 
 # On an M2 Ultra the slowest function takes about 1500 ms (1900 ms with every core busy) and the slowest expression 250 ms.
 FUNCTION_LIMIT_MS = 2500
@@ -46,7 +42,10 @@ stopping = False
 
 
 def swift(*args):
-    return subprocess.run(["swift", *args, "--package-path", str(ROOT), *build_settings], stdout=subprocess.PIPE, text=True)
+    command = [str(ROOT / "scripts" / "swift-incremental.sh"), *args]
+    if release_build:
+        command = ["swift", *args, "--package-path", str(ROOT), "-c", "release"]
+    return subprocess.run(command, stdout=subprocess.PIPE, text=True)
 
 
 def build_and_list(skip_build):
@@ -200,15 +199,14 @@ def failure_excerpt(result):
 
 
 def main():
-    global build_settings
+    global release_build
     parser = argparse.ArgumentParser(prog="scripts/test.sh", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--filter", metavar="REGEX", help="only run tests whose Module.Class/method name matches (a partial run)")
     parser.add_argument("--skip-build", action="store_true", help="use the existing test build, even if Swift files changed since (refused if shaders did)")
     parser.add_argument("--release", action="store_true", help="test with the shipped app's compiler settings (slow to build; used for releases)")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="parallel tests (default: one per CPU core)")
     options = parser.parse_args()
-    if options.release:
-        build_settings = RELEASE_BUILD
+    release_build = options.release
     for interrupt in (signal.SIGINT, signal.SIGTERM):  # unwind on either, so running tests are stopped
         signal.signal(interrupt, lambda number, _: sys.exit(128 + number))
 

@@ -196,7 +196,8 @@ RIDE_APP_DIR="$APP_DIR" \
 RIDE_VERSION="$RIDE_VERSION" \
 RIDE_BUILD_NUMBER="$RIDE_BUILD_NUMBER" \
 RIDE_GIT_COMMIT="$GIT_COMMIT" \
-    "$ROOT_DIR/scripts/run.sh" --build-only
+    "$ROOT_DIR/scripts/run.sh" --release --build-only
+"$ROOT_DIR/scripts/check-release-build.sh" "$APP_DIR" "${RIDE_ARCH:-}"
 
 if [[ "$SHOULD_WRITE_VERSION_FILE" == true ]]; then
     printf '%s\n' "$RIDE_VERSION" > "$ROOT_DIR/VERSION"

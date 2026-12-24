@@ -3,6 +3,78 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_DIR="${RIDE_APP_DIR:-$ROOT_DIR/build/Ride.app}"
+
+usage() {
+    cat <<'EOF'
+Usage: ./scripts/run.sh [options]
+
+Builds, packages, signs and opens build/Ride.app (or $RIDE_APP_DIR). By default it packages the incremental build
+that ./scripts/test.sh uses, which runs as fast as a release build. Its Info.plist has RideBuildKind = incremental.
+
+Options:
+  --build-only   Do not open the app.
+  --release      Package the full release build, the only kind that may be published. The publish scripts use this.
+  --from <dir>   Package the build of another worktree instead, after checking that it has the same commit checked
+                 out and that neither has uncommitted changes. Saves compiling after a fast-forward.
+EOF
+}
+
+BUILD_ONLY=false
+RELEASE=false
+FROM_DIR=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --build-only) BUILD_ONLY=true; shift ;;
+        --release) RELEASE=true; shift ;;
+        --from)
+            [[ $# -ge 2 && -n "$2" ]] || { echo "Error: --from requires a worktree directory." >&2; exit 1; }
+            FROM_DIR="$2"
+            shift 2
+            ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Error: Unknown argument: $1" >&2; usage >&2; exit 1 ;;
+    esac
+done
+
+if [[ -n "$FROM_DIR" ]]; then
+    if [[ "$RELEASE" == true ]]; then
+        echo "Error: --from cannot be combined with --release." >&2
+        exit 1
+    fi
+    if [[ -n "${RIDE_APP_DIR:-}" ]]; then # it replaces the whole folder, so only the usual one is safe
+        echo "Error: --from cannot be combined with RIDE_APP_DIR." >&2
+        exit 1
+    fi
+    FROM_DIR="$(git -C "$FROM_DIR" rev-parse --show-toplevel)"
+    check_same_code() {
+        local dir
+        for dir in "$ROOT_DIR" "$FROM_DIR"; do
+            if [[ -n "$(git -C "$dir" status --porcelain --untracked-files=normal || echo failed)" ]]; then
+                echo "Error: $dir has uncommitted changes, so --from cannot be used." >&2
+                exit 1
+            fi
+        done
+        if [[ "$(git -C "$ROOT_DIR" rev-parse HEAD)" != "$(git -C "$FROM_DIR" rev-parse HEAD)" ]]; then
+            echo "Error: $FROM_DIR is not at the same commit as $ROOT_DIR, so --from cannot be used." >&2
+            exit 1
+        fi
+    }
+    check_same_code
+    mkdir -p "$(dirname "$APP_DIR")"
+    STAGING_DIR="$(mktemp -d "$(dirname "$APP_DIR")/.from.XXXXXX")"
+    trap 'rm -rf "$STAGING_DIR"' EXIT
+    # That worktree's own script builds first, so a build that is out of date there is never packaged.
+    RIDE_APP_DIR="$STAGING_DIR/Ride.app" "$FROM_DIR/scripts/run.sh" --build-only
+    check_same_code # in case someone edited it meanwhile
+    rm -rf "$APP_DIR"
+    mv "$STAGING_DIR/Ride.app" "$APP_DIR"
+    echo "Moved it to $APP_DIR"
+    if [[ "$BUILD_ONLY" != true ]]; then
+        open "$APP_DIR"
+    fi
+    exit 0
+fi
+
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 
@@ -71,19 +143,28 @@ if [[ -n "$RIDE_STRAVA_CLIENT_ID" || -n "$RIDE_STRAVA_BROKER_URL" ]]; then
     STRAVA_PLIST_ENTRIES=$'    <key>RideStravaClientID</key>\n    <string>'"${RIDE_STRAVA_CLIENT_ID}"$'</string>\n    <key>RideStravaBrokerURL</key>\n    <string>'"${RIDE_STRAVA_BROKER_URL}"$'</string>'
 fi
 
-SWIFT_ARCH_ARGS=()
+SWIFT_BUILD=("$ROOT_DIR/scripts/swift-incremental.sh" build)
+BUILD_KIND_PLIST_ENTRY=$'\n    <key>RideBuildKind</key>\n    <string>incremental</string>'
+if [[ "$RELEASE" == true ]]; then
+    SWIFT_BUILD=(swift build --package-path "$ROOT_DIR" -c release)
+    BUILD_KIND_PLIST_ENTRY=""
+fi
 if [[ -n "${RIDE_ARCH:-}" ]]; then
+    if [[ "$RELEASE" != true ]]; then
+        echo "Error: RIDE_ARCH requires --release." >&2
+        exit 1
+    fi
     if [[ "$RIDE_ARCH" != "arm64" && "$RIDE_ARCH" != "x86_64" ]]; then
         echo "Error: Invalid RIDE_ARCH '$RIDE_ARCH' (expected 'arm64' or 'x86_64')." >&2
         exit 1
     fi
-    SWIFT_ARCH_ARGS=(--arch "$RIDE_ARCH")
+    SWIFT_BUILD+=(--arch "$RIDE_ARCH")
 fi
 
 echo "Building Ride v${RIDE_VERSION} (build ${RIDE_BUILD_NUMBER}, ${RIDE_GIT_COMMIT})..."
-swift build --package-path "$ROOT_DIR" -c release ${SWIFT_ARCH_ARGS[@]+"${SWIFT_ARCH_ARGS[@]}"}
+"${SWIFT_BUILD[@]}"
 
-BIN_DIR="$(swift build --package-path "$ROOT_DIR" -c release ${SWIFT_ARCH_ARGS[@]+"${SWIFT_ARCH_ARGS[@]}"} --show-bin-path)"
+BIN_DIR="$("${SWIFT_BUILD[@]}" --show-bin-path)"
 BIN_PATH="$BIN_DIR/Ride"
 mkdir -p "$MACOS_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/Ride"
@@ -135,7 +216,7 @@ ${ICON_PLIST_ENTRY}
     <key>CFBundleVersion</key>
     <string>${RIDE_BUILD_NUMBER}</string>
     <key>RideGitCommit</key>
-    <string>${RIDE_GIT_COMMIT}</string>
+    <string>${RIDE_GIT_COMMIT}</string>${BUILD_KIND_PLIST_ENTRY}
 ${STRAVA_PLIST_ENTRIES}
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
@@ -190,6 +271,6 @@ fi
 
 touch "$APP_DIR"
 echo "Packaged $APP_DIR (v${RIDE_VERSION}, build ${RIDE_BUILD_NUMBER})"
-if [[ "${1:-}" != "--build-only" ]]; then
+if [[ "$BUILD_ONLY" != true ]]; then
     open "$APP_DIR"
 fi

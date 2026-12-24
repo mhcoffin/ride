@@ -324,9 +324,10 @@ RIDE_BUILD_NUMBER="$RIDE_BUILD_NUMBER" \
 RIDE_GIT_COMMIT="$GIT_COMMIT" \
 RIDE_SIGN_IDENTITY="$EFFECTIVE_SIGN_IDENTITY" \
 RIDE_HARDENED_RUNTIME="$HARDENED_RUNTIME_FLAG" \
-    "$ROOT_DIR/scripts/run.sh" --build-only
+    "$ROOT_DIR/scripts/run.sh" --release --build-only
 
 echo "Verifying staged Ride.app bundle..."
+"$ROOT_DIR/scripts/check-release-build.sh" "$STAGED_APP" arm64
 BIN_PATH="$STAGED_APP/Contents/MacOS/Ride"
 if [[ ! -x "$BIN_PATH" ]]; then
     echo "Error: Missing executable at $BIN_PATH" >&2
