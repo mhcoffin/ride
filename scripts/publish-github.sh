@@ -28,7 +28,7 @@ Options:
                             Developer ID (useful for local smoke tests).
   --draft                   Create the GitHub Release as a draft.
   --prerelease              Mark the GitHub Release as a pre-release.
-  --skip-tests              Skip running `swift test -c release`.
+  --skip-tests              Skip running `./scripts/test.sh`.
   --allow-dirty             Allow publishing from a dirty git working tree.
   -h, --help                Show this help message.
 
@@ -300,7 +300,7 @@ fi
 
 if [[ "$SKIP_TESTS" != true ]]; then
     echo "Running release tests..."
-    swift test --package-path "$ROOT_DIR" -c release
+    "$ROOT_DIR/scripts/test.sh"
 fi
 
 STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ride-github-release.XXXXXX")"

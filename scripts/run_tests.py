@@ -1,0 +1,185 @@
+"""Ride's test runner, started by scripts/test.sh.
+
+Each test runs in its own process. Ordinary tests run in parallel; classes named *TimingTests assert on elapsed time, so they
+run one at a time afterwards. Every test the build contains must report a result, or the run fails.
+"""
+import argparse
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LOG_DIR = ROOT / ".build" / "test-logs"
+DURATIONS = LOG_DIR / "durations.json"
+XCTEST_NAME = re.compile(r"^\w+\.\w+/\w+$")
+TIMING_NAME = re.compile(r"TimingTests/")
+TEST_TIMEOUT_SECONDS = 900
+
+Result = namedtuple("Result", "name status seconds output problem")
+running = set()  # live test processes, so an interrupted run leaves none behind
+stopping = False
+
+
+def swift(*args):
+    return subprocess.run(["swift", *args, "--package-path", str(ROOT), "-c", "release"], stdout=subprocess.PIPE, text=True)
+
+
+def build_and_list(skip_build):
+    """Returns every test in the build. `swift test list` is what builds: `swift build --build-tests` omits @testable support."""
+    if not skip_build:
+        build = swift("test", "list")
+        if build.returncode != 0:
+            sys.exit(build.stdout + "\nError: the test build failed.")
+    listing = swift("test", "list", "--skip-build")
+    names = listing.stdout.split("\n")
+    names = [name.strip() for name in names if name.strip()]
+    unknown = [name for name in names if not XCTEST_NAME.match(name)]
+    if listing.returncode != 0 or not names:
+        sys.exit(listing.stdout + "\nError: could not list the tests.")
+    if unknown:
+        sys.exit("Error: this runner only knows XCTest methods and would leave these out:\n  " + "\n  ".join(unknown))
+    return names
+
+
+def find_bundle():
+    location = swift("build", "--show-bin-path")
+    if location.returncode != 0 or not location.stdout.strip():
+        sys.exit("Error: could not locate the build products.")
+    products = Path(location.stdout.strip())
+    bundles = list(products.glob("*.xctest"))
+    if len(bundles) != 1:
+        sys.exit(f"Error: expected one .xctest bundle in {products}, found {len(bundles)}.")
+    return bundles[0]
+
+
+def run_one(name, bundle):
+    started = time.monotonic()
+    process = subprocess.Popen(["xcrun", "xctest", "-XCTest", name, str(bundle)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    running.add(process)
+    if stopping:
+        process.kill()
+    timed_out = False
+    try:
+        output = process.communicate(timeout=TEST_TIMEOUT_SECONDS)[0]
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        process.kill()
+        output = process.communicate()[0]
+    finally:
+        running.discard(process)
+    output = output.decode(errors="replace")
+    seconds = time.monotonic() - started
+    # XCTest exits 0 when nothing matched, so only an explicit result line for this very test counts.
+    result = re.search(r"Test Case '-\[" + re.escape(name.replace("/", " ")) + r"\]' (passed|failed|skipped) \(", output)
+    status = result.group(1) if result and process.returncode == 0 and not timed_out else "failed"
+    if timed_out:
+        problem = f"Timed out after {TEST_TIMEOUT_SECONDS} s."
+    elif not result:
+        problem = f"No result was reported (exit code {process.returncode})."
+    elif process.returncode != (1 if result.group(1) == "failed" else 0):  # XCTest exits 1 after a failed test
+        problem = f"Reported {result.group(1)}, then exited with code {process.returncode}."
+    else:
+        problem = ""
+    (LOG_DIR / (name.replace("/", ".") + ".log")).write_text(output)
+    return Result(name, status, seconds, output, problem)
+
+
+def run_all(names, bundle, jobs):
+    global stopping
+    results = []
+    with ThreadPoolExecutor(jobs) as pool:
+        try:
+            for future in as_completed([pool.submit(run_one, name, bundle) for name in names]):
+                result = future.result()
+                results.append(result)
+                if result.status != "passed":
+                    print(f"{result.status.upper():8}{result.name} ({result.seconds:.1f} s)", flush=True)
+        except BaseException:
+            stopping = True
+            pool.shutdown(wait=False, cancel_futures=True)
+            for process in list(running):
+                process.kill()
+            raise
+    return results
+
+
+def failure_excerpt(result):
+    lines = result.output.strip().split("\n")
+    errors = [line for line in lines if "error:" in line]
+    return "\n".join((errors or lines)[-20:] + ([result.problem] if result.problem else []))
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="scripts/test.sh", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--filter", metavar="REGEX", help="only run tests whose Module.Class/method name matches (a partial run)")
+    parser.add_argument("--skip-build", action="store_true", help="use the existing test build, even if Swift files changed since")
+    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="parallel tests (default: one per CPU core)")
+    options = parser.parse_args()
+    for interrupt in (signal.SIGINT, signal.SIGTERM):  # unwind on either, so running tests are stopped
+        signal.signal(interrupt, lambda number, _: sys.exit(128 + number))
+
+    started = time.monotonic()
+    listed = build_and_list(options.skip_build)
+    bundle = find_bundle()
+    build_seconds = time.monotonic() - started
+    selected = [name for name in listed if not options.filter or re.search(options.filter, name)]
+    if not selected:
+        sys.exit(f"Error: no test matches '{options.filter}'.")
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        durations = json.loads(DURATIONS.read_text())
+    except (OSError, ValueError):
+        durations = {}
+
+    timing = [name for name in selected if TIMING_NAME.search(name)]
+    ordinary = [name for name in selected if name not in timing]
+    ordinary.sort(key=lambda name: -durations.get(name, 1e9))  # longest first, so none is left to finish alone
+
+    jobs = max(1, options.jobs)
+    print(f"Running {len(ordinary)} tests, {jobs} at a time...", flush=True)
+    started = time.monotonic()
+    results = run_all(ordinary, bundle, jobs)
+    parallel_seconds = time.monotonic() - started
+
+    if timing:
+        others = subprocess.run(["pgrep", "-lx", "Ride|xctest"], stdout=subprocess.PIPE, text=True).stdout.split("\n")
+        others = sorted({line.split(" ", 1)[1] for line in others if " " in line})
+        if others:
+            print(f"Warning: {' and '.join(others)} is also running, which can fail the timing tests.", flush=True)
+        print(f"Running {len(timing)} timing tests alone...", flush=True)
+    started = time.monotonic()
+    results += run_all(timing, bundle, 1)
+    timing_seconds = time.monotonic() - started
+
+    durations.update({result.name: round(result.seconds, 2) for result in results})
+    DURATIONS.write_text(json.dumps(durations, indent=0, sort_keys=True))
+
+    failed = [result for result in results if result.status == "failed"]
+    skipped = [result for result in results if result.status == "skipped"]
+    missing = sorted(set(selected) - {result.name for result in results})
+    for result in failed:
+        print(f"\n--- {result.name}\n{failure_excerpt(result)}")
+    if failed:
+        print(f"\nFull output: {LOG_DIR}")
+        if any(TIMING_NAME.search(result.name) for result in failed):
+            print("Re-run timing tests with Ride closed and nothing else running: ./scripts/test.sh --skip-build --filter TimingTests/")
+    if missing:
+        print("\nError: no result for " + ", ".join(missing))
+    print(f"\nBuild {build_seconds:.0f} s, parallel tests {parallel_seconds:.0f} s, timing tests {timing_seconds:.0f} s.")
+    if len(selected) < len(listed):
+        print(f"PARTIAL RUN: {len(selected)} of {len(listed)} tests selected.")
+    ok = not failed and not missing
+    print(f"{'PASSED' if ok else 'FAILED'}: {len(results) - len(failed) - len(skipped)} passed, "
+          f"{len(failed)} failed, {len(skipped)} skipped, of {len(listed)} tests.")
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

@@ -23,8 +23,8 @@ Requires macOS 14+ and Swift 6 / Xcode command-line tools.
 # Build, package build/Ride.app, and launch
 ./scripts/run.sh
 
-# Run the release test suite
-swift test -c release
+# Run the release test suite (parallel tests, then timing tests alone; see --help)
+./scripts/test.sh
 ```
 
 ## Publishing a GitHub Release

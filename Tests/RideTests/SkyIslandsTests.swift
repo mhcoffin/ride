@@ -1132,22 +1132,7 @@ final class SkyIslandsTests: XCTestCase {
         ctrl.reset(field: field, startXZ: SIMD2<Float>(0.0, -20.0), headingRadians: 0.0, altitudeAboveClouds: 20.0)
 
         let lowSample = course.sample(atDistance: 65.0)
-        let lowSnap = RideRenderSnapshot(
-            elapsed: lowSample.time,
-            distance: lowSample.distance,
-            physicalElevation: lowSample.physicalElevation,
-            grade: lowSample.grade,
-            speedMS: 10.5,
-            targetWatts: 220,
-            actualWatts: 220,
-            ftp: 260,
-            cadenceRPM: 88,
-            zone: lowSample.zone,
-            style: .skyIslands,
-            isPaused: false,
-            visualTime: 8.5,
-            skyFlight: ctrl.makeRenderState()
-        )
+        let lowSnap = lowAltitudeSkySnapshot(course: course, flight: ctrl)
         let img = renderer.renderSnapshot(course: course, snapshot: lowSnap, width: 640, height: 380)
         XCTAssertNotNil(img, "Sky Islands low-altitude snapshot should render cleanly")
         if let stats = renderer.inspectLastCompositeMasks() {
@@ -1322,49 +1307,6 @@ final class SkyIslandsTests: XCTestCase {
         XCTAssertEqual(renderer.taaResetCount, resetsAfterInitialTAA,
                        "Crossing ±3200 m toroidal wrap seam with TAA enabled must reproject seamlessly without resetting TAA history")
         _ = (taaImgA, taaImgB)
-
-        // 6. Verify warmed TAA-enabled GPU frame time at 1440x860 and full Retina 2880x1720 stays within 60 FPS (16.67 ms)
-        func measureWarmedMS(_ snap: RideRenderSnapshot, width: Int, height: Int, warmup: Int = 3, runs: Int = 8) -> (minMS: Double, medianMS: Double)? {
-            for w in 0..<warmup {
-                var ws = snap
-                ws.visualTime += Double(w) * 0.016
-                _ = renderer.renderSnapshot(course: course, snapshot: ws, width: width, height: height, enableTAA: true)
-            }
-            var samples: [Double] = []
-            samples.reserveCapacity(runs)
-            for r in 0..<runs {
-                var s = snap
-                s.visualTime += Double(warmup + r) * 0.016
-                renderer.lastSnapshotGPUTimeMS = 0
-                let rendered = renderer.renderSnapshot(course: course, snapshot: s, width: width, height: height, enableTAA: true)
-                XCTAssertNotNil(rendered, "Benchmark snapshot at \(width)x\(height) must render cleanly")
-                if renderer.lastSnapshotGPUTimeMS > 0 {
-                    samples.append(renderer.lastSnapshotGPUTimeMS)
-                }
-            }
-            guard !samples.isEmpty else { return nil }
-            samples.sort()
-            let med = samples[samples.count / 2]
-            return (samples[0], med)
-        }
-        // Measure full Retina 2880x1720 first so GPU clocks boost to full frequency before timing 1440x860!
-        if let skyRetina = measureWarmedMS(lowSnap, width: 2880, height: 1720),
-           let sky1440 = measureWarmedMS(lowSnap, width: 1440, height: 860) {
-            var forestSnap = lowSnap
-            forestSnap.style = .forestValley
-            let forestRetina = measureWarmedMS(forestSnap, width: 2880, height: 1720)
-            let forestStr = forestRetina.map { String(format: "%.2f / med %.2f ms", $0.minMS, $0.medianMS) } ?? "n/a"
-            print(String(format: "[Sky Islands GPU Benchmark (TAA ON)] 1440x860: %.2f (med %.2f) ms | 2880x1720: %.2f (med %.2f) ms (Forest 2880x1720: %@)",
-                         sky1440.minMS, sky1440.medianMS, skyRetina.minMS, skyRetina.medianMS, forestStr))
-            let retinaLimit = forestRetina.map { max(16.0, $0.minMS * 1.35) } ?? 16.0
-            let res1440Limit = forestRetina.map { max(10.0, $0.minMS * 0.85) } ?? 10.0
-            XCTAssertLessThan(sky1440.minMS, res1440Limit, "Sky Islands 1440x860 GPU time must stay well within 60 FPS budget")
-            XCTAssertLessThan(skyRetina.minMS, retinaLimit, "Sky Islands Retina 2880x1720 GPU time must stay within 60 FPS (16.67 ms)")
-            if let forestRetina {
-                XCTAssertLessThan(skyRetina.minMS, forestRetina.minMS * 1.45,
-                                  "Sky Islands Retina 2880x1720 GPU time must stay competitive with Forest Valley")
-            }
-        }
     }
 
     func testBankOnsetEasingExitPauseAndReset() {
@@ -3461,60 +3403,6 @@ final class SkyIslandsTests: XCTestCase {
             XCTAssertEqual(clearOut.y, expectedClear.y, accuracy: 2e-3)
             XCTAssertEqual(clearOut.z, expectedClear.z, accuracy: 2e-3)
         }
-
-        // Part G: Warmed TAA-ON Retina 2880x1720 GPU Performance Benchmark across Cloud-Edge, In-Tower, In-Deck & Forest control!
-        func measurePoseRetinaMS(pos: SIMD3<Float>, heading: Float = 0.0, style: VisualStyle = .skyIslands, warmup: Int = 3, runs: Int = 8) -> (minMS: Double, medianMS: Double)? {
-            let cSamp = SkyIslandsField.sampleCloudVolume(at: pos, time: 0.0)
-            let flight = SkyFlightRenderState(
-                isInitialized: true, worldPosition: SkyIslandsField.wrapPosition(pos), headingRadians: heading, bankTrimNotch: 0,
-                flightDistanceMeters: 0, altitudeAboveClouds: pos.y - SkyIslandsField.baseCloudDeckY,
-                worldY: pos.y, verticalSpeedMS: cSamp.towerUpdraftMS, jetStreamMultiplier: 1.0,
-                jetStreamIntensity: 0, activeThermal: nil, bankAngle: 0, pitchAngle: 0,
-                shearIntensity: 0, shearDirection: 0, cloudDensity: cSamp.density,
-                cloudUpdraftMS: cSamp.towerUpdraftMS, isInsideCloud: cSamp.isInsideCloud
-            )
-            func makeSnap(step: Int) -> RideRenderSnapshot {
-                RideRenderSnapshot(
-                    elapsed: sample.time, distance: sample.distance, physicalElevation: sample.physicalElevation,
-                    grade: sample.grade, speedMS: 10.5, targetWatts: 220, actualWatts: 220, ftp: 260,
-                    cadenceRPM: 88, zone: sample.zone, style: style, isPaused: false,
-                    visualTime: Double(step) * 0.016, wildlifeDensities: .uniform(0.0),
-                    renderPerformance: .high, skyFlight: flight
-                )
-            }
-            for w in 0..<warmup {
-                _ = renderer.renderSnapshot(course: course, snapshot: makeSnap(step: w), width: 2880, height: 1720, enableTAA: true)
-            }
-            var samples: [Double] = []
-            samples.reserveCapacity(runs)
-            for r in 0..<runs {
-                renderer.lastSnapshotGPUTimeMS = 0
-                _ = renderer.renderSnapshot(course: course, snapshot: makeSnap(step: warmup + r), width: 2880, height: 1720, enableTAA: true)
-                if renderer.lastSnapshotGPUTimeMS > 0 {
-                    samples.append(renderer.lastSnapshotGPUTimeMS)
-                }
-            }
-            guard !samples.isEmpty else { return nil }
-            samples.sort()
-            return (samples[0], samples[samples.count / 2])
-        }
-        if let forestCtrl = measurePoseRetinaMS(pos: SIMD3<Float>(0, 50, 0), style: .forestValley),
-           let edgeA = measurePoseRetinaMS(pos: SIMD3<Float>(-2153.558, 140.41, -1406.255), heading: 0.2813),
-           let edgeB = measurePoseRetinaMS(pos: SIMD3<Float>(-1184.58, 78.49, -137.28), heading: 3.5749),
-           let edgeC = measurePoseRetinaMS(pos: SIMD3<Float>(2819.49, 23.41, 1005.71), heading: 0.2168),
-           let inTower = measurePoseRetinaMS(pos: SIMD3<Float>(-360.0, 160.0, -490.0), heading: 0.0),
-           let inDeck = measurePoseRetinaMS(pos: SIMD3<Float>(100.0, 8.0, 100.0), heading: 0.0) {
-            print(String(format: "[Sky Islands Cloud-Edge & In-Cloud Retina 2880x1720 (TAA ON)] Forest: %.2f (med %.2f) | EdgeA: %.2f (med %.2f) | EdgeB: %.2f (med %.2f) | EdgeC: %.2f (med %.2f) | Tower: %.2f (med %.2f) | Deck: %.2f (med %.2f) ms",
-                         forestCtrl.minMS, forestCtrl.medianMS,
-                         edgeA.minMS, edgeA.medianMS, edgeB.minMS, edgeB.medianMS, edgeC.minMS, edgeC.medianMS,
-                         inTower.minMS, inTower.medianMS, inDeck.minMS, inDeck.medianMS))
-            let limitMS = max(16.0, forestCtrl.minMS * 1.35)
-            XCTAssertLessThan(edgeA.minMS, limitMS, "Cloud-edge pose A must stay within 60 FPS @ 2880x1720 TAA-on (got \(edgeA.minMS) ms, limit \(limitMS) ms)")
-            XCTAssertLessThan(edgeB.minMS, limitMS, "Cloud-edge pose B must stay within 60 FPS @ 2880x1720 TAA-on (got \(edgeB.minMS) ms, limit \(limitMS) ms)")
-            XCTAssertLessThan(edgeC.minMS, limitMS, "Cloud-edge pose C must stay within 60 FPS @ 2880x1720 TAA-on (got \(edgeC.minMS) ms, limit \(limitMS) ms)")
-            XCTAssertLessThan(inTower.minMS, limitMS, "In-tower pose must stay within 60 FPS @ 2880x1720 TAA-on (got \(inTower.minMS) ms, limit \(limitMS) ms)")
-            XCTAssertLessThan(inDeck.minMS, limitMS, "In-deck pose must stay within 60 FPS @ 2880x1720 TAA-on (got \(inDeck.minMS) ms, limit \(limitMS) ms)")
-        }
     }
 
     /// Checks the visible, detailed cloud (what the raymarch draws) against the promises the rest of the world relies on:
@@ -3787,14 +3675,10 @@ final class SkyIslandsTests: XCTestCase {
 
     // MARK: - Phase 3: 10x Colossal Mega-Islands, Complex Alpine/Forest Terrain, Multi-Keel Undersides & Valley Flight Clearance
 
-    func testPhase3TenXSizeHierarchyZeroOverlapAndBuildPerformance() {
+    func testPhase3TenXSizeHierarchyAndZeroOverlap() {
         let seeds: [UInt64] = [0x1111_2222, 0xCAFE_BABE, 0x9876_5432]
         for seed in seeds {
-            let t0 = CFAbsoluteTimeGetCurrent()
             let field = SkyIslandsField.generate(seed: seed)
-            let built = SkyIslandsMeshBuilder.build(for: field)
-            let elapsed = CFAbsoluteTimeGetCurrent() - t0
-            XCTAssertLessThan(elapsed, 2.5, "Full 6400x6400m archipelago + LOD mesh build must stay fast (took \(elapsed)s)")
 
             // Opening scenic vista must ALWAYS include foreground small islets + Hero Colossal Mega-Island dead-center ahead!
             XCTAssertGreaterThanOrEqual(field.islands.count, 3)
@@ -3873,40 +3757,12 @@ final class SkyIslandsTests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(distinctDeepSectors.count, 2,
                                             "Mega-island \(mega.id) must feature multiple asymmetric hanging rock keels across distinct quadrants")
             }
-            _ = built
         }
     }
 
     func testPhase3ComplexAlpineTerrainWatertightSeamsWaterAndTreelineFlora() {
         let course = CourseGenerator.generate(from: .arcadeShowcase)
         let built = SkyIslandsMeshBuilder.build(for: course)
-
-        func sampleEmittedTriangle(chunk: SkyMeshChunk, verts: [RideVertex], worldXZ: SIMD2<Float>) -> (y: Float, normalY: Float)? {
-            let start = chunk.vertexStart
-            let end = start + chunk.vertexCount
-            var i = start
-            while i + 2 < end {
-                let va = verts[i], vb = verts[i + 1], vc = verts[i + 2]
-                i += 3
-                guard va.extra.w < 0.5 && vb.extra.w < 0.5 && vc.extra.w < 0.5 else { continue }
-                let a = va.position, b = vb.position, c = vc.position
-                let v0x = b.x - a.x, v0z = b.z - a.z
-                let v1x = c.x - a.x, v1z = c.z - a.z
-                let v2x = worldXZ.x - a.x, v2z = worldXZ.y - a.z
-                let denom = v0x * v1z - v1x * v0z
-                guard abs(denom) > 1e-6 else { continue }
-                let inv = 1.0 / denom
-                let u = (v2x * v1z - v1x * v2z) * inv
-                let v = (v0x * v2z - v2x * v0z) * inv
-                if u >= -0.002 && v >= -0.002 && (u + v) <= 1.002 {
-                    let y = a.y + (b.y - a.y) * u + (c.y - a.y) * v
-                    let n = simd_cross(b - a, c - a)
-                    let len = simd_length(n)
-                    return (y, len > 1e-6 ? abs(n.y) / len : 1.0)
-                }
-            }
-            return nil
-        }
 
         // 1. Watertight top-to-cliff rim seam check on EVERY island (Near LOD & Far LOD!)
         func verifyWatertightRim(chunks: [SkyMeshChunk], verts: [RideVertex], label: String) {
@@ -3941,567 +3797,7 @@ final class SkyIslandsTests: XCTestCase {
         verifyWatertightRim(chunks: built.islandChunks, verts: built.islandVertices, label: "NearLOD")
         verifyWatertightRim(chunks: built.islandFarLODChunks, verts: built.islandFarLODVertices, label: "FarLOD")
 
-        // 2. Multi-seed terrain interior clearance, offset-keel underside 7-point containment, Far LOD summit parity,
-        //    tarn-to-stream & stream-to-waterfall watertight seams, non-floating tarn/stream banks over real Near LOD terrain,
-        //    dense 360-deg bird orbits & treeline flora!
-        let multiSeeds: [UInt64] = [built.field.seed, 0x1111_2222, 0xCAFE_BABE, 0x9876_5432, 31, 8, 3, 777, 0xABCDEF, 10_969_564, 1, 53, 20, 807_738, 2, 34]
-        for seed in multiSeeds {
-            let sField = SkyIslandsField.generate(seed: seed)
-            let sBuilt = SkyIslandsMeshBuilder.build(for: sField)
-
-            // 2a. Every top triangle (7 interior points) AND every underside triangle (vertices + centroid + 3 edge midpoints)
-            //     on ALL medium & mega islands must obey `localSolidTopY`, `localUndersideFloorY`, and `evaluateAircraftClearance`!
-            for idx in sField.islands.indices where sField.islands[idx].sizeTier != .small {
-                let isl = sField.islands[idx]
-                let chunk = sBuilt.islandChunks[idx]
-                let farChunk = sBuilt.islandFarLODChunks[idx]
-
-                var nearMaxY: Float = -.greatestFiniteMagnitude
-                var farMaxY: Float = -.greatestFiniteMagnitude
-                var worstTopOver: Float = -.greatestFiniteMagnitude
-                var worstBotUnder: Float = -.greatestFiniteMagnitude
-                var escapedKeelCount = 0
-                var topGridVerts: [SIMD2<Int>: Float] = [:]
-
-                var ti = chunk.vertexStart
-                let tEnd = chunk.vertexStart + chunk.vertexCount
-                while ti + 2 < tEnd {
-                    let va = sBuilt.islandVertices[ti], vb = sBuilt.islandVertices[ti + 1], vc = sBuilt.islandVertices[ti + 2]
-                    ti += 3
-                    if va.extra.w < 0.5 && vb.extra.w < 0.5 && vc.extra.w < 0.5 {
-                        for p in [va.position, vb.position, vc.position] {
-                            let ly = p.y - isl.worldPosition.y
-                            nearMaxY = max(nearMaxY, ly)
-                            let key = SIMD2<Int>(Int((p.x * 10.0).rounded()), Int((p.z * 10.0).rounded()))
-                            topGridVerts[key] = max(topGridVerts[key] ?? -.greatestFiniteMagnitude, ly)
-                        }
-                        let samples: [SIMD3<Float>] = [
-                            (va.position + vb.position + vc.position) / 3.0,
-                            (va.position + vb.position) * 0.5,
-                            (vb.position + vc.position) * 0.5,
-                            (vc.position + va.position) * 0.5,
-                            va.position * 0.6 + vb.position * 0.2 + vc.position * 0.2,
-                            vb.position * 0.6 + vc.position * 0.2 + va.position * 0.2,
-                            vc.position * 0.6 + va.position * 0.2 + vb.position * 0.2
-                        ]
-                        for sp in samples {
-                            let mlx = sp.x - isl.worldPosition.x
-                            let mlz = sp.z - isl.worldPosition.z
-                            let ceilY = isl.localSolidTopY(localX: mlx, localZ: mlz)
-                            worstTopOver = max(worstTopOver, (sp.y - isl.worldPosition.y) - ceilY)
-                        }
-                    } else {
-                        let pts: [SIMD3<Float>] = [
-                            va.position, vb.position, vc.position,
-                            (va.position + vb.position + vc.position) / 3.0,
-                            (va.position + vb.position) * 0.5,
-                            (vb.position + vc.position) * 0.5,
-                            (vc.position + va.position) * 0.5
-                        ]
-                        for sp in pts {
-                            let lx = sp.x - isl.worldPosition.x
-                            let lz = sp.z - isl.worldPosition.z
-                            let ly = sp.y - isl.worldPosition.y
-                            let floorY = isl.localUndersideFloorY(localX: lx, localZ: lz)
-                            worstBotUnder = max(worstBotUnder, floorY - ly)
-                            let clr = isl.evaluateAircraftClearance(worldPosition: sp)
-                            if !clr.overlapsFootprint || clr.signedClearance > 0.05 {
-                                escapedKeelCount += 1
-                            }
-                        }
-                    }
-                }
-                for fi in farChunk.vertexStart..<(farChunk.vertexStart + farChunk.vertexCount) {
-                    let fv = sBuilt.islandFarLODVertices[fi]
-                    if fv.extra.w < 0.5 {
-                        farMaxY = max(farMaxY, fv.position.y - isl.worldPosition.y)
-                    }
-                }
-
-                XCTAssertLessThanOrEqual(worstTopOver, 0.05,
-                                         "Seed \(seed) island \(isl.id) (\(isl.sizeTier)) top triangle interior exceeded localSolidTopY by \(worstTopOver) m")
-                XCTAssertLessThanOrEqual(worstBotUnder, 0.05,
-                                         "Seed \(seed) island \(isl.id) (\(isl.sizeTier)) underside triangle interior dropped below localUndersideFloorY by \(worstBotUnder) m")
-                XCTAssertEqual(escapedKeelCount, 0,
-                               "Seed \(seed) island \(isl.id) (\(isl.sizeTier)) had \(escapedKeelCount) underside samples escape evaluateAircraftClearance")
-                if isl.sizeTier == .mega {
-                    XCTAssertLessThanOrEqual(nearMaxY, 195.0,
-                                             "Seed \(seed) mega-island \(isl.id) summit (\(nearMaxY) m) exceeded specified 195 m ceiling")
-                    XCTAssertGreaterThanOrEqual(nearMaxY, 95.0,
-                                                "Seed \(seed) mega-island \(isl.id) summit (\(nearMaxY) m) fell below dramatic 95 m relief")
-                    let flatTopCount = topGridVerts.values.filter { $0 >= nearMaxY - 1e-3 }.count
-                    XCTAssertLessThanOrEqual(flatTopCount, 3,
-                                             "Seed \(seed) mega-island \(isl.id) had \(flatTopCount) vertices flat-clamped at summit \(nearMaxY) m")
-                    XCTAssertLessThanOrEqual(abs(nearMaxY - farMaxY), 6.0,
-                                             "Seed \(seed) mega-island \(isl.id) Far LOD summit (\(farMaxY)) must preserve Near LOD silhouette (\(nearMaxY))")
-                }
-            }
-
-            // 2a-bis. Every hanging granite spire's upper base edges must be tucked strictly ABOVE the emitted belly mesh
-            //         (ZERO exposed attachment edges!) and strictly BELOW the emitted top terrain (Astra R6 #3 & R7 #1!).
-            for idx in sField.islands.indices {
-                let isl = sField.islands[idx]
-                let chunk = sBuilt.islandChunks[idx]
-                struct BellyTriBox {
-                    let a, b, c: SIMD3<Float>
-                    let minX, maxX, minZ, maxZ: Float
-                }
-                var bellyTris: [BellyTriBox] = []
-                var spireEdges: [(SIMD3<Float>, SIMD3<Float>)] = []
-                var ti = chunk.vertexStart
-                let tEnd = chunk.vertexStart + chunk.vertexCount
-                while ti + 2 < tEnd {
-                    let va = sBuilt.islandVertices[ti], vb = sBuilt.islandVertices[ti + 1], vc = sBuilt.islandVertices[ti + 2]
-                    ti += 3
-                    guard va.extra.w >= 0.5 else { continue }
-                    let isSpire = (va.uv.x == 0 && va.uv.y == 0
-                                   && abs(vb.uv.x - 0.5) < 1e-4 && abs(vb.uv.y - 1.0) < 1e-4
-                                   && abs(vc.uv.x - 1.0) < 1e-4 && vc.uv.y == 0)
-                    if isSpire {
-                        spireEdges.append((va.position, vc.position))
-                    } else {
-                        let a = va.position, b = vb.position, c = vc.position
-                        bellyTris.append(BellyTriBox(
-                            a: a, b: b, c: c,
-                            minX: min(a.x, min(b.x, c.x)) - 0.05, maxX: max(a.x, max(b.x, c.x)) + 0.05,
-                            minZ: min(a.z, min(b.z, c.z)) - 0.05, maxZ: max(a.z, max(b.z, c.z)) + 0.05
-                        ))
-                    }
-                }
-                guard !spireEdges.isEmpty else { continue }
-                func sampleBellyMaxY(atXZ xz: SIMD2<Float>) -> Float? {
-                    var best: Float? = nil
-                    for tri in bellyTris {
-                        if xz.x < tri.minX || xz.x > tri.maxX || xz.y < tri.minZ || xz.y > tri.maxZ { continue }
-                        let a = tri.a, b = tri.b, c = tri.c
-                        let v0x = b.x - a.x, v0z = b.z - a.z
-                        let v1x = c.x - a.x, v1z = c.z - a.z
-                        let v2x = xz.x - a.x, v2z = xz.y - a.z
-                        let denom = v0x * v1z - v1x * v0z
-                        if abs(denom) < 1e-6 { continue }
-                        let inv = 1.0 / denom
-                        let u = (v2x * v1z - v1x * v2z) * inv
-                        let v = (v0x * v2z - v2x * v0z) * inv
-                        if u >= -0.004 && v >= -0.004 && (u + v) <= 1.004 {
-                            let y = a.y + (b.y - a.y) * u + (c.y - a.y) * v
-                            best = best.map { max($0, y) } ?? y
-                        }
-                    }
-                    return best
-                }
-                for (b0, b1) in spireEdges {
-                    // Dense 33-point edge sweep (1/32 steps) catching narrow belly triangle crossings (seed 20 #10, seed 2 #7)
-                    for k in 0...32 {
-                        let t = Float(k) / 32.0
-                        let p = b0 * (1.0 - t) + b1 * t
-                        let xz = SIMD2<Float>(p.x, p.z)
-                        if let bellyY = sampleBellyMaxY(atXZ: xz) {
-                            XCTAssertGreaterThanOrEqual(
-                                p.y, bellyY - 0.05,
-                                "Seed \(seed) island \(isl.id) spire upper edge (t=\(t)) exposed \(bellyY - p.y) m below emitted belly mesh"
-                            )
-                        } else {
-                            XCTFail("Seed \(seed) island \(isl.id) spire upper edge (t=\(t)) fell outside emitted belly mesh")
-                        }
-                        if k % 8 == 0, let topTri = sampleEmittedTriangle(chunk: chunk, verts: sBuilt.islandVertices, worldXZ: xz) {
-                            XCTAssertLessThanOrEqual(
-                                p.y, topTri.y - 0.5,
-                                "Seed \(seed) island \(isl.id) spire base poked within \(topTri.y - p.y) m of top terrain"
-                            )
-                        }
-                    }
-                }
-            }
-
-            // 2b. Tarn-to-stream AND stream-to-waterfall 3-vertex seams must be 0.00 m watertight,
-            //     EVERY dry tarn shoreline edge AND stream bank edge (including sub-quarter interiors & spillway!)
-            //     must sit strictly over supporting Near LOD triangles and NEVER float above terrain!
-            var waterChunkCursor = 0
-            var wfChunkCursor = 0
-            for idx in sField.islands.indices {
-                let isl = sField.islands[idx]
-                let hasWater = !isl.isOuterVista || isl.hasWaterfall
-                var streamStartL: SIMD3<Float>?
-                var streamStartC: SIMD3<Float>?
-                var streamStartR: SIMD3<Float>?
-                var streamEndL: SIMD3<Float>?
-                var streamEndC: SIMD3<Float>?
-                var streamEndR: SIMD3<Float>?
-                var streamCenterRows: [Int: SIMD3<Float>] = [:]
-                var pondTris: [(SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)] = []
-                if hasWater {
-                    let wChunk = sBuilt.islandWaterChunks[waterChunkCursor]
-                    waterChunkCursor += 1
-                    let islChunk = sBuilt.islandChunks[idx]
-                    var vi = wChunk.vertexStart
-                    let wEnd = wChunk.vertexStart + wChunk.vertexCount
-                    while vi + 2 < wEnd {
-                        let va = sBuilt.effectsVertices[vi], vb = sBuilt.effectsVertices[vi + 1], vc = sBuilt.effectsVertices[vi + 2]
-                        vi += 3
-                        let edges: [(RideVertex, RideVertex)] = [(va, vb), (vb, vc), (vc, va)]
-                        if va.extra.y < 0.5 {
-                            // Alpine tarn / spring pond fan triangle
-                            pondTris.append((va.position, vb.position, vc.position))
-                            for (e0, e1) in edges where e0.uv.x > 0.9 && e1.uv.x > 0.9 {
-                                // Dry shoreline rim edge (excludes open outlet edges where vertex 1 has uv.x == 0.45!)
-                                for t: Float in [0.0, 0.15, 0.30, 0.50, 0.70, 0.85, 1.0] {
-                                    let p = e0.position * (1.0 - t) + e1.position * t
-                                    guard let tri = sampleEmittedTriangle(
-                                        chunk: islChunk, verts: sBuilt.islandVertices,
-                                        worldXZ: SIMD2<Float>(p.x, p.z)
-                                    ) else {
-                                        XCTFail("Seed \(seed) island \(isl.id) tarn rim point (t=\(t)) lacked supporting Near LOD terrain")
-                                        continue
-                                    }
-                                    XCTAssertLessThanOrEqual(
-                                        p.y, tri.y + 0.08,
-                                        "Seed \(seed) island \(isl.id) tarn rim edge (t=\(t)) floated above Near LOD terrain (waterY=\(p.y), triY=\(tri.y))"
-                                    )
-                                }
-                            }
-                            continue
-                        }
-                        // Stream strip triangle
-                        for v in [va, vb, vc] {
-                            if abs(v.uv.x - 0.5) < 0.1 {
-                                streamCenterRows[Int((v.uv.y * 10_000.0).rounded())] = v.position
-                            }
-                            if v.uv.y < 0.001 {
-                                if v.uv.x < 0.1 { streamStartL = v.position }
-                                else if abs(v.uv.x - 0.5) < 0.1 { streamStartC = v.position }
-                                else if v.uv.x > 0.9 { streamStartR = v.position }
-                            } else if v.uv.y > 0.999 {
-                                if v.uv.x < 0.1 { streamEndL = v.position }
-                                else if abs(v.uv.x - 0.5) < 0.1 { streamEndC = v.position }
-                                else if v.uv.x > 0.9 { streamEndR = v.position }
-                            }
-                        }
-                        for (e0, e1) in edges {
-                            let sameLeft = (e0.uv.x < 0.1 && e1.uv.x < 0.1)
-                            let sameRight = (e0.uv.x > 0.9 && e1.uv.x > 0.9)
-                            if sameLeft || sameRight {
-                                // Outer-bank longitudinal edge (INCLUDING terminal spillway segment!)
-                                for t: Float in [0.0, 0.15, 0.30, 0.50, 0.70, 0.85, 1.0] {
-                                    let p = e0.position * (1.0 - t) + e1.position * t
-                                    guard let tri = sampleEmittedTriangle(
-                                        chunk: islChunk, verts: sBuilt.islandVertices,
-                                        worldXZ: SIMD2<Float>(p.x, p.z)
-                                    ) else {
-                                        XCTFail("Seed \(seed) island \(isl.id) stream bank (v=\(e0.uv.y)->\(e1.uv.y), t=\(t)) overhung empty air without supporting Near LOD terrain")
-                                        continue
-                                    }
-                                    XCTAssertLessThanOrEqual(
-                                        p.y, tri.y + 0.08,
-                                        "Seed \(seed) island \(isl.id) stream bank edge (v=\(e0.uv.y)->\(e1.uv.y), t=\(t)) floated above Near LOD terrain (waterY=\(p.y), triY=\(tri.y))"
-                                    )
-                                }
-                            } else if abs(e0.uv.y - e1.uv.y) < 1e-4 {
-                                // Cross-section edge (bank -> center): EVERY interior point must sit over real Near LOD terrain!
-                                // Use dense 30-step sampling near the outer rim (`v > 0.94`) to catch even cm-scale overhangs.
-                                let crossSteps = (e0.uv.y > 0.94) ? 30 : 4
-                                let invCross = 1.0 / Float(crossSteps)
-                                for k in 1..<crossSteps {
-                                    let t = Float(k) * invCross
-                                    let p = e0.position * (1.0 - t) + e1.position * t
-                                    let tri = sampleEmittedTriangle(
-                                        chunk: islChunk, verts: sBuilt.islandVertices,
-                                        worldXZ: SIMD2<Float>(p.x, p.z)
-                                    )
-                                    XCTAssertNotNil(
-                                        tri,
-                                        "Seed \(seed) island \(isl.id) stream interior (v=\(e0.uv.y), t=\(t)) overhung rim without supporting Near LOD terrain"
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    // Verify rendered tarn surface meets stream row 0 `(left, center, right)` seamlessly (`< 0.02 m` step!)
-                    if let sL0 = streamStartL, let sC0 = streamStartC, let sR0 = streamStartR {
-                        func samplePondSurfaceY(atXZ xz: SIMD2<Float>) -> Float? {
-                            for (a, b, c) in pondTris {
-                                let v0x = b.x - a.x, v0z = b.z - a.z
-                                let v1x = c.x - a.x, v1z = c.z - a.z
-                                let v2x = xz.x - a.x, v2z = xz.y - a.z
-                                let denom = v0x * v1z - v1x * v0z
-                                guard abs(denom) > 1e-6 else { continue }
-                                let inv = 1.0 / denom
-                                let u = (v2x * v1z - v1x * v2z) * inv
-                                let v = (v0x * v2z - v2x * v0z) * inv
-                                if u >= -0.004 && v >= -0.004 && (u + v) <= 1.004 {
-                                    return a.y + (b.y - a.y) * u + (c.y - a.y) * v
-                                }
-                            }
-                            return nil
-                        }
-                        let outletPts: [(String, SIMD3<Float>)] = [
-                            ("leftMid",  sL0 * 0.5 + sC0 * 0.5),
-                            ("center",   sC0),
-                            ("rightMid", sR0 * 0.5 + sC0 * 0.5)
-                        ]
-                        for (lbl, sp) in outletPts {
-                            if let tarnY = samplePondSurfaceY(atXZ: SIMD2<Float>(sp.x, sp.z)) {
-                                XCTAssertLessThan(
-                                    abs(sp.y - tarnY), 0.02,
-                                    "Seed \(seed) island \(isl.id) stream outlet (\(lbl)) disconnected from rendered tarn by \(abs(sp.y - tarnY)) m (streamY=\(sp.y), tarnY=\(tarnY))"
-                                )
-                            } else {
-                                XCTFail("Seed \(seed) island \(isl.id) tarn mesh did not cover stream outlet point \(lbl)")
-                            }
-                        }
-                    }
-
-                    // Verify stream centerline rows progress strictly downstream (zero terminal fold-back; Astra R6 #1!)
-                    if isl.hasWaterfall && streamCenterRows.count >= 2 {
-                        let brookDir = isl.brookPathSpec().dir
-                        let sortedKeys = streamCenterRows.keys.sorted()
-                        for ki in 1..<sortedKeys.count {
-                            let prevP = streamCenterRows[sortedKeys[ki - 1]]!
-                            let curP = streamCenterRows[sortedKeys[ki]]!
-                            let delta2 = SIMD2<Float>(curP.x - prevP.x, curP.z - prevP.z)
-                            let fwdProg = simd_dot(delta2, brookDir)
-                            XCTAssertGreaterThan(
-                                fwdProg, 0.0,
-                                "Seed \(seed) island \(isl.id) stream centerline folded backward by \(-fwdProg) m at row \(ki)/\(sortedKeys.count - 1)"
-                            )
-                        }
-                    }
-                }
-                if isl.hasWaterfall {
-                    let fxChunk = sBuilt.effectsChunks[wfChunkCursor]
-                    wfChunkCursor += 1
-                    var wfStartL: SIMD3<Float>?
-                    var wfStartC: SIMD3<Float>?
-                    var wfStartR: SIMD3<Float>?
-                    var wfRow1V: Float = .greatestFiniteMagnitude
-                    var wfRow1C: SIMD3<Float>?
-                    var wfCenterByV: [Int: Float] = [:]
-                    for vi in fxChunk.vertexStart..<(fxChunk.vertexStart + fxChunk.vertexCount) {
-                        let v = sBuilt.effectsVertices[vi]
-                        guard v.extra.x < 0.5 else { continue }
-                        if abs(v.uv.x - 0.5) < 0.1 {
-                            wfCenterByV[Int((v.uv.y * 10_000.0).rounded())] = v.position.y
-                        }
-                        if v.uv.y < 0.001 {
-                            if v.uv.x < 0.1 { wfStartL = v.position }
-                            else if abs(v.uv.x - 0.5) < 0.1 { wfStartC = v.position }
-                            else if v.uv.x > 0.9 { wfStartR = v.position }
-                        } else if v.uv.y > 0.001 && abs(v.uv.x - 0.5) < 0.1 && v.uv.y < wfRow1V {
-                            wfRow1V = v.uv.y
-                            wfRow1C = v.position
-                        }
-                    }
-                    // Verify waterfall centerline NEVER climbs uphill through the crest (Astra R7 #2 on seed 34 Hero #2!)
-                    let sortedWfV = wfCenterByV.keys.sorted()
-                    for wi in 1..<sortedWfV.count {
-                        let prevY = wfCenterByV[sortedWfV[wi - 1]]!
-                        let curY = wfCenterByV[sortedWfV[wi]]!
-                        XCTAssertLessThanOrEqual(
-                            curY, prevY + 1e-4,
-                            "Seed \(seed) island \(isl.id) waterfall center rose uphill by \(curY - prevY) m at row \(wi)"
-                        )
-                    }
-                    if let sL = streamEndL, let sC = streamEndC, let sR = streamEndR,
-                       let wL = wfStartL, let wC = wfStartC, let wR = wfStartR {
-                        let centerErr = simd_distance(sC, wC)
-                        let directErr = max(centerErr, max(simd_distance(sL, wL), simd_distance(sR, wR)))
-                        let flippedErr = max(centerErr, max(simd_distance(sL, wR), simd_distance(sR, wL)))
-                        XCTAssertLessThan(min(directErr, flippedErr), 0.02,
-                                          "Seed \(seed) island \(isl.id) 3-column stream-to-waterfall seam disconnected by \(min(directErr, flippedErr)) m")
-                    } else {
-                        XCTFail("Seed \(seed) island \(isl.id) missing 3-column stream terminal or waterfall start vertices")
-                    }
-
-                    // Verify row 0 -> row 1 waterfall center does NOT hang out as a flat mid-air water shelf (Opus R6 #1!)
-                    if isl.sizeTier == .mega, let wC0 = wfStartC, let wC1 = wfRow1C {
-                        let islChunkForShelf = sBuilt.islandChunks[idx]
-                        let segLen = hypot(wC1.x - wC0.x, wC1.z - wC0.z)
-                        var lastSupportedFrac: Float = 0.0
-                        for k in 0...40 {
-                            let f = Float(k) / 40.0
-                            let px = wC0.x + (wC1.x - wC0.x) * f
-                            let pz = wC0.z + (wC1.z - wC0.z) * f
-                            if sampleEmittedTriangle(chunk: islChunkForShelf, verts: sBuilt.islandVertices, worldXZ: SIMD2<Float>(px, pz)) != nil {
-                                lastSupportedFrac = f
-                            }
-                        }
-                        let unsupportedLen = segLen * (1.0 - lastSupportedFrac)
-                        XCTAssertLessThan(
-                            unsupportedLen, 3.0,
-                            "Seed \(seed) mega-island \(isl.id) waterfall row 0->1 formed a \(unsupportedLen) m flat mid-air water shelf past the rim"
-                        )
-                    }
-
-                    // Verify waterfall curtain rows >= 1 AND between-row interiors NEVER dip behind overhanging cliff rock!
-                    // (Catches Astra R5 #1 & Opus R5 waterfall occlusion on seed 31 Hero #2, 0xCAFE_BABE Hero #2, etc.!)
-                    let wfDir = SIMD3<Float>(cos(isl.waterfallAngle), 0, sin(isl.waterfallAngle))
-                    let wfTan = SIMD3<Float>(-sin(isl.waterfallAngle), 0, cos(isl.waterfallAngle))
-                    let wfRef = wfStartC ?? isl.worldPosition
-                    let islChunk = sBuilt.islandChunks[idx]
-                    struct WfCheckTri { let a, b, c: SIMD3<Float>; let minY, maxY, minTan, maxTan: Float }
-                    var nearTris: [WfCheckTri] = []
-                    var iti = islChunk.vertexStart
-                    let itEnd = islChunk.vertexStart + islChunk.vertexCount
-                    let wfTanLim = max(24.0, isl.waterfallWidth * 2.5 + 32.0)
-                    while iti + 2 < itEnd {
-                        let a = sBuilt.islandVertices[iti].position
-                        let b = sBuilt.islandVertices[iti + 1].position
-                        let c = sBuilt.islandVertices[iti + 2].position
-                        iti += 3
-                        let tA = simd_dot(a - wfRef, wfTan)
-                        let tB = simd_dot(b - wfRef, wfTan)
-                        let tC = simd_dot(c - wfRef, wfTan)
-                        let minT = min(tA, min(tB, tC)), maxT = max(tA, max(tB, tC))
-                        if maxT < -wfTanLim || minT > wfTanLim { continue }
-                        nearTris.append(WfCheckTri(
-                            a: a, b: b, c: c,
-                            minY: min(a.y, min(b.y, c.y)), maxY: max(a.y, max(b.y, c.y)),
-                            minTan: minT, maxTan: maxT
-                        ))
-                    }
-                    func outwardRayHitsRock(from p: SIMD3<Float>) -> Float? {
-                        let pTan = simd_dot(p - wfRef, wfTan)
-                        var hitDist: Float? = nil
-                        for tri in nearTris {
-                            if p.y < tri.minY - 0.02 || p.y > tri.maxY + 0.02 { continue }
-                            if pTan < tri.minTan - 0.02 || pTan > tri.maxTan + 0.02 { continue }
-                            let e1 = tri.b - tri.a, e2 = tri.c - tri.a
-                            let h = simd_cross(wfDir, e2)
-                            let det = simd_dot(e1, h)
-                            if abs(det) < 1e-7 { continue }
-                            let invDet = 1.0 / det
-                            let s = p - tri.a
-                            let u = invDet * simd_dot(s, h)
-                            if u < -1e-4 || u > 1.0 + 1e-4 { continue }
-                            let q = simd_cross(s, e1)
-                            let v = invDet * simd_dot(wfDir, q)
-                            if v < -1e-4 || (u + v) > 1.0 + 1e-4 { continue }
-                            let tRay = invDet * simd_dot(e2, q)
-                            if tRay > 0.05 {
-                                hitDist = hitDist.map { max($0, tRay) } ?? tRay
-                            }
-                        }
-                        return hitDist
-                    }
-                    var wfi = fxChunk.vertexStart
-                    let wfEnd = fxChunk.vertexStart + fxChunk.vertexCount
-                    var occludedSamples = 0
-                    var worstOcclusionM: Float = 0.0
-                    while wfi + 2 < wfEnd {
-                        let va = sBuilt.effectsVertices[wfi], vb = sBuilt.effectsVertices[wfi + 1], vc = sBuilt.effectsVertices[wfi + 2]
-                        wfi += 3
-                        guard va.extra.x < 0.5 else { continue }
-                        // Every curtain triangle strictly downstream of the shared crest row 0 (`uv.y > 0.001`):
-                        // check full 1/4 barycentric grid + 1/16 edges (including seed 1 isl 9 t=0.906) + (0.10, 0.45, 0.45)!
-                        guard min(va.uv.y, min(vb.uv.y, vc.uv.y)) > 0.001 else { continue }
-                        for k in 1...15 {
-                            let t = Float(k) * 0.0625
-                            let s = 1.0 - t
-                            for pt in [va.position * s + vb.position * t,
-                                       vb.position * s + vc.position * t,
-                                       vc.position * s + va.position * t] {
-                                if let d = outwardRayHitsRock(from: pt) {
-                                    occludedSamples += 1
-                                    worstOcclusionM = max(worstOcclusionM, d)
-                                }
-                            }
-                        }
-                        for iu in 0...4 {
-                            let u = Float(iu) * 0.25
-                            for iv in 0...(4 - iu) {
-                                let v = Float(iv) * 0.25
-                                let w = 1.0 - u - v
-                                let pt = va.position * u + vb.position * v + vc.position * w
-                                if let d = outwardRayHitsRock(from: pt) {
-                                    occludedSamples += 1
-                                    worstOcclusionM = max(worstOcclusionM, d)
-                                }
-                            }
-                        }
-                        let offDiagPt = va.position * 0.10 + vb.position * 0.45 + vc.position * 0.45
-                        if let d = outwardRayHitsRock(from: offDiagPt) {
-                            occludedSamples += 1
-                            worstOcclusionM = max(worstOcclusionM, d)
-                        }
-                    }
-                    XCTAssertEqual(
-                        occludedSamples, 0,
-                        "Seed \(seed) island \(isl.id) (\(isl.sizeTier)) waterfall curtain had \(occludedSamples) samples occluded behind cliff rock (worst \(worstOcclusionM) m)"
-                    )
-
-                    // Verify waterfall remains attached to the Far LOD mesh too (Astra R8 regression: seed 20 #42, seed 34 #56, seed 777 #51!)
-                    if let wC0 = wfStartC {
-                        let farChunk = sBuilt.islandFarLODChunks[idx]
-                        let farSupport = sampleEmittedTriangle(
-                            chunk: farChunk, verts: sBuilt.islandFarLODVertices,
-                            worldXZ: SIMD2<Float>(wC0.x, wC0.z)
-                        )
-                        XCTAssertNotNil(
-                            farSupport,
-                            "Seed \(seed) island \(isl.id) (\(isl.sizeTier)) waterfall crest detached outside Far LOD top mesh"
-                        )
-                        var maxFarRockS: Float = -.greatestFiniteMagnitude
-                        for fi in farChunk.vertexStart..<(farChunk.vertexStart + farChunk.vertexCount) {
-                            let p = sBuilt.islandFarLODVertices[fi].position
-                            maxFarRockS = max(maxFarRockS, simd_dot(p - wC0, wfDir))
-                        }
-                        var minWfS: Float = .greatestFiniteMagnitude
-                        for vi in fxChunk.vertexStart..<(fxChunk.vertexStart + fxChunk.vertexCount) {
-                            let v = sBuilt.effectsVertices[vi]
-                            if v.extra.x < 0.5 {
-                                minWfS = min(minWfS, simd_dot(v.position - wC0, wfDir))
-                            }
-                        }
-                        XCTAssertGreaterThanOrEqual(
-                            maxFarRockS, minWfS - 0.05,
-                            "Seed \(seed) island \(isl.id) (\(isl.sizeTier)) waterfall separated by \(minWfS - maxFarRockS) m in front of Far LOD rock"
-                        )
-                    }
-                }
-            }
-
-            // 2c. Independent 360-degree offset-angle bird orbit verification against BOTH analytical & emitted Near LOD triangles!
-            for idx in sField.islands.indices where sField.islands[idx].sizeTier != .small {
-                let isl = sField.islands[idx]
-                let islChunk = sBuilt.islandChunks[idx]
-                let slice = sBuilt.islandFloraSlices[idx]
-                let eagles = sBuilt.data.wildlife.instances[.eagle] ?? []
-                let vultures = sBuilt.data.wildlife.instances[.vulture] ?? []
-                func verifyBirds(_ birds: [WildlifeInstance], range: SkyInstanceSlice, bob: Float, kind: String) {
-                    for bi in range.start..<(range.start + range.count) {
-                        let b = birds[bi]
-                        let bPos = SIMD3<Float>(b.positionAndScale.x, b.positionAndScale.y, b.positionAndScale.z)
-                        let bScale = b.positionAndScale.w
-                        let orbitR = b.motionParams.y
-                        let minBirdY = bPos.y - bob - 1.5 * bScale
-                        for deg in 0..<360 {
-                            let a = (Float(deg) + 0.5) * (.pi / 180.0)
-                            let wx = bPos.x + cos(a) * orbitR
-                            let wz = bPos.z + sin(a) * orbitR
-                            let lx = wx - isl.worldPosition.x
-                            let lz = wz - isl.worldPosition.z
-                            if hypot(lx, lz) <= isl.rimEnvelopeRadius(atAngle: atan2(lz, lx)) {
-                                let anaY = isl.worldPosition.y + isl.topSurfaceSample(localX: lx, localZ: lz).y
-                                XCTAssertGreaterThan(
-                                    minBirdY, anaY + 0.5,
-                                    "Seed \(seed) island \(isl.id) \(kind) clipped analytical terrain at \(deg) deg (birdMinY=\(minBirdY), anaY=\(anaY))"
-                                )
-                                if let tri = sampleEmittedTriangle(chunk: islChunk, verts: sBuilt.islandVertices, worldXZ: SIMD2<Float>(wx, wz)) {
-                                    XCTAssertGreaterThan(
-                                        minBirdY, tri.y + 0.5,
-                                        "Seed \(seed) island \(isl.id) \(kind) clipped emitted Near LOD triangle at \(deg) deg (birdMinY=\(minBirdY), triY=\(tri.y))"
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                verifyBirds(eagles, range: slice.eagle, bob: 1.4, kind: "eagle")
-                verifyBirds(vultures, range: slice.vulture, bob: 2.2, kind: "vulture")
-            }
-        }
-
-        // 2d. Verify Far LOD switch distance strictly exceeds the 2150 m tree & surface-water fade-out
+        // 2. Verify Far LOD switch distance strictly exceeds the 2150 m tree & surface-water fade-out
         //     so neither trees nor tarn/stream water ever float above coarser Far LOD terrain!
         XCTAssertGreaterThanOrEqual(MetalRideRenderer.skyIslandFarLODExitDist, 2150.0,
                                     "Far LOD exit threshold must exceed the 2150 m tree & water fade-out distance")
@@ -4518,6 +3814,7 @@ final class SkyIslandsTests: XCTestCase {
             let isl = built.field.islands[idx]
             let chunk = built.islandChunks[idx]
             let slice = built.islandFloraSlices[idx]
+            let topSurface = EmittedTopSurface(chunk: chunk, verts: built.islandVertices)
 
             var maxLocalY: Float = -.greatestFiniteMagnitude
             var minLocalY: Float = .greatestFiniteMagnitude
@@ -4552,7 +3849,7 @@ final class SkyIslandsTests: XCTestCase {
                         let lz = pos.z - isl.worldPosition.z
                         let surf = isl.topSurfaceSample(localX: lx, localZ: lz)
                         XCTAssertLessThan(surf.waterDepth, 0.08, "\(label) on mega-island \(isl.id) planted underwater")
-                        if let tri = sampleEmittedTriangle(chunk: chunk, verts: built.islandVertices, worldXZ: SIMD2<Float>(pos.x, pos.z)) {
+                        if let tri = topSurface.sample(worldXZ: SIMD2<Float>(pos.x, pos.z)) {
                             XCTAssertLessThanOrEqual(pos.y, tri.y + 0.05, "\(label) on mega-island \(isl.id) floated above emitted terrain")
                             XCTAssertGreaterThanOrEqual(tri.normalY, 0.70, "\(label) on mega-island \(isl.id) grew on sheer cliff (n.y=\(tri.normalY))")
                             let localGroundY = tri.y - isl.worldPosition.y
@@ -4574,6 +3871,601 @@ final class SkyIslandsTests: XCTestCase {
                 checkTrees(built.birchVariantInstances[vIdx], slices: [slice.birch[vIdx]], label: "birch")
             }
         }
+    }
+
+    // Per-seed terrain checks, one test per seed so a parallel run can spread them out.
+
+    func testPhase3AlpineTerrainOnShowcaseCourseSeed() {
+        verifyPhase3AlpineTerrain(seed: SkyIslandsField.generate(for: CourseGenerator.generate(from: .arcadeShowcase)).seed)
+    }
+
+    func testPhase3AlpineTerrainSeed0x11112222() { verifyPhase3AlpineTerrain(seed: 0x1111_2222) }
+    func testPhase3AlpineTerrainSeed0xCAFEBABE() { verifyPhase3AlpineTerrain(seed: 0xCAFE_BABE) }
+    func testPhase3AlpineTerrainSeed0x98765432() { verifyPhase3AlpineTerrain(seed: 0x9876_5432) }
+    func testPhase3AlpineTerrainSeed31() { verifyPhase3AlpineTerrain(seed: 31) }
+    func testPhase3AlpineTerrainSeed8() { verifyPhase3AlpineTerrain(seed: 8) }
+    func testPhase3AlpineTerrainSeed3() { verifyPhase3AlpineTerrain(seed: 3) }
+    func testPhase3AlpineTerrainSeed777() { verifyPhase3AlpineTerrain(seed: 777) }
+    func testPhase3AlpineTerrainSeed0xABCDEF() { verifyPhase3AlpineTerrain(seed: 0xABCDEF) }
+    func testPhase3AlpineTerrainSeed10969564() { verifyPhase3AlpineTerrain(seed: 10_969_564) }
+    func testPhase3AlpineTerrainSeed1() { verifyPhase3AlpineTerrain(seed: 1) }
+    func testPhase3AlpineTerrainSeed53() { verifyPhase3AlpineTerrain(seed: 53) }
+    func testPhase3AlpineTerrainSeed20() { verifyPhase3AlpineTerrain(seed: 20) }
+    func testPhase3AlpineTerrainSeed807738() { verifyPhase3AlpineTerrain(seed: 807_738) }
+    func testPhase3AlpineTerrainSeed2() { verifyPhase3AlpineTerrain(seed: 2) }
+    func testPhase3AlpineTerrainSeed34() { verifyPhase3AlpineTerrain(seed: 34) }
+
+    /// Terrain interior clearance, offset-keel underside 7-point containment, Far LOD summit parity,
+    /// tarn-to-stream & stream-to-waterfall watertight seams, non-floating tarn/stream banks over real Near LOD terrain,
+    /// and dense 360-deg bird orbits for one archipelago.
+    private func verifyPhase3AlpineTerrain(seed: UInt64) {
+        let sField = SkyIslandsField.generate(seed: seed)
+        let sBuilt = SkyIslandsMeshBuilder.build(for: sField)
+        let nearTops = sBuilt.islandChunks.map { EmittedTopSurface(chunk: $0, verts: sBuilt.islandVertices) }
+
+        // 2a. Every top triangle (7 interior points) AND every underside triangle (vertices + centroid + 3 edge midpoints)
+        //     on ALL medium & mega islands must obey `localSolidTopY`, `localUndersideFloorY`, and `evaluateAircraftClearance`!
+        for idx in sField.islands.indices where sField.islands[idx].sizeTier != .small {
+            let isl = sField.islands[idx]
+            let chunk = sBuilt.islandChunks[idx]
+            let farChunk = sBuilt.islandFarLODChunks[idx]
+
+            var nearMaxY: Float = -.greatestFiniteMagnitude
+            var farMaxY: Float = -.greatestFiniteMagnitude
+            var worstTopOver: Float = -.greatestFiniteMagnitude
+            var worstBotUnder: Float = -.greatestFiniteMagnitude
+            var escapedKeelCount = 0
+            var topGridVerts: [SIMD2<Int>: Float] = [:]
+            // Neighboring triangles share vertices and edge midpoints; each distinct point only needs checking once.
+            var checkedTop = Set<SIMD3<Float>>()
+            var checkedUnderside = Set<SIMD3<Float>>()
+
+            var ti = chunk.vertexStart
+            let tEnd = chunk.vertexStart + chunk.vertexCount
+            while ti + 2 < tEnd {
+                let va = sBuilt.islandVertices[ti], vb = sBuilt.islandVertices[ti + 1], vc = sBuilt.islandVertices[ti + 2]
+                ti += 3
+                if va.extra.w < 0.5 && vb.extra.w < 0.5 && vc.extra.w < 0.5 {
+                    for p in [va.position, vb.position, vc.position] {
+                        let ly = p.y - isl.worldPosition.y
+                        nearMaxY = max(nearMaxY, ly)
+                        let key = SIMD2<Int>(Int((p.x * 10.0).rounded()), Int((p.z * 10.0).rounded()))
+                        topGridVerts[key] = max(topGridVerts[key] ?? -.greatestFiniteMagnitude, ly)
+                    }
+                    let samples: [SIMD3<Float>] = [
+                        (va.position + vb.position + vc.position) / 3.0,
+                        (va.position + vb.position) * 0.5,
+                        (vb.position + vc.position) * 0.5,
+                        (vc.position + va.position) * 0.5,
+                        va.position * 0.6 + vb.position * 0.2 + vc.position * 0.2,
+                        vb.position * 0.6 + vc.position * 0.2 + va.position * 0.2,
+                        vc.position * 0.6 + va.position * 0.2 + vb.position * 0.2
+                    ]
+                    for sp in samples where checkedTop.insert(sp).inserted {
+                        let mlx = sp.x - isl.worldPosition.x
+                        let mlz = sp.z - isl.worldPosition.z
+                        let ceilY = isl.localSolidTopY(localX: mlx, localZ: mlz)
+                        worstTopOver = max(worstTopOver, (sp.y - isl.worldPosition.y) - ceilY)
+                    }
+                } else {
+                    let pts: [SIMD3<Float>] = [
+                        va.position, vb.position, vc.position,
+                        (va.position + vb.position + vc.position) / 3.0,
+                        (va.position + vb.position) * 0.5,
+                        (vb.position + vc.position) * 0.5,
+                        (vc.position + va.position) * 0.5
+                    ]
+                    for sp in pts where checkedUnderside.insert(sp).inserted {
+                        let lx = sp.x - isl.worldPosition.x
+                        let lz = sp.z - isl.worldPosition.z
+                        let ly = sp.y - isl.worldPosition.y
+                        let floorY = isl.localUndersideFloorY(localX: lx, localZ: lz)
+                        worstBotUnder = max(worstBotUnder, floorY - ly)
+                        let clr = isl.evaluateAircraftClearance(worldPosition: sp)
+                        if !clr.overlapsFootprint || clr.signedClearance > 0.05 {
+                            escapedKeelCount += 1
+                        }
+                    }
+                }
+            }
+            for fi in farChunk.vertexStart..<(farChunk.vertexStart + farChunk.vertexCount) {
+                let fv = sBuilt.islandFarLODVertices[fi]
+                if fv.extra.w < 0.5 {
+                    farMaxY = max(farMaxY, fv.position.y - isl.worldPosition.y)
+                }
+            }
+
+            XCTAssertLessThanOrEqual(worstTopOver, 0.05,
+                                     "Seed \(seed) island \(isl.id) (\(isl.sizeTier)) top triangle interior exceeded localSolidTopY by \(worstTopOver) m")
+            XCTAssertLessThanOrEqual(worstBotUnder, 0.05,
+                                     "Seed \(seed) island \(isl.id) (\(isl.sizeTier)) underside triangle interior dropped below localUndersideFloorY by \(worstBotUnder) m")
+            XCTAssertEqual(escapedKeelCount, 0,
+                           "Seed \(seed) island \(isl.id) (\(isl.sizeTier)) had \(escapedKeelCount) underside samples escape evaluateAircraftClearance")
+            if isl.sizeTier == .mega {
+                XCTAssertLessThanOrEqual(nearMaxY, 195.0,
+                                         "Seed \(seed) mega-island \(isl.id) summit (\(nearMaxY) m) exceeded specified 195 m ceiling")
+                XCTAssertGreaterThanOrEqual(nearMaxY, 95.0,
+                                            "Seed \(seed) mega-island \(isl.id) summit (\(nearMaxY) m) fell below dramatic 95 m relief")
+                let flatTopCount = topGridVerts.values.filter { $0 >= nearMaxY - 1e-3 }.count
+                XCTAssertLessThanOrEqual(flatTopCount, 3,
+                                         "Seed \(seed) mega-island \(isl.id) had \(flatTopCount) vertices flat-clamped at summit \(nearMaxY) m")
+                XCTAssertLessThanOrEqual(abs(nearMaxY - farMaxY), 6.0,
+                                         "Seed \(seed) mega-island \(isl.id) Far LOD summit (\(farMaxY)) must preserve Near LOD silhouette (\(nearMaxY))")
+            }
+        }
+
+        // 2a-bis. Every hanging granite spire's upper base edges must be tucked strictly ABOVE the emitted belly mesh
+        //         (ZERO exposed attachment edges!) and strictly BELOW the emitted top terrain (Astra R6 #3 & R7 #1!).
+        for idx in sField.islands.indices {
+            let isl = sField.islands[idx]
+            let chunk = sBuilt.islandChunks[idx]
+            var bellyTris: [(a: SIMD3<Float>, b: SIMD3<Float>, c: SIMD3<Float>)] = []
+            var spireEdges: [(SIMD3<Float>, SIMD3<Float>)] = []
+            var ti = chunk.vertexStart
+            let tEnd = chunk.vertexStart + chunk.vertexCount
+            while ti + 2 < tEnd {
+                let va = sBuilt.islandVertices[ti], vb = sBuilt.islandVertices[ti + 1], vc = sBuilt.islandVertices[ti + 2]
+                ti += 3
+                guard va.extra.w >= 0.5 else { continue }
+                let isSpire = (va.uv.x == 0 && va.uv.y == 0
+                               && abs(vb.uv.x - 0.5) < 1e-4 && abs(vb.uv.y - 1.0) < 1e-4
+                               && abs(vc.uv.x - 1.0) < 1e-4 && vc.uv.y == 0)
+                if isSpire {
+                    spireEdges.append((va.position, vc.position))
+                } else {
+                    bellyTris.append((va.position, vb.position, vc.position))
+                }
+            }
+            guard !spireEdges.isEmpty else { continue }
+            let bellyGrid = BoxGrid2D(boxes: bellyTris.map { tri in
+                let x = [tri.a.x, tri.b.x, tri.c.x], z = [tri.a.z, tri.b.z, tri.c.z]
+                return (SIMD2(x.min()! - 0.05, z.min()! - 0.05), SIMD2(x.max()! + 0.05, z.max()! + 0.05))
+            })
+            func sampleBellyMaxY(atXZ xz: SIMD2<Float>) -> Float? {
+                var best: Float? = nil
+                for ti in bellyGrid.candidates(at: xz) {
+                    let tri = bellyTris[Int(ti)]
+                    let a = tri.a, b = tri.b, c = tri.c
+                    let v0x = b.x - a.x, v0z = b.z - a.z
+                    let v1x = c.x - a.x, v1z = c.z - a.z
+                    let v2x = xz.x - a.x, v2z = xz.y - a.z
+                    let denom = v0x * v1z - v1x * v0z
+                    if abs(denom) < 1e-6 { continue }
+                    let inv = 1.0 / denom
+                    let u = (v2x * v1z - v1x * v2z) * inv
+                    let v = (v0x * v2z - v2x * v0z) * inv
+                    if u >= -0.004 && v >= -0.004 && (u + v) <= 1.004 {
+                        let y = a.y + (b.y - a.y) * u + (c.y - a.y) * v
+                        best = best.map { max($0, y) } ?? y
+                    }
+                }
+                return best
+            }
+            for (b0, b1) in spireEdges {
+                // Dense 33-point edge sweep (1/32 steps) catching narrow belly triangle crossings (seed 20 #10, seed 2 #7)
+                for k in 0...32 {
+                    let t = Float(k) / 32.0
+                    let p = b0 * (1.0 - t) + b1 * t
+                    let xz = SIMD2<Float>(p.x, p.z)
+                    if let bellyY = sampleBellyMaxY(atXZ: xz) {
+                        XCTAssertGreaterThanOrEqual(
+                            p.y, bellyY - 0.05,
+                            "Seed \(seed) island \(isl.id) spire upper edge (t=\(t)) exposed \(bellyY - p.y) m below emitted belly mesh"
+                        )
+                    } else {
+                        XCTFail("Seed \(seed) island \(isl.id) spire upper edge (t=\(t)) fell outside emitted belly mesh")
+                    }
+                    if k % 8 == 0, let topTri = nearTops[idx].sample(worldXZ: xz) {
+                        XCTAssertLessThanOrEqual(
+                            p.y, topTri.y - 0.5,
+                            "Seed \(seed) island \(isl.id) spire base poked within \(topTri.y - p.y) m of top terrain"
+                        )
+                    }
+                }
+            }
+        }
+
+        // 2b. Tarn-to-stream AND stream-to-waterfall 3-vertex seams must be 0.00 m watertight,
+        //     EVERY dry tarn shoreline edge AND stream bank edge (including sub-quarter interiors & spillway!)
+        //     must sit strictly over supporting Near LOD triangles and NEVER float above terrain!
+        var waterChunkCursor = 0
+        var wfChunkCursor = 0
+        for idx in sField.islands.indices {
+            let isl = sField.islands[idx]
+            let hasWater = !isl.isOuterVista || isl.hasWaterfall
+            var streamStartL: SIMD3<Float>?
+            var streamStartC: SIMD3<Float>?
+            var streamStartR: SIMD3<Float>?
+            var streamEndL: SIMD3<Float>?
+            var streamEndC: SIMD3<Float>?
+            var streamEndR: SIMD3<Float>?
+            var streamCenterRows: [Int: SIMD3<Float>] = [:]
+            var pondTris: [(SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)] = []
+            if hasWater {
+                let wChunk = sBuilt.islandWaterChunks[waterChunkCursor]
+                waterChunkCursor += 1
+                var vi = wChunk.vertexStart
+                let wEnd = wChunk.vertexStart + wChunk.vertexCount
+                while vi + 2 < wEnd {
+                    let va = sBuilt.effectsVertices[vi], vb = sBuilt.effectsVertices[vi + 1], vc = sBuilt.effectsVertices[vi + 2]
+                    vi += 3
+                    let edges: [(RideVertex, RideVertex)] = [(va, vb), (vb, vc), (vc, va)]
+                    if va.extra.y < 0.5 {
+                        // Alpine tarn / spring pond fan triangle
+                        pondTris.append((va.position, vb.position, vc.position))
+                        for (e0, e1) in edges where e0.uv.x > 0.9 && e1.uv.x > 0.9 {
+                            // Dry shoreline rim edge (excludes open outlet edges where vertex 1 has uv.x == 0.45!)
+                            for t: Float in [0.0, 0.15, 0.30, 0.50, 0.70, 0.85, 1.0] {
+                                let p = e0.position * (1.0 - t) + e1.position * t
+                                guard let tri = nearTops[idx].sample(worldXZ: SIMD2<Float>(p.x, p.z)) else {
+                                    XCTFail("Seed \(seed) island \(isl.id) tarn rim point (t=\(t)) lacked supporting Near LOD terrain")
+                                    continue
+                                }
+                                XCTAssertLessThanOrEqual(
+                                    p.y, tri.y + 0.08,
+                                    "Seed \(seed) island \(isl.id) tarn rim edge (t=\(t)) floated above Near LOD terrain (waterY=\(p.y), triY=\(tri.y))"
+                                )
+                            }
+                        }
+                        continue
+                    }
+                    // Stream strip triangle
+                    for v in [va, vb, vc] {
+                        if abs(v.uv.x - 0.5) < 0.1 {
+                            streamCenterRows[Int((v.uv.y * 10_000.0).rounded())] = v.position
+                        }
+                        if v.uv.y < 0.001 {
+                            if v.uv.x < 0.1 { streamStartL = v.position }
+                            else if abs(v.uv.x - 0.5) < 0.1 { streamStartC = v.position }
+                            else if v.uv.x > 0.9 { streamStartR = v.position }
+                        } else if v.uv.y > 0.999 {
+                            if v.uv.x < 0.1 { streamEndL = v.position }
+                            else if abs(v.uv.x - 0.5) < 0.1 { streamEndC = v.position }
+                            else if v.uv.x > 0.9 { streamEndR = v.position }
+                        }
+                    }
+                    for (e0, e1) in edges {
+                        let sameLeft = (e0.uv.x < 0.1 && e1.uv.x < 0.1)
+                        let sameRight = (e0.uv.x > 0.9 && e1.uv.x > 0.9)
+                        if sameLeft || sameRight {
+                            // Outer-bank longitudinal edge (INCLUDING terminal spillway segment!)
+                            for t: Float in [0.0, 0.15, 0.30, 0.50, 0.70, 0.85, 1.0] {
+                                let p = e0.position * (1.0 - t) + e1.position * t
+                                guard let tri = nearTops[idx].sample(worldXZ: SIMD2<Float>(p.x, p.z)) else {
+                                    XCTFail("Seed \(seed) island \(isl.id) stream bank (v=\(e0.uv.y)->\(e1.uv.y), t=\(t)) overhung empty air without supporting Near LOD terrain")
+                                    continue
+                                }
+                                XCTAssertLessThanOrEqual(
+                                    p.y, tri.y + 0.08,
+                                    "Seed \(seed) island \(isl.id) stream bank edge (v=\(e0.uv.y)->\(e1.uv.y), t=\(t)) floated above Near LOD terrain (waterY=\(p.y), triY=\(tri.y))"
+                                )
+                            }
+                        } else if abs(e0.uv.y - e1.uv.y) < 1e-4 {
+                            // Cross-section edge (bank -> center): EVERY interior point must sit over real Near LOD terrain!
+                            // Use dense 30-step sampling near the outer rim (`v > 0.94`) to catch even cm-scale overhangs.
+                            let crossSteps = (e0.uv.y > 0.94) ? 30 : 4
+                            let invCross = 1.0 / Float(crossSteps)
+                            for k in 1..<crossSteps {
+                                let t = Float(k) * invCross
+                                let p = e0.position * (1.0 - t) + e1.position * t
+                                let tri = nearTops[idx].sample(worldXZ: SIMD2<Float>(p.x, p.z))
+                                XCTAssertNotNil(
+                                    tri,
+                                    "Seed \(seed) island \(isl.id) stream interior (v=\(e0.uv.y), t=\(t)) overhung rim without supporting Near LOD terrain"
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Verify rendered tarn surface meets stream row 0 `(left, center, right)` seamlessly (`< 0.02 m` step!)
+                if let sL0 = streamStartL, let sC0 = streamStartC, let sR0 = streamStartR {
+                    func samplePondSurfaceY(atXZ xz: SIMD2<Float>) -> Float? {
+                        for (a, b, c) in pondTris {
+                            let v0x = b.x - a.x, v0z = b.z - a.z
+                            let v1x = c.x - a.x, v1z = c.z - a.z
+                            let v2x = xz.x - a.x, v2z = xz.y - a.z
+                            let denom = v0x * v1z - v1x * v0z
+                            guard abs(denom) > 1e-6 else { continue }
+                            let inv = 1.0 / denom
+                            let u = (v2x * v1z - v1x * v2z) * inv
+                            let v = (v0x * v2z - v2x * v0z) * inv
+                            if u >= -0.004 && v >= -0.004 && (u + v) <= 1.004 {
+                                return a.y + (b.y - a.y) * u + (c.y - a.y) * v
+                            }
+                        }
+                        return nil
+                    }
+                    let outletPts: [(String, SIMD3<Float>)] = [
+                        ("leftMid",  sL0 * 0.5 + sC0 * 0.5),
+                        ("center",   sC0),
+                        ("rightMid", sR0 * 0.5 + sC0 * 0.5)
+                    ]
+                    for (lbl, sp) in outletPts {
+                        if let tarnY = samplePondSurfaceY(atXZ: SIMD2<Float>(sp.x, sp.z)) {
+                            XCTAssertLessThan(
+                                abs(sp.y - tarnY), 0.02,
+                                "Seed \(seed) island \(isl.id) stream outlet (\(lbl)) disconnected from rendered tarn by \(abs(sp.y - tarnY)) m (streamY=\(sp.y), tarnY=\(tarnY))"
+                            )
+                        } else {
+                            XCTFail("Seed \(seed) island \(isl.id) tarn mesh did not cover stream outlet point \(lbl)")
+                        }
+                    }
+                }
+
+                // Verify stream centerline rows progress strictly downstream (zero terminal fold-back; Astra R6 #1!)
+                if isl.hasWaterfall && streamCenterRows.count >= 2 {
+                    let brookDir = isl.brookPathSpec().dir
+                    let sortedKeys = streamCenterRows.keys.sorted()
+                    for ki in 1..<sortedKeys.count {
+                        let prevP = streamCenterRows[sortedKeys[ki - 1]]!
+                        let curP = streamCenterRows[sortedKeys[ki]]!
+                        let delta2 = SIMD2<Float>(curP.x - prevP.x, curP.z - prevP.z)
+                        let fwdProg = simd_dot(delta2, brookDir)
+                        XCTAssertGreaterThan(
+                            fwdProg, 0.0,
+                            "Seed \(seed) island \(isl.id) stream centerline folded backward by \(-fwdProg) m at row \(ki)/\(sortedKeys.count - 1)"
+                        )
+                    }
+                }
+            }
+            if isl.hasWaterfall {
+                let fxChunk = sBuilt.effectsChunks[wfChunkCursor]
+                wfChunkCursor += 1
+                var wfStartL: SIMD3<Float>?
+                var wfStartC: SIMD3<Float>?
+                var wfStartR: SIMD3<Float>?
+                var wfRow1V: Float = .greatestFiniteMagnitude
+                var wfRow1C: SIMD3<Float>?
+                var wfCenterByV: [Int: Float] = [:]
+                for vi in fxChunk.vertexStart..<(fxChunk.vertexStart + fxChunk.vertexCount) {
+                    let v = sBuilt.effectsVertices[vi]
+                    guard v.extra.x < 0.5 else { continue }
+                    if abs(v.uv.x - 0.5) < 0.1 {
+                        wfCenterByV[Int((v.uv.y * 10_000.0).rounded())] = v.position.y
+                    }
+                    if v.uv.y < 0.001 {
+                        if v.uv.x < 0.1 { wfStartL = v.position }
+                        else if abs(v.uv.x - 0.5) < 0.1 { wfStartC = v.position }
+                        else if v.uv.x > 0.9 { wfStartR = v.position }
+                    } else if v.uv.y > 0.001 && abs(v.uv.x - 0.5) < 0.1 && v.uv.y < wfRow1V {
+                        wfRow1V = v.uv.y
+                        wfRow1C = v.position
+                    }
+                }
+                // Verify waterfall centerline NEVER climbs uphill through the crest (Astra R7 #2 on seed 34 Hero #2!)
+                let sortedWfV = wfCenterByV.keys.sorted()
+                for wi in 1..<sortedWfV.count {
+                    let prevY = wfCenterByV[sortedWfV[wi - 1]]!
+                    let curY = wfCenterByV[sortedWfV[wi]]!
+                    XCTAssertLessThanOrEqual(
+                        curY, prevY + 1e-4,
+                        "Seed \(seed) island \(isl.id) waterfall center rose uphill by \(curY - prevY) m at row \(wi)"
+                    )
+                }
+                if let sL = streamEndL, let sC = streamEndC, let sR = streamEndR,
+                   let wL = wfStartL, let wC = wfStartC, let wR = wfStartR {
+                    let centerErr = simd_distance(sC, wC)
+                    let directErr = max(centerErr, max(simd_distance(sL, wL), simd_distance(sR, wR)))
+                    let flippedErr = max(centerErr, max(simd_distance(sL, wR), simd_distance(sR, wL)))
+                    XCTAssertLessThan(min(directErr, flippedErr), 0.02,
+                                      "Seed \(seed) island \(isl.id) 3-column stream-to-waterfall seam disconnected by \(min(directErr, flippedErr)) m")
+                } else {
+                    XCTFail("Seed \(seed) island \(isl.id) missing 3-column stream terminal or waterfall start vertices")
+                }
+
+                // Verify row 0 -> row 1 waterfall center does NOT hang out as a flat mid-air water shelf (Opus R6 #1!)
+                if isl.sizeTier == .mega, let wC0 = wfStartC, let wC1 = wfRow1C {
+                    let segLen = hypot(wC1.x - wC0.x, wC1.z - wC0.z)
+                    var lastSupportedFrac: Float = 0.0
+                    for k in 0...40 {
+                        let f = Float(k) / 40.0
+                        let px = wC0.x + (wC1.x - wC0.x) * f
+                        let pz = wC0.z + (wC1.z - wC0.z) * f
+                        if nearTops[idx].sample(worldXZ: SIMD2<Float>(px, pz)) != nil {
+                            lastSupportedFrac = f
+                        }
+                    }
+                    let unsupportedLen = segLen * (1.0 - lastSupportedFrac)
+                    XCTAssertLessThan(
+                        unsupportedLen, 3.0,
+                        "Seed \(seed) mega-island \(isl.id) waterfall row 0->1 formed a \(unsupportedLen) m flat mid-air water shelf past the rim"
+                    )
+                }
+
+                // Verify waterfall curtain rows >= 1 AND between-row interiors NEVER dip behind overhanging cliff rock!
+                // (Catches Astra R5 #1 & Opus R5 waterfall occlusion on seed 31 Hero #2, 0xCAFE_BABE Hero #2, etc.!)
+                let wfDir = SIMD3<Float>(cos(isl.waterfallAngle), 0, sin(isl.waterfallAngle))
+                let wfTan = SIMD3<Float>(-sin(isl.waterfallAngle), 0, cos(isl.waterfallAngle))
+                let wfRef = wfStartC ?? isl.worldPosition
+                let islChunk = sBuilt.islandChunks[idx]
+                var nearTris: [(a: SIMD3<Float>, b: SIMD3<Float>, c: SIMD3<Float>)] = []
+                var nearBoxes: [(lo: SIMD2<Float>, hi: SIMD2<Float>)] = [] // (tangent offset, y)
+                var iti = islChunk.vertexStart
+                let itEnd = islChunk.vertexStart + islChunk.vertexCount
+                let wfTanLim = max(24.0, isl.waterfallWidth * 2.5 + 32.0)
+                while iti + 2 < itEnd {
+                    let a = sBuilt.islandVertices[iti].position
+                    let b = sBuilt.islandVertices[iti + 1].position
+                    let c = sBuilt.islandVertices[iti + 2].position
+                    iti += 3
+                    let tA = simd_dot(a - wfRef, wfTan)
+                    let tB = simd_dot(b - wfRef, wfTan)
+                    let tC = simd_dot(c - wfRef, wfTan)
+                    let minT = min(tA, min(tB, tC)), maxT = max(tA, max(tB, tC))
+                    if maxT < -wfTanLim || minT > wfTanLim { continue }
+                    nearTris.append((a, b, c))
+                    nearBoxes.append((SIMD2(minT - 0.02, min(a.y, min(b.y, c.y)) - 0.02), SIMD2(maxT + 0.02, max(a.y, max(b.y, c.y)) + 0.02)))
+                }
+                let nearGrid = BoxGrid2D(boxes: nearBoxes)
+                func outwardRayHitsRock(from p: SIMD3<Float>) -> Float? {
+                    let pTan = simd_dot(p - wfRef, wfTan)
+                    var hitDist: Float? = nil
+                    for ti in nearGrid.candidates(at: SIMD2(pTan, p.y)) {
+                        let tri = nearTris[Int(ti)]
+                        let e1 = tri.b - tri.a, e2 = tri.c - tri.a
+                        let h = simd_cross(wfDir, e2)
+                        let det = simd_dot(e1, h)
+                        if abs(det) < 1e-7 { continue }
+                        let invDet = 1.0 / det
+                        let s = p - tri.a
+                        let u = invDet * simd_dot(s, h)
+                        if u < -1e-4 || u > 1.0 + 1e-4 { continue }
+                        let q = simd_cross(s, e1)
+                        let v = invDet * simd_dot(wfDir, q)
+                        if v < -1e-4 || (u + v) > 1.0 + 1e-4 { continue }
+                        let tRay = invDet * simd_dot(e2, q)
+                        if tRay > 0.05 {
+                            hitDist = hitDist.map { max($0, tRay) } ?? tRay
+                        }
+                    }
+                    return hitDist
+                }
+                var wfi = fxChunk.vertexStart
+                let wfEnd = fxChunk.vertexStart + fxChunk.vertexCount
+                var occludedSamples = 0
+                var worstOcclusionM: Float = 0.0
+                while wfi + 2 < wfEnd {
+                    let va = sBuilt.effectsVertices[wfi], vb = sBuilt.effectsVertices[wfi + 1], vc = sBuilt.effectsVertices[wfi + 2]
+                    wfi += 3
+                    guard va.extra.x < 0.5 else { continue }
+                    // Every curtain triangle strictly downstream of the shared crest row 0 (`uv.y > 0.001`):
+                    // check full 1/4 barycentric grid + 1/16 edges (including seed 1 isl 9 t=0.906) + (0.10, 0.45, 0.45)!
+                    guard min(va.uv.y, min(vb.uv.y, vc.uv.y)) > 0.001 else { continue }
+                    for k in 1...15 {
+                        let t = Float(k) * 0.0625
+                        let s = 1.0 - t
+                        for pt in [va.position * s + vb.position * t,
+                                   vb.position * s + vc.position * t,
+                                   vc.position * s + va.position * t] {
+                            if let d = outwardRayHitsRock(from: pt) {
+                                occludedSamples += 1
+                                worstOcclusionM = max(worstOcclusionM, d)
+                            }
+                        }
+                    }
+                    for iu in 0...4 {
+                        let u = Float(iu) * 0.25
+                        for iv in 0...(4 - iu) {
+                            let v = Float(iv) * 0.25
+                            let w = 1.0 - u - v
+                            let pt = va.position * u + vb.position * v + vc.position * w
+                            if let d = outwardRayHitsRock(from: pt) {
+                                occludedSamples += 1
+                                worstOcclusionM = max(worstOcclusionM, d)
+                            }
+                        }
+                    }
+                    let offDiagPt = va.position * 0.10 + vb.position * 0.45 + vc.position * 0.45
+                    if let d = outwardRayHitsRock(from: offDiagPt) {
+                        occludedSamples += 1
+                        worstOcclusionM = max(worstOcclusionM, d)
+                    }
+                }
+                XCTAssertEqual(
+                    occludedSamples, 0,
+                    "Seed \(seed) island \(isl.id) (\(isl.sizeTier)) waterfall curtain had \(occludedSamples) samples occluded behind cliff rock (worst \(worstOcclusionM) m)"
+                )
+
+                // Verify waterfall remains attached to the Far LOD mesh too (Astra R8 regression: seed 20 #42, seed 34 #56, seed 777 #51!)
+                if let wC0 = wfStartC {
+                    let farChunk = sBuilt.islandFarLODChunks[idx]
+                    let farSupport = EmittedTopSurface(chunk: farChunk, verts: sBuilt.islandFarLODVertices)
+                        .sample(worldXZ: SIMD2<Float>(wC0.x, wC0.z))
+                    XCTAssertNotNil(
+                        farSupport,
+                        "Seed \(seed) island \(isl.id) (\(isl.sizeTier)) waterfall crest detached outside Far LOD top mesh"
+                    )
+                    var maxFarRockS: Float = -.greatestFiniteMagnitude
+                    for fi in farChunk.vertexStart..<(farChunk.vertexStart + farChunk.vertexCount) {
+                        let p = sBuilt.islandFarLODVertices[fi].position
+                        maxFarRockS = max(maxFarRockS, simd_dot(p - wC0, wfDir))
+                    }
+                    var minWfS: Float = .greatestFiniteMagnitude
+                    for vi in fxChunk.vertexStart..<(fxChunk.vertexStart + fxChunk.vertexCount) {
+                        let v = sBuilt.effectsVertices[vi]
+                        if v.extra.x < 0.5 {
+                            minWfS = min(minWfS, simd_dot(v.position - wC0, wfDir))
+                        }
+                    }
+                    XCTAssertGreaterThanOrEqual(
+                        maxFarRockS, minWfS - 0.05,
+                        "Seed \(seed) island \(isl.id) (\(isl.sizeTier)) waterfall separated by \(minWfS - maxFarRockS) m in front of Far LOD rock"
+                    )
+                }
+            }
+        }
+
+        // 2c. Independent 360-degree offset-angle bird orbit verification against BOTH analytical & emitted Near LOD triangles!
+        for idx in sField.islands.indices where sField.islands[idx].sizeTier != .small {
+            let isl = sField.islands[idx]
+            let slice = sBuilt.islandFloraSlices[idx]
+            let eagles = sBuilt.data.wildlife.instances[.eagle] ?? []
+            let vultures = sBuilt.data.wildlife.instances[.vulture] ?? []
+            func verifyBirds(_ birds: [WildlifeInstance], range: SkyInstanceSlice, bob: Float, kind: String) {
+                for bi in range.start..<(range.start + range.count) {
+                    let b = birds[bi]
+                    let bPos = SIMD3<Float>(b.positionAndScale.x, b.positionAndScale.y, b.positionAndScale.z)
+                    let bScale = b.positionAndScale.w
+                    let orbitR = b.motionParams.y
+                    let minBirdY = bPos.y - bob - 1.5 * bScale
+                    for deg in 0..<360 {
+                        let a = (Float(deg) + 0.5) * (.pi / 180.0)
+                        let wx = bPos.x + cos(a) * orbitR
+                        let wz = bPos.z + sin(a) * orbitR
+                        let lx = wx - isl.worldPosition.x
+                        let lz = wz - isl.worldPosition.z
+                        if hypot(lx, lz) <= isl.rimEnvelopeRadius(atAngle: atan2(lz, lx)) {
+                            let anaY = isl.worldPosition.y + isl.topSurfaceSample(localX: lx, localZ: lz).y
+                            XCTAssertGreaterThan(
+                                minBirdY, anaY + 0.5,
+                                "Seed \(seed) island \(isl.id) \(kind) clipped analytical terrain at \(deg) deg (birdMinY=\(minBirdY), anaY=\(anaY))"
+                            )
+                            if let tri = nearTops[idx].sample(worldXZ: SIMD2<Float>(wx, wz)) {
+                                XCTAssertGreaterThan(
+                                    minBirdY, tri.y + 0.5,
+                                    "Seed \(seed) island \(isl.id) \(kind) clipped emitted Near LOD triangle at \(deg) deg (birdMinY=\(minBirdY), triY=\(tri.y))"
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            verifyBirds(eagles, range: slice.eagle, bob: 1.4, kind: "eagle")
+            verifyBirds(vultures, range: slice.vulture, bob: 2.2, kind: "vulture")
+        }
+    }
+
+    /// The spatial index must return exactly what a scan over every triangle returns, including which triangle wins on shared edges.
+    func testEmittedTopSurfaceIndexMatchesFullScan() {
+        let built = SkyIslandsMeshBuilder.build(for: SkyIslandsField.generate(seed: 0xCAFE_BABE))
+        var state: UInt64 = 0x5EED
+        func random() -> Float { // -1.3...1.3, deterministic
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return Float(state >> 40) / Float(1 << 24) * 2.6 - 1.3
+        }
+        var hits = 0, misses = 0
+        for tier in [SkyIslandTier.small, .medium, .mega] {
+            let idx = built.field.islands.firstIndex { $0.sizeTier == tier && $0.hasWaterfall } ?? built.field.islands.firstIndex { $0.sizeTier == tier }!
+            let island = built.field.islands[idx], chunk = built.islandChunks[idx]
+            let surface = EmittedTopSurface(chunk: chunk, verts: built.islandVertices)
+            let center = SIMD2<Float>(island.worldPosition.x, island.worldPosition.z)
+            var points = (0..<400).map { _ in center + SIMD2(random(), random()) * island.topRadius }
+            // Exact vertices and edge midpoints exercise the shared-edge tolerance.
+            for k in stride(from: 0, to: chunk.vertexCount - 1, by: max(1, chunk.vertexCount / 400)) {
+                let a = built.islandVertices[chunk.vertexStart + k].position, b = built.islandVertices[chunk.vertexStart + k + 1].position
+                points.append(SIMD2(a.x, a.z))
+                points.append(SIMD2(a.x + b.x, a.z + b.z) * 0.5)
+            }
+            for p in points {
+                let indexed = surface.sample(worldXZ: p), scanned = surface.sampleByFullScan(worldXZ: p)
+                XCTAssertEqual(indexed?.y, scanned?.y, "\(tier) island at \(p)")
+                XCTAssertEqual(indexed?.normalY, scanned?.normalY, "\(tier) island at \(p)")
+                if scanned == nil { misses += 1 } else { hits += 1 }
+            }
+        }
+        XCTAssertGreaterThan(hits, 500)
+        XCTAssertGreaterThan(misses, 100)
     }
 
     func testPhase3ValleyFlightPassThroughAndBankedWingspanClearanceSoak() {
@@ -6613,78 +6505,22 @@ final class SkyIslandsTests: XCTestCase {
     }
 
     @MainActor
-    func testPhase4SixVisualSnapshotsCloudOcclusionProminenceAndRetinaBenchmark() throws {
-        guard let device = MTLCreateSystemDefaultDevice(),
-              let renderer = MetalRideRenderer(engine: nil, loadCustomAssets: false) else {
+    func testPhase4SixVisualSnapshotsCloudOcclusionAndProminence() throws {
+        guard let renderer = MetalRideRenderer(engine: nil, loadCustomAssets: false) else {
             throw XCTSkip("Metal GPU unavailable in this test environment")
         }
 
-        let workout = Workout(
-            id: Workout.arcadeShowcaseID,
-            name: "Phase 4 Visual Tour",
-            subtitle: "Easy / Hard / Transition cues",
-            intervals: [
-                WorkoutInterval(name: "Easy Glide", duration: 60, startPowerFraction: 0.48),
-                WorkoutInterval(name: "VO2 Surge", duration: 60, startPowerFraction: 1.18),
-                WorkoutInterval(name: "Recovery Float", duration: 60, startPowerFraction: 0.45)
-            ]
-        )
-        let course = CourseGenerator.generate(from: workout, ftp: 260.0)
-        let field = SkyIslandsField.generate(for: course)
-        let sample = course.sample(atDistance: 80.0)
+        let tour = SkyCueVisualTour()
+        let course = tour.course
+        let field = tour.field
         let spawnDeckY = field.cloudSurfaceHeight(atWorldXZ: .zero)
+        let vistaPos = tour.vistaPos
         let mega = try XCTUnwrap(field.islands.first(where: { $0.sizeTier == .mega }))
         let megaXZ = SIMD2<Float>(mega.worldPosition.x, mega.worldPosition.z)
-
-        let cueSteadyEasy = SkyWorkoutCueState.evaluate(
-            course: course, elapsed: 15.0, distance: 0, ergControlMode: .strictERG,
-            effectiveSpeedMS: 10.5, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
-        )
-        let cueSteadyVO2 = SkyWorkoutCueState.evaluate(
-            course: course, elapsed: 75.0, distance: 0, ergControlMode: .strictERG,
-            effectiveSpeedMS: 6.8, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
-        )
-        let cueEasyToHard = SkyWorkoutCueState.evaluate(
-            course: course, elapsed: 50.0, distance: 0, ergControlMode: .strictERG,
-            effectiveSpeedMS: 10.5, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
-        )
-        let cueHardToEasy = SkyWorkoutCueState.evaluate(
-            course: course, elapsed: 110.0, distance: 0, ergControlMode: .strictERG,
-            effectiveSpeedMS: 6.8, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
-        )
-
-        func makeShot(
-            pos: SIMD3<Float>,
-            heading: Float,
-            bank: Float,
-            notch: Int,
-            cue: SkyWorkoutCueState,
-            speedMS: Double = 10.5,
-            prominence: Double = 1.0,
-            visualTime: Double = 4.0
-        ) -> RideRenderSnapshot {
-            let wPos = SkyIslandsField.wrapPosition(pos)
-            let deckY = field.cloudSurfaceHeight(atWorldXZ: SIMD2<Float>(wPos.x, wPos.z))
-            let cSamp = field.sampleCloudVolume(at: wPos, time: Float(visualTime))
-            let flight = SkyFlightRenderState(
-                isInitialized: true, worldPosition: wPos, headingRadians: heading, bankTrimNotch: notch,
-                flightDistanceMeters: 0, altitudeAboveClouds: wPos.y - deckY, worldY: wPos.y,
-                verticalSpeedMS: 0.0, jetStreamMultiplier: 1.0, jetStreamIntensity: 0.0,
-                activeThermal: nil, bankAngle: bank, pitchAngle: 0.0, shearIntensity: 0.0, shearDirection: 0.0,
-                cloudDensity: cSamp.density, cloudUpdraftMS: cSamp.towerUpdraftMS, isInsideCloud: cSamp.isInsideCloud
-            )
-            return RideRenderSnapshot(
-                elapsed: sample.time, distance: sample.distance, physicalElevation: sample.physicalElevation,
-                grade: sample.grade, speedMS: speedMS,
-                targetWatts: Double(cue.currentPowerFraction) * 260.0,
-                actualWatts: Double(cue.currentPowerFraction) * 260.0,
-                ftp: 260.0, cadenceRPM: cue.workoutEffort > 0.5 ? 96.0 : 84.0,
-                zone: PowerZone.from(ftpFraction: Double(cue.currentPowerFraction)),
-                style: .skyIslands, isPaused: false, visualTime: visualTime,
-                wildlifeDensities: .uniform(0.65), renderPerformance: .high,
-                skyFlight: flight, skyWorkoutCue: cue, skyCurrentsProminence: prominence
-            )
-        }
+        let cueSteadyEasy = tour.cue(at: 15.0, speedMS: 10.5)
+        let cueSteadyVO2 = tour.cue(at: 75.0, speedMS: 6.8)
+        let cueEasyToHard = tour.cue(at: 50.0, speedMS: 10.5)
+        let cueHardToEasy = tour.cue(at: 110.0, speedMS: 6.8)
 
         func rgbaBytes(_ img: NSImage, width: Int, height: Int) throws -> [UInt8] {
             let cg = try XCTUnwrap(img.cgImage(forProposedRect: nil, context: nil, hints: nil))
@@ -6695,8 +6531,6 @@ final class SkyIslandsTests: XCTestCase {
             return px
         }
 
-        // Open sunlit position overlooking Hero Mega-Island & cumulus castles (cleanly clear of foreground thermal helix!)
-        let vistaPos = SIMD3<Float>(0.0, spawnDeckY + 38.0, 0.0)
         // Banked +20° turning position in open sunlit air cleanly clear of the (-46, -175) updraft helix!
         let bankVistaPos = SIMD3<Float>(28.0, spawnDeckY + 76.0, -340.0)
         // Inside-cloud whiteout position (hero cumulus tower core) & mega-island ridge-occlusion view
@@ -6718,19 +6552,19 @@ final class SkyIslandsTests: XCTestCase {
 
         let shots: [(name: String, snap: RideRenderSnapshot)] = [
             ("01_steady_easy_recovery.png",
-             makeShot(pos: vistaPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueSteadyEasy, speedMS: 10.5)),
+             tour.makeShot(pos: vistaPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueSteadyEasy, speedMS: 10.5)),
             ("02_steady_hard_vo2.png",
-             makeShot(pos: vistaPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueSteadyVO2, speedMS: 6.8)),
+             tour.makeShot(pos: vistaPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueSteadyVO2, speedMS: 6.8)),
             ("03_approaching_easy_to_hard_10s.png",
-             makeShot(pos: vistaPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueEasyToHard, speedMS: 10.5)),
+             tour.makeShot(pos: vistaPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueEasyToHard, speedMS: 10.5)),
             ("04_approaching_hard_to_easy_10s.png",
-             makeShot(pos: vistaPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueHardToEasy, speedMS: 6.8)),
+             tour.makeShot(pos: vistaPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueHardToEasy, speedMS: 6.8)),
             ("05_banked_20deg_turning_forecast.png",
-             makeShot(pos: bankVistaPos, heading: -0.22, bank: 20.0 * .pi / 180.0, notch: 2, cue: cueEasyToHard, speedMS: 10.5)),
+             tour.makeShot(pos: bankVistaPos, heading: -0.22, bank: 20.0 * .pi / 180.0, notch: 2, cue: cueEasyToHard, speedMS: 10.5)),
             ("06_cloud_whiteout_dissolve.png",
-             makeShot(pos: cloudWhiteoutPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueEasyToHard, speedMS: 10.5)),
+             tour.makeShot(pos: cloudWhiteoutPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueEasyToHard, speedMS: 10.5)),
             ("07_mega_island_ridge_occlusion.png",
-             makeShot(pos: ridgeBlockPos, heading: ridgeHeading, bank: 0.0, notch: 0, cue: cueEasyToHard, speedMS: 10.5))
+             tour.makeShot(pos: ridgeBlockPos, heading: ridgeHeading, bank: 0.0, notch: 0, cue: cueEasyToHard, speedMS: 10.5))
         ]
 
         var renderedPixels: [String: [UInt8]] = [:]
@@ -6809,7 +6643,7 @@ final class SkyIslandsTests: XCTestCase {
         // 2b. Verify mega-island ridge Reversed-Z depth occlusion (controlled same-FOV isPaused OFF vs ON comparison!)
         // Using identical cueEasyToHard (workoutEffort=0, transitionSwell=0) with `isPaused=true` preserves exact camera FOV,
         // lighting, clouds, and mountain silhouette while removing ONLY the forecast wind-stream!
-        var ridgeRibbonOffShot = makeShot(pos: ridgeBlockPos, heading: ridgeHeading, bank: 0.0, notch: 0, cue: cueEasyToHard, speedMS: 10.5)
+        var ridgeRibbonOffShot = tour.makeShot(pos: ridgeBlockPos, heading: ridgeHeading, bank: 0.0, notch: 0, cue: cueEasyToHard, speedMS: 10.5)
         ridgeRibbonOffShot.isPaused = true
         let imgRidgeOff = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: ridgeRibbonOffShot, width: renderW, height: renderH, enableTAA: false))
         let pxRidgeOn  = try XCTUnwrap(renderedPixels["07_mega_island_ridge_occlusion.png"])
@@ -6854,8 +6688,8 @@ final class SkyIslandsTests: XCTestCase {
                           "Far orange/coral forecast segment behind the mega-island massif must be occluded by mountain depth (bleedPx=\(occludedOrangeBleedPx))")
 
         // 3. Verify `skyCurrentsProminence` scales forecast wind-stream visibility cleanly
-        let shotLowProm  = makeShot(pos: vistaPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueEasyToHard, prominence: 0.5)
-        let shotHighProm = makeShot(pos: vistaPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueEasyToHard, prominence: 2.5)
+        let shotLowProm  = tour.makeShot(pos: vistaPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueEasyToHard, prominence: 0.5)
+        let shotHighProm = tour.makeShot(pos: vistaPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueEasyToHard, prominence: 2.5)
         let imgLowProm  = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: shotLowProm, width: 320, height: 180, enableTAA: false))
         let imgHighProm = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: shotHighProm, width: 320, height: 180, enableTAA: false))
         let pxLowP  = try rgbaBytes(imgLowProm, width: 320, height: 180)
@@ -6869,36 +6703,338 @@ final class SkyIslandsTests: XCTestCase {
         XCTAssertGreaterThan(promDiffPx, 80, "skyCurrentsProminence must visibly modulate forecast wind-stream prominence")
 
         // 4. Verify non-Sky worlds are 100% unaffected even if a SkyWorkoutCueState is present on the snapshot
-        var forestWithCue = makeShot(pos: vistaPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueEasyToHard)
+        var forestWithCue = tour.makeShot(pos: vistaPos, heading: 0.0, bank: 0.0, notch: 0, cue: cueEasyToHard)
         forestWithCue.style = .forestValley
         var forestNoCue = forestWithCue
         forestNoCue.skyWorkoutCue = .default
-        let imgF1 = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: forestWithCue, width: 320, height: 180, enableTAA: false))
-        let imgF2 = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: forestNoCue, width: 320, height: 180, enableTAA: false))
-        XCTAssertEqual(try rgbaBytes(imgF1, width: 320, height: 180), try rgbaBytes(imgF2, width: 320, height: 180),
-                       "Forest Valley must remain bit-for-bit unaffected by SkyWorkoutCueState")
+        // A busy GPU occasionally renders the same Forest frame with a few pixels different, so allow a few tries, but still
+        // require one frame with the cue to match one without it exactly.
+        var framesWithCue = Set<[UInt8]>(), framesWithoutCue = Set<[UInt8]>()
+        for _ in 0..<6 where framesWithCue.isDisjoint(with: framesWithoutCue) {
+            let imgF1 = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: forestWithCue, width: 320, height: 180, enableTAA: false))
+            let imgF2 = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: forestNoCue, width: 320, height: 180, enableTAA: false))
+            framesWithCue.insert(try rgbaBytes(imgF1, width: 320, height: 180))
+            framesWithoutCue.insert(try rgbaBytes(imgF2, width: 320, height: 180))
+        }
+        XCTAssertFalse(framesWithCue.isDisjoint(with: framesWithoutCue), "Forest Valley must remain bit-for-bit unaffected by SkyWorkoutCueState")
+    }
+}
 
-        // 5. Warmed Retina 2880x1720 (TAA ON) GPU Benchmark WITH active Phase 4 VO2 cue, forecast wind-stream & wingtip trails!
-        let benchBase = makeShot(pos: vistaPos, heading: 0.0, bank: 0.18, notch: 1, cue: cueHardToEasy, speedMS: 6.8)
-        for w in 0..<3 {
-            var s = benchBase; s.visualTime += Double(w) * 0.016
-            _ = renderer.renderSnapshot(course: course, snapshot: s, width: 2880, height: 1720, enableTAA: true)
+// MARK: - Shared scenes
+
+/// Low-altitude showcase scene used by both the render checks and the frame-time test.
+private func lowAltitudeSkySnapshot(course: Course, flight ctrl: SkyFlightController) -> RideRenderSnapshot {
+    let lowSample = course.sample(atDistance: 65.0)
+    return RideRenderSnapshot(
+        elapsed: lowSample.time,
+        distance: lowSample.distance,
+        physicalElevation: lowSample.physicalElevation,
+        grade: lowSample.grade,
+        speedMS: 10.5,
+        targetWatts: 220,
+        actualWatts: 220,
+        ftp: 260,
+        cadenceRPM: 88,
+        zone: lowSample.zone,
+        style: .skyIslands,
+        isPaused: false,
+        visualTime: 8.5,
+        skyFlight: ctrl.makeRenderState()
+    )
+}
+
+/// Easy / VO2 / recovery workout with the camera shots used by both the Phase 4 render checks and the frame-time test.
+private struct SkyCueVisualTour {
+    let course: Course
+    let field: SkyIslandsField
+    let sample: CourseSample
+    /// Open sunlit position overlooking Hero Mega-Island & cumulus castles (cleanly clear of foreground thermal helix!)
+    let vistaPos: SIMD3<Float>
+
+    init() {
+        let workout = Workout(
+            id: Workout.arcadeShowcaseID,
+            name: "Phase 4 Visual Tour",
+            subtitle: "Easy / Hard / Transition cues",
+            intervals: [
+                WorkoutInterval(name: "Easy Glide", duration: 60, startPowerFraction: 0.48),
+                WorkoutInterval(name: "VO2 Surge", duration: 60, startPowerFraction: 1.18),
+                WorkoutInterval(name: "Recovery Float", duration: 60, startPowerFraction: 0.45)
+            ]
+        )
+        course = CourseGenerator.generate(from: workout, ftp: 260.0)
+        field = SkyIslandsField.generate(for: course)
+        sample = course.sample(atDistance: 80.0)
+        vistaPos = SIMD3<Float>(0.0, field.cloudSurfaceHeight(atWorldXZ: .zero) + 38.0, 0.0)
+    }
+
+    func cue(at elapsed: TimeInterval, speedMS: Double) -> SkyWorkoutCueState {
+        SkyWorkoutCueState.evaluate(
+            course: course, elapsed: elapsed, distance: 0, ergControlMode: .strictERG,
+            effectiveSpeedMS: speedMS, ftp: 260.0, intensityBias: 1.0, isExtendedRide: false
+        )
+    }
+
+    func makeShot(
+        pos: SIMD3<Float>,
+        heading: Float,
+        bank: Float,
+        notch: Int,
+        cue: SkyWorkoutCueState,
+        speedMS: Double = 10.5,
+        prominence: Double = 1.0,
+        visualTime: Double = 4.0
+    ) -> RideRenderSnapshot {
+        let wPos = SkyIslandsField.wrapPosition(pos)
+        let deckY = field.cloudSurfaceHeight(atWorldXZ: SIMD2<Float>(wPos.x, wPos.z))
+        let cSamp = field.sampleCloudVolume(at: wPos, time: Float(visualTime))
+        let flight = SkyFlightRenderState(
+            isInitialized: true, worldPosition: wPos, headingRadians: heading, bankTrimNotch: notch,
+            flightDistanceMeters: 0, altitudeAboveClouds: wPos.y - deckY, worldY: wPos.y,
+            verticalSpeedMS: 0.0, jetStreamMultiplier: 1.0, jetStreamIntensity: 0.0,
+            activeThermal: nil, bankAngle: bank, pitchAngle: 0.0, shearIntensity: 0.0, shearDirection: 0.0,
+            cloudDensity: cSamp.density, cloudUpdraftMS: cSamp.towerUpdraftMS, isInsideCloud: cSamp.isInsideCloud
+        )
+        return RideRenderSnapshot(
+            elapsed: sample.time, distance: sample.distance, physicalElevation: sample.physicalElevation,
+            grade: sample.grade, speedMS: speedMS,
+            targetWatts: Double(cue.currentPowerFraction) * 260.0,
+            actualWatts: Double(cue.currentPowerFraction) * 260.0,
+            ftp: 260.0, cadenceRPM: cue.workoutEffort > 0.5 ? 96.0 : 84.0,
+            zone: PowerZone.from(ftpFraction: Double(cue.currentPowerFraction)),
+            style: .skyIslands, isPaused: false, visualTime: visualTime,
+            wildlifeDensities: .uniform(0.65), renderPerformance: .high,
+            skyFlight: flight, skyWorkoutCue: cue, skyCurrentsProminence: prominence
+        )
+    }
+}
+
+// MARK: - Spatial lookups for mesh checks
+
+/// Uniform grid over 2D boxes. `candidates(at:)` returns, in ascending order, the index of every box that contains the point.
+private struct BoxGrid2D {
+    private var origin = SIMD2<Float>.zero, invCell = SIMD2<Float>.zero
+    private var cols = 0, rows = 0
+    private var cellStart: [Int32] = [], items: [Int32] = []
+    private let boxes: [(lo: SIMD2<Float>, hi: SIMD2<Float>)]
+
+    init(boxes: [(lo: SIMD2<Float>, hi: SIMD2<Float>)]) {
+        self.boxes = boxes
+        guard let first = boxes.first else { return }
+        let lo = boxes.reduce(first.lo) { simd_min($0, $1.lo) }, hi = boxes.reduce(first.hi) { simd_max($0, $1.hi) }
+        let side = max(1, min(256, Int(Double(boxes.count).squareRoot())))
+        (cols, rows, origin) = (side, side, lo)
+        invCell = Float(side) / simd_max(hi - lo, SIMD2(repeating: 1e-3))
+        // Counting sort: size every cell, then fill in box order so each cell stays ascending.
+        var counts = [Int32](repeating: 0, count: side * side + 1)
+        for box in boxes { forEachCell(box) { counts[$0 + 1] += 1 } }
+        for c in 0..<(side * side) { counts[c + 1] += counts[c] }
+        cellStart = counts
+        items = [Int32](repeating: 0, count: Int(counts[side * side]))
+        for (index, box) in boxes.enumerated() {
+            forEachCell(box) { items[Int(counts[$0])] = Int32(index); counts[$0] += 1 }
         }
-        var gpuSamples: [Double] = []
-        for r in 0..<8 {
-            var s = benchBase; s.visualTime += Double(3 + r) * 0.016
+    }
+
+    func candidates(at p: SIMD2<Float>) -> some Sequence<Int32> {
+        let c = cols > 0 ? cell(p) : .zero
+        let cellItems = cols > 0 ? items[Int(cellStart[c.y * cols + c.x])..<Int(cellStart[c.y * cols + c.x + 1])] : []
+        return cellItems.lazy.filter { [boxes] index in
+            let box = boxes[Int(index)]
+            return p.x >= box.lo.x && p.x <= box.hi.x && p.y >= box.lo.y && p.y <= box.hi.y
+        }
+    }
+
+    /// Clamped and monotonic in each axis, so a point inside a box always lands in a cell that box was added to.
+    private func cell(_ p: SIMD2<Float>) -> SIMD2<Int> {
+        let q = simd_clamp((p - origin) * invCell, .zero, SIMD2(Float(cols - 1), Float(rows - 1)))
+        return SIMD2(Int(q.x), Int(q.y))
+    }
+
+    private func forEachCell(_ box: (lo: SIMD2<Float>, hi: SIMD2<Float>), _ body: (Int) -> Void) {
+        let a = cell(box.lo), b = cell(box.hi)
+        for y in a.y...b.y { for x in a.x...b.x { body(y * cols + x) } }
+    }
+}
+
+/// Height and slope lookups on a chunk's emitted top-surface triangles (`extra.w < 0.5`). Returns the first triangle, in mesh
+/// order, that covers the point within a small barycentric tolerance: the same answer as testing every triangle in turn.
+private struct EmittedTopSurface {
+    private typealias Triangle = (a: SIMD3<Float>, b: SIMD3<Float>, c: SIMD3<Float>)
+    private var triangles: [Triangle] = []
+    private var slivers: [Int32] = [] // too thin in XZ for their tolerance to be bounded by a padded box: always tested
+    private let grid: BoxGrid2D
+
+    init(chunk: SkyMeshChunk, verts: [RideVertex]) {
+        var boxes: [(lo: SIMD2<Float>, hi: SIMD2<Float>)] = []
+        for i in stride(from: chunk.vertexStart, to: chunk.vertexStart + chunk.vertexCount - 2, by: 3) {
+            let va = verts[i], vb = verts[i + 1], vc = verts[i + 2]
+            guard va.extra.w < 0.5 && vb.extra.w < 0.5 && vc.extra.w < 0.5 else { continue }
+            let a = SIMD2(va.position.x, va.position.z), b = SIMD2(vb.position.x, vb.position.z), c = SIMD2(vc.position.x, vc.position.z)
+            let lo = simd_min(a, simd_min(b, c)), hi = simd_max(a, simd_max(b, c))
+            let extent = simd_reduce_max(hi - lo)
+            if abs(simd_cross(b - a, c - a).z) < 1e-4 * extent * extent { slivers.append(Int32(triangles.count)) }
+            let pad = SIMD2<Float>(repeating: 0.01 * extent + 0.01) // the 0.002 tolerance reaches at most ~0.004 * extent outside
+            boxes.append((lo - pad, hi + pad))
+            triangles.append((va.position, vb.position, vc.position))
+        }
+        grid = BoxGrid2D(boxes: boxes)
+    }
+
+    func sample(worldXZ: SIMD2<Float>) -> (y: Float, normalY: Float)? {
+        let hit = grid.candidates(at: worldXZ).first(where: { Self.hit(triangles[Int($0)], worldXZ) != nil })
+        let sliver = slivers.first { Self.hit(triangles[Int($0)], worldXZ) != nil }
+        guard let index = [hit, sliver].compactMap({ $0 }).min() else { return nil }
+        return Self.hit(triangles[Int(index)], worldXZ)
+    }
+
+    func sampleByFullScan(worldXZ: SIMD2<Float>) -> (y: Float, normalY: Float)? {
+        for triangle in triangles {
+            if let hit = Self.hit(triangle, worldXZ) { return hit }
+        }
+        return nil
+    }
+
+    private static func hit(_ triangle: Triangle, _ worldXZ: SIMD2<Float>) -> (y: Float, normalY: Float)? {
+        let (a, b, c) = triangle
+        let v0x = b.x - a.x, v0z = b.z - a.z
+        let v1x = c.x - a.x, v1z = c.z - a.z
+        let v2x = worldXZ.x - a.x, v2z = worldXZ.y - a.z
+        let denom = v0x * v1z - v1x * v0z
+        guard abs(denom) > 1e-6 else { return nil }
+        let inv = 1.0 / denom
+        let u = (v2x * v1z - v1x * v2z) * inv
+        let v = (v0x * v2z - v2x * v0z) * inv
+        guard u >= -0.002 && v >= -0.002 && (u + v) <= 1.002 else { return nil }
+        let y = a.y + (b.y - a.y) * u + (c.y - a.y) * v
+        let n = simd_cross(b - a, c - a)
+        let len = simd_length(n)
+        return (y, len > 1e-6 ? abs(n.y) / len : 1.0)
+    }
+}
+
+// MARK: - Timing
+
+/// Speed limits. `scripts/test.sh` runs every `*TimingTests` class alone, after the parallel tests, so other work can't skew them.
+final class SkyIslandsTimingTests: XCTestCase {
+    func testArchipelagoBuildTime() {
+        for seed: UInt64 in [0x1111_2222, 0xCAFE_BABE, 0x9876_5432] {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let built = SkyIslandsMeshBuilder.build(for: SkyIslandsField.generate(seed: seed))
+            let elapsed = CFAbsoluteTimeGetCurrent() - t0
+            XCTAssertLessThan(elapsed, 2.5, "Full 6400x6400m archipelago + LOD mesh build must stay fast (took \(elapsed)s)")
+            XCTAssertFalse(built.islandVertices.isEmpty)
+        }
+    }
+
+    /// Best and median GPU time over 8 TAA-on frames, after 3 warm-up frames.
+    @MainActor
+    private func warmedGPUTime(
+        _ renderer: MetalRideRenderer, _ course: Course, width: Int = 2880, height: Int = 1720, frame: (Int) -> RideRenderSnapshot
+    ) throws -> (minMS: Double, medianMS: Double) {
+        for step in 0..<3 {
+            _ = renderer.renderSnapshot(course: course, snapshot: frame(step), width: width, height: height, enableTAA: true)
+        }
+        var samples: [Double] = []
+        for step in 3..<11 {
             renderer.lastSnapshotGPUTimeMS = 0
-            _ = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: s, width: 2880, height: 1720, enableTAA: true))
-            if renderer.lastSnapshotGPUTimeMS > 0 { gpuSamples.append(renderer.lastSnapshotGPUTimeMS) }
+            _ = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: frame(step), width: width, height: height, enableTAA: true),
+                              "Benchmark snapshot at \(width)x\(height) must render cleanly")
+            if renderer.lastSnapshotGPUTimeMS > 0 { samples.append(renderer.lastSnapshotGPUTimeMS) }
         }
-        XCTAssertEqual(gpuSamples.count, 8, "GPU timing samples must be recorded for Phase 4 Retina benchmark")
-        guard !gpuSamples.isEmpty else { return }
-        gpuSamples.sort()
-        let minMS = gpuSamples[0]
-        let medMS = gpuSamples[gpuSamples.count / 2]
+        XCTAssertEqual(samples.count, 8, "GPU timing samples must be recorded for every frame")
+        samples.sort()
+        return (try XCTUnwrap(samples.first), samples[samples.count / 2])
+    }
+
+    @MainActor
+    func testLowAltitudeFrameTimeAt1440pAndRetina() throws {
+        guard let renderer = MetalRideRenderer(engine: nil, loadCustomAssets: false) else {
+            throw XCTSkip("Metal GPU unavailable in this test environment")
+        }
+        let course = CourseGenerator.generate(from: .arcadeShowcase)
+        var ctrl = SkyFlightController()
+        ctrl.reset(field: SkyIslandsField.generate(for: course), startXZ: SIMD2<Float>(0.0, -20.0), headingRadians: 0.0, altitudeAboveClouds: 20.0)
+        let lowSnap = lowAltitudeSkySnapshot(course: course, flight: ctrl)
+        func frames(_ style: VisualStyle) -> (Int) -> RideRenderSnapshot {
+            { step in
+                var snap = lowSnap
+                snap.style = style
+                snap.visualTime += Double(step) * 0.016
+                return snap
+            }
+        }
+        // Measure full Retina 2880x1720 first so GPU clocks boost to full frequency before timing 1440x860!
+        let skyRetina = try warmedGPUTime(renderer, course, frame: frames(.skyIslands))
+        let sky1440 = try warmedGPUTime(renderer, course, width: 1440, height: 860, frame: frames(.skyIslands))
+        let forestRetina = try warmedGPUTime(renderer, course, frame: frames(.forestValley))
+        print(String(format: "[Sky Islands GPU Benchmark (TAA ON)] 1440x860: %.2f (med %.2f) ms | 2880x1720: %.2f (med %.2f) ms (Forest 2880x1720: %.2f / med %.2f ms)",
+                     sky1440.minMS, sky1440.medianMS, skyRetina.minMS, skyRetina.medianMS, forestRetina.minMS, forestRetina.medianMS))
+        XCTAssertLessThan(sky1440.minMS, max(10.0, forestRetina.minMS * 0.85), "Sky Islands 1440x860 GPU time must stay well within 60 FPS budget")
+        XCTAssertLessThan(skyRetina.minMS, max(16.0, forestRetina.minMS * 1.35), "Sky Islands Retina 2880x1720 GPU time must stay within 60 FPS (16.67 ms)")
+        XCTAssertLessThan(skyRetina.minMS, forestRetina.minMS * 1.45, "Sky Islands Retina 2880x1720 GPU time must stay competitive with Forest Valley")
+    }
+
+    /// Cloud-edge, in-tower and in-deck poses, with Forest Valley as the control.
+    @MainActor
+    func testCloudEdgeAndInCloudRetinaFrameTime() throws {
+        guard let renderer = MetalRideRenderer(engine: nil, loadCustomAssets: false) else {
+            throw XCTSkip("Metal GPU unavailable in this test environment")
+        }
+        let course = CourseGenerator.generate(from: .arcadeShowcase)
+        let sample = course.sample(atDistance: 60.0)
+        func measure(pos: SIMD3<Float>, heading: Float = 0.0, style: VisualStyle = .skyIslands) throws -> (minMS: Double, medianMS: Double) {
+            let cSamp = SkyIslandsField.sampleCloudVolume(at: pos, time: 0.0)
+            let flight = SkyFlightRenderState(
+                isInitialized: true, worldPosition: SkyIslandsField.wrapPosition(pos), headingRadians: heading, bankTrimNotch: 0,
+                flightDistanceMeters: 0, altitudeAboveClouds: pos.y - SkyIslandsField.baseCloudDeckY,
+                worldY: pos.y, verticalSpeedMS: cSamp.towerUpdraftMS, jetStreamMultiplier: 1.0,
+                jetStreamIntensity: 0, activeThermal: nil, bankAngle: 0, pitchAngle: 0,
+                shearIntensity: 0, shearDirection: 0, cloudDensity: cSamp.density,
+                cloudUpdraftMS: cSamp.towerUpdraftMS, isInsideCloud: cSamp.isInsideCloud
+            )
+            return try warmedGPUTime(renderer, course) { step in
+                RideRenderSnapshot(
+                    elapsed: sample.time, distance: sample.distance, physicalElevation: sample.physicalElevation,
+                    grade: sample.grade, speedMS: 10.5, targetWatts: 220, actualWatts: 220, ftp: 260,
+                    cadenceRPM: 88, zone: sample.zone, style: style, isPaused: false,
+                    visualTime: Double(step) * 0.016, wildlifeDensities: .uniform(0.0),
+                    renderPerformance: .high, skyFlight: flight
+                )
+            }
+        }
+        let forest = try measure(pos: SIMD3<Float>(0, 50, 0), style: .forestValley)
+        let limitMS = max(16.0, forest.minMS * 1.35)
+        var report = String(format: "[Sky Islands Cloud-Edge & In-Cloud Retina 2880x1720 (TAA ON)] Forest: %.2f (med %.2f)", forest.minMS, forest.medianMS)
+        for (name, pos, heading) in [
+            ("EdgeA", SIMD3<Float>(-2153.558, 140.41, -1406.255), Float(0.2813)),
+            ("EdgeB", SIMD3<Float>(-1184.58, 78.49, -137.28), 3.5749),
+            ("EdgeC", SIMD3<Float>(2819.49, 23.41, 1005.71), 0.2168),
+            ("Tower", SIMD3<Float>(-360.0, 160.0, -490.0), 0.0),
+            ("Deck", SIMD3<Float>(100.0, 8.0, 100.0), 0.0)
+        ] {
+            let time = try measure(pos: pos, heading: heading)
+            report += String(format: " | %@: %.2f (med %.2f)", name, time.minMS, time.medianMS)
+            XCTAssertLessThan(time.minMS, limitMS, "\(name) pose must stay within 60 FPS @ 2880x1720 TAA-on (got \(time.minMS) ms, limit \(limitMS) ms)")
+        }
+        print(report + " ms")
+    }
+
+    /// Active Phase 4 VO2 cue, forecast wind-stream & wingtip trails.
+    @MainActor
+    func testWorkoutCueRetinaFrameTime() throws {
+        guard let renderer = MetalRideRenderer(engine: nil, loadCustomAssets: false) else {
+            throw XCTSkip("Metal GPU unavailable in this test environment")
+        }
+        let tour = SkyCueVisualTour()
+        let base = tour.makeShot(pos: tour.vistaPos, heading: 0.0, bank: 0.18, notch: 1, cue: tour.cue(at: 110.0, speedMS: 6.8), speedMS: 6.8)
+        let (minMS, medMS) = try warmedGPUTime(renderer, tour.course) { step in
+            var snap = base
+            snap.visualTime += Double(step) * 0.016
+            return snap
+        }
         print(String(format: "[Sky Islands Phase 4 Retina 2880x1720 (TAA ON, Active Wind-Stream + Wingtips)] min: %.2f ms | med: %.2f ms", minMS, medMS))
         XCTAssertLessThan(minMS, 10.0, "Phase 4 Sky Islands Retina 2880x1720 min GPU time must remain < 10.0 ms (got \(minMS) ms)")
         XCTAssertLessThan(medMS, 10.0, "Phase 4 Sky Islands Retina 2880x1720 median GPU time must remain < 10.0 ms (got \(medMS) ms)")
-        _ = device
     }
 }

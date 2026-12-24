@@ -23,7 +23,7 @@ Options:
   --dir <path>        Override target releases directory.
                       (Default: $RIDE_RELEASES_DIR or iCloud Drive/RideReleases)
   --keep <count>      Number of recent release archives to retain (default: 5).
-  --skip-tests        Skip running `swift test -c release` before publishing.
+  --skip-tests        Skip running `./scripts/test.sh` before publishing.
   -h, --help          Show this help message.
 
 Environment:
@@ -186,7 +186,7 @@ fi
 
 if [[ "$SKIP_TESTS" != true ]]; then
     echo "Running release tests..."
-    swift test --package-path "$ROOT_DIR" -c release
+    "$ROOT_DIR/scripts/test.sh"
 fi
 
 APP_DIR="$ROOT_DIR/build/Ride.app"

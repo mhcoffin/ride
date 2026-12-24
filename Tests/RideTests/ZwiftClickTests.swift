@@ -1,8 +1,8 @@
 import XCTest
 @testable import Ride
 
-final class ZwiftClickTests: XCTestCase {
-    private func makeIsolatedDefaults() -> UserDefaults {
+private extension XCTestCase {
+    func makeIsolatedDefaults() -> UserDefaults {
         let suite = "com.ride.tests.zwiftclick.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
@@ -13,7 +13,7 @@ final class ZwiftClickTests: XCTestCase {
     }
 
     @MainActor
-    private func makeIsolatedEngine(
+    func makeIsolatedEngine(
         workout: Workout = .arcadeShowcase,
         startPlaying: Bool = true,
         persistTrainerMode: Bool = false,
@@ -38,7 +38,9 @@ final class ZwiftClickTests: XCTestCase {
             appSupportDirectory: dir.appendingPathComponent("AppSupport", isDirectory: true)
         )
     }
+}
 
+final class ZwiftClickTests: XCTestCase {
     private func encodeActiveLowReport(_ pressed: UInt32) -> Data {
         var value = ~pressed
         var data = Data([0x23, 0x08])
@@ -93,82 +95,6 @@ final class ZwiftClickTests: XCTestCase {
         XCTAssertNil(ClickButtons.decode(Data([0xff, 3, 0])))
         XCTAssertNil(ClickButtons.decode(Data([0x23, 8, 0xff, 0xdf])))
         XCTAssertNil(ClickButtons.decode(Data([0x23, 8, 0xff, 0xff, 0xff, 0xff, 16])))
-    }
-
-    @MainActor
-    func testLostReleaseExpiresAndSuppressesRepeatedDiscreteActionUntilHardwareRelease() async throws {
-        let defaults = makeIsolatedDefaults()
-        let engine = makeIsolatedEngine(startPlaying: true, persistTrainerMode: false, userDefaults: defaults)
-        let click = ZwiftClickController()
-
-        // Press Pause (buttonB) and verify it pauses once.
-        click.updateButtons(.buttonB, for: .right)
-        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
-        XCTAssertEqual(click.buttons, .buttonB)
-        XCTAssertFalse(engine.isPlaying)
-
-        // After 1s without repeat reports (radio dropout), held state expires so camera/highlights drop.
-        try await Task.sleep(for: .milliseconds(1200))
-        XCTAssertEqual(click.buttons, [])
-        XCTAssertTrue(click.suppressedDiscreteButtons.contains(.buttonB))
-        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
-        XCTAssertFalse(engine.isPlaying)
-
-        // When the pod recovers while still holding the same button, Pause must NOT re-trigger.
-        click.updateButtons(.buttonB, for: .right)
-        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
-        XCTAssertEqual(click.buttons, .buttonB)
-        XCTAssertFalse(engine.isPlaying)
-
-        // Explicit hardware release clears suppression, so a subsequent fresh press resumes cleanly.
-        click.updateButtons([], for: .right)
-        XCTAssertEqual(click.suppressedDiscreteButtons, [])
-        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
-        click.updateButtons(.buttonB, for: .right)
-        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
-        XCTAssertTrue(engine.isPlaying)
-        click.updateButtons([], for: .right)
-        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
-
-        // Mirrored press across both pods: left times out while right stays held, then right
-        // explicitly releases and presses again — stale left timeout must not block the fresh press.
-        click.updateButtons(.buttonB, for: .left)
-        click.updateButtons(.buttonB, for: .right)
-        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
-        XCTAssertFalse(engine.isPlaying)
-        // Refresh right hold mid-way so only left times out after 1s.
-        try await Task.sleep(for: .milliseconds(600))
-        click.updateButtons(.buttonB, for: .right)
-        try await Task.sleep(for: .milliseconds(550))
-        XCTAssertEqual(click.buttons, .buttonB)
-        XCTAssertTrue(click.suppressedDiscreteButtons.contains(.buttonB))
-        // Right confirms hardware release; stale left timeout clears because no pod still holds B.
-        click.updateButtons([], for: .right)
-        XCTAssertEqual(click.buttons, [])
-        XCTAssertEqual(click.suppressedDiscreteButtons, [])
-        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
-        // Fresh press on right must resume cleanly.
-        click.updateButtons(.buttonB, for: .right)
-        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
-        XCTAssertTrue(engine.isPlaying)
-        click.updateButtons([], for: .right)
-        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
-
-        // Mirrored press where BOTH pods time out: explicit release from one pod still clears
-        // the stale mirrored timeout on the other pod so the next fresh press fires cleanly.
-        click.updateButtons(.buttonB, for: .left)
-        click.updateButtons(.buttonB, for: .right)
-        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
-        XCTAssertFalse(engine.isPlaying)
-        try await Task.sleep(for: .milliseconds(1200))
-        XCTAssertEqual(click.buttons, [])
-        XCTAssertTrue(click.suppressedDiscreteButtons.contains(.buttonB))
-        click.updateButtons([], for: .right)
-        XCTAssertEqual(click.suppressedDiscreteButtons, [])
-        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
-        click.updateButtons(.buttonB, for: .right)
-        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
-        XCTAssertTrue(engine.isPlaying)
     }
 
     @MainActor
@@ -688,5 +614,84 @@ final class ZwiftClickTests: XCTestCase {
         XCTAssertEqual(fracPushes.count, 1)
         XCTAssertEqual(fracPushes.last?.mode, .strictERG)
         XCTAssertEqual(fracPushes.last?.watts ?? -1, 260.0, accuracy: 0.5)
+    }
+}
+
+/// Real-time holds and timeouts, so `scripts/test.sh` runs this class alone (as it does every `*TimingTests` class).
+final class ZwiftClickTimingTests: XCTestCase {
+    @MainActor
+    func testLostReleaseExpiresAndSuppressesRepeatedDiscreteActionUntilHardwareRelease() async throws {
+        let defaults = makeIsolatedDefaults()
+        let engine = makeIsolatedEngine(startPlaying: true, persistTrainerMode: false, userDefaults: defaults)
+        let click = ZwiftClickController()
+
+        // Press Pause (buttonB) and verify it pauses once.
+        click.updateButtons(.buttonB, for: .right)
+        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
+        XCTAssertEqual(click.buttons, .buttonB)
+        XCTAssertFalse(engine.isPlaying)
+
+        // After 1s without repeat reports (radio dropout), held state expires so camera/highlights drop.
+        try await Task.sleep(for: .milliseconds(1200))
+        XCTAssertEqual(click.buttons, [])
+        XCTAssertTrue(click.suppressedDiscreteButtons.contains(.buttonB))
+        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
+        XCTAssertFalse(engine.isPlaying)
+
+        // When the pod recovers while still holding the same button, Pause must NOT re-trigger.
+        click.updateButtons(.buttonB, for: .right)
+        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
+        XCTAssertEqual(click.buttons, .buttonB)
+        XCTAssertFalse(engine.isPlaying)
+
+        // Explicit hardware release clears suppression, so a subsequent fresh press resumes cleanly.
+        click.updateButtons([], for: .right)
+        XCTAssertEqual(click.suppressedDiscreteButtons, [])
+        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
+        click.updateButtons(.buttonB, for: .right)
+        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
+        XCTAssertTrue(engine.isPlaying)
+        click.updateButtons([], for: .right)
+        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
+
+        // Mirrored press across both pods: left times out while right stays held, then right
+        // explicitly releases and presses again — stale left timeout must not block the fresh press.
+        click.updateButtons(.buttonB, for: .left)
+        click.updateButtons(.buttonB, for: .right)
+        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
+        XCTAssertFalse(engine.isPlaying)
+        // Refresh right hold mid-way so only left times out after 1s.
+        try await Task.sleep(for: .milliseconds(600))
+        click.updateButtons(.buttonB, for: .right)
+        try await Task.sleep(for: .milliseconds(550))
+        XCTAssertEqual(click.buttons, .buttonB)
+        XCTAssertTrue(click.suppressedDiscreteButtons.contains(.buttonB))
+        // Right confirms hardware release; stale left timeout clears because no pod still holds B.
+        click.updateButtons([], for: .right)
+        XCTAssertEqual(click.buttons, [])
+        XCTAssertEqual(click.suppressedDiscreteButtons, [])
+        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
+        // Fresh press on right must resume cleanly.
+        click.updateButtons(.buttonB, for: .right)
+        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
+        XCTAssertTrue(engine.isPlaying)
+        click.updateButtons([], for: .right)
+        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
+
+        // Mirrored press where BOTH pods time out: explicit release from one pod still clears
+        // the stale mirrored timeout on the other pod so the next fresh press fires cleanly.
+        click.updateButtons(.buttonB, for: .left)
+        click.updateButtons(.buttonB, for: .right)
+        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
+        XCTAssertFalse(engine.isPlaying)
+        try await Task.sleep(for: .milliseconds(1200))
+        XCTAssertEqual(click.buttons, [])
+        XCTAssertTrue(click.suppressedDiscreteButtons.contains(.buttonB))
+        click.updateButtons([], for: .right)
+        XCTAssertEqual(click.suppressedDiscreteButtons, [])
+        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
+        click.updateButtons(.buttonB, for: .right)
+        engine.setClickHeld(click.buttons, suppressedDiscrete: click.suppressedDiscreteButtons)
+        XCTAssertTrue(engine.isPlaying)
     }
 }
