@@ -111,6 +111,8 @@ public enum SkyIslandsMeshBuilder {
         var vultures: [WildlifeInstance] = []
         var islandFloraSlices: [SkyIslandFloraSlices] = []
         islandFloraSlices.reserveCapacity(field.islands.count)
+        var islandTerrainRanges: [Range<Int>] = []
+        islandTerrainRanges.reserveCapacity(field.islands.count)
 
         var birdRng = SkyMeshRNG(seed: field.seed ^ 0xB14D_5C1E)
 
@@ -120,6 +122,10 @@ public enum SkyIslandsMeshBuilder {
 
             let islStart = islandVerts.count
             let topGrid = appendSkyIslandGeometry(island, isFarLOD: false, summitGuides: [], into: &islandVerts)
+            let terrainEnd = islandVerts.count
+            islandTerrainRanges.append(islStart..<terrainEnd)
+            SkyIslandBaroqueBuilder.appendStructures(for: island, isFarLOD: false, into: &islandVerts)
+            SkyIslandBaroqueBuilder.appendHangingRootsAndVines(for: island, into: &islandVerts)
             let islCount = islandVerts.count - islStart
             islandChunks.append(SkyMeshChunk(
                 center: bounds.center,
@@ -131,6 +137,7 @@ public enum SkyIslandsMeshBuilder {
             let summitGuides = topGrid.extractSummitGuides(maxCount: island.sizeTier == .mega ? 6 : 3)
             let farStart = farLODVerts.count
             _ = appendSkyIslandGeometry(island, isFarLOD: true, summitGuides: summitGuides, into: &farLODVerts)
+            SkyIslandBaroqueBuilder.appendStructures(for: island, isFarLOD: true, into: &farLODVerts)
             let farCount = farLODVerts.count - farStart
             farLODChunks.append(SkyMeshChunk(
                 center: bounds.center,
@@ -306,7 +313,7 @@ public enum SkyIslandsMeshBuilder {
                 appendIslandWaterfall(
                     island,
                     terminalCrest: streamTerminalCrest,
-                    islandTriangles: islandVerts[islStart..<(islStart + islCount)],
+                    islandTriangles: islandVerts[islStart..<terrainEnd],
                     into: &effectsVerts
                 )
                 let fxCount = effectsVerts.count - fxStart
@@ -321,6 +328,29 @@ public enum SkyIslandsMeshBuilder {
                         vertexCount: fxCount
                     ))
                 }
+            }
+        }
+
+        // 1B. Secondary Multi-Tiered Waterfalls on Baroque, Ruined & Terraced Islands
+        //     (appended after primary waterfall chunks so primary waterfall chunk indices stay 1:1 with `hasWaterfall`!)
+        for (idx, island) in field.islands.enumerated() where !island.secondaryWaterfalls.isEmpty {
+            let fxStart = effectsVerts.count
+            SkyIslandBaroqueBuilder.appendSecondaryWaterfalls(
+                for: island,
+                islandTriangles: islandVerts[islandTerrainRanges[idx]],
+                into: &effectsVerts
+            )
+            let fxCount = effectsVerts.count - fxStart
+            if fxCount > 0 {
+                let maxDrop = island.secondaryWaterfalls.map(\.drop).max() ?? island.waterfallDrop
+                let fxMidY = island.worldPosition.y - maxDrop * 0.42
+                let fxRad = hypot(island.topRadius * 1.48 + 26.0, maxDrop * 0.62 + 18.0)
+                effectsChunks.append(SkyMeshChunk(
+                    center: SIMD3<Float>(island.worldPosition.x, fxMidY, island.worldPosition.z),
+                    boundingRadius: fxRad,
+                    vertexStart: fxStart,
+                    vertexCount: fxCount
+                ))
             }
         }
 
@@ -611,11 +641,12 @@ public enum SkyIslandsMeshBuilder {
 
             let bedMask = max(0.0, min(1.0, samp.waterDepth * 1.4))
             let wetness = max(samp.moisture, bedMask)
-            // Encode geomorphological biome channels cleanly for World.metal (style == 3 && matID == 7 && extra.w < 0.5):
+            // Encode geomorphological biome channels & per-island palette cleanly for World.metal (style == 3 && matID == 7 && extra.w < 0.5):
             //   color = (wetness, gully, talus, ridge)
-            //   extra = (matID=7, localY, snowlineLocalY, 0.0)
+            //   extra = (matID=7, localY, shaderSnowlineY, palette.topExtraW)
+            let shaderSnowlineY: Float = island.archetype.hasAlpineSnow ? island.snowlineLocalY : 999.0
             let geomColor = SIMD4<Float>(wetness, samp.gully, samp.talus, samp.ridge)
-            let extraTop = SIMD4<Float>(RideMaterialID.bridge.rawValue, samp.y, island.snowlineLocalY, 0.0)
+            let extraTop = SIMD4<Float>(RideMaterialID.bridge.rawValue, samp.y, shaderSnowlineY, island.palette.topExtraW)
             return TopGridVertex(
                 pos: center + SIMD3<Float>(lx, samp.y, lz),
                 norm: n,
@@ -716,19 +747,21 @@ public enum SkyIslandsMeshBuilder {
         //    Skirt rings 0..4 form a natural rugged cliff brow flowing smoothly into the multi-keel underside belly
         //    with unified area-weighted smooth normals (ZERO flat-bottom pan or skirt-to-belly shading crease!).
         let isMonumental = (island.sizeTier != .small)
+        let isShaggy = (island.archetype == .shaggyGrove)
+        let cragScale: Float = isMonumental ? ((island.archetype == .karstSpires || island.archetype == .ruinSanctuary || island.archetype == .baroqueCitadel) ? 1.45 : 1.15) : 1.0
         let skirtSpecs: [(rf: Float, df: Float, moss: Float, cragAmp: Float)] = isFarLOD
             ? [
                 (1.040, 0.000, 1.00, 0.000),
-                (1.030, isMonumental ? 0.060 : 0.055, isMonumental ? 0.52 : 0.84, 0.024),
-                (0.945, isMonumental ? 0.220 : 0.185, isMonumental ? 0.05 : 0.16, 0.044),
-                (0.845, isMonumental ? 0.365 : 0.295, 0.00, 0.038)
+                (1.030, isMonumental ? 0.060 : 0.055, isShaggy ? 0.96 : (isMonumental ? 0.56 : 0.86), 0.024 * cragScale),
+                (0.945, isMonumental ? 0.220 : 0.185, isShaggy ? 0.42 : (isMonumental ? 0.08 : 0.18), 0.044 * cragScale),
+                (0.845, isMonumental ? 0.365 : 0.295, 0.00, 0.038 * cragScale)
             ]
             : [
                 (1.040, 0.000, 1.00, 0.000), // exact watertight rim seam matching ringVerts.last!
-                (1.032, isMonumental ? 0.045 : 0.040, isMonumental ? 0.68 : 0.90, 0.024), // crisp mossy turf brow
-                (0.992, isMonumental ? 0.130 : 0.105, isMonumental ? 0.16 : 0.48, 0.046), // sheer fractured granite cliff brow
-                (0.930, isMonumental ? 0.245 : 0.195, isMonumental ? 0.02 : 0.14, 0.058), // stepped monumental granite cliff buttress
-                (0.846, isMonumental ? 0.370 : 0.300, 0.00, 0.048)  // deep cliff root blending smoothly into multi-keel belly
+                (1.032, isMonumental ? 0.045 : 0.040, isShaggy ? 0.98 : (isMonumental ? 0.72 : 0.92), 0.024 * cragScale), // crisp mossy turf brow
+                (0.992, isMonumental ? 0.130 : 0.105, isShaggy ? 0.74 : (isMonumental ? 0.22 : 0.52), 0.046 * cragScale), // sheer fractured cliff brow
+                (0.930, isMonumental ? 0.245 : 0.195, isShaggy ? 0.34 : (isMonumental ? 0.05 : 0.16), 0.058 * cragScale), // stepped monumental cliff buttress
+                (0.846, isMonumental ? 0.370 : 0.300, 0.00, 0.048 * cragScale)  // deep cliff root blending smoothly into multi-keel belly
             ]
         let skirtCount = skirtSpecs.count
         let totalCliffRings = skirtCount + bellyFracs.count
@@ -758,7 +791,9 @@ public enum SkyIslandsMeshBuilder {
                 for s in 0..<segs {
                     let ang = angCache[s]
                     let rimPos = ringVerts.last![s].pos
-                    let facet = 1.0 + sin(ang * 9.0 + sp.df * 7.5 + seedF1) * sp.cragAmp
+                    // Multi-harmonic baroque cliff fluting & fractured vertical buttress ribs (breaks up smooth cylinder walls!)
+                    let facetWave = sin(ang * 9.0 + sp.df * 7.5 + seedF1) * 0.65 + cos(ang * 15.0 - sp.df * 4.2 + seedF2) * 0.35
+                    let facet = 1.0 + facetWave * sp.cragAmp
                     let rad = R * rimNoiseCache[s] * sp.rf * facet
                     let lx = cosCache[s] * rad
                     let lz = sinCache[s] * rad
@@ -841,7 +876,8 @@ public enum SkyIslandsMeshBuilder {
             cliffNorms.append(nRing)
         }
 
-        // Emit cliff wall & multi-keel underside triangles (`matID = 7.0`, `extra.w = 1.0`)
+        // Emit cliff wall & multi-keel underside triangles (`matID = 7.0`, `extra.w = palette.cliffExtraW >= 1.0`)
+        let cliffExtraW = island.palette.cliffExtraW
         for ci in 0..<(totalCliffRings - 1) {
             let moss0 = cliffMoss[ci]
             let moss1 = cliffMoss[ci + 1]
@@ -864,10 +900,10 @@ public enum SkyIslandsMeshBuilder {
                 let c01 = SIMD4<Float>(0.24 - df01 * 0.08, 0.25 - df01 * 0.09, 0.22 - df01 * 0.05, 1.0)
                 let c11 = SIMD4<Float>(0.24 - df11 * 0.08, 0.25 - df11 * 0.09, 0.22 - df11 * 0.05, 1.0)
 
-                let ex00 = SIMD4<Float>(RideMaterialID.bridge.rawValue, moss0, df00, 1.0)
-                let ex10 = SIMD4<Float>(RideMaterialID.bridge.rawValue, moss0, df10, 1.0)
-                let ex01 = SIMD4<Float>(RideMaterialID.bridge.rawValue, moss1, df01, 1.0)
-                let ex11 = SIMD4<Float>(RideMaterialID.bridge.rawValue, moss1, df11, 1.0)
+                let ex00 = SIMD4<Float>(RideMaterialID.bridge.rawValue, moss0, df00, cliffExtraW)
+                let ex10 = SIMD4<Float>(RideMaterialID.bridge.rawValue, moss0, df10, cliffExtraW)
+                let ex01 = SIMD4<Float>(RideMaterialID.bridge.rawValue, moss1, df01, cliffExtraW)
+                let ex11 = SIMD4<Float>(RideMaterialID.bridge.rawValue, moss1, df11, cliffExtraW)
 
                 if ci == totalCliffRings - 2 {
                     out.append(RideVertex(position: p00, normal: n00, color: c00, uv: SIMD2(u0, df00), extra: ex00))
@@ -1082,7 +1118,7 @@ public enum SkyIslandsMeshBuilder {
 
                 let spireBase = center + SIMD3<Float>(bx, baseY.reduce(0, +) / Float(sides), bz)
                 let dfTip = max(0.0, min(1.0, -tipLocalY / max(1.0, D)))
-                let extraSpire = SIMD4<Float>(RideMaterialID.bridge.rawValue, 0.02, dfTip, 1.0)
+                let extraSpire = SIMD4<Float>(RideMaterialID.bridge.rawValue, 0.02, dfTip, cliffExtraW)
                 let rockCol = SIMD4<Float>(0.18, 0.20, 0.21, 1.0)
                 for k in 0..<sides {
                     let kNext = (k + 1) % sides
@@ -1195,6 +1231,9 @@ public enum SkyIslandsMeshBuilder {
             minTriNormalY: Float,
             maxLocalY: Float
         ) -> GroundedPoint? {
+            if island.structureCeilingLocalY(localX: lx, localZ: lz, padRadius: -0.5) != nil {
+                return nil
+            }
             let s = island.topSurfaceDetails(localX: lx, localZ: lz)
             guard s.waterDepth < 0.04 else { return nil }
             guard s.normalY >= minTriNormalY - 0.06 else { return nil }
@@ -1274,26 +1313,40 @@ public enum SkyIslandsMeshBuilder {
             }
         }
 
-        // 2. Lush biome-stratified clustered woodland groves (budgeted smartly per tier so Retina 2880x1720 stays well < 12 ms!)
-        let groveCount: Int = switch tier {
-        case .small: island.isOuterVista ? max(4, Int(R * 0.12)) : max(7, min(14, Int(R * 0.24)))
-        case .medium: max(42, min(68, Int(R * 0.34)))
-        case .mega: max(140, min(195, Int(R * 0.36)))
+        // 2. Lush biome-stratified clustered woodland groves (varied density & autumn/emerald hue character per archetype!)
+        let baseGroveCount: Int = switch tier {
+        case .small: island.isOuterVista ? max(4, Int(R * 0.12)) : max(9, min(18, Int(R * 0.32)))
+        case .medium: max(48, min(78, Int(R * 0.40)))
+        case .mega: max(165, min(230, Int(R * 0.44)))
+        }
+        let groveDensityScale: Float = switch island.archetype {
+        case .karstSpires: 0.45
+        case .shaggyGrove, .ruinSanctuary: 1.25
+        case .baroqueCitadel, .terracedCascades: 1.05
+        case .alpineHighland: 1.0
+        }
+        let groveCount = max(3, Int((Float(baseGroveCount) * groveDensityScale).rounded()))
+        let foliageHueBias: Float = switch island.palette {
+        case .baroqueOchre: 0.28 // warm golden-autumn foliage accents hugging citadel & terraced cliffs (Image 1!)
+        case .overgrownEmerald: -0.18 // deep moody emerald jungle canopy (Image 3!)
+        case .wildShaggyMeadow: 0.05
+        case .mistyKarst, .obsidianBasalt: -0.12
+        case .alpineSlate: -0.06
         }
         let treeMaxFrac: Float = (tier == .small) ? SkyIsland.maxCompanionRadialFrac : 0.89
 
         // Pre-select organic woodland grove anchor centers on medium/mega islands (valley flanks + scenic outer foothills!)
         var groveAnchors: [SIMD2<Float>] = []
         if tier != .small {
-            let anchorTarget = (tier == .mega) ? 30 : 14
+            let anchorTarget = (tier == .mega) ? 36 : 16
             for ai in 0..<anchorTarget {
-                let outerFoothill = (ai % 4 == 3)
+                let outerFoothill = (ai % 2 == 1)
                 if let anc = sampleDryPoint(
-                    minFrac: outerFoothill ? 0.56 : 0.08,
-                    maxFrac: outerFoothill ? 0.86 : 0.82,
-                    minTriNormalY: 0.80,
+                    minFrac: outerFoothill ? 0.50 : 0.08,
+                    maxFrac: outerFoothill ? 0.88 : 0.82,
+                    minTriNormalY: 0.78,
                     maxLocalY: treeMaxY,
-                    preferValley: !outerFoothill && ai < (anchorTarget * 60) / 100,
+                    preferValley: !outerFoothill && ai < (anchorTarget * 55) / 100,
                     attempts: 14
                 ) {
                     groveAnchors.append(SIMD2<Float>(anc.lx, anc.lz))
@@ -1363,27 +1416,29 @@ public enum SkyIslandsMeshBuilder {
             if isBroadleaf {
                 broadleaves.append(NatureInstance(
                     position: pos, scale: treeSc, yaw: rng.nextRange(0, .pi * 2.0),
-                    hueShift: rng.nextRange(-0.22, 0.38), swayPhase: rng.nextRange(0, .pi * 2.0), courseDistance: 0
+                    hueShift: rng.nextRange(-0.22, 0.38) + foliageHueBias, swayPhase: rng.nextRange(0, .pi * 2.0), courseDistance: 0
                 ))
             } else if isBirch {
                 birches.append(NatureInstance(
                     position: pos, scale: treeSc, yaw: rng.nextRange(0, .pi * 2.0),
-                    hueShift: rng.nextRange(-0.18, 0.35), swayPhase: rng.nextRange(0, .pi * 2.0), courseDistance: 0
+                    hueShift: rng.nextRange(-0.18, 0.35) + foliageHueBias, swayPhase: rng.nextRange(0, .pi * 2.0), courseDistance: 0
                 ))
             } else {
                 conifers.append(NatureInstance(
                     position: pos, scale: treeSc, yaw: rng.nextRange(0, .pi * 2.0),
-                    hueShift: rng.nextRange(-0.15, 0.20), swayPhase: rng.nextRange(0, .pi * 2.0), courseDistance: 0
+                    hueShift: rng.nextRange(-0.15, 0.20) + foliageHueBias * 0.5, swayPhase: rng.nextRange(0, .pi * 2.0), courseDistance: 0
                 ))
             }
         }
 
-        // 3. Woodland shrubs framing alpine tarn shores, stream banks & valley clearings
-        let shrubCount: Int = switch tier {
-        case .small: island.isOuterVista ? 6 : max(14, min(26, Int(R * 0.48)))
-        case .medium: max(28, min(46, Int(R * 0.24)))
-        case .mega: max(52, min(78, Int(R * 0.16)))
+        // 3. Dense wild woodland shrubs framing cliff rims, ruins, tarn shores & rocky meadows (breaks up smooth lawns!)
+        let shrubBoost: Float = (island.archetype == .shaggyGrove || island.archetype == .ruinSanctuary) ? 1.45 : 1.0
+        let baseShrubCount: Int = switch tier {
+        case .small: island.isOuterVista ? 6 : max(18, min(34, Int(R * 0.65)))
+        case .medium: max(36, min(58, Int(R * 0.30)))
+        case .mega: max(72, min(110, Int(R * 0.22)))
         }
+        let shrubCount = Int((Float(baseShrubCount) * shrubBoost).rounded())
         for si in 0..<shrubCount {
             var candidate: GroundedPoint? = nil
             if si < shrubCount / 3 && !island.isOuterVista {

@@ -71,6 +71,7 @@ private struct SkyIslandLayout: Sendable {
     }
 
     let tier: SkyIslandTier
+    let archetype: SkyIslandArchetype
     let peakRelief: Float
     let snowlineLocalY: Float
     let treelineLocalY: Float
@@ -136,8 +137,54 @@ public struct SkyIsland: Identifiable, Sendable {
     /// True for simplified far-vista islands (false for full-detail playable islands).
     public let isOuterVista: Bool
     public let seed: UInt64
+    /// Geomorphological & aesthetic archetype driving silhouette, terracing, foliage, and landmark ruins/citadels.
+    public let archetype: SkyIslandArchetype
+    /// Per-island painterly rock, moss & foliage palette (encoded into vertex attributes for `World.metal`).
+    public let palette: SkyIslandPalette
+    /// Analytical 3D bounds & blueprints for procedural baroque ruins, citadels, domes, arches & karst rock pinnacles.
+    public let structures: [SkyIslandStructureBound]
+    /// Secondary rim & upper-terrace waterfalls cascading down baroque, ruined, and terraced island cliffs.
+    public let secondaryWaterfalls: [SkySecondaryWaterfall]
 
     private let layout: SkyIslandLayout
+
+    private init(
+        id: Int,
+        worldPosition: SIMD3<Float>,
+        topRadius: Float,
+        depth: Float,
+        heroTreeScale: Float,
+        canopyHeight: Float,
+        hasWaterfall: Bool,
+        waterfallAngle: Float,
+        waterfallWidth: Float,
+        waterfallDrop: Float,
+        isOuterVista: Bool,
+        seed: UInt64,
+        archetype: SkyIslandArchetype,
+        palette: SkyIslandPalette,
+        layout: SkyIslandLayout,
+        structures: [SkyIslandStructureBound],
+        secondaryWaterfalls: [SkySecondaryWaterfall]
+    ) {
+        self.id = id
+        self.worldPosition = SkyIslandsField.wrapPosition(worldPosition)
+        self.topRadius = topRadius
+        self.depth = depth
+        self.heroTreeScale = heroTreeScale
+        self.canopyHeight = canopyHeight
+        self.hasWaterfall = hasWaterfall
+        self.waterfallAngle = waterfallAngle
+        self.waterfallWidth = waterfallWidth
+        self.waterfallDrop = waterfallDrop
+        self.isOuterVista = isOuterVista
+        self.seed = seed
+        self.archetype = archetype
+        self.palette = palette
+        self.layout = layout
+        self.structures = structures
+        self.secondaryWaterfalls = secondaryWaterfalls
+    }
 
     public init(
         id: Int,
@@ -151,34 +198,118 @@ public struct SkyIsland: Identifiable, Sendable {
         waterfallWidth: Float,
         waterfallDrop: Float,
         isOuterVista: Bool,
-        seed: UInt64
+        seed: UInt64,
+        archetype overrideArchetype: SkyIslandArchetype? = nil,
+        palette overridePalette: SkyIslandPalette? = nil
     ) {
-        self.id = id
-        self.worldPosition = SkyIslandsField.wrapPosition(worldPosition)
-        self.topRadius = topRadius
-        self.depth = depth
-        self.heroTreeScale = heroTreeScale
-        self.hasWaterfall = hasWaterfall
-        self.waterfallAngle = waterfallAngle
-        self.waterfallWidth = waterfallWidth
-        self.waterfallDrop = waterfallDrop
-        self.isOuterVista = isOuterVista
-        self.seed = seed
-
+        let tier: SkyIslandTier = topRadius < 85.0 ? .small : (topRadius < 260.0 ? .medium : .mega)
+        let picked = SkyIslandArchetypePlanner.selectArchetypeAndPalette(
+            tier: tier,
+            seed: seed,
+            overrideArchetype: overrideArchetype,
+            overridePalette: overridePalette
+        )
         let computedLayout = Self.makeLayout(
             topRadius: topRadius,
             depth: depth,
             heroTreeScale: heroTreeScale,
             hasWaterfall: hasWaterfall,
             waterfallAngle: waterfallAngle,
-            seed: seed
+            seed: seed,
+            archetype: picked.archetype
         )
-        self.layout = computedLayout
-        let minRequiredCanopy = max(
+        let baseMinCanopy = max(
             computedLayout.peakRelief + 8.0,
             (computedLayout.tier == .small ? (computedLayout.peakRelief + heroTreeScale * Self.broadleafUnitHeight + 2.0) : (computedLayout.treelineLocalY + computedLayout.maxCanopyTreeH + 4.0))
         )
-        self.canopyHeight = max(canopyHeight, minRequiredCanopy)
+        let baseIsland = SkyIsland(
+            id: id,
+            worldPosition: worldPosition,
+            topRadius: topRadius,
+            depth: depth,
+            heroTreeScale: heroTreeScale,
+            canopyHeight: max(canopyHeight, baseMinCanopy),
+            hasWaterfall: hasWaterfall,
+            waterfallAngle: waterfallAngle,
+            waterfallWidth: waterfallWidth,
+            waterfallDrop: waterfallDrop,
+            isOuterVista: isOuterVista,
+            seed: seed,
+            archetype: picked.archetype,
+            palette: picked.palette,
+            layout: computedLayout,
+            structures: [],
+            secondaryWaterfalls: []
+        )
+
+        var peakCenters: [SIMD2<Float>] = []
+        if computedLayout.peakCount >= 1 { peakCenters.append(computedLayout.peaks.0.center) }
+        if computedLayout.peakCount >= 2 { peakCenters.append(computedLayout.peaks.1.center) }
+        if computedLayout.peakCount >= 3 { peakCenters.append(computedLayout.peaks.2.center) }
+
+        let plannedStructures = isOuterVista ? [] : SkyIslandArchetypePlanner.planStructures(
+            archetype: picked.archetype,
+            tier: tier,
+            topRadius: topRadius,
+            peakRelief: computedLayout.peakRelief,
+            waterfallAngle: waterfallAngle,
+            valleyHalfWidth: computedLayout.valleyHalfWidth,
+            peakCenters: peakCenters,
+            seed: seed,
+            sampleGroundY: { lx, lz in
+                let d = baseIsland.topSurfaceDetails(localX: lx, localZ: lz)
+                return (d.y, d.waterDepth, d.normalY)
+            },
+            sampleUndersideY: { lx, lz in
+                baseIsland.undersideSurfaceY(localX: lx, localZ: lz)
+            },
+            rimRadiusAtAngle: { ang in
+                baseIsland.rimEnvelopeRadius(atAngle: ang)
+            },
+            valleyCenterAtAlong: { along in
+                computedLayout.valleyCenterXZ(atAlong: along, topRadius: topRadius)
+            }
+        )
+        let plannedSecondaryFalls = isOuterVista ? [] : SkyIslandArchetypePlanner.planSecondaryWaterfalls(
+            archetype: picked.archetype,
+            tier: tier,
+            topRadius: topRadius,
+            depth: depth,
+            primaryAngle: waterfallAngle,
+            primaryWidth: waterfallWidth,
+            primaryDrop: waterfallDrop,
+            hasPrimaryWaterfall: hasWaterfall,
+            seed: seed,
+            rimRadiusAtAngle: { ang in
+                topRadius * max(0.70, Self.radialNoise(angle: ang, ringFrac: 0.0, seed: seed))
+            },
+            sampleGroundY: { lx, lz in
+                baseIsland.topSurfaceDetails(localX: lx, localZ: lz).y
+            }
+        )
+
+        let maxStructTop = plannedStructures.map(\.topLocalY).max() ?? 0.0
+        let finalCanopy = max(canopyHeight, max(baseMinCanopy, maxStructTop + 4.0))
+
+        self.init(
+            id: id,
+            worldPosition: worldPosition,
+            topRadius: topRadius,
+            depth: depth,
+            heroTreeScale: heroTreeScale,
+            canopyHeight: finalCanopy,
+            hasWaterfall: hasWaterfall,
+            waterfallAngle: waterfallAngle,
+            waterfallWidth: waterfallWidth,
+            waterfallDrop: waterfallDrop,
+            isOuterVista: isOuterVista,
+            seed: seed,
+            archetype: picked.archetype,
+            palette: picked.palette,
+            layout: computedLayout,
+            structures: plannedStructures,
+            secondaryWaterfalls: plannedSecondaryFalls
+        )
     }
 
     /// Size classification across the 10x archipelago hierarchy (`small` <= 85 m, `medium` 85–260 m, `mega` >= 260 m).
@@ -209,7 +340,8 @@ public struct SkyIsland: Identifiable, Sendable {
         heroTreeScale: Float,
         hasWaterfall: Bool,
         waterfallAngle: Float,
-        seed: UInt64
+        seed: UInt64,
+        archetype: SkyIslandArchetype
     ) -> SkyIslandLayout {
         let tier: SkyIslandTier = topRadius < 85.0 ? .small : (topRadius < 260.0 ? .medium : .mega)
         let u0 = Float((seed >> 4) & 0xFF) / 255.0
@@ -227,22 +359,26 @@ public struct SkyIsland: Identifiable, Sendable {
         let maxCanopyTreeH: Float
         switch tier {
         case .small:
-            peakRelief = min(14.0, topRadius * (0.14 + 0.05 * u0))
+            let smallBoost: Float = (archetype == .karstSpires) ? 1.28 : 1.0
+            peakRelief = min(18.0, topRadius * (0.14 + 0.05 * u0) * smallBoost)
             snowlineLocalY = 999.0
             treelineLocalY = 999.0
             chordMargin = 1.4
             maxCanopyTreeH = heroTreeScale * broadleafUnitHeight + 1.5
         case .medium:
-            peakRelief = max(32.0, min(76.0, topRadius * (0.31 + 0.08 * u0)))
+            let medScale: Float = archetype.isArchitectural ? 0.88 : ((archetype == .karstSpires) ? 1.12 : 1.0)
+            peakRelief = max(32.0, min(82.0, topRadius * (0.31 + 0.08 * u0) * medScale))
             snowlineLocalY = max(58.0, peakRelief * 0.96 + 10.0)
-            treelineLocalY = max(30.0, peakRelief * 0.70)
-            chordMargin = 2.4
+            treelineLocalY = max(30.0, peakRelief * (archetype == .karstSpires ? 0.56 : 0.70))
+            chordMargin = 3.5
             maxCanopyTreeH = min(38.0, heroTreeScale * broadleafUnitHeight + 2.0)
         case .mega:
-            peakRelief = max(135.0, min(195.0, topRadius * (0.37 + 0.055 * u0)))
+            // Leave headroom under the 195 m summit ceiling on architectural & karst islands so soaring spires/domes crown the peaks!
+            let megaScale: Float = archetype.isArchitectural ? 0.84 : ((archetype == .karstSpires) ? 0.92 : 1.0)
+            peakRelief = max(122.0, min(192.0, topRadius * (0.37 + 0.055 * u0) * megaScale))
             snowlineLocalY = max(68.0, peakRelief * (0.49 + 0.06 * u1))
             treelineLocalY = max(44.0, snowlineLocalY - 22.0)
-            chordMargin = max(4.2, topRadius * 0.011)
+            chordMargin = max(5.2, topRadius * 0.013)
             maxCanopyTreeH = min(44.0, heroTreeScale * broadleafUnitHeight + 2.5)
         }
 
@@ -264,6 +400,7 @@ public struct SkyIsland: Identifiable, Sendable {
         let p0Perp = primarySide * topRadius * (0.42 + 0.07 * u2)
         let p0Center = dir * p0Along + perp * p0Perp
         let p0Strike = waterfallAngle + primarySide * (0.24 + 0.38 * u3)
+        let peakSharpBoost: Float = (archetype == .karstSpires) ? 0.34 : ((archetype == .baroqueCitadel || archetype == .terracedCascades) ? 0.14 : 0.0)
         let peak0 = SkyIslandLayout.PeakLobe(
             center: p0Center,
             strikeCos: cos(p0Strike),
@@ -271,7 +408,7 @@ public struct SkyIsland: Identifiable, Sendable {
             radiusAlong: topRadius * (0.50 + 0.08 * u4),
             radiusAcross: topRadius * (0.31 + 0.06 * u5),
             height: peakRelief * (0.98 + 0.06 * u6),
-            sharpness: tier == .mega ? 1.62 : 1.38
+            sharpness: (tier == .mega ? 1.62 : 1.38) + peakSharpBoost
         )
 
         let p1Along = topRadius * (-0.10 + 0.28 * u5)
@@ -285,7 +422,7 @@ public struct SkyIsland: Identifiable, Sendable {
             radiusAlong: topRadius * (0.46 + 0.09 * u2),
             radiusAcross: topRadius * (0.29 + 0.06 * u6),
             height: peakRelief * (0.82 + 0.12 * u2),
-            sharpness: tier == .mega ? 1.56 : 1.34
+            sharpness: (tier == .mega ? 1.56 : 1.34) + peakSharpBoost
         )
 
         let p2Along = topRadius * (-0.38 + 0.16 * u6)
@@ -299,7 +436,7 @@ public struct SkyIsland: Identifiable, Sendable {
             radiusAlong: topRadius * (0.36 + 0.08 * u3),
             radiusAcross: topRadius * (0.25 + 0.05 * u1),
             height: peakRelief * (0.68 + 0.14 * u4),
-            sharpness: 1.50
+            sharpness: 1.50 + peakSharpBoost
         )
         let peakCount = (tier == .mega) ? 3 : ((tier == .medium) ? 2 : 0)
 
@@ -360,6 +497,7 @@ public struct SkyIsland: Identifiable, Sendable {
 
         return SkyIslandLayout(
             tier: tier,
+            archetype: archetype,
             peakRelief: peakRelief,
             snowlineLocalY: snowlineLocalY,
             treelineLocalY: treelineLocalY,
@@ -465,7 +603,8 @@ public struct SkyIsland: Identifiable, Sendable {
     public var maxTopSurfaceHeight: Float {
         switch layout.tier {
         case .small:
-            return min(6.2, topRadius * 0.15) + min(3.2, topRadius * 0.085) + min(1.3, topRadius * 0.036) + 0.65
+            let karstExtra: Float = (layout.archetype == .karstSpires) ? min(3.4, topRadius * 0.07) : 0.0
+            return min(6.2, topRadius * 0.15) + min(3.2, topRadius * 0.085) + min(1.3, topRadius * 0.036) + 0.65 + karstExtra
         case .medium, .mega:
             return layout.peakRelief + 6.0
         }
@@ -474,13 +613,17 @@ public struct SkyIsland: Identifiable, Sendable {
     /// Strict conservative maximum horizontal hull radius across all vertical levels `localY` of this island.
     public var maxHullRadius: Float {
         let rockPeak = topRadius * 1.48
+        var structPeak: Float = 0.0
+        for s in structures {
+            structPeak = max(structPeak, simd_length(s.centerXZ) + s.radius + 1.0)
+        }
         if layout.tier == .small {
             let heroPeak = topRadius * Self.maxHeroOffsetFrac + heroTreeScale * Self.broadleafUnitCrownRadius
             let compPeak = topRadius * Self.maxCompanionRadialFrac + heroTreeScale * Self.maxCompanionScaleRatio * Self.broadleafUnitCrownRadius
-            return max(rockPeak, max(heroPeak, compPeak)) + 0.15
+            return max(max(rockPeak, structPeak), max(heroPeak, compPeak)) + 0.15
         }
-        // Medium & mega islands keep all trees well inside the rim so rock overhang (`<= 1.38 R`) bounds everything
-        return rockPeak + 0.5
+        // Medium & mega islands keep all trees & structures well inside the rim so rock overhang (`<= 1.38 R`) bounds everything
+        return max(rockPeak, structPeak) + 0.5
     }
 
     /// Conservative 3D bounding sphere enclosing the island mountain summits, multi-keel cliff underside, and tree canopy.
@@ -585,15 +728,41 @@ public struct SkyIsland: Identifiable, Sendable {
             let pondDepth = max(0.0, layout.pondWaterY - y) * pondWaterMask
             let brookDepth = hasWaterfall ? (max(0.0, chWaterY - y) * chWaterMask) : 0.0
             let waterDepth = max(pondDepth, brookDepth)
+
+            // Archetype-specific small-islet character: rocky spine trail on shaggy groves (Image 2),
+            // craggy stratified rock needles on karst spires, and weathered stone steps on ruin islets!
+            let smallRidge: Float
+            let smallTalus: Float
+            switch layout.archetype {
+            case .shaggyGrove:
+                let spineAlong = simd_dot(SIMD2<Float>(localX, localZ), layout.valleyPerp)
+                let spineWave = sin(spineAlong / max(8.0, topRadius * 0.35) + layout.s1) * topRadius * 0.14
+                let spineAcross = abs(simd_dot(SIMD2<Float>(localX, localZ), layout.valleyDir) - spineWave)
+                let pathMask = (1.0 - smoothstepFloat(topRadius * 0.06, topRadius * 0.18, spineAcross)) * (1.0 - waterCalm) * (1.0 - smoothstepFloat(0.76, 0.96, rNorm))
+                smallTalus = pathMask * 0.85
+                smallRidge = pathMask * 0.25
+            case .karstSpires:
+                let cragF = skyFbm2D(localX * 0.045, localZ * 0.045, seed: layout.noiseSeed &+ 137)
+                y += cragF * min(3.4, topRadius * 0.07) * hillEnv
+                smallRidge = clampFloat(cragF * 0.88 * (1.0 - waterCalm), 0.0, 1.0)
+                smallTalus = clampFloat((1.0 - cragF) * 0.55 * (1.0 - waterCalm), 0.0, 1.0)
+            case .baroqueCitadel, .ruinSanctuary, .terracedCascades:
+                y = SkyIslandArchetypePlanner.applyBaroqueTerracing(height: y, stepHeight: max(1.8, topRadius * 0.065), strength: 0.48 * hillEnv, noiseShift: layout.s2)
+                smallRidge = clampFloat(smoothstepFloat(0.25, 0.75, rNorm) * 0.38 * (1.0 - waterCalm), 0.0, 1.0)
+                smallTalus = 0.22 * (1.0 - waterCalm)
+            case .alpineHighland:
+                smallRidge = 0.12 * hillEnv
+                smallTalus = 0.0
+            }
             return SkyIslandSurfaceSample(
                 y: y,
                 moisture: moisture,
                 waterDepth: waterDepth,
                 gully: 0.0,
-                talus: 0.0,
-                ridge: 0.0,
+                talus: smallTalus,
+                ridge: smallRidge,
                 valleyMask: 1.0,
-                normalY: 0.92
+                normalY: layout.archetype == .karstSpires ? 0.82 : 0.92
             )
         }
 
@@ -607,7 +776,12 @@ public struct SkyIsland: Identifiable, Sendable {
         let vNorm = distFromValley / max(12.0, layout.valleyHalfWidth)
         let valleyFloorFlat = 1.0 - smoothstepFloat(0.55, 1.55, vNorm)
         let valleyWallRise = smoothstepFloat(0.45, 2.05, vNorm) // 0 in valley corridor, 1 up on mountain massifs
-        let rimFalloff = 1.0 - smoothstepFloat(0.80, 1.02, rNorm) // foothills & ridges sweep richly out toward the plunging cliff rim!
+        // Keep dramatic rocky headlands & stepped cliff shoulders alive all the way to the rim (eliminates flat tabletop apron!),
+        // while still tapering smoothly down to 0 around the open central valley pass & primary waterfall notch!
+        let headlandWave = 0.5 + 0.5 * sin(ang * 3.0 + layout.s1) * cos(ang * 2.0 - layout.s2)
+        let rimBluffFloor: Float = (layout.archetype == .alpineHighland) ? 0.08 : 0.22
+        let rimFalloff = (rimBluffFloor + (1.0 - rimBluffFloor) * (1.0 - smoothstepFloat(0.78, 1.03, rNorm)))
+            * (1.0 - chEmbankMask * 0.96)
 
         // Multi-scale ridged multifractal granite erosion & dendritic drainage gullies (fast branchless integer-hash noise!)
         let invScale = 1.0 / max(48.0, topRadius * 0.23)
@@ -642,10 +816,13 @@ public struct SkyIsland: Identifiable, Sendable {
         let h2 = layout.peakCount >= 3 ? evalPeak(layout.peaks.2) : 0.0
         let peaksCombined = skySmoothMax(skySmoothMax(h0, h1, layout.peakRelief * 0.08), h2, layout.peakRelief * 0.07)
 
-        // Broad Forest Valley foothill benches, wooded coastal ridges & rocky cliff-rim crags (no empty flat pancake apron!)
+        // Broad foothill benches, craggy coastal headlands & rocky cliff-rim bluffs (breaks up flat cookie-cutter tabletop!)
         let foothillBase = layout.peakRelief * (0.14 + 0.13 * macroFbm) * rimFalloff * valleyWallRise
-        let rimBenchMask = smoothstepFloat(0.42, 0.72, rNorm) * (1.0 - smoothstepFloat(0.86, 1.02, rNorm)) * valleyWallRise
-        let rimFoothills = rimBenchMask * (0.35 + 0.65 * ridgedMacro) * (layout.tier == .mega ? 24.0 : 10.0)
+        let rimBenchMask = smoothstepFloat(0.38, 0.72, rNorm) * valleyWallRise * (1.0 - chEmbankMask * 0.96)
+        let rimBluffHeight: Float = (layout.tier == .mega)
+            ? ((layout.archetype == .alpineHighland) ? 24.0 : 38.0)
+            : ((layout.archetype == .alpineHighland) ? 10.0 : 17.0)
+        let rimFoothills = rimBenchMask * (0.30 + 0.45 * ridgedMacro + 0.25 * headlandWave) * rimBluffHeight
         let mountainH = (peaksCombined * 1.02 + foothillBase + rimFoothills) * rimFalloff * (0.06 + 0.94 * valleyWallRise)
 
         // Deeply eroded alpine couloirs & drainage ravines descending from granite ridges toward the central valley floor
@@ -657,7 +834,28 @@ public struct SkyIsland: Identifiable, Sendable {
         let valleyBase = layout.valleyFloorY(atAlong: along, topRadius: topRadius)
         let meadowRoll = (macroFbm - 0.48) * (layout.tier == .mega ? 5.5 : 3.2) * (1.0 - waterCalm * 0.92) * (1.0 - smoothstepFloat(0.84, 1.02, rNorm))
 
-        var y = valleyBase * (1.0 - smoothstepFloat(0.88, 1.03, rNorm)) + max(0.0, mountainH - gullyCarve) + meadowRoll
+        var rawMountain = max(0.0, mountainH - gullyCarve)
+        // Baroque geological terracing & stratified cliff-shelf sculpting tailored to each island archetype!
+        let terraceStep: Float = (layout.tier == .mega) ? 24.0 : 12.5
+        let terraceNoise = (macroFbm - 0.5) * terraceStep * 0.45
+        switch layout.archetype {
+        case .baroqueCitadel:
+            rawMountain = SkyIslandArchetypePlanner.applyBaroqueTerracing(height: rawMountain, stepHeight: terraceStep * 0.90, strength: 0.72, noiseShift: terraceNoise)
+        case .terracedCascades:
+            rawMountain = SkyIslandArchetypePlanner.applyBaroqueTerracing(height: rawMountain, stepHeight: terraceStep * 0.82, strength: 0.80, noiseShift: terraceNoise)
+        case .ruinSanctuary:
+            rawMountain = SkyIslandArchetypePlanner.applyBaroqueTerracing(height: rawMountain, stepHeight: terraceStep * 1.05, strength: 0.54, noiseShift: terraceNoise)
+        case .karstSpires:
+            rawMountain = SkyIslandArchetypePlanner.applyBaroqueTerracing(height: rawMountain, stepHeight: terraceStep * 1.15, strength: 0.46, noiseShift: terraceNoise)
+            // Accentuate sharp vertical karst needles along ridged crests
+            rawMountain *= (0.86 + 0.28 * ridgedMacro)
+        case .shaggyGrove:
+            rawMountain *= 0.82
+        case .alpineHighland:
+            rawMountain = SkyIslandArchetypePlanner.applyBaroqueTerracing(height: rawMountain, stepHeight: terraceStep * 1.35, strength: 0.16, noiseShift: terraceNoise)
+        }
+
+        var y = valleyBase * (1.0 - smoothstepFloat(0.88, 1.03, rNorm)) + rawMountain + meadowRoll
 
         // Smooth C1 asymptotic summit soft-cap: strictly bounded <= `layout.peakRelief` (<= 195 m on mega-islands)
         // with strictly positive slope everywhere so natural alpine horns NEVER clamp into flat tabletop plateaus!
@@ -697,11 +895,17 @@ public struct SkyIsland: Identifiable, Sendable {
         let brookDepth = hasWaterfall ? (max(0.0, chWaterY - y) * chWaterMask) : 0.0
         let waterDepth = max(pondDepth, brookDepth)
 
-        // Geomorphological masks driving Alpine High / Forest Valley PBR shading & treeline placement
+        // Geomorphological masks driving Alpine High / Baroque / Karst PBR shading & treeline placement
         let relElev = max(0.0, y / max(1.0, layout.peakRelief))
-        let ridgeMask = clampFloat(smoothstepFloat(0.42, 0.84, ridgedMacro) * smoothstepFloat(0.18, 0.55, relElev) * (1.0 - valleyFloorFlat * 0.8), 0.0, 1.0)
+        let archRockBoost: Float = switch layout.archetype {
+        case .karstSpires: 0.36
+        case .baroqueCitadel, .terracedCascades: 0.22
+        case .ruinSanctuary: 0.16
+        case .shaggyGrove, .alpineHighland: 0.0
+        }
+        let ridgeMask = clampFloat((smoothstepFloat(0.42, 0.84, ridgedMacro) * smoothstepFloat(0.14, 0.52, relElev) + archRockBoost * smoothstepFloat(0.08, 0.35, relElev)) * (1.0 - valleyFloorFlat * 0.72), 0.0, 1.0)
         let gullyMask = clampFloat(gullyWeight * (0.45 + 0.55 * smoothstepFloat(0.10, 0.60, relElev)), 0.0, 1.0)
-        let talusMask = clampFloat(smoothstepFloat(0.16, 0.52, relElev) * (1.0 - smoothstepFloat(0.68, 0.92, relElev)) * (0.35 + 0.65 * gullyPattern) * (1.0 - moisture), 0.0, 1.0)
+        let talusMask = clampFloat(smoothstepFloat(0.14, 0.50, relElev) * (1.0 - smoothstepFloat(0.70, 0.94, relElev)) * (0.35 + 0.65 * gullyPattern) * (1.0 - moisture), 0.0, 1.0)
         // Fast analytical slope estimate for treeline/flora gating
         let approxSlope = clampFloat(1.0 / hypot(1.0, (mountainH / max(24.0, topRadius * 0.24)) * (0.65 + 0.70 * ridgedMacro)), 0.30, 1.0)
 
@@ -742,23 +946,38 @@ public struct SkyIsland: Identifiable, Sendable {
         let rimTap: Float = (layout.tier == .small)
             ? pow(max(0.0, 1.0 - r2), 0.56)
             : pow(max(0.0, 1.0 - r2 * r2 * r2), 0.42)
-        let vaultBaseFrac: Float = (layout.tier == .small) ? 0.44 : 0.40
+        let vaultBaseFrac: Float = switch layout.archetype {
+        case .karstSpires, .ruinSanctuary:
+            // Sculptural concave vaulted underside between slender, dramatic hanging stalactite pillar roots (Image 3!)
+            (layout.tier == .small) ? 0.34 : 0.30
+        case .baroqueCitadel, .terracedCascades:
+            (layout.tier == .small) ? 0.42 : 0.38
+        case .shaggyGrove, .alpineHighland:
+            (layout.tier == .small) ? 0.44 : 0.40
+        }
         let baseVaultDepth = depth * vaultBaseFrac * rimTap * (0.76 + 0.40 * crag + strata)
 
-        // Asymmetric hanging granite mountain-roots / keels merged via smooth-max
+        // Asymmetric hanging rock roots / stalactite pillars merged via smooth-max
+        let keelPower: Float = switch layout.archetype {
+        case .karstSpires: 1.68
+        case .ruinSanctuary: 1.56
+        case .baroqueCitadel, .terracedCascades: 1.42
+        case .shaggyGrove, .alpineHighland: 1.22
+        }
+        let ribAmp: Float = (layout.archetype == .karstSpires || layout.archetype == .ruinSanctuary) ? 0.20 : 0.14
         let pt = SIMD2<Float>(localX, localZ)
         @inline(__always)
         func evalKeel(_ k: SkyIslandLayout.KeelLobe) -> Float {
             let d = pt - k.center
             let dist = simd_length(d)
-            if dist >= k.radius * 1.18 { return 0.0 }
+            if dist >= k.radius * 1.20 { return 0.0 }
             let kAng = atan2(d.y, d.x)
-            let rib = 1.0 + 0.14 * sin(kAng * 3.0 + k.phase) + 0.08 * cos(kAng * 5.0 - k.phase * 1.3)
+            let rib = 1.0 + ribAmp * sin(kAng * 3.0 + k.phase) + 0.10 * cos(kAng * 5.0 - k.phase * 1.3)
             let effR = max(4.0, k.radius * rib)
             let t = max(0.0, 1.0 - dist / effR)
-            // Broad fractured granite root buttress profile with stepped strata ribs (no skinny spike!)
-            let strataStep = 1.0 + 0.07 * sin(t * 14.0 + k.phase)
-            return k.depthReach * pow(t, 1.18) * strataStep
+            // Dramatic fluted baroque rock root profile with stepped strata ledges!
+            let strataStep = 1.0 + 0.095 * sin(t * 16.0 + k.phase)
+            return k.depthReach * pow(t, keelPower) * strataStep
         }
 
         var keelDepth = evalKeel(layout.keels.0)
@@ -833,7 +1052,44 @@ public struct SkyIsland: Identifiable, Sendable {
         return max(treeCover, shrubBoulderCover)
     }
 
-    /// Strict conservative local solid ceiling (`terrain + local canopy + adaptive concave-ravine chord margin`) in island-local Y.
+    /// Conservative analytical ceiling (island-local Y) of any architectural structure or karst crag pinnacle
+    /// covering `(localX, localZ)`, or `nil` if outside all structure envelopes.
+    /// When `smoothCollar > 0`, blends `top` smoothly into `baselineY` across `[rInner, rOuter]` with zero value
+    /// jump and zero radial derivative at `d == rOuter` (strictly C1-continuous with the local terrain ceiling!).
+    public func structureCeilingLocalY(
+        localX: Float,
+        localZ: Float,
+        padRadius: Float = 0.0,
+        smoothCollar: Float = 0.0,
+        baselineY: Float? = nil
+    ) -> Float? {
+        guard !structures.isEmpty else { return nil }
+        var best: Float? = nil
+        for s in structures {
+            let dx = localX - s.centerXZ.x
+            let dz = localZ - s.centerXZ.y
+            let rInner = max(0.0, s.radius + padRadius)
+            let rOuter = rInner + max(0.0, smoothCollar)
+            let dSq = dx * dx + dz * dz
+            if dSq <= rOuter * rOuter {
+                let top = s.topLocalY + 1.2
+                let val: Float
+                if smoothCollar <= 0.001 || dSq <= rInner * rInner {
+                    val = top
+                } else {
+                    let d = sqrt(dSq)
+                    let fade = 1.0 - smoothstepFloat(rInner, rOuter, d)
+                    let base = baselineY ?? s.baseLocalY
+                    val = base + max(0.0, top - base) * fade
+                }
+                best = best.map { max($0, val) } ?? val
+            }
+        }
+        return best
+    }
+
+    /// Strict conservative local solid ceiling (`terrain + local canopy + adaptive concave-ravine chord margin`,
+    /// plus any architectural spire/dome/pinnacle ceiling) in island-local Y.
     /// Keeps clearance razor-tight in the open valley pass & over alpine tarns while conservatively bounding triangle chords
     /// bridging deeply incised alpine rock couloirs & sharp granite ridge faces!
     public func localSolidTopY(localX: Float, localZ: Float) -> Float {
@@ -848,7 +1104,17 @@ public struct SkyIsland: Identifiable, Sendable {
         case .mega:
             ravineChordPad = samp.gully * 15.5 + (1.0 - samp.valleyMask) * 14.5 + samp.ridge * 5.0
         }
-        return samp.y + canopy + layout.chordMargin + ravineChordPad
+        let terrainCeil = samp.y + canopy + layout.chordMargin + ravineChordPad
+        if let structCeil = structureCeilingLocalY(
+            localX: localX,
+            localZ: localZ,
+            padRadius: 1.5,
+            smoothCollar: 16.0,
+            baselineY: terrainCeil
+        ) {
+            return max(terrainCeil, structCeil)
+        }
+        return terrainCeil
     }
 
     /// Strict conservative local underside rock floor (island-local Y) enclosing the multi-keel underside mesh & hanging crag spires
@@ -857,8 +1123,8 @@ public struct SkyIsland: Identifiable, Sendable {
         let rawY = undersideSurfaceY(localX: localX, localZ: localZ)
         let spirePad: Float = switch layout.tier {
         case .small: max(4.5, depth * 0.09)
-        case .medium: max(16.8, depth * 0.19)
-        case .mega: max(19.5, depth * 0.165)
+        case .medium: max(22.0, depth * 0.245)
+        case .mega: max(25.0, depth * 0.21)
         }
         return max(-depth - 4.2, rawY - spirePad)
     }
@@ -1059,7 +1325,13 @@ public struct SkyIsland: Identifiable, Sendable {
                 let compR = (topRadius > 10.5)
                     ? compFullR * (1.0 - smoothstepFloat(compTop - 1.0, compTop + 2.8, localY))
                     : 0.0
-                return max(domeR, max(heroR, compR))
+                var structR: Float = 0.0
+                for s in structures {
+                    let sFullR = simd_length(s.centerXZ) + s.radius + 0.8
+                    let sFade = 1.0 - smoothstepFloat(s.topLocalY + 0.4, s.topLocalY + 3.2, localY)
+                    structR = max(structR, sFullR * sFade)
+                }
+                return max(max(domeR, structR), max(heroR, compR))
             } else {
                 // Conservative outer envelope for medium/mega islands (exact 3D valley clearance uses `evaluateAircraftClearance`)
                 let topFade = 1.0 - smoothstepFloat(maxTopSurfaceHeight * 0.65, topLimit, localY)
@@ -1925,12 +2197,33 @@ public struct SkyIslandsField: Sendable {
             hasWaterfall: Bool,
             waterfallAngle: Float,
             isOuterVista: Bool,
-            explicitSeed: UInt64? = nil
+            explicitSeed: UInt64? = nil,
+            overrideArchetype: SkyIslandArchetype? = nil,
+            overridePalette: SkyIslandPalette? = nil
         ) -> SkyIsland {
             let wrappedXZ = wrapXZ(xz)
             let cloudY = tempField.cloudSurfaceHeight(atWorldXZ: wrappedXZ)
             let tier: SkyIslandTier = radius < 85.0 ? .small : (radius < 260.0 ? .medium : .mega)
-            let rawDepth = radius * depthScale
+            let islSeed = explicitSeed ?? rng.next()
+            let picked = SkyIslandArchetypePlanner.selectArchetypeAndPalette(
+                tier: tier,
+                seed: islSeed,
+                overrideArchetype: overrideArchetype,
+                overridePalette: overridePalette
+            )
+            // Dramatic deeper hanging spire-roots on small & medium karst/ruin/citadel/terraced islands!
+            // (Mega-islands already plunge 200–280 m deep into the cloud deck; sharper keelPower sculpts their spire roots!)
+            let spireDepthBoost: Float = (tier == .mega)
+                ? 1.0
+                : {
+                    switch picked.archetype {
+                    case .karstSpires: return 1.28
+                    case .ruinSanctuary: return 1.22
+                    case .baroqueCitadel, .terracedCascades: return 1.14
+                    case .shaggyGrove, .alpineHighland: return 1.0
+                    }
+                }()
+            let rawDepth = radius * depthScale * spireDepthBoost
             // Keep even the deepest multi-keel underside comfortably above abyssFloorY (-180 m) so pilots can swoop beneath!
             let minBottomY = Self.abyssFloorY + 42.0
             let topY = cloudY + altAboveCloud
@@ -1954,7 +2247,6 @@ public struct SkyIslandsField: Sendable {
                 wfDrop = max(95.0, min(195.0, clampedDepth * 0.88 + 26.0))
             }
 
-            let islSeed = explicitSeed ?? rng.next()
             let topPos = SIMD3<Float>(wrappedXZ.x, topY, wrappedXZ.y)
             return SkyIsland(
                 id: id,
@@ -1962,13 +2254,15 @@ public struct SkyIslandsField: Sendable {
                 topRadius: radius,
                 depth: clampedDepth,
                 heroTreeScale: heroTreeScale,
-                canopyHeight: 0.0, // SkyIsland.init computes exact conservative peak + canopy ceiling
+                canopyHeight: 0.0, // SkyIsland.init computes exact conservative peak + structure + canopy ceiling
                 hasWaterfall: hasWaterfall,
                 waterfallAngle: waterfallAngle,
                 waterfallWidth: wfWidth,
                 waterfallDrop: wfDrop,
                 isOuterVista: isOuterVista,
-                seed: islSeed
+                seed: islSeed,
+                archetype: picked.archetype,
+                palette: picked.palette
             )
         }
 
@@ -1984,24 +2278,24 @@ public struct SkyIslandsField: Sendable {
 
         var nextIslandID = 0
 
-        // 1A. Opening sunny spawn vista showcasing dramatic 10x scale contrast:
-        //     foreground lush small islets (76–96 m) framing the unobstructed sunlit sky corridor straight ahead,
-        //     with a colossal 850 m snow-capped twin-peaked Alpine/Forest mega-island floating high above the cloud sea
-        //     dead center between the flanking cumulus castles — its carved wooded pass, 140 m waterfall & multi-keel
-        //     granite underside immediately greeting the rider!
-        let welcomeSpecs: [(xz: SIMD2<Float>, r: Float, depthSc: Float, alt: Float, fall: Bool, fallAng: Float)] = [
-            // 0: Foreground right small lush islet (receives dramatic 3D cloud shadow from hero cumulus puff!)
-            (SIMD2<Float>(   96.0,  -210.0),  38.0, 0.90,  30.0, true,  2.55),
-            // 1: Midground left small lush islet hovering beside the plunging cloud rift
-            (SIMD2<Float>( -148.0,  -305.0),  48.0, 0.96,  44.0, true,  0.38),
-            // 2: Hero Colossal Mega-Island (850 m wide, ~185 m snow-capped twin/triple peaks, monumental 212 m multi-keel underside!)
-            (SIMD2<Float>(   30.0, -1055.0), 425.0, 0.50, 104.0, true,  1.60),
-            // 3: High orbiting satellite rock islet on Hero Mega-Island's right-front shoulder (10x contrast!)
-            (SIMD2<Float>(  765.0,  -750.0),  46.0, 1.04, 152.0, true,  2.85),
-            // 4: High orbiting satellite islet on Hero Mega-Island's left-front shoulder
-            (SIMD2<Float>( -705.0,  -735.0),  50.0, 0.98, 138.0, true,  0.18),
-            // 5: Mid-distance Forest Valley medium highland island framing the left horizon
-            (SIMD2<Float>( -760.0, -1720.0), 178.0, 0.72,  78.0, true,  0.72)
+        // 1A. Opening sunny spawn vista showcasing dramatic 10x scale contrast & baroque variety:
+        //     foreground wild shaggy grove + karst spire islets framing the sunlit corridor straight ahead,
+        //     with a colossal 850 m Overgrown Ruin Sanctuary mega-island floating high above the cloud sea
+        //     dead center between the flanking cumulus castles — its weathered cliff-edge ribbed domes,
+        //     crumbling towers, broken arches, plunging multi-waterfalls & deep spire-roots immediately greeting the rider!
+        let welcomeSpecs: [(xz: SIMD2<Float>, r: Float, depthSc: Float, alt: Float, fall: Bool, fallAng: Float, arch: SkyIslandArchetype, pal: SkyIslandPalette)] = [
+            // 0: Foreground right shaggy wild grove islet (thick overhanging moss skirt & rocky spine, Image 2 feel!)
+            (SIMD2<Float>(   96.0,  -210.0),  38.0, 0.90,  30.0, true,  2.55, .shaggyGrove, .wildShaggyMeadow),
+            // 1: Midground left slender karst spire islet hovering beside the plunging cloud rift
+            (SIMD2<Float>( -148.0,  -305.0),  48.0, 1.02,  44.0, true,  0.38, .karstSpires, .mistyKarst),
+            // 2: Hero Colossal Mega-Island: Overgrown Ruin Sanctuary (850 m wide, cliff-edge domes, ruined towers, multi-waterfalls!)
+            (SIMD2<Float>(   30.0, -1055.0), 425.0, 0.50, 104.0, true,  1.60, .ruinSanctuary, .overgrownEmerald),
+            // 3: High orbiting dark basalt karst spire satellite on Hero Mega-Island's right-front shoulder
+            (SIMD2<Float>(  765.0,  -750.0),  46.0, 1.12, 152.0, true,  2.85, .karstSpires, .obsidianBasalt),
+            // 4: High orbiting autumn-ochre shaggy grove satellite on Hero Mega-Island's left-front shoulder
+            (SIMD2<Float>( -705.0,  -735.0),  50.0, 0.98, 138.0, true,  0.18, .shaggyGrove, .baroqueOchre),
+            // 5: Mid-distance warm ochre terraced cascade medium island framing the left horizon
+            (SIMD2<Float>( -760.0, -1720.0), 178.0, 0.78,  78.0, true,  0.72, .terracedCascades, .baroqueOchre)
         ]
         for spec in welcomeSpecs {
             let isl = makeIsland(
@@ -2012,7 +2306,9 @@ public struct SkyIslandsField: Sendable {
                 altAboveCloud: spec.alt,
                 hasWaterfall: spec.fall,
                 waterfallAngle: spec.fallAng,
-                isOuterVista: false
+                isOuterVista: false,
+                overrideArchetype: spec.arch,
+                overridePalette: spec.pal
             )
             if isIslandClear(isl, of: islands, padding: 40.0) {
                 islands.append(isl)
@@ -2020,13 +2316,17 @@ public struct SkyIslandsField: Sendable {
             }
         }
 
-        // 1B. Colossal Mega-Islands (320–560 m radius => 640–1,120 m across, 100–210 m vertical Alpine mountain relief!)
+        // 1B. Colossal Mega-Islands (320–560 m radius => 640–1,120 m across, varied baroque, karst, terraced, alpine & citadel silhouettes!)
         //     Distributed across a 3x3 macro toroidal grid (~2133 m cells) covering all 4 quadrants.
         let megaGrid = 3
         let megaCell = worldExtent / Float(megaGrid)
         var placedTitan = false
+        var placedCitadelMega = false
+        var placedAlpineMega = false
+        var placedKarstMega = false
         for mz in 0..<megaGrid {
             for mx in 0..<megaGrid {
+                let cellIdx = mz * megaGrid + mx
                 let baseX = -halfWorldExtent + (Float(mx) + 0.5) * megaCell
                 let baseZ = -halfWorldExtent + (Float(mz) + 0.5) * megaCell
                 let jitter = megaCell * 0.34
@@ -2041,6 +2341,17 @@ public struct SkyIslandsField: Sendable {
                         : rng.nextRange(325.0, 545.0)
                     let depthSc = rng.nextRange(0.46, 0.54)
                     let altAboveCloud = rng.nextRange(86.0, 120.0)
+                    // Guarantee at least one colossal Baroque Citadel, Alpine Highland & Karst Spires mega-island to discover!
+                    let forcedArch: SkyIslandArchetype?
+                    if !placedCitadelMega && cellIdx >= 5 {
+                        forcedArch = .baroqueCitadel
+                    } else if !placedAlpineMega && cellIdx >= 6 {
+                        forcedArch = .alpineHighland
+                    } else if !placedKarstMega && cellIdx >= 7 {
+                        forcedArch = .karstSpires
+                    } else {
+                        forcedArch = nil
+                    }
                     let isl = makeIsland(
                         id: nextIslandID,
                         xz: candXZ,
@@ -2049,13 +2360,17 @@ public struct SkyIslandsField: Sendable {
                         altAboveCloud: altAboveCloud,
                         hasWaterfall: true,
                         waterfallAngle: rng.nextRange(0.0, .pi * 2.0),
-                        isOuterVista: false
+                        isOuterVista: false,
+                        overrideArchetype: forcedArch
                     )
                     if isClearOfHeroCloudCorridors(xz: candXZ, maxHullR: isl.maxHullRadius),
                        isIslandClear(isl, of: islands, padding: 64.0) {
                         islands.append(isl)
                         nextIslandID += 1
                         if radius >= 490.0 { placedTitan = true }
+                        if isl.archetype == .baroqueCitadel { placedCitadelMega = true }
+                        if isl.archetype == .alpineHighland { placedAlpineMega = true }
+                        if isl.archetype == .karstSpires { placedKarstMega = true }
                         break
                     }
                 }

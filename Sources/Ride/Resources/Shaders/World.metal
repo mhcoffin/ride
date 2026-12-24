@@ -322,6 +322,7 @@ fragment SceneFragOut worldFragment(
 
         if (matID == 7) {
             float isCliff = step(0.5, in.extra.w);
+            int palIdx = clamp(int(round((isCliff < 0.5 ? in.extra.w : (in.extra.w - 1.0)) * 12.5)), 0, 5);
             float rawShadow = sampleShadow(in.worldPos, n, sunD, in.viewDist, u, shadowMap, 0.055);
             // Skip 3D cloud-shadow volume taps on already-shadowed surfaces and downward-facing cliff undersides
             bool canReceiveSun = (rawShadow > 0.015) && (isCliff < 0.5 ? (dot(n, sunD) > -0.18) : (dot(n, sunD) > -0.45));
@@ -330,10 +331,75 @@ fragment SceneFragOut worldFragment(
             // Floating Sky Island: use wrap-invariant canonical `in.localPos` for all procedural detail & PBR UVs!
             float2 wp = in.localPos.xz;
 
+            // Per-island painterly rock & foliage palette lookup (eliminates uniform golf-course green!)
+            float3 palDarkGrass, palSunGrass, palForestFloor, palAccentFoliage;
+            float3 palDarkRock, palMidRock, palLightRock, palWarmStrata;
+            if (palIdx == 1) {
+                // Overgrown Emerald Ruin Sanctuary (Image 3: deep dark jungle canopy + pale weathered karst cliffs!)
+                palDarkGrass     = float3(0.055, 0.19, 0.075);
+                palSunGrass      = float3(0.14,  0.32, 0.10);
+                palForestFloor   = float3(0.045, 0.13, 0.06);
+                palAccentFoliage = float3(0.22,  0.34, 0.11);
+                palDarkRock      = float3(0.14,  0.16, 0.16);
+                palMidRock       = float3(0.42,  0.44, 0.41);
+                palLightRock     = float3(0.64,  0.64, 0.60);
+                palWarmStrata    = float3(0.50,  0.47, 0.40);
+            } else if (palIdx == 2) {
+                // Baroque Ochre Citadel & Terraced Cascades (Image 1: deep forest + golden-amber tufts + warm sandstone cliffs!)
+                palDarkGrass     = float3(0.08,  0.22, 0.085);
+                palSunGrass      = float3(0.21,  0.34, 0.11);
+                palForestFloor   = float3(0.06,  0.16, 0.07);
+                palAccentFoliage = float3(0.56,  0.44, 0.11);
+                palDarkRock      = float3(0.15,  0.13, 0.12);
+                palMidRock       = float3(0.42,  0.34, 0.26);
+                palLightRock     = float3(0.63,  0.54, 0.41);
+                palWarmStrata    = float3(0.56,  0.42, 0.25);
+            } else if (palIdx == 3) {
+                // Wild Shaggy Meadow Grove (Image 2: wild mossy sage/olive + pale weathered stone trail + dark earthy skirt!)
+                palDarkGrass     = float3(0.11,  0.30, 0.075);
+                palSunGrass      = float3(0.26,  0.44, 0.11);
+                palForestFloor   = float3(0.09,  0.22, 0.07);
+                palAccentFoliage = float3(0.38,  0.42, 0.14);
+                palDarkRock      = float3(0.14,  0.14, 0.10);
+                palMidRock       = float3(0.32,  0.31, 0.26);
+                palLightRock     = float3(0.54,  0.52, 0.44);
+                palWarmStrata    = float3(0.42,  0.36, 0.26);
+            } else if (palIdx == 4) {
+                // Misty Karst Spires (pale chalky stratified limestone crags + muted celadon moss shelves!)
+                palDarkGrass     = float3(0.11,  0.25, 0.13);
+                palSunGrass      = float3(0.22,  0.34, 0.18);
+                palForestFloor   = float3(0.08,  0.18, 0.11);
+                palAccentFoliage = float3(0.30,  0.35, 0.20);
+                palDarkRock      = float3(0.20,  0.22, 0.23);
+                palMidRock       = float3(0.54,  0.55, 0.53);
+                palLightRock     = float3(0.75,  0.75, 0.71);
+                palWarmStrata    = float3(0.60,  0.57, 0.49);
+            } else if (palIdx == 5) {
+                // Obsidian Basalt Crags (dramatic dark charcoal-indigo basalt + rusty ochre strata + bright moss ledges!)
+                palDarkGrass     = float3(0.07,  0.22, 0.10);
+                palSunGrass      = float3(0.18,  0.34, 0.13);
+                palForestFloor   = float3(0.06,  0.15, 0.08);
+                palAccentFoliage = float3(0.42,  0.35, 0.12);
+                palDarkRock      = float3(0.08,  0.09, 0.12);
+                palMidRock       = float3(0.20,  0.22, 0.27);
+                palLightRock     = float3(0.36,  0.38, 0.43);
+                palWarmStrata    = float3(0.44,  0.30, 0.19);
+            } else {
+                // Alpine Slate Highland (richer, wilder highland heather & dark slate-granite — no golf-course neon!)
+                palDarkGrass     = float3(0.10,  0.29, 0.09);
+                palSunGrass      = float3(0.23,  0.38, 0.13);
+                palForestFloor   = float3(0.07,  0.19, 0.08);
+                palAccentFoliage = float3(0.32,  0.34, 0.15);
+                palDarkRock      = float3(0.13,  0.15, 0.19);
+                palMidRock       = float3(0.33,  0.35, 0.39);
+                palLightRock     = float3(0.56,  0.57, 0.56);
+                palWarmStrata    = float3(0.47,  0.41, 0.34);
+            }
+
             if (isCliff < 0.5) {
-                // Alpine High & Forest Valley Biome-Aware Elevation + Slope PBR Shading:
+                // Baroque / Alpine / Karst Biome-Aware Elevation + Slope PBR Shading:
                 //   in.color = (wetness, gully, talus, ridge)
-                //   in.extra = (matID=7, localY, snowlineLocalY, 0.0)
+                //   in.extra = (matID=7, localY, shaderSnowlineY, palette.topExtraW)
                 float wetness = clamp(in.color.r, 0.0, 1.0);
                 float gully   = clamp(in.color.g, 0.0, 1.0);
                 float talus   = clamp(in.color.b, 0.0, 1.0);
@@ -342,49 +408,50 @@ fragment SceneFragOut worldFragment(
                 float snowlineY = max(24.0, in.extra.z);
 
                 float macroPatch = fbm2(wp * 0.032);
+                float microPatch = vnoise2(wp * 0.12 + float2(-4.2, 6.8));
                 float fineTuft = vnoise2(wp * 0.95);
                 float fw3 = max(0.004, length(fwidth(in.localPos)));
                 float detailFade = 1.0 - smoothstep(0.65, 3.2, fw3);
 
-                // 1. Lower Valleys & Wooded Forest Valley Meadows (vibrant emerald grass, mossy glades, streambanks & organic blossoms!)
-                float3 lushGreen    = float3(0.14, 0.43, 0.11);
-                float3 sunlitMeadow = float3(0.30, 0.53, 0.14);
-                float3 forestFloor  = float3(0.08, 0.24, 0.09);
-                float3 alpineTundra = float3(0.30, 0.34, 0.17);
-                float3 wetBankCol   = float3(0.10, 0.31, 0.12);
-                float3 pebbleBed    = float3(0.24, 0.26, 0.25);
+                // 1. Wild Undergrowth, Mossy Glades, Golden-Autumn Ledge Accents & Damp Streambanks
+                float3 alpineTundra = float3(0.30, 0.32, 0.17);
+                float3 wetBankCol   = palDarkGrass * 0.78 + float3(0.02, 0.05, 0.02);
+                float3 pebbleBed    = palMidRock * 0.68;
 
-                float3 meadow = mix(lushGreen, sunlitMeadow, smoothstep(0.24, 0.78, macroPatch));
-                // Deeper mottled conifer woodland floor on mid-elevation forested foothill slopes
-                float forestMix = smoothstep(12.0, 44.0, localY) * (1.0 - wetness * 0.85) * step(snowlineY, 500.0);
-                meadow = mix(meadow, forestFloor * (0.85 + 0.30 * macroPatch), forestMix * 0.64);
-                // Subalpine olive-gold tundra band approaching treeline/rockline (organic Alpine High transition!)
+                float3 meadow = mix(palDarkGrass, palSunGrass, smoothstep(0.20, 0.80, macroPatch));
+                // Break up smooth green turf into wild untamed moss, dark bracken humus, golden-autumn foliage & exposed bedrock outcrops!
+                float wildMottle = vnoise2(wp * 0.065 + float2(9.3, -3.7));
+                float bedrockPatch = smoothstep(0.62, 0.86, wildMottle * 0.60 + microPatch * 0.40) * (1.0 - wetness * 0.85);
+                meadow = mix(meadow, palForestFloor * 0.82, smoothstep(0.28, 0.72, microPatch) * 0.46);
+                float accentStrength = (palIdx == 2) ? 0.78 : ((palIdx == 3) ? 0.48 : 0.38);
+                float accentPatch = smoothstep(0.50, 0.82, microPatch * 0.62 + macroPatch * 0.38) * (1.0 - wetness * 0.85);
+                meadow = mix(meadow, palAccentFoliage * (0.84 + 0.32 * fineTuft), accentPatch * accentStrength);
+                // Natural weathered rock slabs & mossy flagstones peeking through even flat valley floors (zero golf-course fairway!)
+                float outcropStrength = (palIdx == 4 || palIdx == 5) ? 0.72 : ((palIdx == 1 || palIdx == 2) ? 0.52 : 0.34);
+                meadow = mix(meadow, mix(palMidRock * 0.82, palWarmStrata * 0.92, fineTuft), bedrockPatch * outcropStrength);
+
+                // Deeper mottled woodland floor on mid-elevation forested foothill slopes
+                float forestMix = smoothstep(8.0, 36.0, localY) * (1.0 - wetness * 0.85);
+                meadow = mix(meadow, palForestFloor * (0.82 + 0.32 * macroPatch), forestMix * 0.62);
+                // Subalpine olive-gold tundra band approaching snowline (Alpine Highland islands only)
                 if (snowlineY < 500.0) {
                     float tundraMix = smoothstep(snowlineY - 46.0, snowlineY - 18.0, localY + (macroPatch - 0.5) * 14.0);
                     meadow = mix(meadow, alpineTundra * (0.86 + 0.28 * fineTuft), tundraMix * 0.72);
                 }
-                // Organic soft circular wildflower clusters (jittered non-grid blossoms, anti-aliased with fw3!)
-                if (in.viewDist < 90.0 && localY < 24.0 && wetness < 0.22 && n.y > 0.88) {
-                    float2 fGrid = wp * 1.45;
-                    float2 fCell = floor(fGrid);
-                    float2 fLoc  = fract(fGrid);
-                    float h1 = hash12(fCell);
-                    float h2 = hash12(fCell + float2(37.2, 19.8));
-                    float2 fPos = float2(0.22 + 0.56 * h1, 0.22 + 0.56 * h2);
-                    float fDist = length(fLoc - fPos);
-                    float patchCluster = smoothstep(0.54, 0.82, macroPatch);
-                    float bloom = (1.0 - smoothstep(0.06, 0.16, fDist)) * step(0.86, h1) * patchCluster;
-                    float3 petal = (h2 > 0.52) ? float3(0.95, 0.84, 0.26) : float3(0.94, 0.94, 0.90);
-                    meadow = mix(meadow, petal, bloom * 0.55 * (1.0 - smoothstep(25.0, 90.0, in.viewDist)));
+                // Wild earthy/stone trail spine on Wild Shaggy Meadow islets (Image 2!)
+                if (palIdx == 3 && talus > 0.06 && wetness < 0.25) {
+                    float trailBreak = smoothstep(0.14, 0.68, talus + (microPatch - 0.5) * 0.26);
+                    float3 trailStone = mix(palLightRock * 0.96, palWarmStrata * 1.12, fineTuft * 0.55 + macroPatch * 0.45);
+                    meadow = mix(meadow, trailStone, trailBreak * 0.86);
                 }
                 // Organic broken riparian banks & damp pebble tarn/stream beds
                 float bankBreak = (fbm2(wp * 0.24 + float2(3.1, -5.7)) - 0.5) * 0.30;
                 float wetEff = clamp(wetness + bankBreak * (1.0 - smoothstep(0.68, 0.96, wetness)), 0.0, 1.0);
                 meadow = mix(meadow, wetBankCol, smoothstep(0.18, 0.68, wetEff) * 0.58);
                 meadow = mix(meadow, pebbleBed, smoothstep(0.72, 0.96, wetEff) * 0.76);
-                meadow *= (0.86 + 0.26 * fineTuft) * (1.0 - gully * 0.18);
+                meadow *= (0.82 + 0.30 * fineTuft) * (1.0 - gully * 0.22);
 
-                // 2. Mid-Slopes, Steep Alpine Granite Cliffs & Talus Scree Aprons
+                // 2. Stratified Baroque Cliffs, Karst Rock Shelves & Talus Scree Aprons
                 float3 albedo = meadow;
                 float rockMask = 0.0;
                 float snowMask = 0.0;
@@ -392,47 +459,44 @@ fragment SceneFragOut worldFragment(
                 float strataShelf = 0.0;
                 float3 rockNormalBoost = float3(0.0);
 
-                if (localY > 5.0 || n.y < 0.90 || ridge > 0.12) {
+                if (localY > 2.0 || n.y < 0.92 || ridge > 0.10 || palIdx == 4 || palIdx == 5) {
                     float rockVar = fbm2(wp * 0.026 + float2(7.4, -2.9));
                     float rockGrain = (detailFade > 0.02) ? fbm3Fast2(in.localPos * 0.16) : 0.5;
-                    float strataPhase = (in.localPos.y + wp.x * 0.045 - wp.y * 0.035 + (macroPatch - 0.5) * 16.0) * 0.34;
-                    strataShelf = sin(strataPhase) * smoothstep(0.26, 0.72, rockVar) * (1.0 - smoothstep(1.8, 6.2, fw3));
+                    float strataFreq = (palIdx == 4 || palIdx == 2) ? 0.44 : 0.34;
+                    float strataPhase = (in.localPos.y + wp.x * 0.042 - wp.y * 0.032 + (macroPatch - 0.5) * 14.0) * strataFreq;
+                    strataShelf = sin(strataPhase) * smoothstep(0.20, 0.70, rockVar) * (1.0 - smoothstep(1.8, 6.2, fw3));
 
-                    float rockBreak = (rockVar - 0.5) * 0.15 + strataShelf * 0.055;
-                    // Expose dramatic Alpine granite on steep slopes (~27°+), upper ridges, and above treeline!
-                    float cliffSlope = 1.0 - smoothstep(0.68, 0.88, n.y + rockBreak);
+                    float rockBreak = (rockVar - 0.5) * 0.16 + strataShelf * 0.065;
+                    // Expose dramatic stratified rock on steeper terrace risers, ridges & karst crags!
+                    float slopeBias = (palIdx == 4 || palIdx == 5) ? 0.06 : 0.02;
+                    float cliffSlope = 1.0 - smoothstep(0.70 + slopeBias, 0.89 + slopeBias * 0.5, n.y + rockBreak);
                     float elevRock = (snowlineY < 500.0)
                         ? smoothstep(snowlineY - 42.0, snowlineY - 6.0, localY + (macroPatch - 0.5) * 18.0 - gully * 12.0) * 0.96
-                        : 0.0;
-                    float ridgeRock = ridge * smoothstep(10.0, 32.0, localY) * 0.96;
+                        : smoothstep(38.0, 96.0, localY + (macroPatch - 0.5) * 22.0 + ridge * 32.0) * ((palIdx == 4 || palIdx == 5) ? 0.94 : 0.72);
+                    float ridgeRock = ridge * smoothstep(4.0, 26.0, localY + ridge * 16.0) * 0.96;
                     rockMask = clamp(max(cliffSlope * 0.98, max(elevRock, ridgeRock)), 0.0, 0.98) * (1.0 - smoothstep(0.65, 0.92, wetEff) * 0.65);
 
-                    float3 darkCrevice = float3(0.14, 0.16, 0.19);
-                    float3 coolGranite = float3(0.34, 0.36, 0.40);
-                    float3 paleQuartz  = float3(0.58, 0.58, 0.56);
-                    float3 warmOchre   = float3(0.50, 0.43, 0.35);
-
-                    float slabMix = clamp(rockVar * 0.45 + rockGrain * 0.40 + strataShelf * 0.15, 0.0, 1.0);
-                    float3 rockCol = mix(coolGranite, paleQuartz, smoothstep(0.22, 0.78, slabMix));
-                    rockCol = mix(rockCol, warmOchre, smoothstep(0.52, 0.86, rockVar + strataShelf * 0.3) * 0.36);
+                    float slabMix = clamp(rockVar * 0.42 + rockGrain * 0.40 + strataShelf * 0.18, 0.0, 1.0);
+                    float3 rockCol = mix(palMidRock, palLightRock, smoothstep(0.20, 0.78, slabMix));
+                    rockCol = mix(rockCol, palWarmStrata, smoothstep(0.50, 0.86, rockVar + strataShelf * 0.35) * 0.42);
                     float crackShade = smoothstep(0.16, 0.58, rockGrain);
-                    rockCol = mix(darkCrevice, rockCol, 0.64 + 0.36 * crackShade);
+                    rockCol = mix(palDarkRock, rockCol, 0.60 + 0.40 * crackShade);
                     albedo = mix(albedo, rockCol, rockMask);
 
-                    // Coarse angular talus / scree aprons below steep alpine walls
+                    // Coarse angular talus / scree aprons below steep terraced walls
                     float screeMask = talus * (1.0 - smoothstep(0.64, 0.91, n.y)) * (1.0 - wetEff) * 0.64;
-                    float3 screeCol = mix(float3(0.36, 0.38, 0.38), paleQuartz * 0.84, 0.42 + 0.34 * fineTuft);
+                    float3 screeCol = mix(palMidRock * 0.94, palLightRock * 0.84, 0.42 + 0.34 * fineTuft);
                     albedo = mix(albedo, screeCol, screeMask);
 
-                    rockAO = 1.0 - (1.0 - crackShade) * 0.30 * rockMask;
+                    rockAO = 1.0 - (1.0 - crackShade) * 0.34 * rockMask;
                     if (detailFade > 0.02 && rockMask > 0.05) {
                         float gC = rockGrain;
                         float gX = fbm3Fast2((in.localPos + float3(1.1, 0.0, 0.0)) * 0.16);
                         float gZ = fbm3Fast2((in.localPos + float3(0.0, 0.0, 1.1)) * 0.16);
-                        rockNormalBoost = float3(gC - gX, strataShelf * 0.28, gC - gZ) * (1.75 * rockMask * detailFade);
+                        rockNormalBoost = float3(gC - gX, strataShelf * 0.32, gC - gZ) * (1.85 * rockMask * detailFade);
                     }
 
-                    // 3. High Alpine Summits: Crisp sunlit snowfields, sweeping couloir tongues & bold dark granite poke-through!
+                    // 3. High Alpine Summits (only on Alpine Highland islands where snowlineY < 500)
                     if (snowlineY < 500.0 && localY > snowlineY - 36.0) {
                         float couloirGate = smoothstep(snowlineY - 34.0, snowlineY - 4.0, localY);
                         float couloirTrap = gully * 24.0 * couloirGate;
@@ -440,7 +504,6 @@ fragment SceneFragOut worldFragment(
                         float driftBreak  = (macroPatch - 0.5) * 20.0 + (rockVar - 0.5) * 14.0 + (rockGrain - 0.5) * 7.5 * detailFade;
                         float elevExcess  = (localY + couloirTrap - ridgeScour + driftBreak - snowlineY) / 16.0;
 
-                        // Steep fractured granite faces & wind-scoured arêtes slice crisply through white snowfields!
                         float criticalSlopeY = mix(0.76, 0.62, clamp(elevExcess * 0.45, 0.0, 1.0));
                         float slopeMargin = (n.y + strataShelf * 0.075 + (rockGrain - 0.5) * 0.08 - criticalSlopeY) * 3.8;
                         float snowDepth = min(elevExcess, slopeMargin)
@@ -467,10 +530,10 @@ fragment SceneFragOut worldFragment(
                         worldAlbedoArray, worldNormalArray, worldArmArray, W_MAT_GRASS,
                         wp * gScale, dPdxW.xz * gScale, dPdyW.xz * gScale, macroPatch, in.viewDist < 85.0
                     );
-                    float gBlend = grassPBRW * 0.44 * (1.0 - smoothstep(0.68, 0.96, wetEff) * 0.65);
-                    albedoLin = mix(albedoLin, pbrG.albedo * float3(0.92, 1.14, 0.84), gBlend);
-                    shadeN = perturbHorizontalNormal(shadeN, pbrG.normalTS, 0.58 * grassPBRW);
-                    pbrAO *= mix(1.0, pbrG.ao, 0.44 * grassPBRW);
+                    float gBlend = grassPBRW * 0.38 * (1.0 - smoothstep(0.68, 0.96, wetEff) * 0.65);
+                    albedoLin = mix(albedoLin, pbrG.albedo * srgbToLinear(palSunGrass * 2.1), gBlend);
+                    shadeN = perturbHorizontalNormal(shadeN, pbrG.normalTS, 0.62 * grassPBRW);
+                    pbrAO *= mix(1.0, pbrG.ao, 0.46 * grassPBRW);
                 }
                 float rockPBRW = rockMask * (1.0 - snowMask * 0.85) * (1.0 - smoothstep(380.0, 920.0, in.viewDist));
                 if (rockPBRW > 0.01) {
@@ -479,10 +542,10 @@ fragment SceneFragOut worldFragment(
                         in.localPos, dPdxW, dPdyW, n, 0.13
                     );
                     float rLuma = dot(pbrRock.albedo, float3(0.2126, 0.7152, 0.0722));
-                    float3 alpineRock = mix(float3(rLuma) * float3(0.88, 0.93, 1.02), pbrRock.albedo, 0.46);
-                    albedoLin = mix(albedoLin, alpineRock, rockPBRW * 0.62);
-                    shadeN = normalize(shadeN + pbrRock.worldNormalDelta * (0.85 * rockPBRW));
-                    pbrAO *= mix(1.0, pbrRock.ao, 0.58 * rockPBRW);
+                    float3 tintedRock = albedoLin * clamp(rLuma / 0.28, 0.62, 1.38);
+                    albedoLin = mix(albedoLin, tintedRock, rockPBRW * 0.58);
+                    shadeN = normalize(shadeN + pbrRock.worldNormalDelta * (0.90 * rockPBRW));
+                    pbrAO *= mix(1.0, pbrRock.ao, 0.60 * rockPBRW);
                 }
                 float snowPBRW = snowMask * (1.0 - smoothstep(130.0, 340.0, in.viewDist));
                 if (snowPBRW > 0.01) {
@@ -502,32 +565,36 @@ fragment SceneFragOut worldFragment(
                 float ndl = mix(rawNdl, snowNdl, snowMask) * shadow;
                 float3 surfAmb = evalDiffuseIBL(shadeN, true) * evalSkyAmbientTint(skyWeather);
                 float3 snowAmb = surfAmb * float3(0.76, 1.02, 1.46);
-                float3 finalAmb = mix(surfAmb * 1.06, snowAmb, snowMask);
+                float3 finalAmb = mix(surfAmb * 1.04, snowAmb, snowMask);
 
                 float ndv = clamp(dot(shadeN, viewDir), 0.0, 1.0);
                 float3 halfVec = normalize(sunD + viewDir);
                 float glintFade = 1.0 - smoothstep(0.02, 0.12, fw3);
                 float snowGlint = pow(max(0.0, dot(shadeN, halfVec)), 52.0) * snowMask * (0.14 + 0.30 * fineTuft * glintFade) * shadow;
-                float3 velvetRim = float3(0.16, 0.28, 0.06) * pow(1.0 - ndv, 3.0) * (0.30 + 0.70 * ndl) * grassSurface * (1.0 - wetEff * 0.6);
+                float3 velvetRim = srgbToLinear(palSunGrass) * 0.48 * pow(1.0 - ndv, 3.0) * (0.30 + 0.70 * ndl) * grassSurface * (1.0 - wetEff * 0.6);
 
                 col = albedoLin * (finalAmb + sunLight * ndl) * rockAO * pbrAO + sunLight * snowGlint + velvetRim;
             } else {
-                // Multi-Keel Fractured Granite Underside & Stepped Cliff Overhangs with Organic Draping Emerald Moss!
+                // Multi-Keel Stratified Rock Underside & Stepped Cliff Overhangs with Per-Palette Stone & Draping Moss!
                 float mossSkirt = clamp(in.extra.y, 0.0, 1.0);
                 float depthFrac = clamp(in.extra.z, 0.0, 1.0);
                 float rockMacro = fbm3Fast2(in.localPos * 0.12);
                 float cragNoise = fbm3Fast2(in.localPos * 0.38);
-                float strataBand = 0.5 + 0.5 * sin(in.localPos.y * 0.24 + rockMacro * 4.2);
+                float strataBand = 0.5 + 0.5 * sin(in.localPos.y * 0.28 + rockMacro * 4.4);
+                float verticalFlute = 0.5 + 0.5 * sin((wp.x * 0.18 + wp.y * 0.16) + cragNoise * 2.5);
                 float mossTendril = fbm2(wp * 0.16 + float2(2.3, -4.1));
 
-                float3 darkCliff    = float3(0.13, 0.15, 0.18);
-                float3 lightGranite = float3(0.42, 0.43, 0.44);
-                float3 strataWarm   = float3(0.37, 0.34, 0.30);
-                float3 mossCol      = mix(float3(0.12, 0.36, 0.11), float3(0.24, 0.46, 0.14), cragNoise);
+                float3 mossCol = mix(palDarkGrass, palSunGrass, cragNoise);
+                if (palIdx == 2) {
+                    // Warm golden foliage cushions clinging to baroque ochre cliff brows (Image 1!)
+                    mossCol = mix(mossCol, palAccentFoliage, smoothstep(0.55, 0.85, mossTendril) * 0.52);
+                }
 
-                float3 rockSrgb = mix(darkCliff, lightGranite, clamp(rockMacro * 0.58 + cragNoise * 0.26 + strataBand * 0.16, 0.0, 1.0));
-                rockSrgb = mix(rockSrgb, strataWarm, smoothstep(0.54, 0.88, strataBand) * 0.30);
-                float mossMask = clamp(smoothstep(0.28, 0.84, mossSkirt + (mossTendril - 0.52) * 0.52), 0.0, 0.94);
+                float rockMix = clamp(rockMacro * 0.50 + cragNoise * 0.24 + strataBand * 0.18 + verticalFlute * 0.08, 0.0, 1.0);
+                float3 rockSrgb = mix(palDarkRock, palLightRock * 0.82, rockMix);
+                rockSrgb = mix(rockSrgb, palWarmStrata * 0.88, smoothstep(0.50, 0.86, strataBand) * 0.36);
+                float mossBoost = (palIdx == 3) ? 0.14 : 0.0;
+                float mossMask = clamp(smoothstep(0.24 - mossBoost, 0.82 - mossBoost, mossSkirt + (mossTendril - 0.50) * 0.56), 0.0, 0.95);
                 rockSrgb = mix(rockSrgb, mossCol, mossMask);
 
                 float3 rockLin = srgbToLinear(rockSrgb);
@@ -540,18 +607,123 @@ fragment SceneFragOut worldFragment(
                         worldAlbedoArray, worldNormalArray, worldArmArray, W_MAT_ROCK,
                         in.localPos, dPdxW, dPdyW, n, 0.16
                     );
-                    rockLin = mix(rockLin, pbrRock.albedo * float3(0.84, 0.87, 0.92), 0.60 * cliffPBRW * (1.0 - mossMask * 0.78));
-                    cliffN = normalize(n + pbrRock.worldNormalDelta * (0.95 * cliffPBRW));
-                    cliffAO = mix(1.0, pbrRock.ao, 0.62 * cliffPBRW);
+                    float rLuma = dot(pbrRock.albedo, float3(0.2126, 0.7152, 0.0722));
+                    rockLin = mix(rockLin, rockLin * clamp(rLuma / 0.27, 0.58, 1.42), 0.58 * cliffPBRW * (1.0 - mossMask * 0.78));
+                    cliffN = normalize(n + pbrRock.worldNormalDelta * (0.98 * cliffPBRW));
+                    cliffAO = mix(1.0, pbrRock.ao, 0.64 * cliffPBRW);
                 }
 
                 float wrapNdl = clamp((dot(cliffN, sunD) + 0.16) / 1.16, 0.0, 1.0) * shadow;
-                // Cohesive vaulted underside cavity AO + grounded atmospheric sky-cloud underlighting (zero pale white seam!)
-                float depthAO = 0.52 + 0.48 * (1.0 - clamp(depthFrac * 0.46, 0.0, 0.46));
-                float creviceAO = 0.78 + 0.22 * smoothstep(0.22, 0.74, cragNoise);
-                float3 cloudBounce = float3(0.30, 0.44, 0.66) * (1.0 - smoothstep(-0.92, 0.22, cliffN.y)) * 0.42;
+                float depthAO = 0.48 + 0.52 * (1.0 - clamp(depthFrac * 0.48, 0.0, 0.48));
+                float creviceAO = 0.74 + 0.26 * smoothstep(0.20, 0.74, cragNoise);
+                float3 cloudBounce = float3(0.30, 0.44, 0.66) * (1.0 - smoothstep(-0.92, 0.22, cliffN.y)) * 0.44;
                 col = rockLin * (dayAmb * 0.86 + cloudBounce + sunLight * wrapNdl) * depthAO * creviceAO * cliffAO;
             }
+        } else if (matID == 2) {
+            // Baroque Stone Architecture (Citadels, Ribbed Domes, Ruined Towers, Broken Arches) & Natural Karst Crag Pinnacles!
+            float rawShadow = sampleShadow(in.worldPos, n, sunD, in.viewDist, u, shadowMap, 0.048);
+            float cloudShadow = (rawShadow > 0.015) ? evalSkyIslandsCloudShadow(in.worldPos, t, skyCloudDeckLightTex, skyCloudPuffLightTex) : 1.0;
+            float shadow = rawShadow * cloudShadow;
+            float role = in.extra.z;
+            float structAO = clamp(in.color.a, 0.35, 1.0);
+            float3 shadeN = n;
+            float3 albedoLin;
+            float specBoost = 0.0;
+
+            if (role < -0.5) {
+                // Natural Sculptural Stratified Karst / Basalt Crag Pinnacle
+                int kPal = clamp(int(round(in.extra.y * 5.0)), 0, 5);
+                float3 kDark = (kPal == 5) ? float3(0.08, 0.09, 0.12) : ((kPal == 2) ? float3(0.17, 0.14, 0.12) : float3(0.20, 0.22, 0.22));
+                float3 kLight = (kPal == 5) ? float3(0.36, 0.38, 0.43) : ((kPal == 2) ? float3(0.64, 0.54, 0.41) : float3(0.75, 0.74, 0.69));
+                float3 kWarm = (kPal == 5) ? float3(0.44, 0.30, 0.19) : float3(0.56, 0.47, 0.36);
+                float strata = 0.5 + 0.5 * sin(in.localPos.y * 0.42 + fbm3Fast2(in.localPos * 0.14) * 3.8);
+                float grain = fbm3Fast2(in.localPos * 0.36);
+                float3 rockSrgb = mix(kDark, kLight, clamp(strata * 0.45 + grain * 0.55, 0.0, 1.0));
+                rockSrgb = mix(rockSrgb, kWarm, smoothstep(0.56, 0.88, strata) * 0.34);
+                // Moss cushions clinging to upward-facing crag ledges
+                float ledgeMoss = smoothstep(0.56, 0.84, n.y) * smoothstep(0.32, 0.72, grain);
+                rockSrgb = mix(rockSrgb, float3(0.14, 0.30, 0.12), ledgeMoss * 0.65);
+                albedoLin = srgbToLinear(rockSrgb);
+            } else {
+                // Weathered Baroque Stone Masonry, Fluted Ribbed Domes, Buttresses & Gothic Spire Roofs!
+                float mossiness = clamp(in.extra.y, 0.0, 1.0);
+                float isRoof = smoothstep(0.72, 0.96, role);
+                float isTrim = smoothstep(0.30, 0.60, role) * (1.0 - isRoof);
+                float weatherMacro = fbm3Fast2(in.localPos * 0.09);
+                float weatherFine = fbm3Fast2(in.localPos * 0.34);
+
+                // Procedural ashlar stone block coursing (horizontal courses + staggered vertical mortar joints)
+                float courseY = in.localPos.y * 0.72;
+                float rowIdx = floor(courseY);
+                float rowFrac = fract(courseY);
+                float horizCoord = (in.localPos.x * 0.68 + in.localPos.z * 0.73) * 0.38 + fract(rowIdx * 0.5);
+                float colFrac = fract(horizCoord);
+                float blockHash = hash12(float2(floor(horizCoord), rowIdx));
+                float mortarH = smoothstep(0.03, 0.09, min(rowFrac, 1.0 - rowFrac));
+                float mortarV = smoothstep(0.025, 0.075, min(colFrac, 1.0 - colFrac));
+                float mortar = mix(1.0, mortarH * mortarV, (1.0 - isRoof) * (1.0 - smoothstep(220.0, 620.0, in.viewDist)));
+
+                float3 stoneSrgb = in.color.rgb * (0.86 + 0.24 * blockHash) * (0.82 + 0.30 * weatherMacro);
+                stoneSrgb *= mix(0.62, 1.0, mortar);
+
+                // Subtle dark recessed arched lancet / slit window bays on steep tower walls (adds unmistakable monumental scale!)
+                float wallMask = (1.0 - smoothstep(0.28, 0.55, abs(n.y))) * (1.0 - isRoof) * (1.0 - isTrim * 0.6);
+                float winU = fract((in.localPos.x * 0.71 - in.localPos.z * 0.70) * 0.14);
+                float winV = fract(in.localPos.y * 0.095);
+                float archMask = (1.0 - smoothstep(0.12, 0.19, abs(winU - 0.5))) * smoothstep(0.20, 0.28, winV) * (1.0 - smoothstep(0.68, 0.78, winV));
+                float winRecess = archMask * wallMask * step(0.32, hash12(floor(float2((in.localPos.x - in.localPos.z) * 0.14, in.localPos.y * 0.095))));
+                stoneSrgb = mix(stoneSrgb, stoneSrgb * 0.24, winRecess * 0.78);
+
+                // Vertical fluted ribbing & aged copper/slate sheen on baroque spires and ribbed sanctuary domes!
+                if (isRoof > 0.05) {
+                    float ribFlute = 0.5 + 0.5 * cos(in.uv.x * 6.2831853);
+                    stoneSrgb *= (0.78 + 0.34 * ribFlute);
+                    specBoost = isRoof * (0.28 + 0.22 * weatherFine);
+                }
+
+                // Organic creeping moss climbing from cliff foundations & ruined top fractures
+                float mossGrow = smoothstep(0.32, 0.80, mossiness + (weatherMacro - 0.48) * 0.55 + smoothstep(0.65, 0.92, n.y) * 0.28);
+                float3 ruinMoss = mix(float3(0.08, 0.22, 0.08), float3(0.20, 0.34, 0.11), weatherFine);
+                stoneSrgb = mix(stoneSrgb, ruinMoss, mossGrow * 0.72 * (1.0 - isRoof * 0.65));
+
+                albedoLin = srgbToLinear(stoneSrgb);
+                structAO *= mix(1.0, 0.45, winRecess * 0.70);
+            }
+
+            float pbrW = 1.0 - smoothstep(320.0, 820.0, in.viewDist);
+            if (pbrW > 0.01) {
+                TriplanarPBRSample pbrStone = sampleWorldPBRTriplanar(
+                    worldAlbedoArray, worldNormalArray, worldArmArray, W_MAT_ROCK,
+                    in.localPos, dPdxW, dPdyW, n, 0.18
+                );
+                shadeN = normalize(n + pbrStone.worldNormalDelta * (0.72 * pbrW));
+                structAO *= mix(1.0, pbrStone.ao, 0.50 * pbrW);
+            }
+
+            float ndl = max(0.0, dot(shadeN, sunD)) * shadow;
+            float3 halfV = normalize(sunD + viewDir);
+            float roofSpec = pow(max(0.0, dot(shadeN, halfV)), 28.0) * specBoost * shadow;
+            float3 archAmb = evalDiffuseIBL(shadeN, true) * evalSkyAmbientTint(skyWeather);
+            col = albedoLin * (archAmb * 0.96 + sunLight * ndl) * structAO + sunLight * roofSpec * 0.38;
+        } else if (matID == 3) {
+            // Hanging Root Curtains & Dangling Cliff-Edge Vine Tendrils (Image 2 & Image 3!)
+            float isVine = step(0.5, in.extra.y);
+            float hangFrac = clamp(in.extra.z, 0.0, 1.0);
+            float rawShadow = sampleShadow(in.worldPos, n, sunD, in.viewDist, u, shadowMap, 0.055);
+            float cloudShadow = evalSkyIslandsCloudShadow(in.worldPos, t, skyCloudDeckLightTex, skyCloudPuffLightTex);
+            float shadow = rawShadow * cloudShadow;
+
+            float organic = fbm3Fast2(in.localPos * 0.42);
+            float3 baseSrgb = in.color.rgb * (0.76 + 0.44 * organic);
+            // Sunlit golden-green leaf tip highlights on dangling vines
+            if (isVine > 0.5) {
+                baseSrgb = mix(baseSrgb, baseSrgb * float3(1.25, 1.35, 0.90), smoothstep(0.45, 0.92, organic) * 0.55);
+            }
+            float3 baseLin = srgbToLinear(baseSrgb);
+            float wrapNdl = clamp((abs(dot(n, sunD)) + 0.25) / 1.25, 0.0, 1.0) * shadow;
+            float backlit = pow(max(0.0, dot(-viewDir, sunD)), 2.5) * isVine * 0.38 * cloudShadow;
+            float rootAO = 0.56 + 0.44 * hangFrac;
+            col = baseLin * (dayAmb * 0.92 + sunLight * (wrapNdl + backlit)) * rootAO;
         } else {
             // Gossamer cyclist & aircraft PBR under crisp bright high-altitude daylight sunshine + real 3D cloud shadows!
             float cloudShadow = evalSkyIslandsCloudShadow(in.worldPos, t, skyCloudDeckLightTex, skyCloudPuffLightTex);

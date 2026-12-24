@@ -834,12 +834,15 @@ final class SkyIslandsTests: XCTestCase {
                 let lz = v.position.z - island.worldPosition.z
                 let localY = v.position.y - island.worldPosition.y
                 let dXZ = hypot(lx, lz)
+                let isTerrainMat = abs(v.extra.x - RideMaterialID.bridge.rawValue) < 0.5
                 if v.extra.w < 0.5 {
-                    grassTopVertexCount += 1
-                    minTopY = min(minTopY, v.position.y)
-                    maxTopY = max(maxTopY, v.position.y)
-                    XCTAssertGreaterThan(v.normal.y, 0.25,
-                                         "Every top terrain vertex normal must face upward (+Y)")
+                    if isTerrainMat {
+                        grassTopVertexCount += 1
+                        minTopY = min(minTopY, v.position.y)
+                        maxTopY = max(maxTopY, v.position.y)
+                        XCTAssertGreaterThan(v.normal.y, 0.25,
+                                             "Every top terrain vertex normal must face upward (+Y)")
+                    }
                     if island.sizeTier != .small {
                         let solidCeil = island.localSolidTopY(localX: lx, localZ: lz)
                         XCTAssertLessThanOrEqual(
@@ -992,7 +995,8 @@ final class SkyIslandsTests: XCTestCase {
                 let vb = built.islandVertices[i + 1]
                 let vc = built.islandVertices[i + 2]
                 i += 3
-                guard va.extra.w < 0.5 && vb.extra.w < 0.5 && vc.extra.w < 0.5 else { continue }
+                guard abs(va.extra.x - RideMaterialID.bridge.rawValue) < 0.5
+                    && va.extra.w < 0.5 && vb.extra.w < 0.5 && vc.extra.w < 0.5 else { continue }
                 let a = va.position, b = vb.position, c = vc.position
                 let v0x = b.x - a.x, v0z = b.z - a.z
                 let v1x = c.x - a.x, v1z = c.z - a.z
@@ -3777,6 +3781,7 @@ final class SkyIslandsTests: XCTestCase {
                     let lz = v.position.z - island.worldPosition.z
                     let rimN = max(0.70, SkyIsland.radialNoise(angle: atan2(lz, lx), ringFrac: 0.0, seed: island.seed))
                     let rf = hypot(lx, lz) / max(1.0, island.topRadius * rimN)
+                    guard abs(v.extra.x - RideMaterialID.bridge.rawValue) < 0.5 else { continue }
                     if v.extra.w < 0.5 && rf > 1.02 {
                         topRimVerts.append(v.position)
                     } else if v.extra.w >= 0.5 && v.extra.y > 0.99 {
@@ -3927,11 +3932,14 @@ final class SkyIslandsTests: XCTestCase {
                 let va = sBuilt.islandVertices[ti], vb = sBuilt.islandVertices[ti + 1], vc = sBuilt.islandVertices[ti + 2]
                 ti += 3
                 if va.extra.w < 0.5 && vb.extra.w < 0.5 && vc.extra.w < 0.5 {
+                    let isTerrainTri = abs(va.extra.x - RideMaterialID.bridge.rawValue) < 0.5
                     for p in [va.position, vb.position, vc.position] {
                         let ly = p.y - isl.worldPosition.y
                         nearMaxY = max(nearMaxY, ly)
-                        let key = SIMD2<Int>(Int((p.x * 10.0).rounded()), Int((p.z * 10.0).rounded()))
-                        topGridVerts[key] = max(topGridVerts[key] ?? -.greatestFiniteMagnitude, ly)
+                        if isTerrainTri {
+                            let key = SIMD2<Int>(Int((p.x * 10.0).rounded()), Int((p.z * 10.0).rounded()))
+                            topGridVerts[key] = max(topGridVerts[key] ?? -.greatestFiniteMagnitude, ly)
+                        }
                     }
                     let samples: [SIMD3<Float>] = [
                         (va.position + vb.position + vc.position) / 3.0,
@@ -4007,7 +4015,7 @@ final class SkyIslandsTests: XCTestCase {
             while ti + 2 < tEnd {
                 let va = sBuilt.islandVertices[ti], vb = sBuilt.islandVertices[ti + 1], vc = sBuilt.islandVertices[ti + 2]
                 ti += 3
-                guard va.extra.w >= 0.5 else { continue }
+                guard abs(va.extra.x - RideMaterialID.bridge.rawValue) < 0.5 && va.extra.w >= 0.5 else { continue }
                 let isSpire = (va.uv.x == 0 && va.uv.y == 0
                                && abs(vb.uv.x - 0.5) < 1e-4 && abs(vb.uv.y - 1.0) < 1e-4
                                && abs(vc.uv.x - 1.0) < 1e-4 && vc.uv.y == 0)
@@ -6870,7 +6878,8 @@ private struct EmittedTopSurface {
         var boxes: [(lo: SIMD2<Float>, hi: SIMD2<Float>)] = []
         for i in stride(from: chunk.vertexStart, to: chunk.vertexStart + chunk.vertexCount - 2, by: 3) {
             let va = verts[i], vb = verts[i + 1], vc = verts[i + 2]
-            guard va.extra.w < 0.5 && vb.extra.w < 0.5 && vc.extra.w < 0.5 else { continue }
+            guard abs(va.extra.x - RideMaterialID.bridge.rawValue) < 0.5
+                && va.extra.w < 0.5 && vb.extra.w < 0.5 && vc.extra.w < 0.5 else { continue }
             let a = SIMD2(va.position.x, va.position.z), b = SIMD2(vb.position.x, vb.position.z), c = SIMD2(vc.position.x, vc.position.z)
             let lo = simd_min(a, simd_min(b, c)), hi = simd_max(a, simd_max(b, c))
             let extent = simd_reduce_max(hi - lo)
