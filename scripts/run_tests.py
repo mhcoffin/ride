@@ -2,6 +2,9 @@
 
 Each test runs in its own process. Ordinary tests run in parallel; classes named *TimingTests assert on elapsed time, so they
 run one at a time afterwards. Every test the build contains must report a result, or the run fails.
+
+By default the tests are built file by file with optimization on, in their own folder, so an edit recompiles only what it
+affects and never disturbs the app's build. --release builds them the way the app ships, which recompiles everything.
 """
 import argparse
 import filecmp
@@ -23,13 +26,19 @@ XCTEST_NAME = re.compile(r"^\w+\.\w+/\w+$")
 TIMING_NAME = re.compile(r"TimingTests/")
 TEST_TIMEOUT_SECONDS = 900
 
+# SwiftPM's release configuration always compiles a module as one unit, so optimized incremental builds start from debug.
+# That defines DEBUG: app and test code must not branch on it, or these tests would check something that never ships.
+INCREMENTAL_BUILD = ["-c", "debug", "-Xswiftc", "-O", "--scratch-path", str(ROOT / ".build" / "tests")]
+RELEASE_BUILD = ["-c", "release"]
+build_settings = INCREMENTAL_BUILD
+
 Result = namedtuple("Result", "name status seconds output problem")
 running = set()  # live test processes, so an interrupted run leaves none behind
 stopping = False
 
 
 def swift(*args):
-    return subprocess.run(["swift", *args, "--package-path", str(ROOT), "-c", "release"], stdout=subprocess.PIPE, text=True)
+    return subprocess.run(["swift", *args, "--package-path", str(ROOT), *build_settings], stdout=subprocess.PIPE, text=True)
 
 
 def build_and_list(skip_build):
@@ -131,11 +140,15 @@ def failure_excerpt(result):
 
 
 def main():
+    global build_settings
     parser = argparse.ArgumentParser(prog="scripts/test.sh", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--filter", metavar="REGEX", help="only run tests whose Module.Class/method name matches (a partial run)")
     parser.add_argument("--skip-build", action="store_true", help="use the existing test build, even if Swift files changed since (refused if shaders did)")
+    parser.add_argument("--release", action="store_true", help="test with the shipped app's compiler settings (slow to build; used for releases)")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="parallel tests (default: one per CPU core)")
     options = parser.parse_args()
+    if options.release:
+        build_settings = RELEASE_BUILD
     for interrupt in (signal.SIGINT, signal.SIGTERM):  # unwind on either, so running tests are stopped
         signal.signal(interrupt, lambda number, _: sys.exit(128 + number))
 
@@ -184,7 +197,8 @@ def main():
     if failed:
         print(f"\nFull output: {LOG_DIR}")
         if any(TIMING_NAME.search(result.name) for result in failed):
-            print("Re-run timing tests with Ride closed and nothing else running: ./scripts/test.sh --skip-build --filter TimingTests/")
+            print("Re-run timing tests with Ride closed and nothing else running: "
+                  f"./scripts/test.sh {'--release ' if options.release else ''}--skip-build --filter TimingTests/")
     if missing:
         print("\nError: no result for " + ", ".join(missing))
     print(f"\nBuild {build_seconds:.0f} s, parallel tests {parallel_seconds:.0f} s, timing tests {timing_seconds:.0f} s.")

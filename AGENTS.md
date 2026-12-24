@@ -11,11 +11,12 @@
 ## Testing
 
 - Run the suite with `./scripts/test.sh`. It builds, runs ordinary tests in parallel (one process each), then runs the timing tests alone, and fails if any test in the build reports no result. Use `--filter REGEX` while working; that is a partial run and never counts as a full pass. Plain `swift test -c release` still works but runs everything serially.
+- Tests build incrementally in `.build/tests`, apart from the app's build, so `run.sh` does not slow the next test run. An edit inside a function rebuilds in about 20-30 s; adding or changing a declaration can take about 70 s. `./scripts/test.sh --release` uses the shipped app's compiler settings instead; the publish scripts run it, so it is not needed for ordinary commits. Do not use `#if DEBUG` in app or test code: the default test build defines it and the shipped app does not.
 - Put anything that asserts on elapsed or GPU time, or depends on real-time sleeps, in a class named `*TimingTests` so it runs alone. Keep slow scenarios (one world, one seed) in separate tests so they can run in parallel.
 - Get a clean full pass of `./scripts/test.sh` before requesting reviews, and again before committing if any code changed since that pass. Changes to docs or `REVIEW_LOG.md` alone do not need a re-run.
 - Shaders live in `Sources/Ride/Resources/Shaders/*.metal`, joined in the order listed in `RideShaders.fileNames` and compiled at runtime. Editing one needs no Swift rebuild: run `./scripts/test.sh --filter testMetalShadersCompileCleanly` (about 3 s; errors name the file and line), then the tests or snapshots for that effect. Do not use `--skip-build` after a shader edit. Adding, removing or renaming a file means updating `fileNames`; packaging fails if the app's copies are missing or differ.
 - When reporting back, give the commit hash the pass applies to and confirm that the committed code is what was tested, with nothing left uncommitted.
-- If only a timing test fails, re-run it with Ride closed and no other tests running (`./scripts/test.sh --skip-build --filter TimingTests/`) before treating it as a real slowdown. Any thread may quit Ride for this unless a real trainer session is active. If the check then passes, count the suite as passed and mention the re-run in the report.
+- If only a timing test fails, re-run it with Ride closed and no other tests running (`./scripts/test.sh --skip-build --filter TimingTests/`, plus `--release` if that was the failed run) before treating it as a real slowdown. Any thread may quit Ride for this unless a real trainer session is active. If the check then passes, count the suite as passed and mention the re-run in the report.
 
 ## Pre-Checkin Code Review
 

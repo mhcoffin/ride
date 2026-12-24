@@ -70,7 +70,7 @@ jobs:
 
       - name: Run release test suite
         if: steps.meta.outputs.skip != 'true'
-        run: ./scripts/test.sh
+        run: ./scripts/test.sh --release
 
       - name: Configure Apple Developer signing & notarization (optional)
         if: steps.meta.outputs.skip != 'true'
