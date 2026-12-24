@@ -4,6 +4,7 @@ Each test runs in its own process. Ordinary tests run in parallel; classes named
 run one at a time afterwards. Every test the build contains must report a result, or the run fails.
 """
 import argparse
+import filecmp
 import json
 import os
 import re
@@ -57,6 +58,19 @@ def find_bundle():
     if len(bundles) != 1:
         sys.exit(f"Error: expected one .xctest bundle in {products}, found {len(bundles)}.")
     return bundles[0]
+
+
+def check_shaders(products):
+    """Tests read the shader files copied by the last build, so --skip-build must not quietly test old ones."""
+    source = ROOT / "Sources/Ride/Resources/Shaders"
+    names = {path.name for path in source.glob("*.metal")}
+    copies = [path for path in products.glob("**/Ride_Ride.bundle/**/Shaders") if path.is_dir()]
+    for copy in copies:
+        if names != {path.name for path in copy.glob("*.metal")} or filecmp.cmpfiles(source, copy, names, shallow=False)[1:] != ([], []):
+            sys.exit(f"Error: the built shader files in {copy} do not match {source}. "
+                     "Run without --skip-build; if this persists, delete that folder and build again.")
+    if not copies:
+        sys.exit(f"Error: no built shader files found in {products}.")
 
 
 def run_one(name, bundle):
@@ -119,7 +133,7 @@ def failure_excerpt(result):
 def main():
     parser = argparse.ArgumentParser(prog="scripts/test.sh", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--filter", metavar="REGEX", help="only run tests whose Module.Class/method name matches (a partial run)")
-    parser.add_argument("--skip-build", action="store_true", help="use the existing test build, even if Swift files changed since")
+    parser.add_argument("--skip-build", action="store_true", help="use the existing test build, even if Swift files changed since (refused if shaders did)")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="parallel tests (default: one per CPU core)")
     options = parser.parse_args()
     for interrupt in (signal.SIGINT, signal.SIGTERM):  # unwind on either, so running tests are stopped
@@ -128,6 +142,7 @@ def main():
     started = time.monotonic()
     listed = build_and_list(options.skip_build)
     bundle = find_bundle()
+    check_shaders(bundle.parent)
     build_seconds = time.monotonic() - started
     selected = [name for name in listed if not options.filter or re.search(options.filter, name)]
     if not selected:

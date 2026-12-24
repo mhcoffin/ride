@@ -611,7 +611,7 @@ public enum SkyIslandsMeshBuilder {
 
             let bedMask = max(0.0, min(1.0, samp.waterDepth * 1.4))
             let wetness = max(samp.moisture, bedMask)
-            // Encode geomorphological biome channels cleanly for RideShaders (style == 3 && matID == 7 && extra.w < 0.5):
+            // Encode geomorphological biome channels cleanly for World.metal (style == 3 && matID == 7 && extra.w < 0.5):
             //   color = (wetness, gully, talus, ridge)
             //   extra = (matID=7, localY, snowlineLocalY, 0.0)
             let geomColor = SIMD4<Float>(wetness, samp.gully, samp.talus, samp.ridge)

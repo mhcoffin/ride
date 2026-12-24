@@ -52,6 +52,19 @@ if let flagIdx = CommandLine.arguments.firstIndex(of: "--snapshot") {
     }
     exit(0)
 } else {
+    if case .failure(let error) = RideShaders.bundled {
+        fputs("Error: \(error.localizedDescription)\n", stderr)
+        MainActor.assumeIsolated {
+            NSApplication.shared.setActivationPolicy(.regular)
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.alertStyle = .critical
+            alert.messageText = "Ride can’t start"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+        }
+        exit(1)
+    }
     RideGUIApp.main()
 }
 

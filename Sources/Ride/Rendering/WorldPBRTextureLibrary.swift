@@ -4,7 +4,7 @@ import ImageIO
 import Metal
 
 /// Bundled CC0 photographic PBR world surface materials packed into GPU mipmapped 2D texture arrays.
-/// Slice indices match the `W_MAT_*` constants in `RideShaders.swift`.
+/// Slice indices match the `W_MAT_*` constants in `WorldTextures.metal`.
 enum WorldPBRMaterial: Int, CaseIterable, Sendable {
     case asphalt = 0
     case gravel  = 1
@@ -54,7 +54,7 @@ enum WorldPBRMaterial: Int, CaseIterable, Sendable {
 }
 
 /// Bundled CC0 botanical alpha-cutout foliage PBR materials packed into GPU mipmapped 2D texture arrays.
-/// Slice indices match the `F_MAT_*` constants in `RideShaders.swift`.
+/// Slice indices match the `F_MAT_*` constants in `WorldTextures.metal`.
 enum FoliagePBRMaterial: Int, CaseIterable, Sendable {
     case conifer   = 0
     case deciduous = 1

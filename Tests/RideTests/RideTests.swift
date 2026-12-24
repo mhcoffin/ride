@@ -646,6 +646,21 @@ final class RideTests: XCTestCase {
         XCTAssertTrue(RideShaders.source.contains("chan < -1.5 && chan > -2.5"), "Tail animation must exclude rear leg channel -3")
     }
 
+    func testShaderFilesAllLoadAndAMissingOneIsNamed() throws {
+        let bundled = RideShaders.bundledDirectory()
+        let onDisk = try FileManager.default.contentsOfDirectory(atPath: bundled.path).filter { $0.hasSuffix(".metal") }
+        XCTAssertEqual(onDisk.sorted(), RideShaders.fileNames.sorted(), "Every shader file must be listed in RideShaders.fileNames, and vice versa")
+        XCTAssertEqual(try RideShaders.load(from: bundled), RideShaders.source)
+
+        let incomplete = makeIsolatedTempDirectory("ride-shaders")
+        try FileManager.default.copyItem(at: bundled, to: incomplete)
+        try FileManager.default.removeItem(at: incomplete.appendingPathComponent("Water.metal"))
+        XCTAssertThrowsError(try RideShaders.load(from: incomplete)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("Water.metal"), error.localizedDescription)
+            XCTAssertTrue(error.localizedDescription.contains(incomplete.path), error.localizedDescription)
+        }
+    }
+
     func testMetalShadersCompileCleanly() throws {
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw XCTSkip("No Metal GPU available in this environment")

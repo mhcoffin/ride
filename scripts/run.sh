@@ -89,13 +89,17 @@ mkdir -p "$MACOS_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/Ride"
 chmod +x "$MACOS_DIR/Ride"
 
-rm -rf "$CONTENTS_DIR/Resources/Assets" "$CONTENTS_DIR/Resources/Textures" "$CONTENTS_DIR/Resources/Strava" "$CONTENTS_DIR/Resources/AppIcon.icns" "$CONTENTS_DIR/Resources/Ride_Ride.bundle" "$APP_DIR/Ride_Ride.bundle"
+rm -rf "$CONTENTS_DIR/Resources/Assets" "$CONTENTS_DIR/Resources/Shaders" "$CONTENTS_DIR/Resources/Textures" "$CONTENTS_DIR/Resources/Strava" "$CONTENTS_DIR/Resources/AppIcon.icns" "$CONTENTS_DIR/Resources/Ride_Ride.bundle" "$APP_DIR/Ride_Ride.bundle"
 if [[ -d "$ROOT_DIR/Assets" ]]; then
     mkdir -p "$CONTENTS_DIR/Resources/Assets"
     cp -R "$ROOT_DIR/Assets/." "$CONTENTS_DIR/Resources/Assets/"
     # Avoid duplicating source icon assets inside Resources/Assets on case-insensitive APFS volumes.
     rm -f "$CONTENTS_DIR/Resources/Assets/AppIcon.icns" "$CONTENTS_DIR/Resources/Assets/ride.jpeg"
 fi
+# The app compiles these at launch and cannot run without every one of them.
+mkdir -p "$CONTENTS_DIR/Resources/Shaders"
+cp "$ROOT_DIR/Sources/Ride/Resources/Shaders/"*.metal "$CONTENTS_DIR/Resources/Shaders/"
+"$ROOT_DIR/scripts/check-shaders.sh" "$CONTENTS_DIR/Resources/Shaders"
 if [[ -d "$ROOT_DIR/Sources/Ride/Resources/Textures" ]]; then
     mkdir -p "$CONTENTS_DIR/Resources/Textures"
     cp -R "$ROOT_DIR/Sources/Ride/Resources/Textures/." "$CONTENTS_DIR/Resources/Textures/"

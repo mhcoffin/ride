@@ -14,6 +14,7 @@ let package = Package(
             name: "Ride",
             path: "Sources/Ride",
             resources: [
+                .copy("Resources/Shaders"), // compiled at runtime, so copied verbatim
                 .copy("Resources/Textures"),
                 .copy("Resources/Strava")
             ],

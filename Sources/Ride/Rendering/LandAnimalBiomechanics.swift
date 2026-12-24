@@ -1462,7 +1462,7 @@ public enum LandAnimalRigSolver {
         return simd_float3x3(xAxis, yAxis, zAxis)
     }
 
-    /// Composes `YawRight * PitchUp * RollRight` matching `RideShaders.swift` sign conventions:
+    /// Composes `YawRight * PitchUp * RollRight` matching `Wildlife.metal` sign conventions:
     /// - Positive `pitch` lifts `-Z` forward toward `+Y` up.
     /// - Positive `yawRight` turns `-Z` forward toward `+X` right.
     /// - Positive `rollRight` tilts `+Y` up toward `+X` right.

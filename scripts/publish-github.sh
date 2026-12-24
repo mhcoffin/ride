@@ -342,6 +342,7 @@ if [[ ! -f "$STAGED_APP/Contents/Resources/Textures/asphalt_albedo.jpg" ]]; then
     echo "Error: Bundled Textures resources (asphalt_albedo.jpg) are missing from $STAGED_APP." >&2
     exit 1
 fi
+"$ROOT_DIR/scripts/check-shaders.sh" "$STAGED_APP/Contents/Resources/Shaders"
 codesign --verify --deep --strict "$STAGED_APP"
 
 if [[ "$IS_DEVELOPER_ID" == true ]]; then

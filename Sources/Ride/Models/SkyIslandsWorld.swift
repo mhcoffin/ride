@@ -1222,7 +1222,7 @@ public struct SkyJetStream: Identifiable, Sendable {
 }
 
 /// Point sample of the deterministic 6400×6400 m periodic 3D volumetric cloudscape.
-/// Mirrors the GPU macro cloud field (`evalSkyCloudMacro` in `RideShaders.swift`) 1:1.
+/// Mirrors the GPU macro cloud field (`evalSkyCloudMacro` in `SkyClouds.metal`) 1:1.
 public struct SkyCloudVolumeSample: Sendable, Equatable {
     /// Macro volumetric cloud density in `[0...1]` (`0` = clear air, `1` = dense cumulus core).
     public let density: Float
@@ -1404,7 +1404,7 @@ public struct SkyIslandsField: Sendable {
         return (word >> 22) ^ word
     }
 
-    /// Exact bit-for-bit parity with Metal `skyCloudCellHash3(uint, uint, uint)` in `RideShaders.swift`.
+    /// Exact bit-for-bit parity with Metal `skyCloudCellHash3(uint, uint, uint)` in `SkyClouds.metal`.
     @inline(__always)
     private static func cloudCellHash3(_ icx: Int, _ icz: Int, salt: UInt32) -> SIMD3<Float> {
         let base = UInt32(bitPattern: Int32(icx)) &* 374_761_393
@@ -1772,7 +1772,7 @@ public struct SkyIslandsField: Sendable {
         Self.sampleCloudVolume(at: worldPos, time: time)
     }
 
-    /// Below this macro margin no detail lobe shows (`kSkyCloudCullMargin` in `RideShaders`, less 8-bit rounding).
+    /// Below this macro margin no detail lobe shows (`kSkyCloudCullMargin` in `SkyClouds.metal`, less 8-bit rounding).
     private static let nearCloudMargin: Float = -0.23
 
     /// Highest macro margin a trilinear lookup in one of the renderer's baked grids can return inside a world-space box. Such a blend
