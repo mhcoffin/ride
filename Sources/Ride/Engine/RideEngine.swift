@@ -240,14 +240,16 @@ public final class RideEngine: ObservableObject {
             resetSkyBankTimeline()
             updateLookYawFromButtons(at: switchNow, allowSkyRisingEdge: false)
             updateDerivedState()
-            if visualStyle == .skyIslands {
-                skyVisualClockOrigin = visualClock
-                let field = ensureSkyIslandsField()
-                skyFlightController.reset(field: field, worldTime: 0.0)
-                skyFlightState = skyFlightController.makeRenderState()
-                snapSkyWorkoutCueIfActive(resetWispPhase: true)
-            } else {
+            if visualStyle != .skyIslands {
                 skyWorkoutCueState = .default
+            } else if skyFlightState.isInitialized {
+                skyFlightResumedAt = switchNow
+                skyFlightController.resetBank()
+                skyFlightController.refreshCloudSample(field: ensureSkyIslandsField(), worldTime: Float(activeSkyWorldTime))
+                skyFlightState = skyFlightController.makeRenderState()
+                snapSkyWorkoutCueIfActive()
+            } else {
+                resetSkyFlightIfActive()
             }
         }
     }
@@ -566,6 +568,8 @@ public final class RideEngine: ObservableObject {
     @Published public private(set) var skyWorkoutCueState: SkyWorkoutCueState = .default
     private var skyIslandsFieldCache: (version: Int, field: SkyIslandsField)?
     private var skyFlightController = SkyFlightController()
+    /// Only the part of the first tick after switching back belongs to this flight.
+    private var skyFlightResumedAt: Date?
     private var skyWorkoutCueController = SkyWorkoutCueController()
     private var skyBankNotchAtTickStart: Int = 0
     private var pendingSkyBankTransitions: [(date: Date, notch: Int)] = []
@@ -1020,9 +1024,12 @@ public final class RideEngine: ObservableObject {
     }
 
     private func resetSkyFlightIfActive() {
+        skyFlightResumedAt = nil
         skyBankTrimNotch = 0
         resetSkyBankTimeline()
         guard visualStyle == .skyIslands else {
+            // Invalidate the previous ride without generating the field until first entry.
+            skyFlightState = .default
             skyWorkoutCueState = .default
             return
         }
@@ -2392,7 +2399,8 @@ public final class RideEngine: ObservableObject {
         let snapshotSkyWorkoutCue: SkyWorkoutCueState
         if visualStyle == .skyIslands {
             let field = ensureSkyIslandsField()
-            let skyDtSinceTick = effectivelyPaused ? 0.0 : max(0, min(0.25, now.timeIntervalSince(lastTickDate)))
+            let skyStart = max(lastTickDate, skyFlightResumedAt ?? lastTickDate)
+            let skyDtSinceTick = effectivelyPaused ? 0.0 : max(0, min(0.25, now.timeIntervalSince(skyStart)))
             if effectivelyPaused && !isFrozen {
                 refreshPausedSkyCloudTelemetry()
             }
@@ -2426,8 +2434,8 @@ public final class RideEngine: ObservableObject {
                 let previewCloudSpan = skyWorldTime - previewCloudStart
                 stepSkyFlightWithTransitions(
                     controller: &preview,
-                    startDate: lastTickDate,
-                    endDate: lastTickDate.addingTimeInterval(skyDtSinceTick),
+                    startDate: skyStart,
+                    endDate: skyStart.addingTimeInterval(skyDtSinceTick),
                     totalScaledDt: Float(skyDtSinceTick * speedMultiplier),
                     baseForwardSpeedMS: previewSkyAirspeed,
                     isPaused: false,
@@ -2515,11 +2523,19 @@ public final class RideEngine: ObservableObject {
     /// Advances workout timeline & auto-pause / coast-to-stop kinematics by `dt` seconds (exposed for unit tests).
     public func advanceClock(dt: TimeInterval, now: Date = Date()) {
         guard !isFrozen else { return }
-        let previousTickDate = lastTickDate
-        let skyStartDate = (now.timeIntervalSince(previousTickDate) >= dt - 1e-6)
-            ? previousTickDate
-            : now.addingTimeInterval(-dt)
-        let skyEndDate = skyStartDate.addingTimeInterval(dt)
+        let skyStartDate: Date
+        let skyDt: TimeInterval
+        if let resumedAt = skyFlightResumedAt {
+            skyDt = max(0, min(dt, now.timeIntervalSince(max(lastTickDate, resumedAt))))
+            skyStartDate = now.addingTimeInterval(-skyDt)
+            skyFlightResumedAt = nil
+        } else {
+            skyDt = dt
+            skyStartDate = (now.timeIntervalSince(lastTickDate) >= dt - 1e-6)
+                ? lastTickDate
+                : now.addingTimeInterval(-dt)
+        }
+        let skyEndDate = skyStartDate.addingTimeInterval(skyDt)
         lastTickDate = now
 
         // Stale BLE telemetry watchdog: if the trainer stops sending power/cadence packets for >= 4.5 s,
@@ -2682,6 +2698,7 @@ public final class RideEngine: ObservableObject {
         if visualStyle == .skyIslands {
             let field = ensureSkyIslandsField()
             let scaledDt = Float(dt * speedMultiplier)
+            let flightDt = Float(skyDt * speedMultiplier)
             let distDelta = max(0.0, currentDistanceMeters - prevDistanceMeters)
             let didAdvanceThisTick = distDelta > 1e-4
             let baseRoadSpeedMS: Float
@@ -2695,7 +2712,7 @@ public final class RideEngine: ObservableObject {
             }
             let skyIsPaused = isEffectivelyPaused && !didAdvanceThisTick
             let cueState = skyWorkoutCueController.step(
-                dt: scaledDt,
+                dt: flightDt,
                 isPaused: skyIsPaused,
                 course: course,
                 elapsed: elapsed,
@@ -2716,7 +2733,7 @@ public final class RideEngine: ObservableObject {
                 controller: &skyFlightController,
                 startDate: skyStartDate,
                 endDate: skyEndDate,
-                totalScaledDt: scaledDt,
+                totalScaledDt: flightDt,
                 baseForwardSpeedMS: baseFlightSpeedMS,
                 isPaused: skyIsPaused,
                 field: field,
