@@ -495,7 +495,7 @@ fragment SceneFragOut worldFragment(
 
                     rockAO = 1.0 - (1.0 - crackShade) * 0.34 * rockMask;
                     // Close facets replace the distant finite-difference bump.
-                    float broadBump = smoothstep(85.0, 210.0, rockDistance);
+                    float broadBump = smoothstep(240.0, 560.0, rockDistance);
                     if (detailFade > 0.02 && rockMask > 0.05 && broadBump > 0.0) {
                         float gC = rockGrain;
                         float gX = fbm3Fast2((in.localPos + float3(1.1, 0.0, 0.0)) * 0.16);
@@ -567,7 +567,7 @@ fragment SceneFragOut worldFragment(
                     shadeN = perturbHorizontalNormal(shadeN, pbrSnow.normalTS, 0.46 * snowPBRW);
                 }
 
-                if (rockDistance < 300.0) {
+                if (rockDistance < islandReliefEndMeters) {
                     float loose = saturate(talus + gully * 0.64 + wetEff * 0.45) * smoothstep(0.38, 0.78, n.y);
                     applyIslandRelief(relief, rockMask * (1.0 - snowMask), wetEff * (1.0 - snowMask),
                                       loose * (1.0 - snowMask), palSunGrass, palLightRock, albedoLin, shadeN);
@@ -628,7 +628,7 @@ fragment SceneFragOut worldFragment(
                     cliffAO = mix(1.0, pbrRock.ao, 0.64 * cliffPBRW);
                 }
 
-                if (rockDistance < 300.0) {
+                if (rockDistance < islandReliefEndMeters) {
                     applyIslandRelief(relief, 1.0 - 0.46 * mossMask, in.color.a < 0 ? 0.0 : 1.0 - in.color.a, 0.0,
                                       palSunGrass, palLightRock, rockLin, cliffN);
                 }
@@ -667,7 +667,7 @@ fragment SceneFragOut worldFragment(
                 float ledgeMoss = smoothstep(0.56, 0.84, n.y) * smoothstep(0.32, 0.72, grain);
                 rockSrgb = mix(rockSrgb, float3(0.14, 0.30, 0.12), ledgeMoss * 0.65);
                 albedoLin = srgbToLinear(rockSrgb);
-                if (rockDistance < 300.0) {
+                if (rockDistance < islandReliefEndMeters) {
                     IslandRelief relief = islandRelief(in.localPos, rockDistance, pixel, kPal);
                     applyIslandRelief(relief, 1.0, 0.0, 0.0, float3(0.14, 0.30, 0.12), kLight, albedoLin, shadeN);
                 }
@@ -723,7 +723,7 @@ fragment SceneFragOut worldFragment(
                     worldAlbedoArray, worldNormalArray, worldArmArray, W_MAT_ROCK,
                     in.localPos, dPdxW, dPdyW, n, 0.18
                 );
-                shadeN = normalize(n + pbrStone.worldNormalDelta * (0.72 * pbrW));
+                shadeN = normalize(shadeN + pbrStone.worldNormalDelta * (0.72 * pbrW));
                 structAO *= mix(1.0, pbrStone.ao, 0.50 * pbrW);
             }
 

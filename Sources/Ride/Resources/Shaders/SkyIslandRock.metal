@@ -26,9 +26,13 @@ float4 islandFacet(float3 p) {
     return float4(slope, a + dot(f, slope) - 0.5);
 }
 
+// Keep the large rock faces visible through midrange fly-bys. The pixel filter
+// still suppresses unresolved facets on glancing surfaces and smaller displays.
+constant float islandReliefEndMeters = 650.0;
+
 IslandRelief islandRelief(float3 p, float d, float pixel, int palette) {
     IslandRelief r = {float3(0), 1, 0, 0, 0, 0.5, 0};
-    float weight = (1.0 - smoothstep(115.0, 300.0, d)) * (1.0 - smoothstep(0.45, 1.8, pixel));
+    float weight = (1.0 - smoothstep(300.0, islandReliefEndMeters, d)) * (1.0 - smoothstep(0.45, 1.8, pixel));
     if (weight <= 0.0) return r;
 
     // Stretch basalt vertically, compress the sedimentary beds of the terraces.
