@@ -36,7 +36,17 @@ public struct ContentView: View {
         showSetupSheet || showJerseyEditor || showUpdateSheet || showFinishSheet
     }
 
+    private var resume3DButton: some View {
+        Button("Resume 3D (G)") {
+            engine.isSafeMode2D = false
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .tint(.mint)
+    }
+
     public var body: some View {
+        let warnAboutControl = engine.shouldWarnAboutTrainerControl
         ZStack {
             // Full-bleed native Metal 3D arcade viewport
             MetalRideView(engine: engine)
@@ -71,6 +81,19 @@ public struct ContentView: View {
                 ) {
                     setupInitialTab = .strava
                     showSetupSheet = true
+                }
+
+                if warnAboutControl {
+                    HStack(spacing: 12) {
+                        TrainerControlWarning {
+                            setupInitialTab = .trainer
+                            showSetupSheet = true
+                        }
+                        // Keep the workout profile visible even at the minimum window height.
+                        if engine.isSafeMode2D {
+                            resume3DButton
+                        }
+                    }
                 }
 
                 if !engine.showMinimalHUD {
@@ -108,7 +131,7 @@ public struct ContentView: View {
 
                 Spacer()
 
-                if engine.isSafeMode2D {
+                if engine.isSafeMode2D && !warnAboutControl {
                     VStack(spacing: 8) {
                         HStack(spacing: 8) {
                             Image(systemName: "shield.checkered")
@@ -119,15 +142,10 @@ public struct ContentView: View {
                                 .tracking(0.9)
                                 .foregroundStyle(.white.opacity(0.92))
                         }
-                        Text("Trainer ERG control & 1 Hz FIT power recording remain active.")
+                        Text("You can keep riding and recording with 3D paused.")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(.white.opacity(0.62))
-                        Button("Resume 3D (G)") {
-                            engine.isSafeMode2D = false
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .tint(.mint)
+                        resume3DButton
                     }
                     .padding(.horizontal, 20)
                     .padding(.vertical, 14)

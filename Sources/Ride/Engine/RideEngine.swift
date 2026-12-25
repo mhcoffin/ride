@@ -1128,6 +1128,14 @@ public final class RideEngine: ObservableObject {
     @Published public private(set) var trainerState: TrainerConnectionState = .simulated
     @Published public private(set) var discoveredDevices: [DiscoveredDevice] = []
     @Published public private(set) var bluetoothSensorStatus: BluetoothSensorStatus = .empty
+    private var trainerControlMonitor = TrainerControlMonitor()
+    var shouldWarnAboutTrainerControl: Bool {
+        trainerControlMonitor.shouldWarn(
+            mode: trainerMode, connection: trainerState, status: bluetoothSensorStatus,
+            rideInProgress: isPlaying || activityRecorder.isRecording, isStale: isBluetoothTelemetryStale,
+            lastPowerDate: lastBluetoothPowerDate
+        )
+    }
     @Published public var importError: String?
 
     public let simulatedTrainer = SimulatedTrainer()
@@ -1562,6 +1570,7 @@ public final class RideEngine: ObservableObject {
         }
         bluetoothTrainer.onConnectionStateChange = { [weak self] state in
             guard let self, self.trainerMode == .bluetooth else { return }
+            self.trainerControlMonitor = TrainerControlMonitor()
             self.trainerState = state
             if state.isReady {
                 self.pushTrainerControl()
@@ -1576,6 +1585,7 @@ public final class RideEngine: ObservableObject {
             self?.discoveredDevices = devices
         }
         bluetoothTrainer.onSensorStatusChange = { [weak self] status in
+            self?.trainerControlMonitor.observeStatus(status)
             self?.bluetoothSensorStatus = status
         }
         bluetoothSensorStatus = bluetoothTrainer.sensorStatus
@@ -1610,6 +1620,7 @@ public final class RideEngine: ObservableObject {
         autoSaveActiveRealRideIfNeeded()
         activityRecorder.discardCurrentRecording()
         checkpointAccumulatedSeconds = 0
+        trainerControlMonitor = TrainerControlMonitor()
         lastBluetoothPowerDate = nil
         isBluetoothTelemetryStale = false
         if isFrozen && trainerMode != .simulator {
@@ -2799,6 +2810,7 @@ public final class RideEngine: ObservableObject {
                 return
             }
             if t.isSyntheticReset {
+                trainerControlMonitor = TrainerControlMonitor()
                 lastBluetoothPowerDate = nil
                 currentWatts = 0
                 cadenceRPM = 0
@@ -2811,6 +2823,7 @@ public final class RideEngine: ObservableObject {
                 }
                 return
             }
+            trainerControlMonitor.observePower(at: t.timestamp)
             lastBluetoothPowerDate = t.timestamp
             if isBluetoothTelemetryStale {
                 isBluetoothTelemetryStale = false
