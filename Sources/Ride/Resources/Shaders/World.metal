@@ -320,6 +320,8 @@ fragment SceneFragOut worldFragment(
         float3 sunLight = evalSkySunLight(skyWeather);
         float3 dayAmb = evalDiffuseIBL(n, true) * evalSkyAmbientTint(skyWeather);
 
+        float rockDistance = length(in.worldPos - u.cameraPos.xyz);
+        float pixel = max(length(dPdxW), length(dPdyW));
         if (matID == 7) {
             float isCliff = step(0.5, in.extra.w);
             int palIdx = clamp(int(round((isCliff < 0.5 ? in.extra.w : (in.extra.w - 1.0)) * 12.5)), 0, 5);
@@ -396,6 +398,7 @@ fragment SceneFragOut worldFragment(
                 palWarmStrata    = float3(0.47,  0.41, 0.34);
             }
 
+            IslandRelief relief = islandRelief(in.localPos, rockDistance, pixel, palIdx);
             if (isCliff < 0.5) {
                 // Baroque / Alpine / Karst Biome-Aware Elevation + Slope PBR Shading:
                 //   in.color = (wetness, gully, talus, ridge)
@@ -476,6 +479,8 @@ fragment SceneFragOut worldFragment(
                     float ridgeRock = ridge * smoothstep(4.0, 26.0, localY + ridge * 16.0) * 0.96;
                     rockMask = clamp(max(cliffSlope * 0.98, max(elevRock, ridgeRock)), 0.0, 0.98) * (1.0 - smoothstep(0.65, 0.92, wetEff) * 0.65);
 
+                    float ribs = relief.exposure * (1.0 - wetEff) * smoothstep(0.04, 0.32, 1.0 - n.y + ridge * 0.3);
+                    rockMask = max(rockMask, ribs * 0.94);
                     float slabMix = clamp(rockVar * 0.42 + rockGrain * 0.40 + strataShelf * 0.18, 0.0, 1.0);
                     float3 rockCol = mix(palMidRock, palLightRock, smoothstep(0.20, 0.78, slabMix));
                     rockCol = mix(rockCol, palWarmStrata, smoothstep(0.50, 0.86, rockVar + strataShelf * 0.35) * 0.42);
@@ -489,11 +494,13 @@ fragment SceneFragOut worldFragment(
                     albedo = mix(albedo, screeCol, screeMask);
 
                     rockAO = 1.0 - (1.0 - crackShade) * 0.34 * rockMask;
-                    if (detailFade > 0.02 && rockMask > 0.05) {
+                    // Close facets replace the distant finite-difference bump.
+                    float broadBump = smoothstep(85.0, 210.0, rockDistance);
+                    if (detailFade > 0.02 && rockMask > 0.05 && broadBump > 0.0) {
                         float gC = rockGrain;
                         float gX = fbm3Fast2((in.localPos + float3(1.1, 0.0, 0.0)) * 0.16);
                         float gZ = fbm3Fast2((in.localPos + float3(0.0, 0.0, 1.1)) * 0.16);
-                        rockNormalBoost = float3(gC - gX, strataShelf * 0.32, gC - gZ) * (1.85 * rockMask * detailFade);
+                        rockNormalBoost = float3(gC - gX, strataShelf * 0.32, gC - gZ) * (1.85 * rockMask * detailFade * broadBump);
                     }
 
                     // 3. High Alpine Summits (only on Alpine Highland islands where snowlineY < 500)
@@ -508,6 +515,7 @@ fragment SceneFragOut worldFragment(
                         float slopeMargin = (n.y + strataShelf * 0.075 + (rockGrain - 0.5) * 0.08 - criticalSlopeY) * 3.8;
                         float snowDepth = min(elevExcess, slopeMargin)
                                         + max(0.0, elevExcess - 0.85) * 0.16 * smoothstep(0.45, 0.70, n.y);
+                        snowDepth += relief.joint * 0.14 - relief.exposure * 0.09;
                         float snowEdgeW = clamp(max(0.045, fwidth(snowDepth) * 1.20), 0.045, 0.34);
                         snowMask = smoothstep(-snowEdgeW, snowEdgeW, snowDepth);
 
@@ -559,6 +567,12 @@ fragment SceneFragOut worldFragment(
                     shadeN = perturbHorizontalNormal(shadeN, pbrSnow.normalTS, 0.46 * snowPBRW);
                 }
 
+                if (rockDistance < 300.0) {
+                    float loose = saturate(talus + gully * 0.64 + wetEff * 0.45) * smoothstep(0.38, 0.78, n.y);
+                    applyIslandRelief(relief, rockMask * (1.0 - snowMask), wetEff * (1.0 - snowMask),
+                                      loose * (1.0 - snowMask), palSunGrass, palLightRock, albedoLin, shadeN);
+                }
+
                 // 5. Crisp High-Altitude Daylight Lighting + Cool Azure Snow Shadows + Velvet Grass Rim + 3D Cloud Shadows!
                 float rawNdl = max(0.0, dot(shadeN, sunD));
                 float snowNdl = clamp((dot(shadeN, sunD) + 0.10) / 1.10, 0.0, 1.0);
@@ -595,6 +609,7 @@ fragment SceneFragOut worldFragment(
                 rockSrgb = mix(rockSrgb, palWarmStrata * 0.88, smoothstep(0.50, 0.86, strataBand) * 0.36);
                 float mossBoost = (palIdx == 3) ? 0.14 : 0.0;
                 float mossMask = clamp(smoothstep(0.24 - mossBoost, 0.82 - mossBoost, mossSkirt + (mossTendril - 0.50) * 0.56), 0.0, 0.95);
+                mossMask *= 1.0 - relief.exposure * 0.72;
                 rockSrgb = mix(rockSrgb, mossCol, mossMask);
 
                 float3 rockLin = srgbToLinear(rockSrgb);
@@ -613,6 +628,14 @@ fragment SceneFragOut worldFragment(
                     cliffAO = mix(1.0, pbrRock.ao, 0.64 * cliffPBRW);
                 }
 
+                if (rockDistance < 300.0) {
+                    applyIslandRelief(relief, 1.0 - 0.46 * mossMask, in.color.a < 0 ? 0.0 : 1.0 - in.color.a, 0.0,
+                                      palSunGrass, palLightRock, rockLin, cliffN);
+                }
+                if (in.color.a < -1.5) {
+                    rockLin = srgbToLinear(mix(palDarkGrass, palAccentFoliage, 0.68));
+                    cliffN = normalize(float3(n.x, abs(n.y) + 0.42, n.z));
+                }
                 float wrapNdl = clamp((dot(cliffN, sunD) + 0.16) / 1.16, 0.0, 1.0) * shadow;
                 float depthAO = 0.48 + 0.52 * (1.0 - clamp(depthFrac * 0.48, 0.0, 0.48));
                 float creviceAO = 0.74 + 0.26 * smoothstep(0.20, 0.74, cragNoise);
@@ -644,6 +667,10 @@ fragment SceneFragOut worldFragment(
                 float ledgeMoss = smoothstep(0.56, 0.84, n.y) * smoothstep(0.32, 0.72, grain);
                 rockSrgb = mix(rockSrgb, float3(0.14, 0.30, 0.12), ledgeMoss * 0.65);
                 albedoLin = srgbToLinear(rockSrgb);
+                if (rockDistance < 300.0) {
+                    IslandRelief relief = islandRelief(in.localPos, rockDistance, pixel, kPal);
+                    applyIslandRelief(relief, 1.0, 0.0, 0.0, float3(0.14, 0.30, 0.12), kLight, albedoLin, shadeN);
+                }
             } else {
                 // Weathered Baroque Stone Masonry, Fluted Ribbed Domes, Buttresses & Gothic Spire Roofs!
                 float mossiness = clamp(in.extra.y, 0.0, 1.0);

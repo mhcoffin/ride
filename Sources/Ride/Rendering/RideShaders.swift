@@ -19,6 +19,7 @@ public enum RideShaders {
         "Sky", // fullscreen sky pass
         "WorldTextures", // world vertex shader and photographic PBR sampling
         "Cyclist",
+        "SkyIslandRock", // proximity-filtered fractures, minerals and scree
         "World", // main terrain, road and rider fragment shader for all worlds
         "Nature", // trees, ferns and grass
         "ShadowPass",
