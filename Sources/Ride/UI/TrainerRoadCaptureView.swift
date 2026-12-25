@@ -112,6 +112,11 @@ public struct TrainerRoadCaptureView: View {
             TrainerRoadWebView(controller: controller)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .alert("TrainerRoad app launch blocked", isPresented: $controller.showAppLaunchNotice) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Choose “View Details” on the workout to capture it in Ride.")
+        }
     }
 
     private func copyBookmarklet() {
@@ -134,9 +139,10 @@ public struct TrainerRoadCaptureView: View {
 }
 
 @MainActor
-final class TrainerRoadWebController: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessageHandler {
+final class TrainerRoadWebController: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     @Published var currentURLString: String = "https://www.trainerroad.com/app/career"
     @Published var canGoBack: Bool = false
+    @Published var showAppLaunchNotice = false
     @Published var capturedWorkout: Workout?
     @Published var capturedFTP: Double?
     @Published var statusMessage: String = "Sign into TrainerRoad and click any scheduled workout — Ride automatically captures its exact power intervals."
@@ -154,6 +160,37 @@ final class TrainerRoadWebController: NSObject, ObservableObject, WKNavigationDe
 
     func reload() {
         webView?.reload()
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
+        // Include redirects, subframes and links targeting a new window.
+        let policy = Self.navigationPolicy(for: navigationAction.request.url)
+        if policy == .cancel { showAppLaunchNotice = true }
+        decisionHandler(policy)
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        // window.open can bypass the navigation delegate. Keep Ride's existing no-popup behavior.
+        if Self.navigationPolicy(for: navigationAction.request.url) == .cancel {
+            showAppLaunchNotice = true
+        }
+        return nil
+    }
+
+    static func navigationPolicy(for url: URL?) -> WKNavigationActionPolicy {
+        guard let url, let scheme = url.scheme?.lowercased() else { return .allow }
+        // The launcher assigns trainerroad://workoutPlayer/… to location.href. On macOS
+        // WebKit's default policy can send unhandled schemes to NSWorkspace.
+        if scheme == "trainerroad" { return .cancel }
+
+        // Stop the web launcher itself so the workout and its View Details button stay in place.
+        guard scheme == "https" || scheme == "http",
+              let host = url.host?.lowercased(), host == "www.trainerroad.com" || host == "trainerroad.com"
+        else { return .allow }
+        let launcher = #"^/(?:app/)?cycling/workouts/[^/]+/open/*$"#
+        return url.path.range(of: launcher, options: [.regularExpression, .caseInsensitive]) == nil ? .allow : .cancel
     }
 
     func captureFromCurrentPage() {
@@ -325,6 +362,7 @@ private struct TrainerRoadWebView: NSViewRepresentable {
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = controller
+        webView.uiDelegate = controller
         webView.allowsBackForwardNavigationGestures = true
         controller.webView = webView
         webView.load(URLRequest(url: URL(string: "https://www.trainerroad.com/app/career")!))

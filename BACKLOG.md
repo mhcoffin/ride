@@ -4,3 +4,4 @@ Out-of-scope issues, rough edges, or potential bugs noticed during other work. A
 
 | Date | Area / File | Issue | Context / Impact |
 | --- | --- | --- | --- |
+| 2026-12-24 | TrainerRoadCaptureView.swift · TrainerRoadWebController.capturedWorkout | After a successful capture, a subsequent Capture Page error updates statusMessage but leaves the previous workout banner in place. | The banner hides the error and still offers to load the previous workout. |
