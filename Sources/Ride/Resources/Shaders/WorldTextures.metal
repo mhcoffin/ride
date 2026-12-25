@@ -1,5 +1,15 @@
 // MARK: - World Geometry Pass
 
+// Sky Island rock clusters store their canonical attachment point in RGB.
+// A single scale per cluster keeps every face and tuft welded through the fade.
+float3 worldVertexPosition(VertexIn in, constant RideUniforms& u) {
+    if (u.forwardDir.w == 3.0 && in.extra.x == 7.0 && in.color.a < 0.0) {
+        float d = distance(in.color.xyz + u.modelMatrix[3].xyz, u.cameraPos.xyz);
+        return mix(in.position, in.color.xyz, smoothstep(18.0, 38.0, d));
+    }
+    return in.position;
+}
+
 vertex WorldOut worldVertex(VertexIn in [[stage_in]], constant RideUniforms& u [[buffer(1)]]) {
     WorldOut out;
     // Instantly hide overhead crossbeam section gates when Road Sign mode is active (preserving low roadside rails!)
@@ -15,9 +25,10 @@ vertex WorldOut worldVertex(VertexIn in [[stage_in]], constant RideUniforms& u [
         out.viewDist = 1e6;
         return out;
     }
-    float4 worldPos = u.modelMatrix * float4(in.position, 1.0);
+    float3 local = worldVertexPosition(in, u);
+    float4 worldPos = u.modelMatrix * float4(local, 1.0);
     out.worldPos = worldPos.xyz;
-    out.localPos = in.position;
+    out.localPos = local;
     out.worldNormal = normalize((u.modelMatrix * float4(in.normal, 0.0)).xyz);
     out.localNormal = normalize(in.normal);
     out.clipPos = u.viewProjection * worldPos;

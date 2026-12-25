@@ -12,7 +12,7 @@ vertex ShadowWorldOut shadowWorldVertex(VertexIn in [[stage_in]], constant RideU
         out.clipPos = float4(2.0, 2.0, 2.0, 1.0);
         return out;
     }
-    float4 worldPos = u.modelMatrix * float4(in.position, 1.0);
+    float4 worldPos = u.modelMatrix * float4(worldVertexPosition(in, u), 1.0);
     out.clipPos = u.lightViewProjection * worldPos;
     return out;
 }

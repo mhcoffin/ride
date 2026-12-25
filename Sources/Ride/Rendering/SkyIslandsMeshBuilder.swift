@@ -877,6 +877,7 @@ public enum SkyIslandsMeshBuilder {
         }
 
         // Emit cliff wall & multi-keel underside triangles (`matID = 7.0`, `extra.w = palette.cliffExtraW >= 1.0`)
+        let spray = SkyIslandOutcrops.Spray(island)
         let cliffExtraW = island.palette.cliffExtraW
         for ci in 0..<(totalCliffRings - 1) {
             let moss0 = cliffMoss[ci]
@@ -895,10 +896,10 @@ public enum SkyIslandsMeshBuilder {
                 let df01 = max(0.0, min(1.0, -(p01.y - center.y) / max(1.0, D)))
                 let df11 = max(0.0, min(1.0, -(p11.y - center.y) / max(1.0, D)))
 
-                let c00 = SIMD4<Float>(0.24 - df00 * 0.08, 0.25 - df00 * 0.09, 0.22 - df00 * 0.05, 1.0)
-                let c10 = SIMD4<Float>(0.24 - df10 * 0.08, 0.25 - df10 * 0.09, 0.22 - df10 * 0.05, 1.0)
-                let c01 = SIMD4<Float>(0.24 - df01 * 0.08, 0.25 - df01 * 0.09, 0.22 - df01 * 0.05, 1.0)
-                let c11 = SIMD4<Float>(0.24 - df11 * 0.08, 0.25 - df11 * 0.09, 0.22 - df11 * 0.05, 1.0)
+                let c00 = SIMD4<Float>(0.24 - df00 * 0.08, 0.25 - df00 * 0.09, 0.22 - df00 * 0.05, 1 - spray.wetness(at: p00 - center))
+                let c10 = SIMD4<Float>(0.24 - df10 * 0.08, 0.25 - df10 * 0.09, 0.22 - df10 * 0.05, 1 - spray.wetness(at: p10 - center))
+                let c01 = SIMD4<Float>(0.24 - df01 * 0.08, 0.25 - df01 * 0.09, 0.22 - df01 * 0.05, 1 - spray.wetness(at: p01 - center))
+                let c11 = SIMD4<Float>(0.24 - df11 * 0.08, 0.25 - df11 * 0.09, 0.22 - df11 * 0.05, 1 - spray.wetness(at: p11 - center))
 
                 let ex00 = SIMD4<Float>(RideMaterialID.bridge.rawValue, moss0, df00, cliffExtraW)
                 let ex10 = SIMD4<Float>(RideMaterialID.bridge.rawValue, moss0, df10, cliffExtraW)
@@ -1128,7 +1129,7 @@ public enum SkyIslandsMeshBuilder {
                     var n = triNormal(b0, spireTip, b1, fallback: SIMD3<Float>(cos(a0), -0.3, sin(a0)))
                     let mid = (b0 + b1) * 0.5 - spireBase
                     if simd_dot(n, SIMD3<Float>(mid.x, -0.15, mid.z)) < 0 { n = -n }
-                    appendTri(b0, spireTip, b1, n: n, c0: rockCol, c1: rockCol * 0.85, c2: rockCol, uv0: SIMD2(0, 0), uv1: SIMD2(0.5, 1), uv2: SIMD2(1, 0), extra: extraSpire, into: &out)
+                    appendTri(b0, spireTip, b1, n: n, c0: rockCol, c1: rockCol * SIMD4(0.85, 0.85, 0.85, 1), c2: rockCol, uv0: SIMD2(0, 0), uv1: SIMD2(0.5, 1), uv2: SIMD2(1, 0), extra: extraSpire, into: &out)
                 }
             }
             return topGridForSpires
@@ -3348,7 +3349,7 @@ public enum SkyIslandsMeshBuilder {
     }
 }
 
-private struct SkyMeshRNG {
+struct SkyMeshRNG {
     private var state: UInt64
     init(seed: UInt64) { self.state = seed == 0 ? 0xD1B54A32D192ED03 : seed }
     mutating func next() -> UInt64 {

@@ -658,6 +658,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private var riverValleyBuffers = NatureWorldBuffers()
     private var skyIslandsBuffers = NatureWorldBuffers()
     private var skyIslandsField: SkyIslandsField?
+    private var skyOutcrops = SkyIslandOutcrops()
     private var skyIslandVertexBuffer: MTLBuffer?
     private var skyIslandChunks: [SkyMeshChunk] = []
     private var skyIslandFarLODVertexBuffer: MTLBuffer?
@@ -1551,6 +1552,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         } else {
             skyIslandVertexBuffer = nil
         }
+        skyOutcrops = SkyIslandOutcrops()
         skyIslandChunks = built.islandChunks
 
         if !built.islandFarLODVertices.isEmpty {
@@ -3447,6 +3449,11 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             }
         }
 
+        if isSkyIslands, let field = skyIslandsField, let terrain = skyIslandVertexBuffer, let effects = skyEffectsVertexBuffer {
+            skyOutcrops.prepare(camera: camPos, field: field, terrain: terrain, islands: skyIslandChunks,
+                                effects: effects, water: skyIslandWaterChunks, falls: skyEffectsChunks)
+        }
+
         // 0. 3-Cascade Directional Sun Shadow Map Passes (depth-only 2048x2048 x 3 array slices)
         for (cascadeIdx, spec) in cascadeSpecs.enumerated() {
             var cascadeUniforms = uniforms
@@ -3495,6 +3502,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                     referencePos: shadowFocus,
                     maxDist: shadowSkyRadius
                 )
+                skyOutcrops.draw(shadowEnc, uniforms: cascadeUniforms, camera: camPos)
             } else {
                 drawIndexedMeshWindow(
                     encoder: shadowEnc,
@@ -3760,6 +3768,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 maxDist: 4200.0,
                 frustum: skyFrustum
             )
+            skyOutcrops.draw(encoder, uniforms: uniforms, camera: camPos)
         } else {
             drawIndexedMeshWindow(
                 encoder: encoder,
