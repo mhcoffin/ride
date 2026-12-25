@@ -3618,6 +3618,14 @@ public struct SkyFlightController: Sendable {
         bankTrimNotch = Self.clampedBankTrimNotch(notch)
     }
 
+    /// Level the wings immediately, including any turn still in the roll spring.
+    mutating func resetBank() {
+        bankTrimNotch = 0
+        filteredTargetBank = 0.0
+        bankAngle = 0.0
+        bankVelocity = 0.0
+    }
+
     /// Pure cadence-to-climb-rate curve (m/s) for Sky Islands flight control.
     /// Always anchored to the rider's `preferredCadenceRPM` (never workout interval `targetCadence`),
     /// with a C1-smooth ±2.5 RPM deadband, coasting roll-off to level glide, and a power-gated
@@ -3674,11 +3682,8 @@ public struct SkyFlightController: Sendable {
         worldTime: Float = 0.0
     ) {
         headingRadians = Self.normalizeAngle(initialHeading)
-        bankTrimNotch = 0
+        resetBank()
         flightDistanceMeters = 0.0
-        filteredTargetBank = 0.0
-        bankAngle = 0.0
-        bankVelocity = 0.0
         pitchAngle = 0.0
         smoothedCadenceClimbMS = 0.0
         verticalVelocity = 0.0
