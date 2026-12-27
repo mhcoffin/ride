@@ -46,7 +46,7 @@ public struct SkyIslandsCourseBuild {
     public let islandFarLODVertices: [RideVertex]
     public let islandFarLODChunks: [SkyMeshChunk]
     public let effectsVertices: [RideVertex]
-    /// Slices inside `effectsVertices` for island alpine tarns, spring ponds & meandering streams (`kind == 6`, rendered before 3D clouds).
+    /// Slices inside `effectsVertices` for island alpine tarns, spring ponds & meandering streams (`kind == 6`, drawn with falls).
     public let islandWaterChunks: [SkyMeshChunk]
     /// Slices inside `effectsVertices` for waterfalls, thermals, and jet streams (`kind == 0..3`, depth-composited with 3D clouds).
     public let effectsChunks: [SkyMeshChunk]
@@ -289,7 +289,7 @@ public enum SkyIslandsMeshBuilder {
                 vulture: SkyInstanceSlice(start: vultureStart, count: vultures.count - vultureStart)
             ))
 
-            // Shimmering island alpine tarn / spring pond & meandering mountain stream (rendered before 3D clouds)
+            // Shimmering island alpine tarn / spring pond & meandering mountain stream
             var streamTerminalCrest: (left: SIMD3<Float>, center: SIMD3<Float>, right: SIMD3<Float>)? = nil
             if !island.isOuterVista || island.hasWaterfall {
                 let waterStart = effectsVerts.count
@@ -1630,14 +1630,11 @@ public enum SkyIslandsMeshBuilder {
         var rowYL: [Float] = []
         var rowYR: [Float] = []
         var streamSteps = 0
-        var streamExtra = SIMD4<Float>(6.0, 1.0, phase, 1.0)
 
         if island.hasWaterfall {
-            let spec = island.brookPathSpec()
             let uStart = island.brookOutletU()
             let steps = (island.sizeTier == .mega) ? 64 : (island.isOuterVista ? 12 : 40)
             streamSteps = steps
-            streamExtra = SIMD4<Float>(6.0, 1.0, phase, spec.length * (1.0 - uStart))
             rowL2.reserveCapacity(steps + 1)
             rowC2.reserveCapacity(steps + 1)
             rowR2.reserveCapacity(steps + 1)
@@ -1856,38 +1853,30 @@ public enum SkyIslandsMeshBuilder {
         guard island.hasWaterfall else { return nil }
 
         // 3. Emit 3-column stream strip (leftBank, center, rightBank) sharing row 0 with tarn & row `steps` with waterfall!
-        var prevL = SIMD3<Float>.zero
-        var prevC = SIMD3<Float>.zero
-        var prevR = SIMD3<Float>.zero
-        var prevV: Float = 0
-        for i in 0...streamSteps {
-            let vFrac = Float(i) / Float(streamSteps)
-            let pL = center + SIMD3<Float>(rowL2[i].x, rowYL[i], rowL2[i].y)
-            let pC = center + SIMD3<Float>(rowC2[i].x, rowWaterY[i], rowC2[i].y)
-            let pR = center + SIMD3<Float>(rowR2[i].x, rowYR[i], rowR2[i].y)
-
-            if i > 0 {
-                // Left half quad
-                out.append(RideVertex(position: prevL, normal: upN, color: waterCol, uv: SIMD2(0.0, prevV), extra: streamExtra))
-                out.append(RideVertex(position: pL,    normal: upN, color: waterCol, uv: SIMD2(0.0, vFrac), extra: streamExtra))
-                out.append(RideVertex(position: prevC, normal: upN, color: waterCol, uv: SIMD2(0.5, prevV), extra: streamExtra))
-                out.append(RideVertex(position: prevC, normal: upN, color: waterCol, uv: SIMD2(0.5, prevV), extra: streamExtra))
-                out.append(RideVertex(position: pL,    normal: upN, color: waterCol, uv: SIMD2(0.0, vFrac), extra: streamExtra))
-                out.append(RideVertex(position: pC,    normal: upN, color: waterCol, uv: SIMD2(0.5, vFrac), extra: streamExtra))
-                // Right half quad
-                out.append(RideVertex(position: prevC, normal: upN, color: waterCol, uv: SIMD2(0.5, prevV), extra: streamExtra))
-                out.append(RideVertex(position: pC,    normal: upN, color: waterCol, uv: SIMD2(0.5, vFrac), extra: streamExtra))
-                out.append(RideVertex(position: prevR, normal: upN, color: waterCol, uv: SIMD2(1.0, prevV), extra: streamExtra))
-                out.append(RideVertex(position: prevR, normal: upN, color: waterCol, uv: SIMD2(1.0, prevV), extra: streamExtra))
-                out.append(RideVertex(position: pC,    normal: upN, color: waterCol, uv: SIMD2(0.5, vFrac), extra: streamExtra))
-                out.append(RideVertex(position: pR,    normal: upN, color: waterCol, uv: SIMD2(1.0, vFrac), extra: streamExtra))
-            }
-            prevL = pL
-            prevC = pC
-            prevR = pR
-            prevV = vFrac
+        var previous: SkyIslandFlow.Row?
+        // Use centerline arc length on both sides of the crest. Measuring
+        // from each bank independently lets terrain clearance distort the flow.
+        var remaining = [Float](repeating: 0, count: streamSteps + 1)
+        for i in (0..<streamSteps).reversed() {
+            let run = simd_distance(rowC2[i], rowC2[i + 1])
+            remaining[i] = remaining[i + 1] + hypot(run, rowWaterY[i + 1] - rowWaterY[i])
         }
-        return (left: prevL, center: prevC, right: prevR)
+        let streamExtra = SIMD4<Float>(6, 1, phase, remaining[0])
+        let transverse = island.brookPathSpec().perp
+        for i in 0...streamSteps {
+            let v = Float(i) / Float(streamSteps)
+            let row = SkyIslandFlow.Row(
+                left: center + SIMD3(rowL2[i].x, rowYL[i], rowL2[i].y),
+                center: center + SIMD3(rowC2[i].x, rowWaterY[i], rowC2[i].y),
+                right: center + SIMD3(rowR2[i].x, rowYR[i], rowR2[i].y),
+                normal: upN, v: v, extra: streamExtra,
+                meters: -remaining[i], transverse: transverse
+            )
+            previous?.connect(to: row, into: &out)
+            previous = row
+        }
+        guard let last = previous else { return nil }
+        return (last.left.position, last.center.position, last.right.position)
     }
 
     // MARK: - Plunging Island Waterfall Mist Curtain (Translucent Pass, effectKind = 0)
@@ -2217,29 +2206,25 @@ public enum SkyIslandsMeshBuilder {
             enforceMonotoneOutward()
         }
 
-        let phase = Float(island.seed & 0xFF) * 0.07
-        let col = SIMD4<Float>(0.90, 0.97, 1.0, 1.0)
-        for i in 0..<(rowCount - 1) {
-            let l0 = leftPts[i],   c0 = centerPts[i],   r0 = rightPts[i]
-            let l1 = leftPts[i + 1], c1 = centerPts[i + 1], r1 = rightPts[i + 1]
-            let v0 = vs[i], v1 = vs[i + 1]
-            let n = dir
-            let e0 = SIMD4<Float>(0.0, v0, phase, drop)
-            let e1 = SIMD4<Float>(0.0, v1, phase, drop)
-            // Left half
-            out.append(RideVertex(position: l0, normal: n, color: col, uv: SIMD2(0.0, v0), extra: e0))
-            out.append(RideVertex(position: l1, normal: n, color: col, uv: SIMD2(0.0, v1), extra: e1))
-            out.append(RideVertex(position: c0, normal: n, color: col, uv: SIMD2(0.5, v0), extra: e0))
-            out.append(RideVertex(position: c0, normal: n, color: col, uv: SIMD2(0.5, v0), extra: e0))
-            out.append(RideVertex(position: l1, normal: n, color: col, uv: SIMD2(0.0, v1), extra: e1))
-            out.append(RideVertex(position: c1, normal: n, color: col, uv: SIMD2(0.5, v1), extra: e1))
-            // Right half
-            out.append(RideVertex(position: c0, normal: n, color: col, uv: SIMD2(0.5, v0), extra: e0))
-            out.append(RideVertex(position: c1, normal: n, color: col, uv: SIMD2(0.5, v1), extra: e1))
-            out.append(RideVertex(position: r0, normal: n, color: col, uv: SIMD2(1.0, v0), extra: e0))
-            out.append(RideVertex(position: r0, normal: n, color: col, uv: SIMD2(1.0, v0), extra: e0))
-            out.append(RideVertex(position: c1, normal: n, color: col, uv: SIMD2(0.5, v1), extra: e1))
-            out.append(RideVertex(position: r1, normal: n, color: col, uv: SIMD2(1.0, v1), extra: e1))
+        // The first rows can stretch far across a ledge. Scroll along the
+        // actual sheet rather than using the normalized drop as a distance.
+        let phase = Float(island.seed & 0xFF) * 0.11
+        let transverse = island.brookPathSpec().perp
+        var travel = SIMD3<Float>.zero
+        var previous: SkyIslandFlow.Row?
+        for i in 0..<rowCount {
+            if i > 0 {
+                travel.x += simd_distance(leftPts[i - 1], leftPts[i])
+                travel.y += simd_distance(centerPts[i - 1], centerPts[i])
+                travel.z += simd_distance(rightPts[i - 1], rightPts[i])
+            }
+            let row = SkyIslandFlow.Row(
+                left: leftPts[i], center: centerPts[i], right: rightPts[i],
+                normal: dir, v: vs[i], extra: SIMD4(0, vs[i], phase, drop),
+                meters: travel.y, transverse: transverse, fallTravel: travel
+            )
+            previous?.connect(to: row, into: &out)
+            previous = row
         }
     }
 

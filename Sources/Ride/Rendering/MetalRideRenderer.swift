@@ -167,8 +167,6 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         let pbrStatic: MTLRenderPipelineState
         let pbrNature: MTLRenderPipelineState
         let pbrWildlife: MTLRenderPipelineState
-        let skyEffects: MTLRenderPipelineState
-        let skyWings: MTLRenderPipelineState
     }
 
     private let device: MTLDevice
@@ -801,7 +799,6 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                   let shadowPBRWildlifeVert = library.makeFunction(name: "shadowPBRWildlifeVertex"),
                   let shadowPBRMaskFrag = library.makeFunction(name: "shadowPBRAssetMaskFragment"),
                   let skyEffectsVert = library.makeFunction(name: "skyEffectsVertex"),
-                  let skyEffectsFrag = library.makeFunction(name: "skyEffectsFragment"),
                   let skyEffectsVolFrag = library.makeFunction(name: "skyEffectsVolumetricFragment"),
                   let skyCloudRaymarchFrag = library.makeFunction(name: "skyCloudRaymarchFragment"),
                   let skyCloudCompositeFrag = library.makeFunction(name: "skyCloudCompositeFragment"),
@@ -927,30 +924,6 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                     return try device.makeRenderPipelineState(descriptor: d)
                 }
 
-                let skyFxDesc = MTLRenderPipelineDescriptor()
-                skyFxDesc.vertexFunction = skyEffectsVert
-                skyFxDesc.fragmentFunction = skyEffectsFrag
-                skyFxDesc.vertexDescriptor = vDesc
-                skyFxDesc.colorAttachments[0].pixelFormat = hdrPixelFormat
-                skyFxDesc.colorAttachments[0].isBlendingEnabled = true
-                skyFxDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-                skyFxDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-                skyFxDesc.colorAttachments[0].rgbBlendOperation = .add
-                // Preserve destination HDR alpha (TAA rider mask 0.0 vs 1.0) untouched!
-                skyFxDesc.colorAttachments[0].sourceAlphaBlendFactor = .zero
-                skyFxDesc.colorAttachments[0].destinationAlphaBlendFactor = .one
-                skyFxDesc.colorAttachments[0].alphaBlendOperation = .add
-                skyFxDesc.colorAttachments[1].pixelFormat = waterMaskFormat
-                skyFxDesc.depthAttachmentPixelFormat = depthFormat
-                skyFxDesc.rasterSampleCount = rasterSampleCount
-                let skyEffects = try device.makeRenderPipelineState(descriptor: skyFxDesc)
-
-                // Dedicated glider-wing pipeline: attenuates HDR destination alpha by (1 - wingAlpha) so TAA
-                // reprojects translucent wing sails using rider motion instead of background cloud motion!
-                skyFxDesc.colorAttachments[0].sourceAlphaBlendFactor = .zero
-                skyFxDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-                let skyWings = try device.makeRenderPipelineState(descriptor: skyFxDesc)
-
                 return ScenePipelineSet(
                     sampleCount: rasterSampleCount,
                     sky: sky,
@@ -960,9 +933,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                     sectionSign: sectionSign,
                     pbrStatic: try makePBRScenePipeline(vert: pbrStaticVert, alphaToCoverage: false),
                     pbrNature: try makePBRScenePipeline(vert: pbrNatureVert, alphaToCoverage: true),
-                    pbrWildlife: try makePBRScenePipeline(vert: pbrWildlifeVert, alphaToCoverage: false),
-                    skyEffects: skyEffects,
-                    skyWings: skyWings
+                    pbrWildlife: try makePBRScenePipeline(vert: pbrWildlifeVert, alphaToCoverage: false)
                 )
             }
 
@@ -4084,25 +4055,6 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 
-        // 3c. Island highland spring ponds & meandering brooks (`kind == 6`): sit directly on island terrain,
-        //     drawn here before 3D volumetric clouds so foreground clouds veil ponds identically with their islands!
-        if isSkyIslands, !skyIslandWaterChunks.isEmpty {
-            encoder.setRenderPipelineState(scenePipelines.skyEffects)
-            encoder.setDepthStencilState(skyEffectsDepthState)
-            encoder.setCullMode(.none)
-            encoder.setVertexBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
-            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
-            drawSkyMeshChunks3D(
-                encoder: encoder,
-                vertexBuffer: skyEffectsVertexBuffer,
-                chunks: skyIslandWaterChunks,
-                baseUniforms: uniforms,
-                referencePos: camPos,
-                maxDist: MetalRideRenderer.skyIslandWaterMaxDist,
-                frustum: skyFrustum
-            )
-        }
-
         encoder.endEncoding()
 
         // 3a. Screen-Space Ground-Truth AO (Half-Res GTAO -> Bilateral Blur) + Full-Res AO & Water SSR Composite
@@ -4180,7 +4132,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         // 3a-sky. True 3D Depth-Composited Volumetric Cloudscape Pipeline (Sky Islands only):
         //   Pass 3:  Half-Res 3D Volumetric Cloud Raymarch ([18m .. min(sceneDist, 4400m)], checkerboard min/max depth)
         //   Pass 4A: Full-Res Depth-Aware Bilateral Upsample & HDR Composite (zero halos around islands & aircraft!)
-        //   Pass 4B: Post-Far-Cloud Translucent Waterfalls, Thermals, Jet Streams & Gossamer Mylar Wing Sails
+        //   Pass 4B: Post-Far-Cloud Translucent Ponds, Brooks, Waterfalls, Thermals, Jet Streams & Gossamer Mylar Wing Sails
         //   Pass 4C: Full-Res Near-Camera Volumetric Cloud & Whiteout Overlay ([0.4m .. min(fullDist, 18m)])
         if isSkyIslands {
             let cloudRungScale: Float
@@ -4258,7 +4210,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 compEnc.endEncoding()
             }
 
-            // Pass 4B: Post-Far-Cloud Translucent Waterfalls, Thermals, Jet Streams & Gossamer Mylar Wing Sails
+            // Pass 4B: Post-Far-Cloud Translucent Ponds, Brooks, Waterfalls, Thermals, Jet Streams & Gossamer Mylar Wing Sails
             // (distant clouds behind them never bleed on top; foreground clouds in front of distant effects occlude them!)
             let skyFxPass = MTLRenderPassDescriptor()
             skyFxPass.colorAttachments[0].texture = cloudCompositeTarget
@@ -4276,6 +4228,17 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 fxEnc.setFragmentTexture(skyCloudVolumes.puffMacro, index: 1)
                 bindSkyCloudSunlight(to: fxEnc)
                 fxEnc.setFragmentBytes(&uniforms, length: MemoryLayout<RideUniforms>.stride, index: 0)
+                // Keep both shared edges (pond → brook → fall) in the same
+                // sample and cloud pass. Surface water still ends at near LOD.
+                drawSkyMeshChunks3D(
+                    encoder: fxEnc,
+                    vertexBuffer: skyEffectsVertexBuffer,
+                    chunks: skyIslandWaterChunks,
+                    baseUniforms: uniforms,
+                    referencePos: camPos,
+                    maxDist: MetalRideRenderer.skyIslandWaterMaxDist,
+                    frustum: skyFrustum
+                )
                 drawSkyMeshChunks3D(
                     encoder: fxEnc,
                     vertexBuffer: skyEffectsVertexBuffer,

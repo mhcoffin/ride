@@ -15,6 +15,144 @@ vertex WorldOut skyEffectsVertex(VertexIn in [[stage_in]], constant RideUniforms
     return out;
 }
 
+// Signed surface meters run from the brook (negative) over the lip (zero)
+// onto the falling sheet. Both meshes sample this same moving field.
+inline float4 skySpillway(float3 surface, float across, float phase, float time, float dist,
+                          float3 viewDir, float3 sunD, float cloudShadow, float3 weatherLight) {
+    float s = surface.x;
+    float x = surface.y;
+    float bank = surface.z * saturate(min(across, 1.0 - across));
+    float rush = smoothstep(-12.0, 1.0, s);
+    float plunge = smoothstep(0.0, 8.0, s);
+    float detail = 1.0 - smoothstep(55.0, 225.0, dist);
+
+    // Accelerate after the lip by stretching the distance between crests.
+    // Periodic noise keeps the moving coordinates small on long rides.
+    float drop = max(s, 0.0);
+    float travel = s - 0.52 * (drop - 5.0 * (1.0 - exp(-drop * 0.2)));
+    // At 128 s the main field has moved 960 m, an integer number of
+    // 32-cell periods at all three downstream scales (0.5, 1.5 and 4).
+    float clock = fmod(time, 128.0);
+    float2 p = float2(x + phase, travel - clock * 7.5);
+    float slow = vnoise2Periodic(float2(p.x * 0.48, travel * 0.31 - clock), 128.0) - 0.5;
+    float swirl = vnoise2Periodic(p * float2(0.65, 0.5), 32.0) - 0.5;
+    float2 q = p + float2(slow * 1.4 + swirl * 0.65, slow * 0.65 - swirl * 0.5);
+    float rolls = vnoise2Periodic(q * float2(0.86, 0.5), 32.0);
+    float chop = 0.5;
+    float bubbles = 0.5;
+    if (detail > 0.0) {
+        chop = mix(0.5, vnoise2Periodic(q * float2(2.1, 1.5), 32.0), detail);
+        bubbles = mix(0.5, vnoise2Periodic(q * float2(5.5, 4.0), 32.0), detail);
+    }
+
+    // Break the foam into short curling crests, with more air entrained
+    // approaching the drop and where the current shears against the banks.
+    float shore = 1.0 - smoothstep(0.2, 2.3, bank);
+    float crest = 1.0 - abs(rolls * 2.0 - 1.0);
+    float froth = crest * 0.37 + chop * 0.38 + bubbles * 0.25 + slow * 0.26;
+    float foam = smoothstep(0.62, 0.90, froth + 0.135 * rush + 0.085 * shore);
+    float3 normal = normalize(float3(swirl * 0.68 + (chop - 0.5) * 0.45, 1.0, (rolls - 0.5) * 0.7 + slow * 0.35));
+    float fresnel = pow(1.0 - saturate(dot(normal, viewDir)), 4.0);
+    float glint = pow(saturate(dot(reflect(-viewDir, normal), sunD)), 48.0);
+    float3 water = mix(float3(0.025, 0.22, 0.33), float3(0.18, 0.61, 0.70), rolls);
+    water = mix(water, float3(0.48, 0.73, 0.94), fresnel * 0.68);
+    water += 1.6 * glint * cloudShadow;
+    float3 white = float3(1.36, 1.47, 1.52) * (0.78 + 0.39 * bubbles);
+    float3 rgb = mix(water, white, saturate(foam + rush * 0.12 + plunge * 0.14));
+    float alpha = mix(0.84, 0.99, max(foam, rush)) * smoothstep(0.0, clamp(surface.z * 0.12, 0.65, 4.0), bank);
+    return float4(rgb * weatherLight * mix(0.52, 1.0, cloudShadow), alpha);
+}
+
+inline float4 skyPondWater(float2 wp, float rShore, float phase, float t, float3 viewDir, float3 sunD,
+                           float cloudShadow, float skyWeather, float weatherDim) {
+    float edgeSoft = 1.0 - smoothstep(0.84, 1.0, rShore);
+    float rip1 = fbm2(wp * 0.32 + float2(t * 0.18, -t * 0.14) + phase);
+    float rip2 = vnoise2(wp * 1.15 - float2(t * 0.26, t * 0.21));
+    float shoreFoam = smoothstep(0.74, 0.96, rShore) * (0.45 + 0.55 * rip2);
+
+    float3 waterN = normalize(float3((rip1 - 0.5) * 0.16, 1.0, (rip2 - 0.5) * 0.16));
+    float ndv = clamp(dot(waterN, viewDir), 0.0, 1.0);
+    float fresnel = 0.08 + 0.88 * pow(1.0 - ndv, 4.0);
+    float3 halfV = normalize(sunD + viewDir);
+    float sunSparkle = pow(max(0.0, dot(waterN, halfV)), 72.0) * 3.2 * cloudShadow;
+
+    float3 deepTeal = mix(float3(0.05, 0.28, 0.42), float3(0.025, 0.12, 0.22), skyWeather);
+    float3 shallowAqua = mix(float3(0.14, 0.56, 0.64), float3(0.07, 0.26, 0.36), skyWeather);
+    float3 skyReflect = mix(
+        mix(float3(0.62, 0.82, 1.04), float3(0.24, 0.56, 0.98), clamp(waterN.y * 0.65, 0.0, 1.0)),
+        mix(float3(0.22, 0.30, 0.44), float3(0.08, 0.14, 0.26), clamp(waterN.y * 0.65, 0.0, 1.0)),
+        skyWeather
+    );
+    float3 waterBody = mix(deepTeal, shallowAqua, clamp(rip1 * 0.65 + rShore * 0.45, 0.0, 1.0)) * mix(0.54, 1.0, cloudShadow);
+    float3 col = mix(waterBody, skyReflect, clamp(fresnel * 0.78, 0.0, 0.85)) + evalSkySunLight(skyWeather) * 0.48 * sunSparkle;
+    col = mix(col, float3(1.38, 1.42, 1.46) * weatherDim * mix(0.55, 1.0, cloudShadow), shoreFoam * 0.65);
+    float alpha = clamp((0.68 + 0.24 * fresnel + 0.18 * shoreFoam) * edgeSoft, 0.0, 0.92);
+    return float4(col, alpha);
+}
+
+inline float4 skyIslandWater(WorldOut in, int kind, float t, float3 viewDir, float3 sunD,
+                             float cloudShadow, float skyWeather, float weatherDim, float3 weatherTint) {
+    float dist = in.viewDist;
+    float flowCoord = in.extra.y;
+    float phase = in.extra.z;
+    float spanLen = max(1.0, in.extra.w);
+    float across = saturate(in.uv.x);
+    float farFade = smoothstep(1750.0, 2150.0, dist);
+    float3 weatherLight = weatherDim * weatherTint;
+    if (kind == 6) {
+        if (dist >= 2150.0) return float4(0.0);
+        bool brook = flowCoord >= 0.5;
+        // Follow the pond fan's 1 → 0.45 → 1 shoreline coordinates across
+        // the opening. Short streams still reach full whitewater before the lip.
+        float rush = brook ? smoothstep(0.0, min(20.0, spanLen * 0.55), spanLen + in.color.x) : 0.0;
+        float4 water = float4(0.0);
+        if (rush < 1.0) {
+            float shore = brook ? mix(0.45, 1.0, abs(across * 2.0 - 1.0)) : across;
+            water = skyPondWater(in.localPos.xz, shore, phase, t, viewDir, sunD, cloudShadow, skyWeather, weatherDim);
+        }
+        if (rush > 0.0) {
+            float4 rapids = skySpillway(in.color.xyz, across, phase, t, dist, viewDir, sunD, cloudShadow, weatherLight);
+            water = mix(water, rapids, rush);
+        }
+        water.a *= 1.0 - farFade;
+        return water;
+    }
+
+    float4 flow = float4(0.0);
+    float blend = 1.0;
+    if (in.color.w < 0.5) {
+        float sheet = smoothstep(2.0, min(18.0, spanLen * 0.36), in.color.x);
+        blend = mix(sheet, 1.0, farFade);
+        if (blend < 1.0) {
+            // A bank can be pushed many meters outward to clear a ledge.
+            // Sample foam by local travel, keeping the fade tied to the center.
+            float3 surface = float3(-in.color.w, in.color.yz);
+            flow = skySpillway(surface, across, phase, t, dist, viewDir, sunD, cloudShadow, weatherLight);
+            if (blend == 0.0) return flow;
+        }
+    }
+
+    // Blend into the original braided curtain after the turn. Standalone
+    // secondary cascades have no incoming stream and use it throughout.
+    float edgeSoft = max(0.0, sin(clamp(across, 0.0, 1.0) * 3.14159265));
+    float vFall = flowCoord * (spanLen * 0.14) - t * 2.6 + phase;
+    float streamA = fbm2(float2(across * 5.2 + phase, vFall));
+    float streamB = vnoise2(float2(across * 13.0 - phase, vFall * 1.85));
+    float braids = smoothstep(0.22, 0.82, streamA * 0.65 + streamB * 0.35);
+
+    float lipSolid = 1.0 - smoothstep(0.0, 0.16, flowCoord);
+    float bottomDissolve = 1.0 - smoothstep(0.62, 1.0, flowCoord);
+    float mistBloom = smoothstep(0.45, 0.85, flowCoord) * (1.0 - smoothstep(0.82, 1.0, flowCoord));
+
+    float backlit = pow(max(0.0, dot(-viewDir, sunD)), 2.5);
+    float3 aquaCore = float3(0.32, 0.78, 0.94);
+    float3 sunlitFoam = float3(1.50, 1.54, 1.58) + float3(0.45, 0.48, 0.50) * backlit;
+    float3 col = mix(aquaCore, sunlitFoam, clamp(braids * 0.78 + lipSolid * 0.35 + mistBloom * 0.45, 0.0, 1.0));
+    col *= mix(0.46, 1.0, cloudShadow) * weatherLight;
+    float alpha = clamp((0.26 + 0.64 * braids + lipSolid * 0.32 + mistBloom * 0.25) * pow(edgeSoft, 0.65) * bottomDissolve, 0.0, 0.88);
+    return mix(flow, float4(col, alpha), blend);
+}
+
 inline bool evalSkyEffectsRaw(
     WorldOut in,
     constant RideUniforms& u,
@@ -42,25 +180,10 @@ inline bool evalSkyEffectsRaw(
     float weatherDim = mix(1.0, 0.56, pow(clamp(skyWeather, 0.0, 1.0), 0.90));
     float3 weatherTint = mix(float3(1.0), float3(0.76, 0.84, 1.02), clamp(skyWeather, 0.0, 1.0));
 
-    if (kind == 0) {
-        // Plunging Sky Island Waterfall Curtain: bright daylight turquoise aerated plumes & sparkling white spray!
-        float across = in.uv.x;
-        float edgeSoft = sin(clamp(across, 0.0, 1.0) * 3.14159265);
-        float vFall = flowCoord * (spanLen * 0.14) - t * 2.6 + phase;
-        float streamA = fbm2(float2(across * 5.2 + phase, vFall));
-        float streamB = vnoise2(float2(across * 13.0 - phase, vFall * 1.85));
-        float braids = smoothstep(0.22, 0.82, streamA * 0.65 + streamB * 0.35);
-
-        float lipSolid = 1.0 - smoothstep(0.0, 0.16, flowCoord);
-        float bottomDissolve = 1.0 - smoothstep(0.62, 1.0, flowCoord);
-        float mistBloom = smoothstep(0.45, 0.85, flowCoord) * (1.0 - smoothstep(0.82, 1.0, flowCoord));
-
-        float backlit = pow(max(0.0, dot(-viewDir, sunD)), 2.5);
-        float3 aquaCore = float3(0.32, 0.78, 0.94);
-        float3 sunlitFoam = float3(1.50, 1.54, 1.58) + float3(0.45, 0.48, 0.50) * backlit;
-        col = mix(aquaCore, sunlitFoam, clamp(braids * 0.78 + lipSolid * 0.35 + mistBloom * 0.45, 0.0, 1.0));
-        col *= mix(0.46, 1.0, cloudShadow) * weatherDim * weatherTint;
-        alpha = clamp((0.26 + 0.64 * braids + lipSolid * 0.32 + mistBloom * 0.25) * pow(edgeSoft, 0.65) * bottomDissolve, 0.0, 0.88);
+    if (kind == 0 || kind == 6) {
+        float4 water = skyIslandWater(in, kind, t, viewDir, sunD, cloudShadow, skyWeather, weatherDim, weatherTint);
+        col = water.rgb;
+        alpha = water.a;
     } else if (kind == 1) {
         // Warm Rising Updraft Thermal Column: rich radiant solar amber-gold wisps contrasting crisply against bright blue sky & white clouds!
         float across = in.uv.x;
@@ -158,53 +281,6 @@ inline bool evalSkyEffectsRaw(
         float3 dayBlur = mix(float3(0.38, 0.40, 0.42), float3(1.36, 1.36, 1.32) * mix(0.55, 1.0, cloudShadow), clamp(bladeArc * 0.72 + sunGlint * 0.55, 0.0, 1.0));
         col = dayBlur + float3(0.72, 0.70, 0.64) * sunGlint * 0.62;
         alpha = clamp((0.08 + 0.24 * bladeArc + tipRing * (0.40 + 0.60 * bladeArc)) * radialEnv * clamp(flowCoord, 0.0, 1.0), 0.0, 0.36);
-    } else if (kind == 6) {
-        // Island Highland Spring Pond & Meandering Brook Water Surface (kind == 6):
-        // uses canonical `in.localPos.xz` for wrap-invariant ripples & crisp azure daylight sky reflections + cloud shadows!
-        bool isStream = (flowCoord >= 0.5);
-        float2 wp = in.localPos.xz;
-        float edgeSoft = 1.0;
-        float rip1 = 0.0;
-        float rip2 = 0.0;
-        float shoreFoam = 0.0;
-
-        if (!isStream) {
-            float rShore = clamp(in.uv.x, 0.0, 1.0);
-            edgeSoft = 1.0 - smoothstep(0.84, 1.0, rShore);
-            rip1 = fbm2(wp * 0.32 + float2(t * 0.18, -t * 0.14) + phase);
-            rip2 = vnoise2(wp * 1.15 - float2(t * 0.26, t * 0.21));
-            shoreFoam = smoothstep(0.74, 0.96, rShore) * (0.45 + 0.55 * rip2);
-        } else {
-            float across = clamp(in.uv.x, 0.0, 1.0);
-            float downstream = in.uv.y * (spanLen * 0.24) - t * 1.85 + phase;
-            edgeSoft = pow(sin(across * 3.14159265), 0.55);
-            rip1 = fbm2(float2(across * 4.2 + phase, downstream));
-            rip2 = vnoise2(float2(across * 10.5 - phase, downstream * 1.75));
-            float bankFoam = 1.0 - smoothstep(0.04, 0.28, min(across, 1.0 - across));
-            float lipRush = smoothstep(0.76, 1.0, in.uv.y);
-            shoreFoam = clamp(bankFoam * (0.40 + 0.60 * rip2) + lipRush * (0.45 + 0.55 * rip1), 0.0, 1.0);
-        }
-
-        float3 waterN = normalize(float3((rip1 - 0.5) * 0.16, 1.0, (rip2 - 0.5) * 0.16));
-        float ndv = clamp(dot(waterN, viewDir), 0.0, 1.0);
-        float fresnel = 0.08 + 0.88 * pow(1.0 - ndv, 4.0);
-        float3 halfV = normalize(sunD + viewDir);
-        float sunSparkle = pow(max(0.0, dot(waterN, halfV)), 72.0) * 3.2 * cloudShadow;
-
-        float3 deepTeal = mix(float3(0.05, 0.28, 0.42), float3(0.025, 0.12, 0.22), skyWeather);
-        float3 shallowAqua = mix(float3(0.14, 0.56, 0.64), float3(0.07, 0.26, 0.36), skyWeather);
-        float3 skyReflect = mix(
-            mix(float3(0.62, 0.82, 1.04), float3(0.24, 0.56, 0.98), clamp(waterN.y * 0.65, 0.0, 1.0)),
-            mix(float3(0.22, 0.30, 0.44), float3(0.08, 0.14, 0.26), clamp(waterN.y * 0.65, 0.0, 1.0)),
-            skyWeather
-        );
-        float3 waterBody = mix(deepTeal, shallowAqua, clamp(rip1 * 0.65 + (isStream ? 0.35 : in.uv.x * 0.45), 0.0, 1.0)) * mix(0.54, 1.0, cloudShadow);
-        col = mix(waterBody, skyReflect, clamp(fresnel * 0.78, 0.0, 0.85)) + evalSkySunLight(skyWeather) * 0.48 * sunSparkle;
-        col = mix(col, float3(1.38, 1.42, 1.46) * weatherDim * mix(0.55, 1.0, cloudShadow), shoreFoam * 0.65);
-        // Coordinate surface water fade strictly before the 2150 m Far LOD terrain transition (matching tree fade)
-        // so streams and tarns never float above coarser Far LOD triangles while waterfalls remain visible across the sky!
-        float waterDistFade = 1.0 - smoothstep(1750.0, 2150.0, in.viewDist);
-        alpha = clamp((0.68 + 0.24 * fresnel + 0.18 * shoreFoam) * edgeSoft * waterDistFade, 0.0, 0.92);
     } else if (kind == 7) {
         // Organic Diegetic Ahead-of-Nose Forecast Wind-Stream (kind == 7):
         // dual flanking silky airflow ribbons curving along the live flight arc, time-mapped over 0..25 s
@@ -358,7 +434,7 @@ inline bool evalSkyEffectsRaw(
     return true;
 }
 
-// Main-pass Sky Islands pond/brook shader & direct unit-test entrypoint (preserves exact prominence/alpha contract).
+// Direct test entrypoint for the underlying effect color and opacity before cloud compositing.
 fragment SceneFragOut skyEffectsFragment(
     WorldOut in [[stage_in]],
     constant RideUniforms& u [[buffer(0)]],
@@ -377,7 +453,7 @@ fragment SceneFragOut skyEffectsFragment(
     return out;
 }
 
-// Post-far-cloud translucent shader for Sky Islands waterfalls (kind 0), thermals (1, 2), jet streams (3),
+// Post-far-cloud translucent shader for Sky Islands ponds and brooks (6), waterfalls (0), thermals (1, 2), jet streams (3),
 // Gossamer Mylar wing sails / prop blur (4, 5), forecast wind-stream (7), and wingtip slipstreams (8):
 // - Clouds BEHIND wings/waterfalls/thermals/wind-streams are already composited -> ZERO distant cloud bleed!
 // - Clouds IN FRONT OF distant effects (between nearSplit=18m and in.viewDist) naturally obscure them
@@ -406,7 +482,7 @@ fragment float4 skyEffectsVolumetricFragment(
         alpha *= (1.0 - smoothstep(0.16, 0.72, mHere.density) * 0.88);
         if (alpha <= 0.004) { discard_fragment(); }
     }
-    if ((kind <= 3 || kind == 7 || kind == 8 || kind == 9 || kind == 10) && in.viewDist > nearSplit + 1.0) {
+    if ((kind <= 3 || kind == 6 || kind == 7 || kind == 8 || kind == 9 || kind == 10) && in.viewDist > nearSplit + 1.0) {
         float3 camPos = u.cameraPos.xyz;
         float3 rayDir = (in.worldPos - camPos) / max(in.viewDist, 1e-4);
         float3 sunD = normalize(u.sunDir.xyz);
