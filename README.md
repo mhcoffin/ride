@@ -15,6 +15,20 @@ Prebuilt Apple Silicon (`arm64`, macOS 14+) app bundles are published on [GitHub
    xattr -dr com.apple.quarantine /Applications/Ride.app
    ```
 
+## Zwift Click V2 activation (experimental)
+
+If the right Click falls asleep, try connecting the left Click to the official Zwift app before using **both** in Ride. The reported effect lasts about a day. This workaround, the Mac launcher interaction and the Mac log format still need testing with a real pair.
+
+1. Install the official Zwift app in Applications. Open it yourself, sign in, finish updates and pair both Clicks. Under **Paired Devices → Pairing Options**, turn on [Enable Background Pairing](https://support.zwift.com/en_us/connecting-your-devices-for-cycling-HJIFDrw5S). Quit Zwift and its launcher.
+2. Before riding, open Ride’s **Settings → Trainer & Sensors**, enable **Zwift Click V2** and choose **Activate Zwift Clicks**. Ride temporarily releases its trainer, heart-rate monitor and Clicks. It skips activation during a ride, while recording is paused or while recovery is pending.
+3. In Zwift, choose **Let’s Go** if needed. Handle sign-in, updates and permissions yourself. Wake both Clicks at pairing or home and stay on that screen. No Zwift ride is required. Switch back to Ride for progress or to cancel.
+4. Ride looks locally in [Zwift’s Mac log folder](https://support.zwift.com/en_us/locating-your-activity-log-and-workout-files-BykKO63fr) at `~/Documents/Zwift/Logs/Log.txt`. It looks for two distinct new Click connections, using the [desktop log pattern documented by Trainer Bridge](https://github.com/lex019020/trainer-bridge/blob/main/src/TrainerBridge.Core/ZwiftLog.cs). It assumes those are your left and right Clicks. The log suffixes do not tell Ride the side or prove the controller will stay awake.
+5. After five seconds for pairing to settle, Ride requests a normal quit of the session it can identify. If Zwift stays open, quit it yourself. Ride waits up to four minutes for the pair and up to 20 seconds for shutdown, then restores its Bluetooth connections. Wake the devices again if needed. Check that **L** and **R** respond in Ride, including after a minute.
+
+macOS may request **Documents Folder** access for Ride to read the log. Optionally grant Ride **Accessibility** in System Settings → Privacy & Security so it can try the exact English **Let’s Go** button in the new launcher’s focused window. You can leave Accessibility off and press it yourself. If Ride cannot read or recognize the log, check both connections in Zwift yourself, wait a few seconds, quit Zwift, then choose **Finish Manually**. To pair entirely outside Ride, quit Ride first.
+
+**Automatically at startup when due** is off by default. With Clicks enabled it tries once per Ride launch, starting 20 hours after the last pair Ride observed or when none has been observed. Manual completion, cancellation and timeout leave the schedule unchanged. Ride keeps the observation time locally and never stores log text.
+
 ## Build from Source
 
 Requires macOS 14+ and Swift 6 / Xcode command-line tools.

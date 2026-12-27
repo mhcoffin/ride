@@ -105,7 +105,7 @@ struct RideGUIApp: App {
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") {
-                    guard !engine.isFrozen, !showFinishSheet else { return }
+                    guard !engine.isFrozen, !engine.clickActivation.isPresented, !showFinishSheet else { return }
                     showUpdateSheet = true
                     updater.checkForUpdates(userInitiated: true)
                 }
@@ -114,7 +114,7 @@ struct RideGUIApp: App {
                 Divider()
 
                 Button("Finish & Save Ride…") {
-                    guard !engine.isFrozen, !showUpdateSheet else { return }
+                    guard !engine.isFrozen, !engine.clickActivation.isPresented, !showUpdateSheet else { return }
                     showFinishSheet = true
                 }
                 .disabled(engine.isFrozen || showUpdateSheet)

@@ -588,6 +588,18 @@ public final class RideEngine: ObservableObject {
     /// Brief HUD confirmation pill shown when a discrete Zwift Click action fires.
     @Published public private(set) var clickActionFeedback: ClickActionFeedback?
     let clickController = ZwiftClickController()
+    private(set) lazy var clickActivation: ClickActivation = ClickActivation(
+        defaults: userDefaults,
+        eligible: { [weak self] in
+            guard let self else { return false }
+            return !isPlaying && !isFrozen && !activityRecorder.isRecording &&
+                activityRecorder.pendingRecoveryCheckpoint == nil
+        },
+        suspend: { [weak self] suspended in
+            self?.clickController.setSuspendedForClicks(suspended)
+            self?.bluetoothTrainer.setSuspendedForClicks(suspended)
+        }
+    )
     private var clickHeld: ClickButtons = []
     private var clickFeedbackClearWorkItem: DispatchWorkItem?
     private var lookLeftHeld: Bool = false
@@ -1366,6 +1378,7 @@ public final class RideEngine: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
+                self?.clickActivation.shutdown()
                 self?.autoSaveActiveRealRideIfNeeded()
             }
         }
@@ -2078,7 +2091,7 @@ public final class RideEngine: ObservableObject {
     }
 
     public func togglePlayPause() {
-        guard !isFrozen else { return }
+        guard !isFrozen, !clickActivation.running else { return }
         if isWaitingToStart || isAutoPaused {
             // Clicking Play / pressing Space while waiting to start or auto-paused starts cleanly
             isWaitingToStart = false

@@ -368,8 +368,17 @@ final class ZwiftClickController: NSObject, ObservableObject, @preconcurrency CB
     private var timedOut: [ClickPod: ClickButtons] = [:]
     private var releaseTimeouts: [ClickPod: DispatchWorkItem] = [:]
 
+    private var enabled = false
+    private var suspended = false
+
+    func setSuspendedForClicks(_ value: Bool) {
+        suspended = value
+        setEnabled(enabled)
+    }
+
     func setEnabled(_ enabled: Bool) {
-        if enabled {
+        self.enabled = enabled
+        if enabled && !suspended {
             if central == nil { central = CBCentralManager(delegate: self, queue: .main) }
         } else if let manager = central {
             manager.stopScan()

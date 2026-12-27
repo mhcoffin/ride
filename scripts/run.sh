@@ -222,6 +222,8 @@ ${STRAVA_PLIST_ENTRIES}
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>When you activate Zwift Clicks, Ride checks Zwift’s current log in Documents for new controller connections.</string>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>Ride uses Bluetooth to connect to your smart trainer, heart rate monitor and Zwift Click camera controls.</string>
     <key>CFBundleURLTypes</key>

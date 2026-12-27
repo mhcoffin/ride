@@ -11,6 +11,10 @@ struct ZwiftClickMappingCard: View {
         VStack(alignment: .leading, spacing: 14) {
             headerRow
 
+            if enabled {
+                ClickActivationControls(activation: engine.clickActivation, canStart: engine.clickActivation.canStart)
+            }
+
             if !enabled {
                 Text("Enable Zwift Click V2 to map Left and Right pod buttons to look around, adjust intensity, pause, switch worlds, or change graphics quality.")
                     .font(.caption)

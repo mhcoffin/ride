@@ -1,0 +1,74 @@
+import SwiftUI
+
+struct ClickActivationControls: View {
+    @ObservedObject var activation: ClickActivation
+    let canStart: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 18) {
+                Button("Activate Zwift Clicks") { activation.start() }
+                    .disabled(!canStart)
+                Toggle("Automatically at startup when due (20 hours)", isOn: $activation.automatic)
+            }
+            if canStart {
+                Text("Pair both Clicks in Zwift first and enable Background Pairing. Ride pauses Bluetooth, opens Zwift and checks its log for two distinct Clicks, assumed to be your pair.")
+            } else {
+                Text("Finish your ride or resolve ride recovery before activating.")
+            }
+        }
+        .font(.caption)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// Shared by the main window (startup) and the settings sheet (manual).
+struct ClickActivationOverlay: ViewModifier {
+    @ObservedObject var activation: ClickActivation
+
+    func body(content: Content) -> some View {
+        content
+            .disabled(activation.isPresented)
+            .interactiveDismissDisabled(activation.isPresented)
+            .overlay {
+                if activation.isPresented {
+                    ZStack {
+                        Color.black.opacity(0.4)
+                        panel
+                    }
+                }
+            }
+    }
+
+    private var panel: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Activate Zwift Clicks", systemImage: "gamecontroller.fill")
+                .font(.headline)
+            if let result = activation.result {
+                Text(result)
+                Button("OK") { activation.dismissResult() }
+                    .keyboardShortcut(.defaultAction)
+            } else {
+                HStack(spacing: 12) {
+                    ProgressView().controlSize(.small)
+                    Text(activation.message)
+                }
+                if activation.closing {
+                    Text("Ride will resume Bluetooth within 20 seconds.").font(.caption)
+                } else {
+                    Text("Ride’s Bluetooth is paused for up to four minutes. If detection fails, confirm both Clicks in Zwift, wait a few seconds, quit Zwift, then finish manually.")
+                        .font(.caption)
+                    HStack {
+                        Button("Cancel") { activation.cancel() }
+                        Spacer()
+                        Button("Finish Manually") { activation.finishManually() }
+                    }
+                }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(width: 390, alignment: .leading)
+        .padding(22)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+}

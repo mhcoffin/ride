@@ -4,6 +4,7 @@ import SwiftUI
 
 public struct ContentView: View {
     @ObservedObject var engine: RideEngine
+    @ObservedObject private var activation: ClickActivation
     @ObservedObject var updater: AppUpdater
     @ObservedObject var strava: StravaUploader
     @Binding var showUpdateSheet: Bool
@@ -26,6 +27,7 @@ public struct ContentView: View {
         showFinishSheet: Binding<Bool> = .constant(false)
     ) {
         self.engine = engine
+        self.activation = engine.clickActivation
         self.updater = updater
         self.strava = strava
         self._showUpdateSheet = showUpdateSheet
@@ -33,7 +35,7 @@ public struct ContentView: View {
     }
 
     private var isAnySheetPresented: Bool {
-        showSetupSheet || showJerseyEditor || showUpdateSheet || showFinishSheet
+        showSetupSheet || showJerseyEditor || showUpdateSheet || showFinishSheet || activation.isPresented
     }
 
     private var resume3DButton: some View {
@@ -216,6 +218,7 @@ public struct ContentView: View {
             }
             .ignoresSafeArea()
         )
+        .modifier(ClickActivationOverlay(activation: activation))
         .sheet(isPresented: $showSetupSheet, onDismiss: {
             if pendingOpenJerseyEditor {
                 pendingOpenJerseyEditor = false
@@ -290,7 +293,11 @@ public struct ContentView: View {
             lookKeyMonitor.isDisabled = isAnySheetPresented || isFrozen
         }
         .onChange(of: clickEnabled, initial: true) { _, enabled in
+            if activation.shouldStartOnLaunch(clicksEnabled: enabled) { activation.start() }
             engine.clickController.setEnabled(enabled)
+        }
+        .onChange(of: activation.isPresented) { _, _ in
+            lookKeyMonitor.isDisabled = isAnySheetPresented || engine.isFrozen
         }
         .onAppear {
             lookKeyMonitor.attach(to: engine)

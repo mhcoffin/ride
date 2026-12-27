@@ -97,6 +97,14 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
     private let persistRememberedDevices: Bool
 
     private var centralManager: CBCentralManager?
+    private var wantsScan = false
+    // A selected device can still be connecting when activation begins. Keep its ID
+    // until connected, without replacing the saved device on disk prematurely.
+    private var pendingTrainerID: UUID?
+    private var pendingHRID: UUID?
+    private var reconnectTrainerID: UUID? { pendingTrainerID ?? rememberedTrainerID }
+    private var reconnectHRID: UUID? { pendingHRID ?? rememberedHRID }
+    private(set) var suspendedForClicks = false
     private var peripheralsById: [UUID: CBPeripheral] = [:]
     private var trainerPeripheral: CBPeripheral?
     private var hrPeripheral: CBPeripheral?
@@ -146,12 +154,36 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
     }
 
     public func stop() {
+        pendingTrainerID = nil
+        pendingHRID = nil
         shouldAutoReconnectTrainer = false
         shouldAutoReconnectHR = false
         autoReconnectSavedOnScan = false
         userDisconnectedTrainer = false
         userDisconnectedHR = false
         hasConnectedTrainerThisSession = false
+        wantsScan = false
+        releaseConnections()
+    }
+
+    /// A central reset invalidates CBPeripheral objects. Release all references
+    /// and retrieve by ID on resume, retaining scan intent and manual disconnects.
+    func setSuspendedForClicks(_ suspended: Bool) {
+        guard suspendedForClicks != suspended else { return }
+        suspendedForClicks = suspended
+        if suspended {
+            releaseConnections()
+            peripheralsById = [:]
+            discoveredDevices = []
+            emitTelemetry(isSyntheticReset: true)
+        } else if let centralManager {
+            applyCentralState(centralManager.state)
+        } else if wantsScan {
+            startScanning(autoReconnectRemembered: autoReconnectSavedOnScan)
+        }
+    }
+
+    private func releaseConnections() {
         cancelControlRetryTimer()
         cancelReconnectRetryTimer()
         cancelHRReconnectRetryTimer()
@@ -159,6 +191,8 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
         startFallbackWorkItem = nil
 
         centralManager?.stopScan()
+        trainerPeripheral?.delegate = nil
+        hrPeripheral?.delegate = nil
         if let p = trainerPeripheral {
             centralManager?.cancelPeripheralConnection(p)
         }
@@ -189,6 +223,7 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
     }
 
     public func disconnectTrainer() {
+        pendingTrainerID = nil
         shouldAutoReconnectTrainer = false
         userDisconnectedTrainer = true
         hasConnectedTrainerThisSession = false
@@ -217,6 +252,7 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
     }
 
     public func disconnectHeartRate() {
+        pendingHRID = nil
         shouldAutoReconnectHR = false
         userDisconnectedHR = true
         cancelHRReconnectRetryTimer()
@@ -239,16 +275,18 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
     }
 
     public func startScanning(autoReconnectRemembered: Bool = true) {
+        wantsScan = true
+        autoReconnectSavedOnScan = autoReconnectRemembered
+        guard !suspendedForClicks else { return }
         discoveredDevices = []
         peripheralsById = [:]
-        autoReconnectSavedOnScan = autoReconnectRemembered
         if centralManager == nil {
             centralManager = CBCentralManager(delegate: self, queue: .main)
             if !connectionState.isReady && !connectionState.isReconnecting {
                 connectionState = .scanning
             }
         } else if centralManager?.state == .poweredOn {
-            if autoReconnectRemembered {
+            if autoReconnectRemembered || shouldAutoReconnectTrainer || shouldAutoReconnectHR {
                 attemptReconnectRememberedDevices()
             }
             beginBLEScan()
@@ -258,6 +296,7 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
     }
 
     public func stopScanning() {
+        wantsScan = false
         centralManager?.stopScan()
         if case .scanning = connectionState {
             connectionState = .disconnected
@@ -270,6 +309,8 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
         rememberedHRID = nil
         rememberedHRName = nil
         autoReconnectSavedOnScan = false
+        pendingTrainerID = nil
+        pendingHRID = nil
         shouldAutoReconnectTrainer = false
         shouldAutoReconnectHR = false
         userDisconnectedTrainer = false
@@ -286,7 +327,7 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
     }
 
     public func connect(deviceID: UUID) {
-        guard let peripheral = peripheralsById[deviceID],
+        guard !suspendedForClicks, let peripheral = peripheralsById[deviceID],
               let device = discoveredDevices.first(where: { $0.id == deviceID }) else { return }
         peripheral.delegate = self
 
@@ -300,6 +341,7 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
             startFallbackWorkItem?.cancel()
             startFallbackWorkItem = nil
             trainerPeripheral = peripheral
+            pendingTrainerID = device.id
             shouldAutoReconnectTrainer = true
             userDisconnectedTrainer = false
             hasControl = false
@@ -320,6 +362,7 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
             }
             cancelHRReconnectRetryTimer()
             hrPeripheral = peripheral
+            pendingHRID = device.id
             shouldAutoReconnectHR = true
             userDisconnectedHR = false
             connectedHeartRateID = nil
@@ -487,6 +530,7 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
     }
 
     private func rememberTrainer(id: UUID, name: String) {
+        pendingTrainerID = nil
         rememberedTrainerID = id
         rememberedTrainerName = name
         if persistRememberedDevices {
@@ -496,6 +540,7 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
     }
 
     private func rememberHR(id: UUID, name: String) {
+        pendingHRID = nil
         rememberedHRID = id
         rememberedHRName = name
         if persistRememberedDevices {
@@ -507,9 +552,9 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
     /// Pure decision helper checked by both `attemptReconnectRememberedDevices` and `didDiscover`.
     /// Respects explicit user disconnects for the current session until the user connects again or restarts BLE mode.
     public func canAutoReconnectRememberedTrainer(discoveredID: UUID? = nil) -> Bool {
-        guard !userDisconnectedTrainer,
+        guard !suspendedForClicks, !userDisconnectedTrainer,
               autoReconnectSavedOnScan || shouldAutoReconnectTrainer,
-              let trainerID = rememberedTrainerID,
+              let trainerID = reconnectTrainerID,
               trainerPeripheral == nil else {
             return false
         }
@@ -518,9 +563,9 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
     }
 
     public func canAutoReconnectRememberedHeartRate(discoveredID: UUID? = nil) -> Bool {
-        guard !userDisconnectedHR,
+        guard !suspendedForClicks, !userDisconnectedHR,
               autoReconnectSavedOnScan || shouldAutoReconnectHR,
-              let hrID = rememberedHRID,
+              let hrID = reconnectHRID,
               hrPeripheral == nil else {
             return false
         }
@@ -529,9 +574,9 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
     }
 
     private func attemptReconnectRememberedDevices() {
-        guard let cm = centralManager, cm.state == .poweredOn else { return }
+        guard !suspendedForClicks, let cm = centralManager, cm.state == .poweredOn else { return }
 
-        if canAutoReconnectRememberedTrainer(), let trainerID = rememberedTrainerID {
+        if canAutoReconnectRememberedTrainer(), let trainerID = reconnectTrainerID {
             let retrieved = cm.retrievePeripherals(withIdentifiers: [trainerID])
             if let p = retrieved.first {
                 p.delegate = self
@@ -553,7 +598,7 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
             cm.connect(p, options: nil)
         }
 
-        if canAutoReconnectRememberedHeartRate(), let hrID = rememberedHRID {
+        if canAutoReconnectRememberedHeartRate(), let hrID = reconnectHRID {
             let retrieved = cm.retrievePeripherals(withIdentifiers: [hrID])
             if let p = retrieved.first {
                 p.delegate = self
@@ -573,7 +618,7 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
     }
 
     private func beginBLEScan() {
-        guard let cm = centralManager, cm.state == .poweredOn else { return }
+        guard !suspendedForClicks, let cm = centralManager, cm.state == .poweredOn else { return }
         if !connectionState.isReady && !connectionState.isReconnecting {
             if case .connecting = connectionState {
                 // Keep showing Connecting… while scanning for additional sensors like HR straps.
@@ -657,7 +702,7 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.reconnectRetryTimer = nil
-                guard self.shouldAutoReconnectTrainer,
+                guard !self.suspendedForClicks, self.shouldAutoReconnectTrainer,
                       let p = self.trainerPeripheral,
                       p.identifier == targetID,
                       let cm = self.centralManager,
@@ -675,7 +720,7 @@ public final class BluetoothFTMSTrainer: NSObject, TrainerController {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.hrReconnectRetryTimer = nil
-                guard self.shouldAutoReconnectHR,
+                guard !self.suspendedForClicks, self.shouldAutoReconnectHR,
                       let p = self.hrPeripheral,
                       p.identifier == targetID,
                       let cm = self.centralManager,
@@ -846,48 +891,52 @@ extension BluetoothFTMSTrainer: CBCentralManagerDelegate {
     public nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
         let state = central.state
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            switch state {
-            case .poweredOn:
-                if self.autoReconnectSavedOnScan || self.shouldAutoReconnectTrainer || self.shouldAutoReconnectHR {
-                    self.attemptReconnectRememberedDevices()
-                }
-                self.beginBLEScan()
-            case .poweredOff, .resetting:
-                self.hasControl = false
-                self.hasSentDesiredAfterControl = false
-                self.controlPointChar = nil
-                self.lastSentWatts = nil
-                self.lastSentGradeHundredths = nil
-                self.connectedTrainerID = nil
-                self.connectedTrainerName = nil
-                self.connectingTrainerID = nil
-                self.connectingTrainerName = nil
-                self.connectedHeartRateID = nil
-                self.connectedHeartRateName = nil
-                self.connectingHeartRateID = nil
-                self.connectingHeartRateName = nil
-                self.trainerPeripheral = nil
-                self.hrPeripheral = nil
-                self.cancelControlRetryTimer()
-                self.cancelReconnectRetryTimer()
-                self.cancelHRReconnectRetryTimer()
-                self.startFallbackWorkItem?.cancel()
-                self.startFallbackWorkItem = nil
-                self.latestWatts = 0
-                self.latestCadence = 0
-                self.latestHR = nil
-                self.lastHRDate = .distantPast
-                self.connectionState = (state == .resetting) ? .error("Bluetooth Resetting") : .error("Bluetooth Off")
-                self.emitTelemetry(isSyntheticReset: true)
-                self.notifySensorStatus()
-            case .unauthorized:
-                self.connectionState = .error("Permission Denied")
-            case .unsupported:
-                self.connectionState = .error("Unsupported")
-            default:
-                break
+            self?.applyCentralState(state)
+        }
+    }
+
+    func applyCentralState(_ state: CBManagerState) {
+        guard !suspendedForClicks else { return }
+        switch state {
+        case .poweredOn:
+            if autoReconnectSavedOnScan || shouldAutoReconnectTrainer || shouldAutoReconnectHR {
+                attemptReconnectRememberedDevices()
             }
+            if wantsScan { beginBLEScan() }
+        case .poweredOff, .resetting:
+            hasControl = false
+            hasSentDesiredAfterControl = false
+            controlPointChar = nil
+            lastSentWatts = nil
+            lastSentGradeHundredths = nil
+            connectedTrainerID = nil
+            connectedTrainerName = nil
+            connectingTrainerID = nil
+            connectingTrainerName = nil
+            connectedHeartRateID = nil
+            connectedHeartRateName = nil
+            connectingHeartRateID = nil
+            connectingHeartRateName = nil
+            trainerPeripheral = nil
+            hrPeripheral = nil
+            cancelControlRetryTimer()
+            cancelReconnectRetryTimer()
+            cancelHRReconnectRetryTimer()
+            startFallbackWorkItem?.cancel()
+            startFallbackWorkItem = nil
+            latestWatts = 0
+            latestCadence = 0
+            latestHR = nil
+            lastHRDate = .distantPast
+            connectionState = (state == .resetting) ? .error("Bluetooth Resetting") : .error("Bluetooth Off")
+            emitTelemetry(isSyntheticReset: true)
+            notifySensorStatus()
+        case .unauthorized:
+            connectionState = .error("Permission Denied")
+        case .unsupported:
+            connectionState = .error("Unsupported")
+        default:
+            break
         }
     }
 
@@ -906,7 +955,7 @@ extension BluetoothFTMSTrainer: CBCentralManagerDelegate {
         let rssiVal = RSSI.intValue
 
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, !self.suspendedForClicks else { return }
             self.peripheralsById[peripheral.identifier] = peripheral
             let item = DiscoveredDevice(id: peripheral.identifier, name: name, rssi: rssiVal, kind: kind)
             if let existing = self.discoveredDevices.firstIndex(where: { $0.id == item.id }) {
@@ -928,7 +977,7 @@ extension BluetoothFTMSTrainer: CBCentralManagerDelegate {
 
     public nonisolated func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, !self.suspendedForClicks else { return }
             if peripheral.identifier == self.trainerPeripheral?.identifier {
                 self.cancelReconnectRetryTimer()
                 self.cancelControlRetryTimer()
@@ -971,7 +1020,7 @@ extension BluetoothFTMSTrainer: CBCentralManagerDelegate {
     ) {
         let errorDesc = error?.localizedDescription ?? "Connection failed"
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, !self.suspendedForClicks else { return }
             if peripheral.identifier == self.trainerPeripheral?.identifier {
                 self.connectedTrainerID = nil
                 self.connectedTrainerName = nil
@@ -1011,7 +1060,7 @@ extension BluetoothFTMSTrainer: CBCentralManagerDelegate {
         error: Error?
     ) {
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, !self.suspendedForClicks else { return }
             if peripheral.identifier == self.trainerPeripheral?.identifier {
                 let name = peripheral.name ?? self.rememberedTrainerName ?? "Smart Trainer"
                 self.handleTrainerDisconnectedState(trainerName: name, peripheral: peripheral)
@@ -1063,7 +1112,7 @@ extension BluetoothFTMSTrainer: CBPeripheralDelegate {
             case Self.ftmsControlPointUUID:
                 peripheral.setNotifyValue(true, for: char)
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, !self.suspendedForClicks else { return }
                     self.controlPointChar = char
                     if char.isNotifying {
                         self.requestFTMSControlIfNeeded(force: true)
@@ -1087,7 +1136,7 @@ extension BluetoothFTMSTrainer: CBPeripheralDelegate {
               characteristic.uuid == Self.ftmsControlPointUUID,
               characteristic.isNotifying else { return }
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, !self.suspendedForClicks else { return }
             if self.controlPointChar == nil {
                 self.controlPointChar = characteristic
             }
@@ -1102,7 +1151,7 @@ extension BluetoothFTMSTrainer: CBPeripheralDelegate {
     ) {
         guard let data = characteristic.value else { return }
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, !self.suspendedForClicks else { return }
             switch characteristic.uuid {
             case Self.indoorBikeDataUUID:
                 self.parseIndoorBikeData(data)
