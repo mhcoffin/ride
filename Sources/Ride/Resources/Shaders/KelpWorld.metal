@@ -43,28 +43,53 @@ fragment SceneFragOut kelpTerrainFragment(
     float depthM = max(0.0, -in.worldPos.y);
     float fissure = clamp(in.extra.z, 0.0, 1.0);
 
-    // Strictly periodic procedural micro-detail over 3200 m canonical coordinates (zero seam across ±1600 m!)
+    // Strictly periodic smooth multi-octave seabed & reef detail over 3200 m canonical coordinates (zero seam & zero blocky grid!)
     float k0 = (3.14159265 * 2.0) / 3200.0;
     float2 a = in.localPos.xz * k0;
-    float rippleWave = 0.5 + 0.5 * sin(a.x * 480.0 + a.y * 220.0 + sin(a.y * 90.0) * 1.8);
-    float microGrain = vnoise2Periodic(in.localPos.xz * 0.5, 1600.0);
-    float strataNoise = vnoise2Periodic(float2(in.localPos.x * 0.125 + in.localPos.z * 0.125, in.localPos.y * 0.45), 400.0);
+    // Domain-warped multi-octave FBM so close-up reef rock, coralline patches & sand never reveal bilinear grid squares!
+    float2 wOff = float2(sin(a.y * 64.0 + a.x * 48.0), cos(a.x * 58.0 - a.y * 44.0)) * 2.4;
+    float2 pWarp = in.localPos.xz + wOff;
+    float macroPatch = vnoise2Periodic(pWarp * 0.0625, 200.0) * 0.65
+                     + vnoise2Periodic((pWarp + float2(7.3, -4.1)) * 0.125, 400.0) * 0.35;
+    float midPatch   = vnoise2Periodic(pWarp * 0.25, 800.0) * 0.60
+                     + vnoise2Periodic((in.localPos.xz + float2(-3.7, 5.2)) * 0.5, 1600.0) * 0.40;
+    float microGrain = vnoise2Periodic((in.localPos.xz + wOff * 0.15) * 0.75, 2400.0) * 0.55
+                     + vnoise2Periodic(in.localPos.xz * 1.5 + float2(1.9, -2.3), 4800.0) * 0.45;
+    float finePebble = vnoise2Periodic((in.localPos.xz + float2(3.1, -2.7)) * 1.25, 4000.0) * 0.55
+                     + (0.5 + 0.5 * sin(a.x * 1350.0 + a.y * 540.0 + microGrain * 6.5)) * 0.45;
+    float strataNoise = vnoise2Periodic(float2(in.localPos.x * 0.125 + in.localPos.z * 0.125, in.localPos.y * 0.45), 400.0) * 0.65
+                      + vnoise2Periodic(float2(in.localPos.x * 0.25 - in.localPos.z * 0.25, in.localPos.y * 0.90), 800.0) * 0.35;
+
+    // Organic unidirectional ocean-current sand ripples with natural branching bifurcations (zero 90° waffle crosshatch!)
+    float warpA = sin(a.y * 78.0 + macroPatch * 5.2) * 2.1 + cos(a.x * 64.0 - midPatch * 3.6) * 1.2;
+    float ripple1 = 0.5 + 0.5 * sin(a.x * 440.0 + a.y * 190.0 + warpA);
+    float ripple2 = 0.5 + 0.5 * sin(a.x * 380.0 + a.y * 290.0 + warpA * 0.7 + microGrain * 2.2);
+    float rippleWave = ripple1 * 0.72 + ripple2 * 0.28;
 
     float3 albedo;
     float3 bump;
+    float creviceAO = 1.0;
     float specPower = 24.0;
     float specScale = 0.14;
 
     if (matID == 7) {
-        // Freestanding Coral / Limestone Swim-Through Arch: stratified sunlit carbonate rock + coral encrustation
-        float band = 0.5 + 0.5 * sin(in.localPos.y * 1.35 + strataNoise * 3.8);
-        float coralPatch = smoothstep(0.45, 0.78, vnoise2Periodic(in.localPos.xz * 0.25 + float2(in.localPos.y * 0.25), 800.0));
-        float3 paleLime = srgbToLinear(mix(float3(0.60, 0.54, 0.44), float3(0.80, 0.74, 0.60), band));
-        float3 coralCrust = srgbToLinear(mix(float3(0.76, 0.36, 0.28), float3(0.86, 0.62, 0.26), microGrain));
-        albedo = mix(paleLime, coralCrust, coralPatch * (0.35 + 0.45 * max(0.0, n.y)));
-        bump = float3((strataNoise - 0.5) * 0.22, (band - 0.5) * 0.10, (microGrain - 0.5) * 0.22);
-        specPower = 18.0;
-        specScale = 0.10;
+        // Freestanding Coral / Limestone Swim-Through Arch: sunlit eroded carbonate ledges + magenta coralline + golden coral crusts!
+        float band = 0.5 + 0.5 * sin(in.localPos.y * 1.65 + strataNoise * 4.4);
+        float fineLedge = 0.5 + 0.5 * sin(in.localPos.y * 4.8 + midPatch * 3.6);
+        float corallinePatch = smoothstep(0.40, 0.74, vnoise2Periodic(in.localPos.xz * 0.25 + float2(in.localPos.y * 0.30), 800.0));
+        float encrustCoral = smoothstep(0.54, 0.82, vnoise2Periodic(in.localPos.xz * 0.5 - float2(in.localPos.y * 0.35), 1600.0));
+        float3 paleLime = srgbToLinear(mix(float3(0.54, 0.48, 0.40), float3(0.84, 0.78, 0.62), band * 0.68 + fineLedge * 0.32));
+        float3 coralline = srgbToLinear(mix(float3(0.74, 0.28, 0.48), float3(0.88, 0.44, 0.58), microGrain));
+        float3 warmCrust = srgbToLinear(mix(float3(0.92, 0.48, 0.22), float3(0.96, 0.76, 0.28), finePebble));
+        float3 mossyUnder = srgbToLinear(float3(0.22, 0.30, 0.24));
+
+        albedo = mix(paleLime, coralline, corallinePatch * 0.62);
+        albedo = mix(albedo, warmCrust, encrustCoral * (0.28 + 0.65 * max(0.0, n.y)));
+        albedo = mix(mossyUnder, albedo, smoothstep(-0.55, 0.25, n.y));
+        creviceAO = mix(0.62, 1.0, 0.38 + 0.62 * band * (0.6 + 0.4 * fineLedge));
+        bump = float3((strataNoise - 0.5) * 0.34 + (finePebble - 0.5) * 0.14, (band - 0.5) * 0.20, (microGrain - 0.5) * 0.34);
+        specPower = 20.0;
+        specScale = 0.12;
     } else if (matID == 2) {
         // Volcanic Hydrothermal Black-Smoker Chimney: dark fluted mineral basalt + warm sulfurous mineral crust
         float shelf = 0.5 + 0.5 * sin(in.localPos.y * 2.1 + strataNoise * 4.5);
@@ -72,11 +97,11 @@ fragment SceneFragOut kelpTerrainFragment(
         float3 darkBasalt = srgbToLinear(mix(float3(0.055, 0.058, 0.072), float3(0.14, 0.13, 0.15), shelf));
         float3 mineralCrust = srgbToLinear(float3(0.46, 0.34, 0.18));
         albedo = mix(darkBasalt, mineralCrust, sulfur * 0.55);
-        bump = float3((microGrain - 0.5) * 0.26, (shelf - 0.5) * 0.16, (strataNoise - 0.5) * 0.26);
+        bump = float3((microGrain - 0.5) * 0.28, (shelf - 0.5) * 0.18, (strataNoise - 0.5) * 0.28);
         specPower = 32.0;
         specScale = 0.18;
     } else {
-        // 4-Biome Underwater Seabed
+        // Rich 4-Biome Living Underwater Seabed (coralline reef rock, kelp-forest mossy rubble, shell sand pockets!)
         float wKelp    = in.color.r;
         float wCoral   = in.color.g;
         float wVent    = in.color.b;
@@ -84,31 +109,55 @@ fragment SceneFragOut kelpTerrainFragment(
         float sandMask = clamp(in.uv.x, 0.0, 1.0);
         float rockMask = clamp(in.uv.y, 0.0, 1.0);
 
-        float3 kelpSand   = srgbToLinear(mix(float3(0.42, 0.44, 0.34), float3(0.56, 0.54, 0.40), rippleWave * 0.7 + microGrain * 0.3));
-        float3 kelpRock   = srgbToLinear(mix(float3(0.14, 0.18, 0.14), float3(0.24, 0.28, 0.20), strataNoise));
-        float3 coralSand  = srgbToLinear(mix(float3(0.76, 0.72, 0.58), float3(0.88, 0.84, 0.70), rippleWave * 0.65 + microGrain * 0.35));
-        float3 coralRock  = srgbToLinear(mix(float3(0.52, 0.38, 0.32), float3(0.74, 0.56, 0.42), strataNoise));
-        float3 ventBasalt = srgbToLinear(mix(float3(0.06, 0.065, 0.08), float3(0.14, 0.13, 0.15), strataNoise));
-        float3 ventSilt   = srgbToLinear(mix(float3(0.10, 0.10, 0.12), float3(0.18, 0.16, 0.15), microGrain));
-        float3 pelSand    = srgbToLinear(mix(float3(0.24, 0.30, 0.36), float3(0.34, 0.40, 0.44), rippleWave));
-        float3 pelRock    = srgbToLinear(mix(float3(0.12, 0.15, 0.20), float3(0.20, 0.24, 0.29), strataNoise));
+        float rubblePatch = smoothstep(0.44, 0.78, midPatch * 0.65 + microGrain * 0.35);
+        float corallineMask = smoothstep(0.50, 0.82, macroPatch * 0.55 + microGrain * 0.45);
+        float turfMask = smoothstep(0.42, 0.76, macroPatch * 0.50 + midPatch * 0.50);
+        float encrustGold = smoothstep(0.62, 0.88, midPatch * 0.5 + finePebble * 0.5);
+
+        // Kelp Forest Floor: warm golden sand channels + olive-emerald kelp turf + dark mossy reef boulders & rubble
+        float3 kelpSand   = srgbToLinear(mix(float3(0.44, 0.44, 0.32), float3(0.62, 0.58, 0.42), rippleWave * 0.62 + finePebble * 0.38));
+        float3 kelpTurf   = srgbToLinear(mix(float3(0.18, 0.30, 0.12), float3(0.36, 0.42, 0.16), microGrain));
+        float3 kelpRock   = srgbToLinear(mix(float3(0.14, 0.19, 0.15), float3(0.30, 0.32, 0.22), strataNoise));
+        kelpRock = mix(kelpRock, srgbToLinear(float3(0.52, 0.24, 0.36)), corallineMask * 0.32); // California pink coralline rock!
+        kelpSand = mix(kelpSand, kelpTurf, turfMask * 0.52);
+
+        // Coral Reef Floor: bright carbonate white-gold sand + craggy reef rock draped in pink/purple coralline & ochre crusts!
+        float3 coralSand  = srgbToLinear(mix(float3(0.76, 0.72, 0.56), float3(0.92, 0.88, 0.74), rippleWave * 0.58 + finePebble * 0.42));
+        float3 coralRubble = srgbToLinear(mix(float3(0.54, 0.42, 0.36), float3(0.76, 0.58, 0.44), finePebble));
+        coralSand = mix(coralSand, coralRubble, rubblePatch * 0.48);
+        float3 coralRock  = srgbToLinear(mix(float3(0.44, 0.34, 0.32), float3(0.68, 0.54, 0.44), strataNoise));
+        coralRock = mix(coralRock, srgbToLinear(float3(0.68, 0.26, 0.46)), corallineMask * 0.56);
+        coralRock = mix(coralRock, srgbToLinear(float3(0.84, 0.56, 0.22)), encrustGold * 0.42);
+
+        // Volcanic Trench & Pelagic Drop-Off
+        float3 ventBasalt = srgbToLinear(mix(float3(0.055, 0.06, 0.075), float3(0.15, 0.135, 0.16), strataNoise));
+        float3 ventSilt   = srgbToLinear(mix(float3(0.10, 0.10, 0.12), float3(0.20, 0.17, 0.16), microGrain));
+        float3 pelSand    = srgbToLinear(mix(float3(0.26, 0.32, 0.38), float3(0.40, 0.46, 0.48), rippleWave * 0.65 + finePebble * 0.35));
+        float3 pelRock    = srgbToLinear(mix(float3(0.14, 0.18, 0.24), float3(0.26, 0.30, 0.35), strataNoise));
 
         float3 sandCol = kelpSand * wKelp + coralSand * wCoral + ventSilt * wVent + pelSand * wPelagic;
         float3 rockCol = kelpRock * wKelp + coralRock * wCoral + ventBasalt * wVent + pelRock * wPelagic;
-        float slopeRock = smoothstep(0.92, 0.68, n.y);
-        albedo = mix(sandCol, rockCol, clamp(rockMask * 0.75 + slopeRock * 0.75, 0.0, 1.0));
-        bump = float3((rippleWave - 0.5) * 0.14 * sandMask, 0.0, (microGrain - 0.5) * 0.12);
+        float slopeRock = smoothstep(0.95, 0.72, n.y);
+        float patchRock = smoothstep(0.46, 0.76, macroPatch) * (wCoral * 0.62 + wKelp * 0.48);
+        float rockBlend = clamp(rockMask * 0.72 + slopeRock * 0.80 + patchRock, 0.0, 1.0);
+        albedo = mix(sandCol, rockCol, rockBlend);
+
+        // Subtle reef crevice & rubble micro-AO for crisp non-flat scuba depth!
+        creviceAO = mix(1.0, 0.68 + 0.32 * (strataNoise * 0.6 + finePebble * 0.4), rockBlend);
+        float3 sandBump = float3((rippleWave - 0.5) * 0.18 + (finePebble - 0.5) * 0.10, 0.0, (microGrain - 0.5) * 0.14);
+        float3 rockBump = float3((strataNoise - 0.5) * 0.34 + (finePebble - 0.5) * 0.18, 0.0, (midPatch - 0.5) * 0.30 + (microGrain - 0.5) * 0.16);
+        bump = mix(sandBump * max(0.35, sandMask), rockBump, rockBlend);
     }
 
     float3 nShaded = normalize(n + bump);
 
-    // Directional underwater sunlight filtered by depth (Beer-Lambert downwelling attenuation)
-    float3 downwellTrans = exp(-depthM * float3(0.030, 0.011, 0.0068));
+    // Directional underwater sunlight filtered by depth (Beer-Lambert downwelling attenuation, crisp scuba warmth in shallow reefs)
+    float3 downwellTrans = exp(-depthM * float3(0.024, 0.010, 0.0064));
     float shadow = sampleShadow(in.worldPos, n, sunD, in.viewDist, u, shadowMap, 0.045);
     float ndl = max(0.0, dot(nShaded, sunD)) * shadow;
 
-    float3 sunCol = float3(3.15, 3.05, 2.85) * downwellTrans;
-    float3 ambTop = mix(float3(0.02, 0.12, 0.22), float3(0.10, 0.44, 0.56), exp(-depthM * 0.022));
+    float3 sunCol = float3(3.20, 3.08, 2.85) * downwellTrans;
+    float3 ambTop = mix(float3(0.02, 0.12, 0.22), float3(0.11, 0.45, 0.58), exp(-depthM * 0.022));
     float3 ambBot = float3(0.008, 0.028, 0.055);
     float3 ambient = mix(ambBot, ambTop, clamp(nShaded.y * 0.5 + 0.5, 0.0, 1.0));
 
@@ -117,12 +166,12 @@ fragment SceneFragOut kelpTerrainFragment(
                    * ku.waterOptics.z
                    * max(0.0, dot(n, sunD))
                    * shadow;
-    float3 causticLight = float3(0.92, 1.38, 1.32) * downwellTrans * caustics * 1.45;
+    float3 causticLight = float3(0.95, 1.40, 1.34) * downwellTrans * caustics * 1.50;
 
     float3 H = normalize(sunD + viewDir);
     float spec = pow(max(0.0, dot(nShaded, H)), specPower) * specScale * ndl;
 
-    float3 col = albedo * (ambient + sunCol * ndl + causticLight) + sunCol * spec;
+    float3 col = albedo * creviceAO * (ambient + sunCol * ndl + causticLight) + sunCol * spec;
 
     // Volcanic hydrothermal magma fissures & active chimney throat glow (exact 3200 m integer harmonics + 2π-wrapped phase)
     if (fissure > 0.01) {

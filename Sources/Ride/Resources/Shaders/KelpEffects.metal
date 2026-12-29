@@ -253,8 +253,8 @@ fragment KelpGodRayHalfOut kelpGodRayHalfFragment(
     }
 
     float camDepth = max(0.0, -camPos.y);
-    float3 shaftTint = mix(float3(0.32, 0.88, 0.94), float3(0.10, 0.48, 0.76), smoothstep(8.0, 65.0, camDepth));
-    float3 shaftRGB = shaftTint * (accum * mie * 0.0135);
+    float3 shaftTint = mix(float3(0.40, 0.94, 0.96), float3(0.12, 0.52, 0.80), smoothstep(8.0, 65.0, camDepth));
+    float3 shaftRGB = shaftTint * (accum * mie * 0.0175);
     out.color = float4(sanitizeHDR(shaftRGB, 6.0), 0.0);
     return out;
 }
@@ -363,8 +363,8 @@ fragment float4 kelpGodRayQuietFragment(
     float s2 = evalKelpSunShaftExcess(camPos + rayDir * (span * 0.65), sunD, time);
     float mie = evalKelpMiePhase(dot(rayDir, sunD));
     float camDepth = max(0.0, -camPos.y);
-    float3 shaftTint = mix(float3(0.32, 0.88, 0.94), float3(0.10, 0.48, 0.76), smoothstep(8.0, 65.0, camDepth));
-    float3 shaftRGB = shaftTint * ((s1 * 0.55 + s2 * 0.45) * (span / 140.0) * mie * 0.42);
+    float3 shaftTint = mix(float3(0.40, 0.94, 0.96), float3(0.12, 0.52, 0.80), smoothstep(8.0, 65.0, camDepth));
+    float3 shaftRGB = shaftTint * ((s1 * 0.55 + s2 * 0.45) * (span / 140.0) * mie * 0.52);
 
     return float4(sanitizeHDR(scene.rgb + shaftRGB, 32.0), scene.a);
 }

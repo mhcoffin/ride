@@ -162,11 +162,11 @@ package enum KelpStructuresMeshBuilder {
         // Every station radius is strictly <= min(enclosing capsule radii) - margin, guaranteeing 100% containment
         // inside `arch.capsules` with zero interior open boundary edges!
         var stations: [(center: SIMD3<Float>, safeR: Float)] = []
-        stations.reserveCapacity(36)
+        stations.reserveCapacity(44)
 
         let leftPillar = arch.capsules[0]
         let rightPillar = arch.capsules[1]
-        let pillarSteps = 6
+        let pillarSteps = 8
         for i in 0..<pillarSteps {
             let f = Float(i) / Float(pillarSteps)
             let p = leftPillar.a + (leftPillar.b - leftPillar.a) * f
@@ -176,7 +176,7 @@ package enum KelpStructuresMeshBuilder {
         // Shared left shoulder station (at leftPillar.b == capsules[2].a)
         stations.append((leftPillar.b, safeJointR))
 
-        let lintelSteps = 3
+        let lintelSteps = 4
         let lintelCount = arch.capsules.count - 2
         for segIdx in 0..<lintelCount {
             let cap = arch.capsules[2 + segIdx]
@@ -237,10 +237,11 @@ package enum KelpStructuresMeshBuilder {
             ring.reserveCapacity(sides)
             for s in 0..<sides {
                 let ang = Float(s) / Float(sides) * (.pi * 2.0)
-                // Strictly inward-only organic limestone strata & fluting (`scale in [0.82, 0.99]`) -> strictly inside maxR!
-                let strata = 0.5 + 0.5 * sin(uLen * .pi * 16.0 + ph1)
-                let flute = 0.5 + 0.5 * cos(ang * 3.0 - ph2 + uLen * 9.0)
-                let r = maxR * (0.82 + 0.10 * strata + 0.07 * flute)
+                // Strictly inward-only eroded coral-limestone ledges, ledges & reef crags (`scale in [0.70, 0.99]`) -> strictly inside maxR!
+                let strata = 0.5 + 0.5 * sin(uLen * .pi * 22.0 + ph1 + sin(ang * 2.0) * 0.8)
+                let flute = 0.5 + 0.5 * cos(ang * 5.0 - ph2 + uLen * 13.0)
+                let crag = 0.5 + 0.5 * sin(ang * 7.0 + uLen * 31.0 + ph1 * 1.7)
+                let r = maxR * (0.71 + 0.13 * strata + 0.09 * flute + 0.06 * crag)
                 let dir = basisU * cos(ang) + basisV * sin(ang)
                 ring.append(center + dir * r)
             }

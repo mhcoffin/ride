@@ -232,68 +232,82 @@ package enum KelpPelagicFaunaMeshes {
         )
     }
 
-    /// Appends a crisp low-poly schooling Reef / Baitfish (`length 0.38 m`, `z in [-0.19, +0.19]`) optimized for 1,500+ instanced fish!
-    /// `extra = (species=2, part=0, spineT [0..1], metallicSide)`.
+    /// Appends a crisp, expressive schooling Reef / Kelp Fish (`length 0.56 m`, `z in [-0.28, +0.28]`)
+    /// with deep reef-fish body silhouette, swept dorsal fin, and forked tail fin!
+    /// `extra = (species=2, part: 0=body/1=fin, spineT [0..1], flankOrDorsal: 0..1)`.
     package static func appendSchoolingFish(into out: inout [RideVertex]) {
-        let halfL: Float = 0.19
+        let halfL: Float = 0.28
         let stations: [(t: Float, w: Float, h: Float)] = [
-            (0.00, 0.004, 0.006),
-            (0.22, 0.034, 0.058),
-            (0.46, 0.038, 0.066),
-            (0.74, 0.016, 0.028),
-            (0.86, 0.008, 0.014)
+            (0.00, 0.006, 0.010),
+            (0.20, 0.052, 0.105),
+            (0.46, 0.058, 0.122),
+            (0.74, 0.024, 0.052),
+            (0.88, 0.012, 0.022)
         ]
         let sides = 6
         var grid: [[RideVertex]] = []
         for st in stations {
-            let z = -halfL + st.t * (halfL * 1.85)
+            let z = -halfL + st.t * (halfL * 1.84)
             var ring: [RideVertex] = []
             for s in 0...sides {
                 let ang = Float(s % sides) / Float(sides) * (.pi * 2.0)
                 let ca = cos(ang), sa = sin(ang)
                 let px = ca * st.w
                 let py = sa * st.h
-                let n = simd_normalize(SIMD3<Float>(ca / max(0.006, st.w), sa / max(0.008, st.h), st.t < 0.25 ? -0.35 : 0.2))
-                let dorsalT = max(0.0, min(1.0, (sa + 0.25) / 0.70))
-                let backCol = SIMD3<Float>(0.16, 0.56, 0.74)
-                let flankCol = SIMD3<Float>(0.88, 0.94, 0.96)
+                let n = simd_normalize(SIMD3<Float>(ca / max(0.008, st.w), sa / max(0.010, st.h), st.t < 0.25 ? -0.35 : 0.20))
+                let dorsalT = max(0.0, min(1.0, (sa + 0.30) / 0.85))
+                let backCol = SIMD3<Float>(0.18, 0.58, 0.78)
+                let flankCol = SIMD3<Float>(0.90, 0.95, 0.98)
                 let col = flankCol + (backCol - flankCol) * dorsalT
                 ring.append(RideVertex(
                     position: SIMD3<Float>(px, py, z),
                     normal: n,
                     color: SIMD4<Float>(col, 1.0),
                     uv: SIMD2<Float>(st.t, Float(s) / Float(sides)),
-                    extra: SIMD4<Float>(2.0, 0.0, st.t, 1.0 - abs(sa))
+                    extra: SIMD4<Float>(2.0, 0.0, st.t, dorsalT)
                 ))
             }
             grid.append(ring)
         }
         appendClosedGrid(grid, into: &out)
 
-        // Forked shimmering caudal tail + tiny dorsal fin
-        let tailCol = SIMD4<Float>(0.92, 0.78, 0.28, 1.0)
+        // Swept dorsal crest + forked bright tail fin (part = 1.0 so shader can tint bright contrasting fins!)
+        let finCol = SIMD4<Float>(0.96, 0.82, 0.26, 1.0)
         appendVerticalFin(
-            rootPos: SIMD3<Float>(0, 0.0, 0.12),
+            rootPos: SIMD3<Float>(0, 0.095, -0.04),
+            spanDir: SIMD3<Float>(0, 0.72, 0.69),
+            chordDir: SIMD3<Float>(0, 0, 1),
+            spanLen: 0.095,
+            rootChord: 0.16,
+            tipChord: 0.04,
+            thick: 0.012,
+            color: finCol,
+            speciesID: 2.0,
+            spineT: 0.48,
+            into: &out
+        )
+        appendVerticalFin(
+            rootPos: SIMD3<Float>(0, 0.0, 0.18),
             spanDir: SIMD3<Float>(0, 0.58, 0.81),
             chordDir: SIMD3<Float>(0, 0, 1),
-            spanLen: 0.085,
-            rootChord: 0.036,
-            tipChord: 0.012,
-            thick: 0.008,
-            color: tailCol,
+            spanLen: 0.135,
+            rootChord: 0.056,
+            tipChord: 0.018,
+            thick: 0.011,
+            color: finCol,
             speciesID: 2.0,
             spineT: 0.96,
             into: &out
         )
         appendVerticalFin(
-            rootPos: SIMD3<Float>(0, 0.0, 0.12),
+            rootPos: SIMD3<Float>(0, 0.0, 0.18),
             spanDir: SIMD3<Float>(0, -0.58, 0.81),
             chordDir: SIMD3<Float>(0, 0, 1),
-            spanLen: 0.085,
-            rootChord: 0.036,
-            tipChord: 0.012,
-            thick: 0.008,
-            color: tailCol,
+            spanLen: 0.135,
+            rootChord: 0.056,
+            tipChord: 0.018,
+            thick: 0.011,
+            color: finCol,
             speciesID: 2.0,
             spineT: 0.96,
             into: &out

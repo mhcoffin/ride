@@ -54,8 +54,9 @@ inline float3 applyKelpUnderwaterScattering(
     float avgDepth = max(0.0, -0.5 * (camPos.y + worldPos.y));
     float depthDensity = (1.0 + smoothstep(35.0, 115.0, avgDepth) * 0.32) / max(0.35, visScale);
 
-    // Spectral extinction coefficients (m^-1): red absorbs fastest, green moderate, blue slowest
-    float3 sigma = float3(0.028, 0.0115, 0.0072) * depthDensity;
+    // Spectral extinction coefficients (m^-1): red absorbs fastest, green moderate, blue slowest.
+    // Tuned for crisp scuba visibility so warm coral/Garibaldi reds & golds stay vibrant up to ~40 m while distant ocean turns sapphire.
+    float3 sigma = float3(0.022, 0.0102, 0.0068) * depthDensity;
     float3 transmittance = exp(-d * sigma);
 
     // Smooth far-plane extinction so terrain chunks dissolve seamlessly into KelpSky by 560 m
