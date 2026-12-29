@@ -1,5 +1,6 @@
 import XCTest
 import AppKit
+import SwiftUI
 import simd
 @testable import Ride
 @testable import RideWorld
@@ -325,5 +326,141 @@ final class KelpWorldRenderTests: XCTestCase {
         let baseDiff = try XCTUnwrap(meanAbsRGBDiff(r0, r1))
         let crossDiff = try XCTUnwrap(meanAbsRGBDiff(r1, r2))
         XCTAssertLessThan(crossDiff, max(0.08, baseDiff * 3.0), "Forecast ribbon crest phase must stay continuous across t = 2π/3.4 (base=\(baseDiff), cross=\(crossDiff))")
+    }
+
+    func testKelpWorldMultiBiomeVisualTourRenderScaleAndCompactTopBarLayout() throws {
+        guard let renderer = MetalRideRenderer(engine: nil, loadCustomAssets: false) else {
+            throw XCTSkip("Metal GPU unavailable in this test environment")
+        }
+        let course = CourseGenerator.generate(from: .arcadeShowcase)
+        let field = KelpOceanField.generate(for: course)
+        let sample = course.sample(atDistance: 40.0)
+        let cue = SkyWorkoutCueState.evaluate(
+            course: course, elapsed: 110.0, distance: sample.distance,
+            ergControlMode: .strictERG, effectiveSpeedMS: 9.5, ftp: 260,
+            intensityBias: 1.0, isExtendedRide: false
+        )
+
+        // 1. Multi-biome deterministic visual tour across all 5 signature Kelp World vistas + renderScale/quality verification
+        let heroArch = field.arches[0]
+        let heroChimney = field.chimneys[0]
+        // Evaluate hero whale's exact position at t = 9.0 so PelagicWhaleEncounter aims directly at the whale!
+        let faunaPop = KelpFaunaSimulator.generatePopulation(for: field)
+        var whaleProbe: [KelpFaunaInstance] = []
+        let heroWhaleSeed = faunaPop.whales[0]
+        _ = KelpFaunaSimulator.evaluate(
+            field: field,
+            population: KelpFaunaPopulation(whales: [heroWhaleSeed], sharks: [], fishSchools: [], octopuses: [], squidShoals: []),
+            densities: .uniform(1.0),
+            visualTime: 9.0,
+            camPos: SIMD3<Float>(heroWhaleSeed.centerXZ.x, heroWhaleSeed.baseY, heroWhaleSeed.centerXZ.y),
+            mantaPos: SIMD3<Float>(1200, -24, 1200),
+            into: &whaleProbe
+        )
+        let whaleInst = try XCTUnwrap(whaleProbe.first)
+        let whalePos = SIMD3<Float>(whaleInst.extraAndCanonXZ.z, whaleInst.posAndScale.y, whaleInst.extraAndCanonXZ.w)
+        let whaleViewXZ = KelpOceanField.wrapXZ(SIMD2<Float>(whalePos.x, whalePos.z + 36.0))
+
+        let vistas: [(name: String, xz: SIMD2<Float>, y: Float, heading: Float, perf: RenderPerformanceSettings)] = [
+            ("KelpCathedralHigh", SIMD2<Float>(0.0, -56.0), -20.0, 0.0, .high),
+            ("CoralArchBalanced70", SIMD2<Float>(heroArch.centerXZ.x, heroArch.centerXZ.y + 34.0), heroArch.channelFloorY + 9.0, 0.0, .balanced),
+            ("VolcanicTrenchQuiet55", SIMD2<Float>(heroChimney.baseXZ.x, heroChimney.baseXZ.y + 38.0), heroChimney.topY + 4.0, 0.0, .quiet),
+            ("ShallowSnellsWindow", SIMD2<Float>(0.0, -90.0), -6.5, 0.0, .high),
+            ("PelagicWhaleEncounter", whaleViewXZ, whalePos.y - 1.5, 0.0, .high)
+        ]
+
+        for vista in vistas {
+            var ctrl = KelpSwimController()
+            ctrl.reset(field: field, startXZ: vista.xz, headingRadians: vista.heading, initialY: vista.y)
+            let snap = RideRenderSnapshot(
+                elapsed: 110.0, distance: sample.distance, physicalElevation: sample.physicalElevation,
+                grade: sample.grade, speedMS: 9.5, targetWatts: 230, actualWatts: 230, ftp: 260, cadenceRPM: 90,
+                zone: .threshold, style: .kelpWorld, isPaused: false, visualTime: 9.0,
+                renderPerformance: vista.perf, kelpSwim: ctrl.makeRenderState(),
+                kelpWorkoutCue: cue, kelpFaunaDensities: .uniform(0.80)
+            )
+            let img = try XCTUnwrap(
+                renderer.renderSnapshot(course: course, snapshot: snap, width: 640, height: 360, enableTAA: true),
+                "Multi-biome vista \(vista.name) must render cleanly"
+            )
+            let expectedDims = vista.perf.scaledDimensions(forDrawableWidth: 640, height: 360)
+            let actualDims = try XCTUnwrap(renderer.currentRenderTargetDimensions)
+            XCTAssertEqual(actualDims.width, expectedDims.width, "\(vista.name) must apply renderScale width")
+            XCTAssertEqual(actualDims.height, expectedDims.height, "\(vista.name) must apply renderScale height")
+            let qState = try XCTUnwrap(renderer.currentRenderQualityState)
+            XCTAssertEqual(qState.usedScreenSpaceLighting, vista.perf.quality.enableScreenSpaceLighting, "\(vista.name) SS lighting state mismatch")
+
+            let stats = try XCTUnwrap(sampleStats(from: img))
+            XCTAssertGreaterThan(stats.nonZeroFrac, 0.90, "\(vista.name) must render non-degenerate scene")
+            XCTAssertGreaterThan(stats.meanB, stats.meanR * 1.02, "\(vista.name) must maintain underwater blue-teal dominance")
+            let masks = try XCTUnwrap(renderer.inspectLastCompositeMasks())
+            XCTAssertEqual(masks.nanOrInfCount, 0, "\(vista.name) must have zero NaN/Inf pixels")
+            XCTAssertGreaterThan(masks.riderCorePixels, 40, "\(vista.name) must preserve manta TAA core mask")
+            XCTAssertEqual(masks.waterPixels, 0, "\(vista.name) must keep land water SSR mask inactive in Kelp World")
+
+            if vista.name == "PelagicWhaleEncounter" {
+                var noWhalesSnap = snap
+                noWhalesSnap.kelpFaunaDensities = .uniform(0.0)
+                let noWhaleImg = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: noWhalesSnap, width: 640, height: 360, enableTAA: false))
+                let withWhaleImg = try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snap, width: 640, height: 360, enableTAA: false))
+                let whaleDiff = try XCTUnwrap(meanAbsRGBDiff(noWhaleImg, withWhaleImg))
+                XCTAssertGreaterThan(whaleDiff, 0.08, "PelagicWhaleEncounter must actually frame the hero whale in view (diff=\(whaleDiff))")
+            }
+        }
+
+        // 2. Verify TopControlBar fits inside 928 pt inner width (960 px minimum window minus 2x16 px padding)
+        //    in BOTH initial state AND active ride with Finish visible + longest built-in workout!
+        let suiteName = "com.ride.tests.kelpLayout.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("kelp-layout-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+        let engine = RideEngine(
+            loadPersistedCustomJersey: false,
+            userDefaults: defaults,
+            appSupportDirectory: tempDir,
+            audioCueHandler: { _ in }
+        )
+        defer { engine.freeze() }
+        engine.visualStyle = .kelpWorld
+
+        let compactBar = NSHostingView(rootView: TopControlBar(engine: engine, showSetupSheet: .constant(false), compactWorldPills: true))
+        let compactFit = compactBar.fittingSize
+        XCTAssertLessThanOrEqual(compactFit.width, 928.0, "Compact TopControlBar must fit inside 928 pt inner width (got \(compactFit.width))")
+        XCTAssertLessThanOrEqual(compactFit.height, 40.0, "Compact TopControlBar must remain single-line")
+
+        // Simulate active ride with Finish visible & longest workout name ("Palisade Ridge — Over-Unders")
+        engine.selectWorkout(.thresholdOverUnders)
+        engine.visualStyle = .forestValley
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        for sec in 0..<8 {
+            engine.activityRecorder.ingestTick(
+                now: baseDate.addingTimeInterval(Double(sec)),
+                dt: 1.0,
+                isActive: true,
+                isSimulated: true,
+                workoutName: engine.currentWorkout.name,
+                intervalIndex: 0,
+                intervalName: "Warmup",
+                watts: 220,
+                cadenceRPM: 88,
+                heartRateBPM: 145,
+                speedMS: 9.0,
+                altitudeMeters: 100.0,
+                grade: 0.0
+            )
+        }
+        XCTAssertTrue(engine.activityRecorder.canFinishRide)
+        let activeCompactBar = NSHostingView(rootView: TopControlBar(engine: engine, showSetupSheet: .constant(false), compactWorldPills: true))
+        let activeFit = activeCompactBar.fittingSize
+        XCTAssertLessThanOrEqual(activeFit.width, 928.0, "Active-ride compact TopControlBar with Finish & longest workout must fit inside 928 pt (got \(activeFit.width))")
+        XCTAssertLessThanOrEqual(activeFit.height, 40.0, "Active-ride compact TopControlBar must remain single-line without wrapping")
+
+        let hudView = NSHostingView(rootView: KelpSwimVariometerHUD(engine: engine))
+        XCTAssertGreaterThan(hudView.fittingSize.width, 100.0)
+        XCTAssertLessThan(hudView.fittingSize.width, 520.0)
     }
 }

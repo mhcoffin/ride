@@ -75,7 +75,7 @@ public struct ContentView: View {
                     showUpdateSheet: $showUpdateSheet,
                     showFinishSheet: $showFinishSheet,
                     updater: updater,
-                    compactWorldPills: hostWindowSize.width < 1280
+                    compactWorldPills: hostWindowSize.width < 1420
                 )
 
                 RecoveryCheckpointBanner(

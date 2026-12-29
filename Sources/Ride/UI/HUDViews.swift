@@ -33,7 +33,8 @@ public struct TopControlBar: View {
     }
 
     public var body: some View {
-        HStack(spacing: 10) {
+        let barSpacing: CGFloat = compactWorldPills ? 6 : 10
+        HStack(spacing: barSpacing) {
             // Workout picker button
             Button {
                 openSettings(tab: .workouts)
@@ -45,6 +46,8 @@ public struct TopControlBar: View {
                     Text(engine.currentWorkout.name)
                         .font(.system(size: 13, weight: .semibold))
                         .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: compactWorldPills ? 135 : nil, alignment: .leading)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 10, weight: .bold))
                         .opacity(0.7)
@@ -91,8 +94,9 @@ public struct TopControlBar: View {
             .padding(3)
             .background(.black.opacity(0.55), in: Capsule())
             .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 1))
+            .fixedSize(horizontal: true, vertical: false)
 
-            Spacer()
+            Spacer(minLength: 0)
 
             // Transport & Preview Speed Controls
             HStack(spacing: 6) {
@@ -135,22 +139,24 @@ public struct TopControlBar: View {
                     .help("Preview Speed (1× / 4× / 12×)")
 
                     if engine.canFreeze {
+                        let freezeBg: Color = engine.isFrozen ? Color.cyan.opacity(0.75) : Color.white.opacity(0.12)
+                        let freezePad: CGFloat = compactWorldPills ? 6 : 8
                         Button { engine.toggleFreeze() } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "snowflake")
                                     .font(.system(size: 11, weight: .bold))
-                                Text("Freeze")
-                                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                if !compactWorldPills {
+                                    Text("Freeze")
+                                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                }
                             }
-                            .padding(.horizontal, 8)
+                            .padding(.horizontal, freezePad)
                             .padding(.vertical, 4)
-                            .background(
-                                engine.isFrozen ? Color.cyan.opacity(0.75) : Color.white.opacity(0.12),
-                                in: Capsule()
-                            )
+                            .background(freezeBg, in: Capsule())
                         }
                         .buttonStyle(.plain)
                         .help("Freeze rendering & simulation to save power (F)")
+                        .accessibilityLabel("Freeze")
                     }
                 }
             }
@@ -158,32 +164,37 @@ public struct TopControlBar: View {
             .padding(.vertical, 4)
             .background(.black.opacity(0.55), in: Capsule())
             .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 1))
+            .fixedSize(horizontal: true, vertical: false)
 
             // Finish & Save/Upload ride button (shown once >= 5s of ride data is recorded)
             FinishRideTopBarButton(
                 recorder: engine.activityRecorder,
-                isExtendedRide: engine.isExtendedRide
+                isExtendedRide: engine.isExtendedRide,
+                compact: compactWorldPills
             ) {
                 showFinishSheet = true
             }
 
             // Trainer status badge (opens Settings -> Trainer & Sensors)
+            let trainerDotColor: Color = engine.trainerState.isReady ? Color.green : Color.orange
             Button {
                 openSettings(tab: .trainer)
             } label: {
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(engine.trainerState.isReady ? Color.green : Color.orange)
+                        .fill(trainerDotColor)
                         .frame(width: 7, height: 7)
                     Text(engine.trainerState.displayTitle)
                         .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
                 }
-                .padding(.horizontal, 11)
+                .padding(.horizontal, compactWorldPills ? 9 : 11)
                 .padding(.vertical, 7)
                 .background(.black.opacity(0.55), in: Capsule())
                 .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 1))
             }
             .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
 
             // Update-available badge (shown quietly when a newer iCloud Drive release is ready)
             if let updater {
@@ -193,6 +204,7 @@ public struct TopControlBar: View {
             }
 
             // Unified Settings sheet button (opens Settings -> World & Graphics)
+            let settingsPad: CGFloat = compactWorldPills ? 8 : 10
             Button {
                 openSettings(tab: .world)
             } label: {
@@ -200,16 +212,19 @@ public struct TopControlBar: View {
                     Image(systemName: "gearshape.fill")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.88))
-                    Text("Settings")
-                        .font(.system(size: 12, weight: .medium))
+                    if !compactWorldPills {
+                        Text("Settings")
+                            .font(.system(size: 12, weight: .medium))
+                    }
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, settingsPad)
                 .padding(.vertical, 7)
                 .background(.black.opacity(0.55), in: Capsule())
                 .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 1))
             }
             .buttonStyle(.plain)
             .help("Ride Settings (Workouts, Trainer & Sensors, World & Graphics, Strava)")
+            .accessibilityLabel("Settings")
 
             // Minimal HUD toggle
             Button {
@@ -1592,33 +1607,36 @@ public func formatSegmentDistance(_ meters: Double) -> String {
 private struct FinishRideTopBarButton: View {
     @ObservedObject var recorder: ActivityRecorder
     let isExtendedRide: Bool
+    var compact: Bool = false
     var onTap: () -> Void
 
     var body: some View {
         if recorder.canFinishRide {
+            let iconColor: Color = isExtendedRide ? Color.green : Color.white.opacity(0.9)
+            let bgColor: Color = isExtendedRide ? Color.green.opacity(0.24) : Color.black.opacity(0.55)
+            let borderColor: Color = isExtendedRide ? Color.green.opacity(0.65) : Color.white.opacity(0.16)
+            let labelTitle: String = isExtendedRide ? "Finish & Save" : "Finish"
+            let hPad: CGFloat = compact ? 8 : 10
             Button(action: onTap) {
                 HStack(spacing: 5) {
                     Image(systemName: "flag.checkered")
                         .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(isExtendedRide ? Color.green : Color.white.opacity(0.9))
-                    Text(isExtendedRide ? "Finish & Save" : "Finish")
-                        .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                        .foregroundStyle(iconColor)
+                    if !compact {
+                        Text(labelTitle)
+                            .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                            .lineLimit(1)
+                    }
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, hPad)
                 .padding(.vertical, 7)
-                .background(
-                    isExtendedRide ? Color.green.opacity(0.24) : Color.black.opacity(0.55),
-                    in: Capsule()
-                )
-                .overlay(
-                    Capsule().strokeBorder(
-                        isExtendedRide ? Color.green.opacity(0.65) : Color.white.opacity(0.16),
-                        lineWidth: 1
-                    )
-                )
+                .background(bgColor, in: Capsule())
+                .overlay(Capsule().strokeBorder(borderColor, lineWidth: 1))
             }
             .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
             .help("Finish Ride, Save .fit & Upload to Strava")
+            .accessibilityLabel(labelTitle)
         }
     }
 }
