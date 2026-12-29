@@ -4373,13 +4373,24 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
 
             postLightingHDRTex = cloudCompositeTarget
         } else if let kf = kelpFrame {
+            let kelpPingPongTex = (postLightingHDRTex === targets.hdrCompositeTex)
+                ? targets.hdrResolveTex
+                : targets.hdrCompositeTex
             postLightingHDRTex = kelpRenderer.encodePostResolvePass(
                 commandBuffer: commandBuffer,
                 postLightingHDRTex: postLightingHDRTex,
+                pingPongTargetTex: kelpPingPongTex,
                 depthResolveTex: targets.hdrDepthResolveTex,
+                waterMaskResolveTex: targets.waterMaskResolveTex,
+                halfColorTex: targets.skyCloudHalfColorTex,
+                halfDepthTex: targets.skyCloudHalfDepthTex,
                 effectsDepthState: skyEffectsDepthState,
+                ssInvVPRel: ssInvVPRel,
                 uniforms: uniforms,
-                frame: kf
+                frame: kf,
+                quality: quality,
+                enableTAA: enableTAA,
+                taaFrameIndex: taaFrameIndex
             )
         }
         lastPostLightingHDRTex = postLightingHDRTex

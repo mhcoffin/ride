@@ -76,6 +76,7 @@ final class KelpWorldRenderer {
         let sampleCount: Int
         let sky: MTLRenderPipelineState
         let terrain: MTLRenderPipelineState
+        let flora: MTLRenderPipelineState
         let manta: MTLRenderPipelineState
     }
 
@@ -83,7 +84,9 @@ final class KelpWorldRenderer {
     private let pipelines4x: ScenePipelineSet
     private let pipelines2x: ScenePipelineSet
     private let shadowPipeline: MTLRenderPipelineState
+    private let floraShadowPipeline: MTLRenderPipelineState
     private let effectsPipeline: MTLRenderPipelineState
+    private let postEffects: KelpWorldPostEffects
 
     // Cached by `course.workout.id` (never rebuilt on FTP/weight edits)
     private var uploadedWorkoutID: UUID?
@@ -99,6 +102,10 @@ final class KelpWorldRenderer {
     private var structureChunks: [KelpFeatureChunk] = []
     private var staticEffectsVertexBuffer: MTLBuffer?
     private var staticEffectsChunks: [KelpFeatureChunk] = []
+    private var floraVertexBuffer: MTLBuffer?
+    private var floraInstanceBuffer: MTLBuffer?
+    private var floraArchetypeRanges: [KelpFloraArchetype: (vertexStart: Int, vertexCount: Int)] = [:]
+    private var floraChunkSlices: [[KelpChunkFloraSlice]] = []
     private var farLODActiveIndices: Set<Int> = []
 
     // Giant Manta Ray animator & triple-buffered per-frame vertex rings (zero per-frame heap allocations after warm-up)
@@ -114,9 +121,7 @@ final class KelpWorldRenderer {
     private var dynamicFxRingIndex: Int = 0
 
     // Smoothed camera clearance offset (snapped deterministically on `frameDelta == nil` or world entry)
-    private var smoothedCamPullIn: Float = 0.0
-    private var smoothedCamLift: Float = 0.0
-    private var cameraSmoothingInitialized: Bool = false
+    private var chaseCamera = KelpChaseCameraState()
 
     init?(
         device: MTLDevice,
@@ -132,12 +137,17 @@ final class KelpWorldRenderer {
               let skyFrag = library.makeFunction(name: "kelpSkyFragment"),
               let terrainVert = library.makeFunction(name: "kelpTerrainVertex"),
               let terrainFrag = library.makeFunction(name: "kelpTerrainFragment"),
+              let floraVert = library.makeFunction(name: "kelpFloraVertex"),
+              let floraFrag = library.makeFunction(name: "kelpFloraFragment"),
+              let floraShadowVert = library.makeFunction(name: "kelpFloraShadowVertex"),
               let mantaFrag = library.makeFunction(name: "kelpMantaFragment"),
               let shadowVert = library.makeFunction(name: "kelpShadowVertex"),
               let fxVert = library.makeFunction(name: "kelpEffectsVertex"),
-              let fxFrag = library.makeFunction(name: "kelpEffectsFragment") else {
+              let fxFrag = library.makeFunction(name: "kelpEffectsFragment"),
+              let postFx = KelpWorldPostEffects(device: device, library: library) else {
             return nil
         }
+        self.postEffects = postFx
 
         func makeSceneSet(samples: Int) throws -> ScenePipelineSet {
             let skyDesc = MTLRenderPipelineDescriptor()
@@ -159,6 +169,16 @@ final class KelpWorldRenderer {
             terrainDesc.rasterSampleCount = samples
             let terrain = try device.makeRenderPipelineState(descriptor: terrainDesc)
 
+            let floraDesc = MTLRenderPipelineDescriptor()
+            floraDesc.vertexFunction = floraVert
+            floraDesc.fragmentFunction = floraFrag
+            floraDesc.vertexDescriptor = vertexDescriptor
+            floraDesc.colorAttachments[0].pixelFormat = hdrPixelFormat
+            floraDesc.colorAttachments[1].pixelFormat = waterMaskFormat
+            floraDesc.depthAttachmentPixelFormat = depthFormat
+            floraDesc.rasterSampleCount = samples
+            let flora = try device.makeRenderPipelineState(descriptor: floraDesc)
+
             let mantaDesc = MTLRenderPipelineDescriptor()
             mantaDesc.vertexFunction = terrainVert
             mantaDesc.fragmentFunction = mantaFrag
@@ -169,7 +189,7 @@ final class KelpWorldRenderer {
             mantaDesc.rasterSampleCount = samples
             let manta = try device.makeRenderPipelineState(descriptor: mantaDesc)
 
-            return ScenePipelineSet(sampleCount: samples, sky: sky, terrain: terrain, manta: manta)
+            return ScenePipelineSet(sampleCount: samples, sky: sky, terrain: terrain, flora: flora, manta: manta)
         }
 
         do {
@@ -186,6 +206,14 @@ final class KelpWorldRenderer {
             shDesc.depthAttachmentPixelFormat = depthFormat
             shDesc.rasterSampleCount = 1
             self.shadowPipeline = try device.makeRenderPipelineState(descriptor: shDesc)
+
+            let floraShDesc = MTLRenderPipelineDescriptor()
+            floraShDesc.vertexFunction = floraShadowVert
+            floraShDesc.fragmentFunction = nil
+            floraShDesc.vertexDescriptor = vertexDescriptor
+            floraShDesc.depthAttachmentPixelFormat = depthFormat
+            floraShDesc.rasterSampleCount = 1
+            self.floraShadowPipeline = try device.makeRenderPipelineState(descriptor: floraShDesc)
 
             // Single-sample post-resolve translucent effects pipeline: blends RGB while preserving destination `.a` TAA mask!
             let fxDesc = MTLRenderPipelineDescriptor()
@@ -215,9 +243,7 @@ final class KelpWorldRenderer {
     func resetTransientState() {
         farLODActiveIndices.removeAll(keepingCapacity: true)
         mantaAnimator.reset()
-        smoothedCamPullIn = 0.0
-        smoothedCamLift = 0.0
-        cameraSmoothingInitialized = false
+        chaseCamera.reset()
     }
 
     private func ensureRingBuffer(
@@ -254,11 +280,14 @@ final class KelpWorldRenderer {
         }
         let built = KelpTerrainMeshBuilder.build(for: course)
         let structs = KelpStructuresMeshBuilder.build(for: built.field)
+        let flora = KelpFloraMeshBuilder.build(for: built.field)
         field = built.field
         nearChunks = built.nearChunks
         farChunks = built.farChunks
         structureChunks = structs.structureChunks
         staticEffectsChunks = structs.effectChunks
+        floraArchetypeRanges = flora.archetypeRanges
+        floraChunkSlices = flora.chunkSlices
         farLODActiveIndices.removeAll(keepingCapacity: true)
 
         nearVertexBuffer = built.nearVertices.isEmpty ? nil : device.makeBuffer(
@@ -291,6 +320,16 @@ final class KelpWorldRenderer {
             length: structs.effectVertices.count * MemoryLayout<RideVertex>.stride,
             options: .storageModeShared
         )
+        floraVertexBuffer = flora.vertices.isEmpty ? nil : device.makeBuffer(
+            bytes: flora.vertices,
+            length: flora.vertices.count * MemoryLayout<RideVertex>.stride,
+            options: .storageModeShared
+        )
+        floraInstanceBuffer = flora.instances.isEmpty ? nil : device.makeBuffer(
+            bytes: flora.instances,
+            length: flora.instances.count * MemoryLayout<KelpFloraInstance>.stride,
+            options: .storageModeShared
+        )
         uploadedWorkoutID = key
         terrainUploadCount += 1
     }
@@ -302,24 +341,9 @@ final class KelpWorldRenderer {
         currentMultiplier: Float,
         cue: SkyWorkoutCueState
     ) -> Float {
-        let safeSpeed = speedMS.isFinite ? speedMS : 0.0
-        let speedBoost = Float(max(0.0, min(1.0, (safeSpeed - 6.0) / 10.0)))
-        let safeCurr = currentMultiplier.isFinite ? max(1.0, currentMultiplier) : 1.0
-        let currFOV = max(0.0, min(8.0, (safeCurr - 1.0) * 9.5))
-        if !cue.isInitialized {
-            return max(60.0, min(78.0, 63.0 + speedBoost * 6.5 + currFOV))
-        }
-        let effort = max(0.0, min(1.0, cue.workoutEffort.isFinite ? cue.workoutEffort : 0.0))
-        let swell = max(0.0, min(1.0, cue.transitionSwell.isFinite ? cue.transitionSwell : 0.0))
-        let calm = max(0.0, min(1.0, cue.recoveryCalm.isFinite ? cue.recoveryCalm : 0.0))
-        let fov = 62.5 + effort * 7.5 + swell * 1.2 - calm * 0.6 + speedBoost * 2.0 + currFOV
-        return max(60.0, min(78.0, fov))
+        KelpChaseCameraState.fovDegrees(speedMS: speedMS, currentMultiplier: currentMultiplier, cue: cue)
     }
 
-    /// Obstacle-safe underwater chase camera: runs a toroidal `0.85 m` sphere sweep against ALL solid ocean geometry
-    /// (seabed + chord margin, freestanding arch pillars & lintels, volcanic chimneys, and wave-crest ceiling `<= -0.85 m`),
-    /// preserves `>= 5.2 m` rear standoff to clear the whip tail, applies damped smoothing, and finishes with a strict
-    /// post-smoothing safety projection (snapped deterministically when `frameDelta == nil`).
     func computeKelpChaseCamera(
         mantaPosition: SIMD3<Float>,
         mantaForward: SIMD3<Float>,
@@ -329,114 +353,15 @@ final class KelpWorldRenderer {
         field: KelpOceanField?,
         frameDelta: Float?
     ) -> (camPos: SIMD3<Float>, lookTarget: SIMD3<Float>, forward: SIMD3<Float>, gazeHorizFwd: SIMD3<Float>) {
-        let rawHoriz = SIMD3<Float>(mantaForward.x, 0, mantaForward.z)
-        let horizFwd = simd_length_squared(rawHoriz) > 1e-6 ? simd_normalize(rawHoriz) : SIMD3<Float>(0, 0, -1)
-
-        // Smoothly reduce vertical offset when approaching the wave surface so camera stays submerged
-        let surfaceProx = max(0.0, min(1.0, (mantaPosition.y + 8.0) / 5.0))
-        let baseBack: Float = 8.4
-        let baseHeight: Float = 2.45 - surfaceProx * 1.15
-        let desiredCamPos = mantaPosition
-            - horizFwd * baseBack
-            + mantaRight * (-bankAngle * 2.1)
-            + SIMD3<Float>(0, baseHeight, 0)
-
-        let surfaceCeilingY: Float = -0.85
-        let camSphereRadius: Float = 0.85
-        var targetLift: Float = 0.0
-        var targetPullIn: Float = 0.0
-
-        if let field {
-            let sweep = field.sphereSweepObstacles(
-                from: mantaPosition,
-                to: desiredCamPos,
-                sphereRadius: camSphereRadius,
-                surfaceLimitY: surfaceCeilingY,
-                steps: 10
-            )
-            if sweep.clearFraction < 0.999 {
-                if let hitN = sweep.hitNormal, hitN.y > 0.55 {
-                    // Seabed hit: lift camera above local floor; if squeezed against surface, pull in toward 5.2 m standoff
-                    let neededY = sweep.minFloorY + camSphereRadius + 0.25
-                    targetLift = max(0.0, neededY - desiredCamPos.y)
-                    let maxLift = max(0.0, surfaceCeilingY - desiredCamPos.y)
-                    if targetLift > maxLift {
-                        targetLift = maxLift
-                        targetPullIn = min(baseBack - 5.2, 2.2)
-                    }
-                } else if let hitN = sweep.hitNormal, hitN.y < -0.35 {
-                    // Overhead arch lintel or surface hit: lower camera cleanly below the lintel!
-                    let dropNeeded = min(2.2, max(0.4, baseHeight * (1.0 - sweep.clearFraction) + 0.8))
-                    targetLift = -dropNeeded
-                } else {
-                    // Sideways pillar/chimney hit: pull camera inward along clear sightline (clamped >= 5.2 m tail standoff)
-                    targetPullIn = min(baseBack - 5.2, baseBack * (1.0 - sweep.clearFraction) + 0.6)
-                }
-            }
-        }
-
-        if let dt = frameDelta, dt > 0, cameraSmoothingInitialized {
-            let alpha = 1.0 - exp(-dt * 7.5)
-            smoothedCamLift += (targetLift - smoothedCamLift) * alpha
-            smoothedCamPullIn += (targetPullIn - smoothedCamPullIn) * alpha
-        } else {
-            smoothedCamLift = targetLift
-            smoothedCamPullIn = targetPullIn
-            cameraSmoothingInitialized = true
-        }
-
-        // Strict post-smoothing safety projection so camera never penetrates seabed, arch lintel, chimney, or surface
-        let appliedPull = max(smoothedCamPullIn, targetPullIn)
-        let appliedLift: Float = targetLift < 0.0
-            ? min(smoothedCamLift, targetLift)
-            : (targetLift > 0.0 ? max(smoothedCamLift, targetLift) : smoothedCamLift)
-        let effectiveBack = max(5.2, baseBack - appliedPull)
-        var camPos = mantaPosition
-            - horizFwd * effectiveBack
-            + mantaRight * (-bankAngle * 2.1)
-            + SIMD3<Float>(0, baseHeight + appliedLift, 0)
-
-        if let field {
-            // Enforce rear whip-tail standoff >= 5.2 m FIRST, then project out of any solid obstacle so projection is final!
-            let rearDist = simd_dot(mantaPosition - camPos, horizFwd)
-            if rearDist < 5.2 {
-                camPos -= horizFwd * (5.2 - rearDist)
-            }
-            let fallbackLateral = bankAngle >= 0.0 ? mantaRight : -mantaRight
-            for _ in 0..<10 {
-                let obs = field.evaluateSolidObstacleClearance(at: camPos, queryRadius: camSphereRadius)
-                guard obs.signedClearance < 0.0 else { break }
-                let pen = -obs.signedClearance
-                var push = obs.outwardNormal * (pen + 0.14)
-                // If pushing forward would violate the 5.2 m tail standoff, redirect laterally/vertically instead
-                let curRear = simd_dot(mantaPosition - (camPos + push), horizFwd)
-                if curRear < 5.2 {
-                    var tangential = obs.outwardNormal - horizFwd * simd_dot(obs.outwardNormal, horizFwd)
-                    let tanMag = simd_length(tangential)
-                    let stepLen = max(pen + 0.25, 0.85)
-                    if tanMag > 0.18 {
-                        tangential /= tanMag
-                        push = tangential * stepLen
-                    } else {
-                        push = fallbackLateral * stepLen
-                    }
-                }
-                camPos += push
-            }
-            let camWrappedXZ = KelpOceanField.wrapXZ(SIMD2<Float>(camPos.x, camPos.z))
-            let minCamY = max(
-                field.renderedNearSeabedHeight(atWorldXZ: camWrappedXZ),
-                field.seabedHeight(atWorldXZ: camWrappedXZ)
-            ) + KelpOceanField.seabedChordMargin + camSphereRadius + 0.20
-            camPos.y = max(camPos.y, minCamY)
-        }
-        camPos.y = min(camPos.y, surfaceCeilingY)
-
-        let leadLat = bankAngle * 4.4
-        let pitchLookY = sin(pitchAngle) * 18.0
-        let lookTarget = mantaPosition + horizFwd * 42.0 + mantaRight * leadLat + SIMD3<Float>(0, 0.4 + pitchLookY, 0)
-        let forward = simd_normalize(lookTarget - camPos)
-        return (camPos, lookTarget, forward, horizFwd)
+        chaseCamera.compute(
+            mantaPosition: mantaPosition,
+            mantaForward: mantaForward,
+            mantaRight: mantaRight,
+            bankAngle: bankAngle,
+            pitchAngle: pitchAngle,
+            field: field,
+            frameDelta: frameDelta
+        )
     }
 
     func prepareFrame(
@@ -588,6 +513,15 @@ final class KelpWorldRenderer {
             )
         }
 
+        // Always include calm camera-local suspended marine snow / sunlit plankton motes
+        KelpWorldPostEffects.appendMarineSnow(
+            camPos: cam.camPos,
+            camForward: cam.forward,
+            visualTime: Float(snapshot.visualTime),
+            quality: snapshot.renderPerformance.quality,
+            into: &dynamicFxScratchVerts
+        )
+
         var dynFxBufForFrame: MTLBuffer? = nil
         if !dynamicFxScratchVerts.isEmpty,
            let dBuf = ensureRingBuffer(
@@ -699,6 +633,43 @@ final class KelpWorldRenderer {
             encoder.setVertexBytes(&u, length: MemoryLayout<RideUniforms>.stride, index: 1)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: frame.mantaVertexCount)
         }
+
+        // 3d. Instanced giant kelp & reef coral depth-only shadows in Cascades 0 & 1 ONLY (excluded from Cascade 2!)
+        if cascadeIndex <= 1,
+           let fvBuf = floraVertexBuffer,
+           let fiBuf = floraInstanceBuffer,
+           !floraChunkSlices.isEmpty {
+            encoder.setRenderPipelineState(floraShadowPipeline)
+            encoder.setVertexBuffer(fvBuf, offset: 0, index: 0)
+            encoder.setVertexBytes(&ku, length: MemoryLayout<KelpUniforms>.stride, index: 3)
+            let floraMaxDist = spec.halfExtent + 60.0
+            for idx in 0..<nearChunks.count {
+                let slices = floraChunkSlices[idx]
+                if slices.isEmpty { continue }
+                let chunk = nearChunks[idx]
+                let shift = KelpOceanField.toroidalShiftXZ(for: chunk.center, near: focus)
+                let shiftedCenter = SIMD3<Float>(chunk.center.x + shift.x, chunk.center.y, chunk.center.z + shift.y)
+                let dx = shiftedCenter.x - focus.x
+                let dz = shiftedCenter.z - focus.z
+                let maxR = floraMaxDist + chunk.boundingRadius
+                if dx * dx + dz * dz > maxR * maxR { continue }
+
+                u.modelMatrix = matrix_identity_float4x4
+                u.modelMatrix.columns.3 = SIMD4<Float>(shift.x, 0.0, shift.y, 1.0)
+                encoder.setVertexBytes(&u, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                for slice in slices where slice.archetype.castsKelpShadow {
+                    guard let range = floraArchetypeRanges[slice.archetype], range.vertexCount > 0 else { continue }
+                    let instOffset = slice.instanceStart * MemoryLayout<KelpFloraInstance>.stride
+                    encoder.setVertexBuffer(fiBuf, offset: instOffset, index: 2)
+                    encoder.drawPrimitives(
+                        type: .triangle,
+                        vertexStart: range.vertexStart,
+                        vertexCount: range.vertexCount,
+                        instanceCount: slice.instanceCount
+                    )
+                }
+            }
+        }
     }
 
     // MARK: - 4. Main HDR Scene Pass Encoding (Reversed-Z, 4×/2× MSAA Dual-Target)
@@ -725,13 +696,15 @@ final class KelpWorldRenderer {
         encoder.setFragmentBytes(&ku, length: MemoryLayout<KelpUniforms>.stride, index: 1)
         encoder.setVertexBytes(&ku, length: MemoryLayout<KelpUniforms>.stride, index: 3)
 
-        let frustumPlanes = Self.extractFrustumPlanes(viewProjection: uniforms.viewProjection)
+        let frustumPlanes = KelpWorldPostEffects.extractFrustumPlanes(viewProjection: uniforms.viewProjection)
         let maxVisDist: Float = 590.0
 
         var nearToDraw: [(chunk: KelpMeshChunk, shift: SIMD2<Float>)] = []
         var farToDraw: [(chunk: KelpMeshChunk, shift: SIMD2<Float>)] = []
+        var floraToDraw: [(idx: Int, shift: SIMD2<Float>)] = []
         nearToDraw.reserveCapacity(24)
         farToDraw.reserveCapacity(32)
+        floraToDraw.reserveCapacity(20)
 
         for idx in 0..<nearChunks.count {
             let chunk = nearChunks[idx]
@@ -745,7 +718,16 @@ final class KelpWorldRenderer {
                 farLODActiveIndices.insert(idx)
                 continue
             }
-            if !Self.sphereInsideFrustum(center: shiftedCenter, radius: boundRadius, planes: frustumPlanes) {
+
+            // Test flora with elevated vertical sphere so 25 m giant kelp crowns stay visible even if seabed dips below viewport!
+            if surfaceDist <= KelpFloraMeshBuilder.maxFloraRenderDistance, !floraChunkSlices.isEmpty, !floraChunkSlices[idx].isEmpty {
+                let floraCenter = SIMD3<Float>(shiftedCenter.x, shiftedCenter.y + 12.0, shiftedCenter.z)
+                if KelpWorldPostEffects.sphereInsideFrustum(center: floraCenter, radius: chunk.boundingRadius + 18.0, planes: frustumPlanes) {
+                    floraToDraw.append((idx, shift))
+                }
+            }
+
+            if !KelpWorldPostEffects.sphereInsideFrustum(center: shiftedCenter, radius: boundRadius, planes: frustumPlanes) {
                 continue
             }
 
@@ -802,12 +784,42 @@ final class KelpWorldRenderer {
                 let shiftedCenter = SIMD3<Float>(chunk.center.x + shift.x, chunk.center.y, chunk.center.z + shift.y)
                 let surfaceDist = max(0.0, simd_length(shiftedCenter - frame.camPos) - chunk.boundingRadius)
                 if surfaceDist > maxVisDist { continue }
-                if !Self.sphereInsideFrustum(center: shiftedCenter, radius: chunk.boundingRadius, planes: frustumPlanes) { continue }
+                if !KelpWorldPostEffects.sphereInsideFrustum(center: shiftedCenter, radius: chunk.boundingRadius, planes: frustumPlanes) { continue }
 
                 drawUniforms.modelMatrix = matrix_identity_float4x4
                 drawUniforms.modelMatrix.columns.3 = SIMD4<Float>(shift.x, 0.0, shift.y, 1.0)
                 encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
                 encoder.drawPrimitives(type: .triangle, vertexStart: chunk.vertexStart, vertexCount: chunk.vertexCount)
+            }
+        }
+
+        // 4b-flora. Instanced Giant Kelp Forests, Coral Reefs, Sea Fans & Tube Worms (strictly < 248 m Near-LOD chunks!)
+        if let fvBuf = floraVertexBuffer,
+           let fiBuf = floraInstanceBuffer,
+           !floraToDraw.isEmpty {
+            encoder.setRenderPipelineState(pipes.flora)
+            encoder.setVertexBuffer(fvBuf, offset: 0, index: 0)
+            encoder.setVertexBytes(&ku, length: MemoryLayout<KelpUniforms>.stride, index: 3)
+            encoder.setFragmentTexture(shadowTex, index: 0)
+            encoder.setFragmentBytes(&fragU, length: MemoryLayout<RideUniforms>.stride, index: 0)
+            encoder.setFragmentBytes(&ku, length: MemoryLayout<KelpUniforms>.stride, index: 1)
+
+            for item in floraToDraw {
+                let slices = floraChunkSlices[item.idx]
+                drawUniforms.modelMatrix = matrix_identity_float4x4
+                drawUniforms.modelMatrix.columns.3 = SIMD4<Float>(item.shift.x, 0.0, item.shift.y, 1.0)
+                encoder.setVertexBytes(&drawUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
+                for slice in slices {
+                    guard let range = floraArchetypeRanges[slice.archetype], range.vertexCount > 0 else { continue }
+                    let instOffset = slice.instanceStart * MemoryLayout<KelpFloraInstance>.stride
+                    encoder.setVertexBuffer(fiBuf, offset: instOffset, index: 2)
+                    encoder.drawPrimitives(
+                        type: .triangle,
+                        vertexStart: range.vertexStart,
+                        vertexCount: range.vertexCount,
+                        instanceCount: slice.instanceCount
+                    )
+                }
             }
         }
 
@@ -836,22 +848,49 @@ final class KelpWorldRenderer {
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
     }
 
-    // MARK: - 5. Post-Resolve Translucent Effects Pass (Single-Sample, Preserving TAA Coverage Alpha)
+    // MARK: - 5. Post-Resolve Volumetric God-Rays (Pass A) + Translucent Effects Pass (Pass B)
 
     func encodePostResolvePass(
         commandBuffer: MTLCommandBuffer,
         postLightingHDRTex: MTLTexture,
+        pingPongTargetTex: MTLTexture,
         depthResolveTex: MTLTexture,
+        waterMaskResolveTex: MTLTexture,
+        halfColorTex: MTLTexture,
+        halfDepthTex: MTLTexture,
         effectsDepthState: MTLDepthStencilState,
+        ssInvVPRel: simd_float4x4,
         uniforms: RideUniforms,
-        frame: KelpFrameContext
+        frame: KelpFrameContext,
+        quality: GraphicsQualityPreset,
+        enableTAA: Bool,
+        taaFrameIndex: Int
     ) -> MTLTexture {
+        // Pass A: Volumetric underwater god-rays (High/Balanced half-res + MSAA bilateral composite; Quiet analytic zero-raymarch!)
+        let hdrAfterRays = postEffects.encodeGodRayPass(
+            commandBuffer: commandBuffer,
+            sceneHDRTex: postLightingHDRTex,
+            pingPongTargetTex: pingPongTargetTex,
+            depthResolveTex: depthResolveTex,
+            waterMaskResolveTex: waterMaskResolveTex,
+            halfColorTex: halfColorTex,
+            halfDepthTex: halfDepthTex,
+            ssInvVPRel: ssInvVPRel,
+            camPos: frame.camPos,
+            sunDir: frame.sunDir,
+            visualTime: uniforms.cameraPos.w,
+            effort: frame.kelpUniforms.mantaVelAndEffort.w,
+            quality: quality,
+            enableTAA: enableTAA,
+            taaFrameIndex: taaFrameIndex
+        )
+
         let hasStatic = (staticEffectsVertexBuffer != nil && !staticEffectsChunks.isEmpty)
         let hasDynamic = (frame.dynamicEffectsBuffer != nil && frame.dynamicEffectsVertexCount > 0)
-        guard hasStatic || hasDynamic else { return postLightingHDRTex }
+        guard hasStatic || hasDynamic else { return hdrAfterRays }
 
         let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = postLightingHDRTex
+        pass.colorAttachments[0].texture = hdrAfterRays
         pass.colorAttachments[0].loadAction = .load
         pass.colorAttachments[0].storeAction = .store
         pass.depthAttachment.texture = depthResolveTex
@@ -859,7 +898,7 @@ final class KelpWorldRenderer {
         pass.depthAttachment.storeAction = .store
 
         guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else {
-            return postLightingHDRTex
+            return hdrAfterRays
         }
         enc.setRenderPipelineState(effectsPipeline)
         enc.setDepthStencilState(effectsDepthState)
@@ -871,7 +910,7 @@ final class KelpWorldRenderer {
         enc.setFragmentBytes(&fragU, length: MemoryLayout<RideUniforms>.stride, index: 0)
         enc.setFragmentBytes(&ku, length: MemoryLayout<KelpUniforms>.stride, index: 1)
 
-        let frustumPlanes = Self.extractFrustumPlanes(viewProjection: uniforms.viewProjection)
+        let frustumPlanes = KelpWorldPostEffects.extractFrustumPlanes(viewProjection: uniforms.viewProjection)
         let maxFxDist: Float = 470.0
 
         // Static world currents (hydrothermal plumes, cold downwellings, ocean jet currents)
@@ -883,7 +922,7 @@ final class KelpWorldRenderer {
                 let shiftedCenter = SIMD3<Float>(chunk.center.x + shift.x, chunk.center.y, chunk.center.z + shift.y)
                 let surfaceDist = max(0.0, simd_length(shiftedCenter - frame.camPos) - chunk.boundingRadius)
                 if surfaceDist > maxFxDist { continue }
-                if !Self.sphereInsideFrustum(center: shiftedCenter, radius: chunk.boundingRadius, planes: frustumPlanes) { continue }
+                if !KelpWorldPostEffects.sphereInsideFrustum(center: shiftedCenter, radius: chunk.boundingRadius, planes: frustumPlanes) { continue }
 
                 drawU.modelMatrix = matrix_identity_float4x4
                 drawU.modelMatrix.columns.3 = SIMD4<Float>(shift.x, 0.0, shift.y, 1.0)
@@ -902,35 +941,6 @@ final class KelpWorldRenderer {
         }
 
         enc.endEncoding()
-        return postLightingHDRTex
-    }
-
-    // MARK: - Frustum Helpers (Reversed-Z Metal Clip Space: z in [0, w])
-
-    private static func extractFrustumPlanes(viewProjection m: simd_float4x4) -> [SIMD4<Float>] {
-        let r0 = SIMD4<Float>(m.columns.0.x, m.columns.1.x, m.columns.2.x, m.columns.3.x)
-        let r1 = SIMD4<Float>(m.columns.0.y, m.columns.1.y, m.columns.2.y, m.columns.3.y)
-        let r2 = SIMD4<Float>(m.columns.0.z, m.columns.1.z, m.columns.2.z, m.columns.3.z)
-        let r3 = SIMD4<Float>(m.columns.0.w, m.columns.1.w, m.columns.2.w, m.columns.3.w)
-        let raw: [SIMD4<Float>] = [
-            r3 + r0, // Left
-            r3 - r0, // Right
-            r3 + r1, // Bottom
-            r3 - r1, // Top
-            r3 - r2, // Near (z <= w in Reversed-Z)
-            r2       // Far  (z >= 0 in Reversed-Z)
-        ]
-        return raw.map { p in
-            let len = simd_length(SIMD3<Float>(p.x, p.y, p.z))
-            return len > 1e-6 ? (p / len) : p
-        }
-    }
-
-    private static func sphereInsideFrustum(center: SIMD3<Float>, radius: Float, planes: [SIMD4<Float>]) -> Bool {
-        for p in planes {
-            let d = p.x * center.x + p.y * center.y + p.z * center.z + p.w
-            if d < -radius { return false }
-        }
-        return true
+        return hdrAfterRays
     }
 }
