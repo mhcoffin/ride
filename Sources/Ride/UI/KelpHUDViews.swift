@@ -143,3 +143,80 @@ struct KelpSwimVariometerHUD: View {
         }
     }
 }
+
+/// Settings card for Kelp World marine fauna densities (`Whales`, `Sharks`, `Fish Schools`, `Octopuses`, `Squid`).
+/// Kept in its own `View` struct with explicit typed styles to keep `SetupSheetView` Swift type-checking fast.
+struct KelpWorldSettingsSection: View {
+    @ObservedObject var engine: RideEngine
+
+    var body: some View {
+        let marineEnabled: Bool = engine.kelpFaunaDensities.anyEnabled
+        let toggleTitle: String = marineEnabled ? "Turn Off" : "Turn On"
+        let toggleColor: Color = marineEnabled ? Color.secondary : Color.accentColor
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label("Marine Life (Kelp World)", systemImage: "bubbles.and.sparkles.fill")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    engine.kelpFaunaDensities = KelpFaunaDensitySettings.uniform(marineEnabled ? 0.0 : 0.60)
+                } label: {
+                    Text(toggleTitle)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(toggleColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            ForEach(KelpFaunaSpecies.allCases) { species in
+                marineSpeciesRow(species)
+            }
+        }
+        .padding(10)
+        .background(.background.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    @ViewBuilder
+    private func marineSpeciesRow(_ species: KelpFaunaSpecies) -> some View {
+        let val: Double = engine.kelpFaunaDensities[species]
+        let isOff: Bool = val <= 0.005
+        let pctText: String = isOff ? "Off" : "\(Int((val * 100.0).rounded()))%"
+        let labelWeight: Font.Weight = isOff ? .regular : .medium
+        let labelColor: Color = isOff ? .secondary : .primary
+        let pctColor: Color = isOff ? .secondary : .primary
+        let binding = Binding<Double>(
+            get: { engine.kelpFaunaDensities[species] },
+            set: { engine.kelpFaunaDensities[species] = $0 }
+        )
+
+        HStack(spacing: 8) {
+            Text(species.displayName)
+                .font(.caption.weight(labelWeight))
+                .foregroundStyle(labelColor)
+                .frame(width: 98, alignment: .leading)
+                .lineLimit(1)
+
+            Slider(value: binding, in: 0...1, step: 0.05)
+                .controlSize(.small)
+                .accessibilityLabel(species.displayName)
+                .accessibilityValue(pctText)
+
+            Button {
+                engine.kelpFaunaDensities[species] = isOff ? species.defaultDensity : 0.0
+            } label: {
+                Text(pctText)
+                    .font(.caption2.bold().monospaced())
+                    .monospacedDigit()
+                    .foregroundStyle(pctColor)
+                    .frame(width: 36, alignment: .trailing)
+            }
+            .buttonStyle(.plain)
+            .help(isOff ? "Enable \(species.displayName)" : "Disable \(species.displayName)")
+        }
+    }
+}

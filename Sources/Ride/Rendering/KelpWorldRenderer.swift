@@ -29,6 +29,7 @@ struct KelpFrameContext {
     let mantaVertexCount: Int
     let dynamicEffectsBuffer: MTLBuffer?
     let dynamicEffectsVertexCount: Int
+    let faunaFrameData: KelpWorldFaunaPass.FrameData
 }
 
 /// Dedicated Metal renderer subsystem for Kelp World (owns Kelp pipelines, workout-ID-cached seabed/structure/effect
@@ -87,6 +88,7 @@ final class KelpWorldRenderer {
     private let floraShadowPipeline: MTLRenderPipelineState
     private let effectsPipeline: MTLRenderPipelineState
     private let postEffects: KelpWorldPostEffects
+    private let faunaPass: KelpWorldFaunaPass
 
     // Cached by `course.workout.id` (never rebuilt on FTP/weight edits)
     private var uploadedWorkoutID: UUID?
@@ -144,10 +146,20 @@ final class KelpWorldRenderer {
               let shadowVert = library.makeFunction(name: "kelpShadowVertex"),
               let fxVert = library.makeFunction(name: "kelpEffectsVertex"),
               let fxFrag = library.makeFunction(name: "kelpEffectsFragment"),
-              let postFx = KelpWorldPostEffects(device: device, library: library) else {
+              let postFx = KelpWorldPostEffects(device: device, library: library),
+              let faunaP = KelpWorldFaunaPass(
+                  device: device,
+                  library: library,
+                  vertexDescriptor: vertexDescriptor,
+                  hdrPixelFormat: hdrPixelFormat,
+                  waterMaskFormat: waterMaskFormat,
+                  depthFormat: depthFormat,
+                  sampleCount4x: sampleCount4x
+              ) else {
             return nil
         }
         self.postEffects = postFx
+        self.faunaPass = faunaP
 
         func makeSceneSet(samples: Int) throws -> ScenePipelineSet {
             let skyDesc = MTLRenderPipelineDescriptor()
@@ -330,6 +342,7 @@ final class KelpWorldRenderer {
             length: flora.instances.count * MemoryLayout<KelpFloraInstance>.stride,
             options: .storageModeShared
         )
+        faunaPass.ensurePopulation(workoutID: key, field: built.field)
         uploadedWorkoutID = key
         terrainUploadCount += 1
     }
@@ -549,6 +562,19 @@ final class KelpWorldRenderer {
             deepTintAndGlow: SIMD4<Float>(0.004, 0.024, 0.068, swell)
         )
 
+        let faunaData: KelpWorldFaunaPass.FrameData
+        if let field {
+            faunaData = faunaPass.prepareFrame(
+                field: field,
+                densities: snapshot.kelpFaunaDensities,
+                visualTime: Float(snapshot.visualTime),
+                camPos: cam.camPos,
+                mantaPos: mantaPos
+            )
+        } else {
+            faunaData = KelpWorldFaunaPass.FrameData(instanceBuffer: nil, slices: [])
+        }
+
         return KelpFrameContext(
             camPos: cam.camPos,
             lookTarget: cam.lookTarget,
@@ -562,7 +588,8 @@ final class KelpWorldRenderer {
             mantaVertexBuffer: mantaBufForFrame,
             mantaVertexCount: mantaScratchVerts.count,
             dynamicEffectsBuffer: dynFxBufForFrame,
-            dynamicEffectsVertexCount: dynamicFxScratchVerts.count
+            dynamicEffectsVertexCount: dynamicFxScratchVerts.count,
+            faunaFrameData: faunaData
         )
     }
 
@@ -670,6 +697,14 @@ final class KelpWorldRenderer {
                 }
             }
         }
+
+        // 3e. Marine fauna shadows (all species in Cascades 0 & 1; whales ONLY in Cascade 2!)
+        faunaPass.encodeShadowCascade(
+            encoder: encoder,
+            cascadeIndex: cascadeIndex,
+            cascadeUniforms: cascadeUniforms,
+            frameData: frame.faunaFrameData
+        )
     }
 
     // MARK: - 4. Main HDR Scene Pass Encoding (Reversed-Z, 4×/2× MSAA Dual-Target)
@@ -822,6 +857,16 @@ final class KelpWorldRenderer {
                 }
             }
         }
+
+        // 4b-fauna. Marine Fauna Ecosystem (Whales, Sharks, Schooling Fish, Octopuses & Bioluminescent Squid)
+        faunaPass.encodeMainScenePass(
+            encoder: encoder,
+            sampleCount: sampleCount,
+            uniforms: uniforms,
+            kelpUniforms: ku,
+            shadowTex: shadowTex,
+            frameData: frame.faunaFrameData
+        )
 
         // 4c. Giant Oceanic Manta Ray Avatar (writes alpha = 0.0 for TAA rider reprojection + deformingRiderClip!)
         if let mBuf = frame.mantaVertexBuffer, frame.mantaVertexCount > 0 {

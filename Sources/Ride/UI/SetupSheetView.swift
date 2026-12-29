@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
+import RideKelpWorld
 
 public enum SetupTab: String, CaseIterable, Identifiable {
     case workouts = "Workouts"
@@ -1019,20 +1020,23 @@ public struct SetupSheetView: View {
 
                     HStack(spacing: 6) {
                         ForEach(wildlifePresets, id: \.label) { preset in
-                            let isUniformMatch = WildlifeSpecies.allCases.allSatisfy {
+                            let landMatch: Bool = WildlifeSpecies.allCases.allSatisfy {
                                 abs(engine.wildlifeDensities[$0] - preset.value) < 0.03
                             }
+                            let marineMatch: Bool = KelpFaunaSpecies.allCases.allSatisfy {
+                                abs(engine.kelpFaunaDensities[$0] - preset.value) < 0.03
+                            }
+                            let isUniformMatch: Bool = landMatch && marineMatch
+                            let fill: Color = isUniformMatch ? Color.accentColor.opacity(0.24) : Color.primary.opacity(0.06)
                             Button {
                                 engine.wildlifeDensities.setAll(preset.value)
+                                engine.kelpFaunaDensities = KelpFaunaDensitySettings.uniform(preset.value)
                             } label: {
                                 Text(preset.label)
                                     .font(.caption.weight(isUniformMatch ? .bold : .medium))
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 5)
-                                    .background(
-                                        isUniformMatch ? Color.accentColor.opacity(0.24) : Color.primary.opacity(0.06),
-                                        in: RoundedRectangle(cornerRadius: 7)
-                                    )
+                                    .background(fill, in: RoundedRectangle(cornerRadius: 7))
                             }
                             .buttonStyle(.plain)
                         }
@@ -1066,6 +1070,8 @@ public struct SetupSheetView: View {
                         .padding(10)
                         .background(.background.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
                     }
+
+                    KelpWorldSettingsSection(engine: engine)
                 }
                 .padding(16)
                 .frame(maxWidth: .infinity)
@@ -1130,9 +1136,11 @@ public struct SetupSheetView: View {
     }
 
     private var wildlifeSummaryText: String {
-        if !engine.wildlifeDensities.anyEnabled { return "All Off" }
-        let activeCount = WildlifeSpecies.allCases.filter { engine.wildlifeDensities[$0] > 0.005 }.count
-        return "\(activeCount)/\(WildlifeSpecies.allCases.count) active"
+        if !engine.wildlifeDensities.anyEnabled && !engine.kelpFaunaDensities.anyEnabled { return "All Off" }
+        let landActive = WildlifeSpecies.allCases.filter { engine.wildlifeDensities[$0] > 0.005 }.count
+        let marineActive = KelpFaunaSpecies.allCases.filter { engine.kelpFaunaDensities[$0] > 0.005 }.count
+        let totalCount = WildlifeSpecies.allCases.count + KelpFaunaSpecies.allCases.count
+        return "\(landActive + marineActive)/\(totalCount) active"
     }
 
     @ViewBuilder
