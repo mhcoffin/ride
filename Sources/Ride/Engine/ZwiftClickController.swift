@@ -166,6 +166,7 @@ public enum ClickAction: String, CaseIterable, Identifiable, Codable, Sendable, 
     case worldAlpineHigh
     case worldRiverValley
     case worldSkyIslands
+    case worldKelpWorld
     case cycleGraphicsQuality
     case toggleSafeMode2D
 
@@ -191,7 +192,7 @@ public enum ClickAction: String, CaseIterable, Identifiable, Codable, Sendable, 
         case .togglePlayPause, .intensityUp1, .intensityDown1, .intensityUp5, .intensityDown5,
              .resetIntensity, .previousInterval, .nextInterval, .toggleSoftERG:
             return .workout
-        case .nextWorld, .previousWorld, .worldForestValley, .worldAlpineHigh, .worldRiverValley, .worldSkyIslands,
+        case .nextWorld, .previousWorld, .worldForestValley, .worldAlpineHigh, .worldRiverValley, .worldSkyIslands, .worldKelpWorld,
              .cycleGraphicsQuality, .toggleSafeMode2D:
             return .world
         }
@@ -222,6 +223,7 @@ public enum ClickAction: String, CaseIterable, Identifiable, Codable, Sendable, 
         case .worldAlpineHigh:      return "World: Alpine High"
         case .worldRiverValley:     return "World: River Valley"
         case .worldSkyIslands:      return "World: Sky Islands"
+        case .worldKelpWorld:       return "World: Kelp World"
         case .cycleGraphicsQuality: return "Switch Graphics Level"
         case .toggleSafeMode2D:     return "Toggle 2D Safe Mode"
         }
@@ -248,6 +250,7 @@ public enum ClickAction: String, CaseIterable, Identifiable, Codable, Sendable, 
         case .worldAlpineHigh:      return "Alpine"
         case .worldRiverValley:     return "River"
         case .worldSkyIslands:      return "Sky"
+        case .worldKelpWorld:       return "Kelp"
         case .cycleGraphicsQuality: return "Graphics"
         case .toggleSafeMode2D:     return "2D Mode"
         }
@@ -274,6 +277,7 @@ public enum ClickAction: String, CaseIterable, Identifiable, Codable, Sendable, 
         case .worldAlpineHigh:      return "mountain.2.fill"
         case .worldRiverValley:     return "water.waves"
         case .worldSkyIslands:      return "cloud.sun.fill"
+        case .worldKelpWorld:       return "bubbles.and.sparkles.fill"
         case .cycleGraphicsQuality: return "fan.fill"
         case .toggleSafeMode2D:     return "shield.checkered"
         }

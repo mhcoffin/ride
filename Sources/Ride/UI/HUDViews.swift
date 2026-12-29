@@ -7,6 +7,7 @@ public struct TopControlBar: View {
     @Binding var showUpdateSheet: Bool
     @Binding var showFinishSheet: Bool
     var updater: AppUpdater?
+    var compactWorldPills: Bool
 
     public init(
         engine: RideEngine,
@@ -14,7 +15,8 @@ public struct TopControlBar: View {
         setupInitialTab: Binding<SetupTab> = .constant(.workouts),
         showUpdateSheet: Binding<Bool> = .constant(false),
         showFinishSheet: Binding<Bool> = .constant(false),
-        updater: AppUpdater? = nil
+        updater: AppUpdater? = nil,
+        compactWorldPills: Bool = false
     ) {
         self.engine = engine
         self._showSetupSheet = showSetupSheet
@@ -22,6 +24,7 @@ public struct TopControlBar: View {
         self._showUpdateSheet = showUpdateSheet
         self._showFinishSheet = showFinishSheet
         self.updater = updater
+        self.compactWorldPills = compactWorldPills
     }
 
     private func openSettings(tab: SetupTab) {
@@ -53,10 +56,14 @@ public struct TopControlBar: View {
             }
             .buttonStyle(.plain)
 
-            // Pluggable Visual Style Switcher
+            // Pluggable Visual Style Switcher (collapses inactive pills to icons on narrow windows >= 960 px)
             HStack(spacing: 3) {
                 ForEach(VisualStyle.allCases) { style in
                     let selected = engine.visualStyle == style
+                    let showTitle = !compactWorldPills || selected
+                    let pillFill: Color = selected ? style.accentColor.opacity(0.85) : .clear
+                    let pillText: Color = selected ? .white : .white.opacity(0.75)
+                    let horizPad: CGFloat = showTitle ? (compactWorldPills ? 8 : 9) : 7
                     Button {
                         withAnimation(.easeInOut(duration: 0.18)) {
                             engine.visualStyle = style
@@ -65,22 +72,20 @@ public struct TopControlBar: View {
                         HStack(spacing: 4) {
                             Image(systemName: style.iconName)
                                 .font(.system(size: 11, weight: .semibold))
-                            Text(style.title)
-                                .font(.system(size: 11.5, weight: selected ? .bold : .medium))
-                                .lineLimit(1)
+                            if showTitle {
+                                Text(style.title)
+                                    .font(.system(size: 11.5, weight: selected ? .bold : .medium))
+                                    .lineLimit(1)
+                            }
                         }
-                        .padding(.horizontal, 9)
+                        .padding(.horizontal, horizPad)
                         .padding(.vertical, 6)
-                        .background(
-                            selected
-                                ? style.accentColor.opacity(0.85)
-                                : Color.clear,
-                            in: Capsule()
-                        )
-                        .foregroundStyle(selected ? .white : .white.opacity(0.75))
+                        .background(pillFill, in: Capsule())
+                        .foregroundStyle(pillText)
                     }
                     .buttonStyle(.plain)
-                    .help("\(style.subtitle) (Key \(style.shortcutKey))")
+                    .help("\(style.title) — \(style.subtitle) (Key \(style.shortcutKey))")
+                    .accessibilityLabel(style.title)
                 }
             }
             .padding(3)
@@ -470,8 +475,8 @@ public struct IntervalBannerHUD: View {
                         .foregroundStyle(.white)
                 }
 
-                if engine.visualStyle == .skyIslands {
-                    // Target wattage pill in Sky Islands (where there is no virtual road grade)
+                if engine.visualStyle.usesFree3DNavigation {
+                    // Target wattage pill in free-3D worlds (where there is no virtual road grade)
                     HStack(spacing: 4) {
                         Image(systemName: "bolt.fill")
                             .font(.system(size: 11, weight: .bold))

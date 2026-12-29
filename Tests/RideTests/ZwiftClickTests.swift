@@ -239,10 +239,13 @@ final class ZwiftClickTests: XCTestCase {
         XCTAssertEqual(engine.visualStyle, .skyIslands)
         engine.setClickHeld([])
         engine.setClickHeld(.buttonY)
+        XCTAssertEqual(engine.visualStyle, .kelpWorld)
+        engine.setClickHeld([])
+        engine.setClickHeld(.buttonY)
         XCTAssertEqual(engine.visualStyle, .forestValley)
         engine.setClickHeld([])
         engine.setClickHeld(.dpadLeft)
-        XCTAssertEqual(engine.visualStyle, .skyIslands)
+        XCTAssertEqual(engine.visualStyle, .kelpWorld)
         engine.setClickHeld([])
 
         // Cycle Graphics Quality (High -> Balanced -> Quiet -> High) on default buttonZ
@@ -267,7 +270,7 @@ final class ZwiftClickTests: XCTestCase {
         engine.freeze()
         XCTAssertNil(engine.clickActionFeedback)
         engine.setClickHeld(.buttonY)
-        XCTAssertEqual(engine.visualStyle, .skyIslands)
+        XCTAssertEqual(engine.visualStyle, .kelpWorld)
     }
 
     func testToggleSoftERGMetadataAndMappingPersistence() throws {

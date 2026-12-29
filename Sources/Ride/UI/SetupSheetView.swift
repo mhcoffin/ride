@@ -331,7 +331,7 @@ public struct SetupSheetView: View {
                                     step: 1
                                 )
                                 .controlSize(.small)
-                                Text("Neutral cruise cadence for Sky Islands climb control and Soft-ERG auto-gearing.")
+                                Text("Neutral cruise cadence for Sky Islands & Kelp World vertical control and Soft-ERG auto-gearing.")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
@@ -355,7 +355,7 @@ public struct SetupSheetView: View {
                                     step: 1
                                 )
                                 .controlSize(.small)
-                                Text("Pedaling below this cadence triggers out-of-the-saddle posture and Sky Islands standing climb boost.")
+                                Text("Pedaling below this cadence triggers out-of-the-saddle posture and Sky Islands / Kelp World standing ascent boost.")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
@@ -953,10 +953,10 @@ public struct SetupSheetView: View {
                     .padding(16)
                     .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
 
-                    // Sky Islands
+                    // Sky Islands & Kelp World Currents
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Label("Sky Islands", systemImage: "cloud.sun.fill")
+                            Label("Sky & Kelp Currents", systemImage: "wind")
                                 .font(.headline)
                             Spacer()
                             if abs(engine.skyCurrentsProminence - RideEngine.defaultSkyCurrentsProminence) >= 0.005 {
@@ -966,15 +966,15 @@ public struct SetupSheetView: View {
                                 .font(.caption2.weight(.semibold))
                                 .buttonStyle(.plain)
                                 .foregroundStyle(Color.accentColor)
-                                .help("Reset Sky Currents Visibility back to 100%")
-                                .accessibilityLabel("Reset Sky Currents Visibility to 100%")
+                                .help("Reset Currents Visibility back to 100%")
+                                .accessibilityLabel("Reset Currents Visibility to 100%")
                             }
                         }
 
                         let prominencePercent = Int((engine.skyCurrentsProminence * 100.0).rounded())
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
-                                Text("Sky Currents Visibility")
+                                Text("Currents Visibility")
                                     .font(.caption.weight(.semibold))
                                 Spacer()
                                 Text("\(prominencePercent)%")
@@ -989,11 +989,11 @@ public struct SetupSheetView: View {
                                 step: 0.05
                             )
                             .controlSize(.small)
-                            .accessibilityLabel("Sky Currents Visibility")
+                            .accessibilityLabel("Currents Visibility")
                             .accessibilityValue("\(prominencePercent)%")
                         }
 
-                        Text("Adjusts Sky Islands updrafts, downdrafts, and jet streams for different displays.")
+                        Text("Adjusts Sky Islands & Kelp World updrafts, downdrafts, and currents for different displays.")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)

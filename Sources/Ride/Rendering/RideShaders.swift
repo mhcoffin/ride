@@ -28,7 +28,10 @@ public enum RideShaders {
         "Post", // ambient occlusion, reflections, TAA, bloom and tonemapping
         "PBRAssets", // imported USDZ / glTF models
         "SkyCloudPasses", // cloud raymarch, upsample and near whiteout
-        "SkyEffects" // waterfalls, thermals, jet streams and wing sails
+        "SkyEffects", // waterfalls, thermals, jet streams and wing sails
+        "KelpCommon", // underwater optics, Beer-Lambert scattering, caustics & KelpUniforms
+        "KelpSky", // Snell's window overhead ocean surface & pelagic backdrop
+        "KelpWorld" // 4-biome underwater seabed, magma fissures & shadow vertex shader
     ].map { $0 + ".metal" }
 
     public static let source: String = {

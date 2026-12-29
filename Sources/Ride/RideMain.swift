@@ -233,7 +233,10 @@ enum SnapshotRunner {
                 ergControlMode: shot.ergMode,
                 intensityBias: engine.intensityBias,
                 skyFlight: engine.skyFlightState,
-                skyWorkoutCue: engine.skyWorkoutCueState
+                skyWorkoutCue: engine.skyWorkoutCueState,
+                kelpSwim: engine.kelpSwimState,
+                kelpWorkoutCue: engine.kelpWorkoutCueState,
+                kelpFaunaDensities: engine.kelpFaunaDensities
             )
 
             guard let metalImage = renderer.renderSnapshot(course: course, snapshot: snap, width: width, height: height) else {
@@ -271,6 +274,7 @@ enum SnapshotRunner {
         case "alpine", "alpinehigh", "alpine_high": .alpineHigh
         case "river", "rivervalley", "river_valley": .riverValley
         case "sky", "skyislands", "sky_islands": .skyIslands
+        case "kelp", "kelpworld", "kelp_world": .kelpWorld
         default: .alpineHigh
         }
 
@@ -313,7 +317,10 @@ enum SnapshotRunner {
                 ergControlMode: .strictERG,
                 intensityBias: engine.intensityBias,
                 skyFlight: engine.skyFlightState,
-                skyWorkoutCue: engine.skyWorkoutCueState
+                skyWorkoutCue: engine.skyWorkoutCueState,
+                kelpSwim: engine.kelpSwimState,
+                kelpWorkoutCue: engine.kelpWorkoutCueState,
+                kelpFaunaDensities: engine.kelpFaunaDensities
             )
             guard let metalImage = renderer.renderSnapshot(course: course, snapshot: snap, width: width, height: height) else { continue }
             let fileURL = dirURL.appendingPathComponent(String(format: "shot_%@_%03d_f%02d.png", styleName, Int(elapsed), f))

@@ -26,8 +26,16 @@ let package = Package(
             ]
         ),
         .target(
-            name: "Ride", // saved window positions and Ride_Ride.bundle depend on this name
+            name: "RideKelpWorld",
             dependencies: ["RideWorld"],
+            path: "Sources/RideKelpWorld",
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
+            ]
+        ),
+        .target(
+            name: "Ride", // saved window positions and Ride_Ride.bundle depend on this name
+            dependencies: ["RideWorld", "RideKelpWorld"],
             path: "Sources/Ride",
             resources: [
                 .copy("Resources/Shaders"), // compiled at runtime, so copied verbatim
@@ -51,7 +59,7 @@ let package = Package(
         ),
         .testTarget(
             name: "RideTests",
-            dependencies: ["Ride", "RideWorld"],
+            dependencies: ["Ride", "RideWorld", "RideKelpWorld"],
             path: "Tests/RideTests",
             swiftSettings: [
                 .swiftLanguageMode(.v5)

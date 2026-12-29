@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import simd
+import RideKelpWorld
 
 /// Pluggable visual worlds for Ride's Metal renderer.
 /// Each world shares the same Workout -> Course spline and live RideState.
@@ -9,8 +10,15 @@ public enum VisualStyle: Int, CaseIterable, Identifiable, Codable, Sendable {
     case alpineHigh = 1
     case riverValley = 2
     case skyIslands = 3
+    case kelpWorld = 4
 
     public var id: Int { rawValue }
+
+    /// True for open-3D worlds using tap-to-set bank trim & cadence-controlled vertical navigation
+    /// instead of a virtual road spline.
+    package var usesFree3DNavigation: Bool {
+        self == .skyIslands || self == .kelpWorld
+    }
 
     public var title: String {
         switch self {
@@ -18,6 +26,7 @@ public enum VisualStyle: Int, CaseIterable, Identifiable, Codable, Sendable {
         case .alpineHigh: return "Alpine High"
         case .riverValley: return "River Valley"
         case .skyIslands: return "Sky Islands"
+        case .kelpWorld: return "Kelp World"
         }
     }
 
@@ -27,6 +36,7 @@ public enum VisualStyle: Int, CaseIterable, Identifiable, Codable, Sendable {
         case .alpineHigh: return "High-alpine pass, granite peaks, meadows, lakes & stone bridges"
         case .riverValley: return "Broad mountain valley with merging streams, waterfalls & hillside trail"
         case .skyIslands: return "Sunlit cloud sea with floating sky islands, thermals & jet streams"
+        case .kelpWorld: return "Sunlit kelp forests, coral reefs & volcanic vents — glide as a giant manta ray"
         }
     }
 
@@ -36,6 +46,7 @@ public enum VisualStyle: Int, CaseIterable, Identifiable, Codable, Sendable {
         case .alpineHigh: return "snowflake"
         case .riverValley: return "water.waves"
         case .skyIslands: return "cloud.sun.fill"
+        case .kelpWorld: return "bubbles.and.sparkles.fill"
         }
     }
 
@@ -49,6 +60,7 @@ public enum VisualStyle: Int, CaseIterable, Identifiable, Codable, Sendable {
         case .alpineHigh: return Color(red: 0.28, green: 0.56, blue: 0.88)
         case .riverValley: return Color(red: 0.16, green: 0.62, blue: 0.68)
         case .skyIslands: return Color(red: 0.90, green: 0.58, blue: 0.24)
+        case .kelpWorld: return Color(red: 0.10, green: 0.72, blue: 0.64)
         }
     }
 }
@@ -278,7 +290,13 @@ public struct RideRenderSnapshot: Sendable {
     public var skyFlight: SkyFlightRenderState = .default
     /// Sky Islands workout-effort & upcoming-interval forecast telemetry (used only when `style == .skyIslands`).
     public var skyWorkoutCue: SkyWorkoutCueState = .default
-    /// Per-machine Sky Islands air-current visibility multiplier (`0.50...2.50`, default `1.00`).
+    /// Kelp World underwater swim telemetry (used only when `style == .kelpWorld`).
+    package var kelpSwim: KelpSwimRenderState = .default
+    /// Kelp World independent workout-effort & upcoming-interval forecast telemetry (used only when `style == .kelpWorld`).
+    package var kelpWorkoutCue: SkyWorkoutCueState = .default
+    /// Kelp World marine fauna densities (used only when `style == .kelpWorld`).
+    package var kelpFaunaDensities: KelpFaunaDensitySettings = .default
+    /// Per-machine open-3D currents visibility multiplier (`0.50...2.50`, default `1.00`).
     public var skyCurrentsProminence: Double = 1.0
     /// Active pedaling cadence threshold (RPM) below which the rider avatar stands out of the saddle.
     public var standingCadenceThresholdRPM: Double = RiderAnimator.standingCadenceThresholdRPM

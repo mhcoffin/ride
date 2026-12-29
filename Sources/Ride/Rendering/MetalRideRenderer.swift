@@ -4,6 +4,7 @@ import MetalKit
 import AppKit
 import QuartzCore
 import simd
+import RideKelpWorld
 
 struct RideUniforms {
     var viewProjection: simd_float4x4
@@ -139,7 +140,7 @@ struct TAAParams {
     var riderReprojMatrix: simd_float4x4
     var texelSize: SIMD2<Float>
     var blendFactor: Float
-    var _pad: Float
+    var deformingRiderClip: Float
 }
 
 struct BloomParams {
@@ -206,6 +207,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private let worldPBRTextures: WorldPBRTextureLibrary
     private let pbrDefaultTextures: PBRAssetDefaultTextures
     private let skyCloudVolumes: SkyCloudVolumes
+    let kelpRenderer: KelpWorldRenderer
     private var pbrAssets: [AssetSlot: PBRAssetGPUModel] = [:]
     private var reloadAssetsObserver: NSObjectProtocol?
 
@@ -1128,6 +1130,17 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             guard let skyCloudVolumes = SkyCloudVolumes(device: device, library: library, queue: queue) else { return nil }
             self.skyCloudVolumes = skyCloudVolumes
 
+            guard let kelpRenderer = KelpWorldRenderer(
+                device: device,
+                library: library,
+                vertexDescriptor: vDesc,
+                hdrPixelFormat: hdrPixelFormat,
+                waterMaskFormat: waterMaskFormat,
+                depthFormat: depthFormat,
+                sampleCount4x: sampleCount
+            ) else { return nil }
+            self.kelpRenderer = kelpRenderer
+
             let shadowTexDesc = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: depthFormat,
                 width: shadowMapSize,
@@ -1980,10 +1993,13 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         if engine.visualStyle == .skyIslands && skyIslandsBuffers.uploadedCourseVersion != engine.courseVersion {
             uploadSkyIslandsCourse(engine.course, version: engine.courseVersion)
         }
+        if engine.visualStyle == .kelpWorld {
+            kelpRenderer.ensureUploaded(course: engine.course)
+        }
         let activeCourse = engine.visualStyle == .riverValley
             ? (riverValleyBuffers.adaptedCourse ?? engine.course)
             : engine.course
-        if engine.sectionMarkerStyle == .roadSign && engine.visualStyle != .skyIslands {
+        if engine.sectionMarkerStyle == .roadSign && !engine.visualStyle.usesFree3DNavigation {
             ensureSectionSigns(
                 course: activeCourse,
                 version: engine.courseVersion,
@@ -2063,10 +2079,13 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         if snapshot.style == .skyIslands && (skyIslandsBuffers.uploadedCourseVersion != -999 || skyIslandsBuffers.snapshotCourseKey != snapKey) {
             uploadSkyIslandsCourse(course, version: -999, snapshotKey: snapKey)
         }
+        if snapshot.style == .kelpWorld {
+            kelpRenderer.ensureUploaded(course: course)
+        }
         let activeCourse = snapshot.style == .riverValley
             ? (riverValleyBuffers.adaptedCourse ?? course)
             : course
-        if snapshot.sectionMarkerStyle == .roadSign && snapshot.style != .skyIslands {
+        if snapshot.sectionMarkerStyle == .roadSign && !snapshot.style.usesFree3DNavigation {
             ensureSectionSigns(
                 course: activeCourse,
                 version: -999,
@@ -2857,6 +2876,13 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
               let targets = ensureHDRTargets(width: targetWidth, height: targetHeight, sampleCount: scenePipelines.sampleCount),
               targets.bloomMips.count == 4 else { return false }
         let isSkyIslands = (snapshot.style == .skyIslands)
+        let isKelpWorld = (snapshot.style == .kelpWorld)
+        if isKelpWorld && prevTAAStyle != .kelpWorld {
+            kelpRenderer.resetTransientState()
+        }
+        let kelpFrame: KelpFrameContext? = isKelpWorld
+            ? kelpRenderer.prepareFrame(course: course, snapshot: snapshot, frameDelta: frameDelta)
+            : nil
         let riderSample: CourseSample = snapshot.ergControlMode == .softERG
             ? course.sampleForRide(atDistance: snapshot.distance)
             : course.sampleForRide(atElapsed: snapshot.elapsed)
@@ -2866,7 +2892,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         let curveBehind = course.sample(atDistance: dBehind)
         let curveAhead = course.sample(atDistance: dAhead)
 
-        // Compute actual 3D rider world position & flight attitude (in Sky Islands, true 3D toroidal position + heading!)
+        // Compute actual 3D rider world position & flight attitude (in Sky Islands/Kelp World, true 3D toroidal position + heading!)
         let skyHeading: Float = (isSkyIslands && snapshot.skyFlight.isInitialized) ? snapshot.skyFlight.headingRadians : 0.0
         let skyHorizFwd = SkyFlightController.forwardVector(forHeading: skyHeading)
         let skyHorizRight = SkyFlightController.rightVector(forHeading: skyHeading)
@@ -2875,7 +2901,13 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         let skyBank: Float
         let skyPitch: Float
         let skyJetMult: Float
-        if isSkyIslands {
+        if let kf = kelpFrame {
+            riderWorldPosition = kf.riderPosition
+            skyAltAboveClouds = 0.0
+            skyBank = 0.0
+            skyPitch = 0.0
+            skyJetMult = 1.0
+        } else if isSkyIslands {
             if snapshot.skyFlight.isInitialized {
                 riderWorldPosition = snapshot.skyFlight.worldPosition
                 skyAltAboveClouds = snapshot.skyFlight.altitudeAboveClouds
@@ -2937,7 +2969,9 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         }
 
         let cam: (camPos: SIMD3<Float>, lookTarget: SIMD3<Float>, forward: SIMD3<Float>, gazeHorizFwd: SIMD3<Float>, camYaw: Float)
-        if isSkyIslands {
+        if let kf = kelpFrame {
+            cam = (kf.camPos, kf.lookTarget, kf.forward, kf.gazeHorizFwd, 0.0)
+        } else if isSkyIslands {
             cam = Self.computeSkyChaseCamera(
                 riderPosition: riderWorldPosition,
                 riderForward: skyHorizFwd,
@@ -2962,11 +2996,17 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         // Dynamic FOV widens smoothly with workout effort (62.5° calm recovery -> 71° VO2), speed, and jet streams!
         // Reversed-Z (near = 1.0, far = 0.0) gives far superior float32 depth precision all the way to 4500m!
         let speedBoost = Float(max(0, min(1, (snapshot.speedMS - 7.5) / 10.0)))
-        let fovDeg: Float = isSkyIslands
-            ? Self.skyIslandsFOVDegrees(speedMS: snapshot.speedMS, jetStreamMultiplier: skyJetMult, cue: snapshot.skyWorkoutCue)
-            : (62.0 + speedBoost * 9.0)
+        let fovDeg: Float
+        if let kf = kelpFrame {
+            fovDeg = kf.fovDeg
+        } else if isSkyIslands {
+            fovDeg = Self.skyIslandsFOVDegrees(speedMS: snapshot.speedMS, jetStreamMultiplier: skyJetMult, cue: snapshot.skyWorkoutCue)
+        } else {
+            fovDeg = 62.0 + speedBoost * 9.0
+        }
+        let farZ: Float = isKelpWorld ? KelpWorldRenderer.farZ : (isSkyIslands ? 4500.0 : 1150.0)
         let unjitteredProj = Self.perspectiveRightHandedReversedZ(
-            fovYRadians: fovDeg * .pi / 180.0, aspect: aspect, nearZ: 0.4, farZ: isSkyIslands ? 4500.0 : 1150.0
+            fovYRadians: fovDeg * .pi / 180.0, aspect: aspect, nearZ: 0.4, farZ: farZ
         )
         let view = lookAtRightHanded(eye: camPos, target: lookTarget, up: SIMD3<Float>(0, 1, 0))
         let proj: simd_float4x4
@@ -2993,10 +3033,13 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         case .skyIslands:
             // Bright high-altitude midday/afternoon sunshine: crisp white cumulus tops, azure sky & vivid sunlit meadows
             sunDir = SkyCloudVolumes.sunDirection // baked into the cloud light volumes
+        case .kelpWorld:
+            // Tilted underwater sun (~28° off zenith): stays inside Snell's critical cone & avoids shadow zenith degeneracy
+            sunDir = KelpWorldRenderer.sunDirection
         }
 
-        // Build 3 texel-snapped orthographic directional shadow cascades (Near 2.15cm/tx, Mid 7.8cm/tx, Far 24.4cm/tx)
-        let cascadeSpecs = ShadowCascadeBuilder.specs
+        // Build 3 texel-snapped orthographic directional shadow cascades
+        let cascadeSpecs = isKelpWorld ? KelpWorldRenderer.shadowCascadeSpecs : ShadowCascadeBuilder.specs
         let cascadeVPs = cascadeSpecs.map { spec in
             ShadowCascadeBuilder.buildLightVP(
                 spec: spec,
@@ -3093,14 +3136,18 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             ? max(-0.8, min(1.0, snapshot.skyFlight.verticalSpeedMS * 0.08 + abs(skyBank) * 0.45 + (skyJetMult - 1.0) * 0.25 + cloudWingFlex + effortWingLoad))
             : 0.0
         let liveCadence = Float(snapshot.isPaused ? 0.0 : snapshot.cadenceRPM)
-        RiderMeshBuilder.build(
-            pose: pose,
-            appearance: snapshot.riderAppearance,
-            gliderWings: isSkyIslands,
-            wingFlex: skyWingFlex,
-            cadenceRPM: liveCadence,
-            into: &riderScratchVerts
-        )
+        if !isKelpWorld {
+            RiderMeshBuilder.build(
+                pose: pose,
+                appearance: snapshot.riderAppearance,
+                gliderWings: isSkyIslands,
+                wingFlex: skyWingFlex,
+                cadenceRPM: liveCadence,
+                into: &riderScratchVerts
+            )
+        } else {
+            riderScratchVerts.removeAll(keepingCapacity: true)
+        }
         var riderWingsBufForFrame: MTLBuffer? = nil
         if isSkyIslands {
             RiderMeshBuilder.buildGliderWingSails(
@@ -3128,7 +3175,10 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
 
         var riderBufForFrame: MTLBuffer? = nil
         var riderUniforms = uniforms
-        if !riderScratchVerts.isEmpty, let riderBuf = ensureRiderRingBuffers(vertexCount: riderScratchVerts.count) {
+        if let kf = kelpFrame {
+            riderUniforms.modelMatrix = kf.mantaModelMatrix
+        }
+        if !isKelpWorld, !riderScratchVerts.isEmpty, let riderBuf = ensureRiderRingBuffers(vertexCount: riderScratchVerts.count) {
             riderScratchVerts.withUnsafeBytes { raw in
                 if let src = raw.baseAddress {
                     memcpy(riderBuf.contents(), src, raw.count)
@@ -3294,11 +3344,15 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             buffers = skyIslandsBuffers
             flockSim = skyIslandsFlockSimulator
             groundSim = skyIslandsGroundSimulator
+        case .kelpWorld:
+            buffers = skyIslandsBuffers
+            flockSim = skyIslandsFlockSimulator
+            groundSim = skyIslandsGroundSimulator
         }
 
         // Update visible dynamic corvid flocks & terrain-walking ground wildlife once per frame before shadow & main passes
         var dynamicFlocksForFrame: [WildlifeSpecies: (buffer: MTLBuffer, count: Int, rigBuffer: MTLBuffer?)] = [:]
-        if snapshot.wildlifeDensities.anyEnabled {
+        if !isKelpWorld && snapshot.wildlifeDensities.anyEnabled {
             let flockMinDist = riderDist - 120.0 - Float(abs(camYaw) > 0.0005 ? 50.0 : 0.0)
             let flockMaxDist = riderDist + 680.0
             for species in WildlifeSpecies.allCases where species.isDynamicFlock {
@@ -3451,7 +3505,18 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             let minTreeDist = riderDist - spec.treeBehind
             let maxTreeDist = riderDist + spec.treeAhead
 
-            // World geometry (terrain mountains/ridges, stone bridges, gantry arches, road deck, or 3D Sky Islands)
+            // World geometry (terrain mountains/ridges, stone bridges, gantry arches, road deck, 3D Sky Islands, or Kelp World)
+            if let kf = kelpFrame {
+                kelpRenderer.encodeShadowCascade(
+                    encoder: shadowEnc,
+                    cascadeIndex: cascadeIdx,
+                    spec: spec,
+                    cascadeUniforms: cascadeUniforms,
+                    frame: kf
+                )
+                shadowEnc.endEncoding()
+                continue
+            }
             shadowEnc.setRenderPipelineState(shadowWorldPipeline)
             shadowEnc.setVertexBytes(&cascadeUniforms, length: MemoryLayout<RideUniforms>.stride, index: 1)
             if let natBuf = buffers.worldVertexBuffer, buffers.worldVertexCount > 0 {
@@ -3701,6 +3766,19 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         hdrPass.depthAttachment.depthResolveFilter = (device.supportsFamily(.apple3) || device.supportsFamily(.mac2)) ? .max : .sample0
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: hdrPass) else { return false }
+        let skyFrustum: SkyFrustumPlanes? = isSkyIslands ? SkyFrustumPlanes(viewProjection: vp) : nil
+        if let kf = kelpFrame {
+            kelpRenderer.encodeMainScenePass(
+                encoder: encoder,
+                sampleCount: scenePipelines.sampleCount,
+                worldDepthState: worldDepthState,
+                skyDepthState: skyDepthState,
+                uniforms: uniforms,
+                frame: kf,
+                shadowTex: activeShadowTex
+            )
+            encoder.endEncoding()
+        } else {
         bindSkyCloudSunlight(to: encoder)
 
         // 1. World Course Pass (sky runs LAST at z = 0.0 with .equal depth test so early-Z skips covered terrain/trees/rider!)
@@ -3722,7 +3800,6 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         }
         // When glancing sideways, expand behind-rider course draw windows so side-edge trees/shrubs/terrain stay lush!
         let glanceBackExtra: Float = min(1.0, abs(camYaw) / 0.75) * 95.0
-        let skyFrustum: SkyFrustumPlanes? = isSkyIslands ? SkyFrustumPlanes(viewProjection: vp) : nil
         let visibleSkyIslands: [VisibleSkyIsland] = isSkyIslands
             ? collectVisibleSkyIslands(referencePos: camPos, maxDist: 2400.0, frustum: skyFrustum)
             : []
@@ -4056,6 +4133,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
 
         encoder.endEncoding()
+        }
 
         // 3a. Screen-Space Ground-Truth AO (Half-Res GTAO -> Bilateral Blur) + Full-Res AO & Water SSR Composite
         //     Skipped in Quiet quality mode to minimize GPU shading power & fan noise!
@@ -4080,7 +4158,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 projAndStyle: SIMD4<Float>(
                     proj.columns.0.x,
                     proj.columns.1.y,
-                    isSkyIslands ? 4500.0 : 1150.0,
+                    farZ,
                     Float(snapshot.style.rawValue)
                 )
             )
@@ -4314,10 +4392,19 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                     adjPrevRiderMatrix.columns.3.x += wrapShift.x
                     adjPrevRiderMatrix.columns.3.z += wrapShift.y
                 }
+            } else if isKelpWorld && prevTAAStyle == .kelpWorld {
+                let wrapShift = KelpOceanField.toroidalShiftXZ(for: prevCameraPos, near: camPos)
+                if abs(wrapShift.x) > 1.0 || abs(wrapShift.y) > 1.0 {
+                    let delta = SIMD3<Float>(wrapShift.x, 0, wrapShift.y)
+                    adjPrevCameraPos += delta
+                    adjPrevLookTarget += delta
+                    adjPrevRiderMatrix.columns.3.x += wrapShift.x
+                    adjPrevRiderMatrix.columns.3.z += wrapShift.y
+                }
             }
             let cameraCut = simd_length(camPos - adjPrevCameraPos) > 8.0 || simd_dot(forward, prevCameraForward) < 0.85
-            let appearanceChanged = (prevTAARiderAppearance != nil && prevTAARiderAppearance != snapshot.riderAppearance)
-                || (prevTAAJerseyMode != nil && prevTAAJerseyMode != riderUniforms.markerParams.w)
+            let appearanceChanged = !isKelpWorld && ((prevTAARiderAppearance != nil && prevTAARiderAppearance != snapshot.riderAppearance)
+                || (prevTAAJerseyMode != nil && prevTAAJerseyMode != riderUniforms.markerParams.w))
             let shouldResetTAA = !taaHistoryValid || ssLightingChanged || prevTAAStyle != snapshot.style || prevTAACourseVersion != currentCourseVer || cameraCut || appearanceChanged
 
             let readIdx = taaHistoryIndex
@@ -4371,7 +4458,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                     riderReprojMatrix: riderReprojMatrix,
                     texelSize: SIMD2<Float>(1.0 / Float(targetWidth), 1.0 / Float(targetHeight)),
                     blendFactor: shouldResetTAA ? 1.0 : 0.14,
-                    _pad: 0.0
+                    deformingRiderClip: isKelpWorld ? 1.0 : 0.0
                 )
                 taaEnc.setRenderPipelineState(taaResolvePipeline)
                 taaEnc.setFragmentTexture(postLightingHDRTex, index: 0)

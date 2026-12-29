@@ -74,7 +74,8 @@ public struct ContentView: View {
                     setupInitialTab: $setupInitialTab,
                     showUpdateSheet: $showUpdateSheet,
                     showFinishSheet: $showFinishSheet,
-                    updater: updater
+                    updater: updater,
+                    compactWorldPills: hostWindowSize.width < 1280
                 )
 
                 RecoveryCheckpointBanner(
@@ -103,6 +104,9 @@ public struct ContentView: View {
                         .transition(.opacity.combined(with: .move(edge: .top)))
                     if engine.visualStyle == .skyIslands {
                         SkyFlightVariometerHUD(engine: engine)
+                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    } else if engine.visualStyle == .kelpWorld {
+                        KelpSwimVariometerHUD(engine: engine)
                             .transition(.opacity.combined(with: .scale(scale: 0.96)))
                     }
                 }
@@ -175,7 +179,7 @@ public struct ContentView: View {
                         Text("/ \(Int(engine.targetWatts.rounded()))W")
                             .font(.system(size: 16, weight: .bold, design: .monospaced))
                             .foregroundStyle(engine.currentZone.swiftUIColor)
-                        if engine.visualStyle == .skyIslands {
+                        if engine.visualStyle.usesFree3DNavigation {
                             Text(engine.currentZone.shortCode)
                                 .font(.system(size: 14, weight: .black, design: .rounded))
                                 .foregroundStyle(engine.currentZone.swiftUIColor)
@@ -602,6 +606,10 @@ private struct KeyboardShortcutCatcher: View {
                 guard !isSheetPresented, !engine.isFrozen else { return }
                 engine.visualStyle = .skyIslands
             }.keyboardShortcut("4", modifiers: [])
+            Button("") {
+                guard !isSheetPresented, !engine.isFrozen else { return }
+                engine.visualStyle = .kelpWorld
+            }.keyboardShortcut("5", modifiers: [])
             Button("") {
                 guard !isSheetPresented, !engine.isFrozen else { return }
                 engine.showMinimalHUD.toggle()

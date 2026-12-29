@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import SwiftUI
 import Combine
+import RideKelpWorld
 
 public enum TrainerMode: String, CaseIterable, Identifiable {
     case simulator = "Simulator"
@@ -44,6 +45,7 @@ public final class RideEngine: ObservableObject {
     public static let intervalAudioCuesDefaultsKey = "ride.intervalAudioCuesEnabled"
     public static let intervalAudioVolumeDefaultsKey = "ride.intervalAudioVolume"
     public static let skyCurrentsProminenceDefaultsKey = "ride.skyCurrentsProminence"
+    package static let kelpFaunaDensitiesDefaultsKey: String = "ride.kelpFaunaDensities.v1"
     public static let softErgPreferredCadenceDefaultsKey = "ride.softErgPreferredCadence"
     public static let standingCadenceThresholdDefaultsKey = "ride.standingCadenceThresholdRPM"
     public nonisolated static let defaultIntervalAudioVolume: Double = IntervalAudioCuePlayer.defaultVolume
@@ -221,6 +223,12 @@ public final class RideEngine: ObservableObject {
                 } else {
                     refreshSkyWorkoutCueLookaheadIfActive()
                 }
+            } else if visualStyle == .kelpWorld {
+                if isEffectivelyPaused || isFrozen {
+                    snapKelpWorkoutCueIfActive()
+                } else {
+                    refreshKelpWorkoutCueLookaheadIfActive()
+                }
             }
             if ergControlMode == .softERG {
                 softErgController.retarget(
@@ -236,8 +244,14 @@ public final class RideEngine: ObservableObject {
         didSet {
             guard oldValue != visualStyle else { return }
             let switchNow = Date()
-            skyBankTrimNotch = 0
-            resetSkyBankTimeline()
+            if oldValue == .skyIslands || visualStyle == .skyIslands {
+                skyBankTrimNotch = 0
+                resetSkyBankTimeline()
+            }
+            if oldValue == .kelpWorld || visualStyle == .kelpWorld {
+                kelpBankTrimNotch = 0
+                resetKelpBankTimeline()
+            }
             updateLookYawFromButtons(at: switchNow, allowSkyRisingEdge: false)
             updateDerivedState()
             if visualStyle != .skyIslands {
@@ -250,6 +264,16 @@ public final class RideEngine: ObservableObject {
                 snapSkyWorkoutCueIfActive()
             } else {
                 resetSkyFlightIfActive()
+            }
+            if visualStyle != .kelpWorld {
+                kelpWorkoutCueState = .default
+            } else if kelpSwimState.isInitialized {
+                kelpSwimResumedAt = switchNow
+                kelpSwimController.resetBank()
+                kelpSwimState = kelpSwimController.makeRenderState()
+                snapKelpWorkoutCueIfActive()
+            } else {
+                resetKelpSwimIfActive()
             }
         }
     }
@@ -406,6 +430,7 @@ public final class RideEngine: ObservableObject {
             // Rebase recorder altitude baseline so mode switching never logs fictitious FIT ascent.
             activityRecorder.rebaseAltitude(to: currentElevationMeters)
             snapSkyWorkoutCueIfActive()
+            snapKelpWorkoutCueIfActive()
             syncAudioCueBaseline()
             pushTrainerControl()
         }
@@ -575,6 +600,28 @@ public final class RideEngine: ObservableObject {
     private var pendingSkyBankTransitions: [(date: Date, notch: Int)] = []
     private var skyLeftWasHeld: Bool = false
     private var skyRightWasHeld: Bool = false
+
+    /// Per-species marine fauna density settings for Kelp World (decoupled from land `WildlifeDensitySettings`).
+    @Published package var kelpFaunaDensities: KelpFaunaDensitySettings = .default {
+        didSet {
+            guard oldValue != kelpFaunaDensities else { return }
+            if let data = try? JSONEncoder().encode(kelpFaunaDensities) {
+                userDefaults.set(data, forKey: Self.kelpFaunaDensitiesDefaultsKey)
+            }
+        }
+    }
+    /// Active tap-to-set bank trim notch in Kelp World (`-3...3`, mapping to `-30°...+30°`).
+    @Published package private(set) var kelpBankTrimNotch: Int = 0
+    /// Live Kelp World swim telemetry published for the underwater variometer HUD.
+    @Published package private(set) var kelpSwimState: KelpSwimRenderState = .default
+    /// Independent Kelp World workout-effort & forecast telemetry (never mutates Sky Islands' saved cue state).
+    @Published package private(set) var kelpWorkoutCueState: SkyWorkoutCueState = .default
+    private var kelpOceanFieldCache: (workoutID: UUID, field: KelpOceanField)?
+    private var kelpSwimController = KelpSwimController()
+    private var kelpSwimResumedAt: Date?
+    private var kelpWorkoutCueController = SkyWorkoutCueController()
+    private var kelpBankNotchAtTickStart: Int = 0
+    private var pendingKelpBankTransitions: [(date: Date, notch: Int)] = []
     /// Persistent mapping from Zwift Click V2 buttons to rider operations.
     @Published public var clickButtonMapping: ClickButtonMapping = .default {
         didSet {
@@ -751,6 +798,13 @@ public final class RideEngine: ObservableObject {
                 title: "World",
                 detail: visualStyle.title
             )
+        case .worldKelpWorld:
+            visualStyle = .kelpWorld
+            showClickActionFeedback(
+                iconName: visualStyle.iconName,
+                title: "World",
+                detail: visualStyle.title
+            )
         case .cycleGraphicsQuality:
             cycleGraphicsQualityPreset()
             showClickActionFeedback(
@@ -844,6 +898,126 @@ public final class RideEngine: ObservableObject {
     private func resetSkyBankTimeline() {
         skyBankNotchAtTickStart = skyBankTrimNotch
         pendingSkyBankTransitions.removeAll(keepingCapacity: true)
+    }
+
+    private func setKelpBankTrimNotch(_ rawNotch: Int, at now: Date, showFeedback: Bool) {
+        let nextNotch = KelpSwimController.clampedBankTrimNotch(rawNotch)
+        let changed = (kelpBankTrimNotch != nextNotch)
+        kelpBankTrimNotch = nextNotch
+        guard visualStyle == .kelpWorld else { return }
+        if !isEffectivelyPaused && !isFrozen {
+            if changed {
+                if let last = pendingKelpBankTransitions.last, abs(now.timeIntervalSince(last.date)) < 1e-9 {
+                    pendingKelpBankTransitions[pendingKelpBankTransitions.count - 1].notch = nextNotch
+                } else {
+                    pendingKelpBankTransitions.append((date: now, notch: nextNotch))
+                }
+            }
+            if kelpSwimState.isInitialized {
+                kelpSwimState.bankTrimNotch = nextNotch
+            }
+        } else {
+            kelpBankNotchAtTickStart = nextNotch
+            pendingKelpBankTransitions.removeAll(keepingCapacity: true)
+            kelpSwimController.setBankTrimNotch(nextNotch)
+            kelpSwimState = kelpSwimController.makeRenderState()
+        }
+        if showFeedback {
+            let deg = abs(nextNotch) * Int(KelpSwimController.bankDegreesPerNotch)
+            if nextNotch < 0 {
+                showClickActionFeedback(iconName: "arrow.turn.up.left", title: "Bank L \(deg)°")
+            } else if nextNotch > 0 {
+                showClickActionFeedback(iconName: "arrow.turn.up.right", title: "Bank R \(deg)°")
+            } else {
+                showClickActionFeedback(iconName: "bubbles.and.sparkles.fill", title: "Level Wings")
+            }
+        }
+    }
+
+    private func resetKelpBankTimeline() {
+        kelpBankNotchAtTickStart = kelpBankTrimNotch
+        pendingKelpBankTransitions.removeAll(keepingCapacity: true)
+    }
+
+    private func stepKelpSwimWithTransitions(
+        controller: inout KelpSwimController,
+        startDate: Date,
+        endDate: Date,
+        totalScaledDt: Float,
+        baseForwardSpeedMS: Float,
+        isPaused: Bool,
+        field: KelpOceanField,
+        cadenceRPM: Double? = nil,
+        powerWatts: Double = 0.0,
+        ftpWatts: Double = 260.0,
+        preferredCadenceRPM: Double = RideEngine.defaultPreferredCadenceRPM,
+        standingThresholdRPM: Double = RideEngine.defaultStandingCadenceThresholdRPM
+    ) {
+        let totalWall = endDate.timeIntervalSince(startDate)
+        guard !isPaused, totalScaledDt > 1e-6, totalWall > 1e-9, !pendingKelpBankTransitions.isEmpty else {
+            controller.step(
+                dt: totalScaledDt,
+                baseForwardSpeedMS: baseForwardSpeedMS,
+                bankTrimNotch: kelpBankTrimNotch,
+                isPaused: isPaused,
+                field: field,
+                cadenceRPM: cadenceRPM,
+                powerWatts: powerWatts,
+                ftpWatts: ftpWatts,
+                preferredCadenceRPM: preferredCadenceRPM,
+                standingThresholdRPM: standingThresholdRPM
+            )
+            return
+        }
+
+        var cursorDate = startDate
+        var activeNotch = kelpBankNotchAtTickStart
+        var consumedScaled: Float = 0.0
+
+        for transition in pendingKelpBankTransitions {
+            if transition.date <= startDate {
+                activeNotch = transition.notch
+                continue
+            }
+            if transition.date >= endDate { break }
+            let segWall = transition.date.timeIntervalSince(cursorDate)
+            if segWall > 1e-9 {
+                let segScaled = min(totalScaledDt - consumedScaled, totalScaledDt * Float(segWall / totalWall))
+                if segScaled > 1e-6 {
+                    controller.step(
+                        dt: segScaled,
+                        baseForwardSpeedMS: baseForwardSpeedMS,
+                        bankTrimNotch: activeNotch,
+                        isPaused: false,
+                        field: field,
+                        cadenceRPM: cadenceRPM,
+                        powerWatts: powerWatts,
+                        ftpWatts: ftpWatts,
+                        preferredCadenceRPM: preferredCadenceRPM,
+                        standingThresholdRPM: standingThresholdRPM
+                    )
+                    consumedScaled += segScaled
+                }
+            }
+            activeNotch = transition.notch
+            cursorDate = transition.date
+        }
+
+        let tailScaled = max(0.0, totalScaledDt - consumedScaled)
+        if tailScaled > 1e-6 {
+            controller.step(
+                dt: tailScaled,
+                baseForwardSpeedMS: baseForwardSpeedMS,
+                bankTrimNotch: activeNotch,
+                isPaused: false,
+                field: field,
+                cadenceRPM: cadenceRPM,
+                powerWatts: powerWatts,
+                ftpWatts: ftpWatts,
+                preferredCadenceRPM: preferredCadenceRPM,
+                standingThresholdRPM: standingThresholdRPM
+            )
+        }
     }
 
     /// Integrates Sky Islands flight physics across `[startDate, endDate]`, splitting at any mid-tick bank trim
@@ -989,7 +1163,7 @@ public final class RideEngine: ObservableObject {
         skyLeftWasHeld = left
         skyRightWasHeld = right
 
-        if visualStyle == .skyIslands {
+        if visualStyle.usesFree3DNavigation {
             if lookYawTarget != 0.0 {
                 lookYawTarget = 0.0
             }
@@ -1004,12 +1178,22 @@ public final class RideEngine: ObservableObject {
             let leftRising = (keyboardLeftRising || clickLeftRising) && !prevLeft
             let rightRising = (keyboardRightRising || clickRightRising) && !prevRight
 
-            if left && right && (leftRising || rightRising) {
-                setSkyBankTrimNotch(0, at: now, showFeedback: true)
-            } else if leftRising && !right {
-                setSkyBankTrimNotch(skyBankTrimNotch - 1, at: now, showFeedback: true)
-            } else if rightRising && !left {
-                setSkyBankTrimNotch(skyBankTrimNotch + 1, at: now, showFeedback: true)
+            if visualStyle == .skyIslands {
+                if left && right && (leftRising || rightRising) {
+                    setSkyBankTrimNotch(0, at: now, showFeedback: true)
+                } else if leftRising && !right {
+                    setSkyBankTrimNotch(skyBankTrimNotch - 1, at: now, showFeedback: true)
+                } else if rightRising && !left {
+                    setSkyBankTrimNotch(skyBankTrimNotch + 1, at: now, showFeedback: true)
+                }
+            } else if visualStyle == .kelpWorld {
+                if left && right && (leftRising || rightRising) {
+                    setKelpBankTrimNotch(0, at: now, showFeedback: true)
+                } else if leftRising && !right {
+                    setKelpBankTrimNotch(kelpBankTrimNotch - 1, at: now, showFeedback: true)
+                } else if rightRising && !left {
+                    setKelpBankTrimNotch(kelpBankTrimNotch + 1, at: now, showFeedback: true)
+                }
             }
         } else {
             let next: Float
@@ -1081,6 +1265,66 @@ public final class RideEngine: ObservableObject {
     private func refreshSkyWorkoutCueLookaheadIfActive() {
         guard visualStyle == .skyIslands else { return }
         skyWorkoutCueState = skyWorkoutCueController.currentStateWithRefreshedLookahead(
+            course: course,
+            elapsed: elapsed,
+            distance: rideDistanceMeters,
+            ergControlMode: ergControlMode,
+            effectiveSpeedMS: skyWorkoutCueReferenceSpeedMS(),
+            ftp: ftp,
+            intensityBias: intensityBias,
+            isExtendedRide: isExtendedRide
+        )
+    }
+
+    /// Lazily returns the deterministic Kelp World ocean field keyed by `course.workout.id` (invariant to FTP/weight edits).
+    @discardableResult
+    package func ensureKelpOceanField() -> KelpOceanField {
+        let key = course.workout.id
+        if let cached = kelpOceanFieldCache, cached.workoutID == key {
+            return cached.field
+        }
+        let generated = KelpOceanField.generate(for: course)
+        kelpOceanFieldCache = (key, generated)
+        return generated
+    }
+
+    private func resetKelpSwimIfActive() {
+        kelpSwimResumedAt = nil
+        kelpBankTrimNotch = 0
+        resetKelpBankTimeline()
+        guard visualStyle == .kelpWorld else {
+            kelpSwimState = .default
+            kelpWorkoutCueState = .default
+            return
+        }
+        kelpVisualClockOrigin = visualClock
+        let field = ensureKelpOceanField()
+        kelpSwimController.reset(field: field)
+        kelpSwimState = kelpSwimController.makeRenderState()
+        snapKelpWorkoutCueIfActive(resetWispPhase: true)
+    }
+
+    private func snapKelpWorkoutCueIfActive(resetWispPhase: Bool = false) {
+        guard visualStyle == .kelpWorld else {
+            kelpWorkoutCueState = .default
+            return
+        }
+        kelpWorkoutCueState = kelpWorkoutCueController.snap(
+            course: course,
+            elapsed: elapsed,
+            distance: rideDistanceMeters,
+            ergControlMode: ergControlMode,
+            effectiveSpeedMS: skyWorkoutCueReferenceSpeedMS(),
+            ftp: ftp,
+            intensityBias: intensityBias,
+            isExtendedRide: isExtendedRide,
+            resetWispPhase: resetWispPhase
+        )
+    }
+
+    private func refreshKelpWorkoutCueLookaheadIfActive() {
+        guard visualStyle == .kelpWorld else { return }
+        kelpWorkoutCueState = kelpWorkoutCueController.currentStateWithRefreshedLookahead(
             course: course,
             elapsed: elapsed,
             distance: rideDistanceMeters,
@@ -1175,6 +1419,8 @@ public final class RideEngine: ObservableObject {
     /// always spawn in clear sunny air and controller/renderer/shadows share one identical cloud clock.
     private var skyVisualClockOrigin: Double = 0
     private var activeSkyWorldTime: Double { max(0.0, visualClock - skyVisualClockOrigin) }
+    private var kelpVisualClockOrigin: Double = 0
+    private var activeKelpWorldTime: Double { max(0.0, visualClock - kelpVisualClockOrigin) }
     /// Seconds spent at zero pedaling (cadence < 5 RPM & power < 15 W) while in live Bluetooth mode.
     private var zeroPedalDuration: TimeInterval = 0
     /// Smooth 1.0 -> 0.0 deceleration factor while coasting to a stop (and 0.0 -> 1.0 smooth takeoff on resume).
@@ -1303,6 +1549,10 @@ public final class RideEngine: ObservableObject {
                 ? userDefaults.bool(forKey: Self.legacyIncludePrehistoricKey)
                 : true
             self.wildlifeDensities = .uniform(legacyDensity, includePrehistoric: legacyPre)
+        }
+        if let data = userDefaults.data(forKey: Self.kelpFaunaDensitiesDefaultsKey),
+           let decoded = try? JSONDecoder().decode(KelpFaunaDensitySettings.self, from: data) {
+            self.kelpFaunaDensities = decoded
         }
         if userDefaults.object(forKey: Self.sectionMarkerStyleDefaultsKey) != nil,
            let savedMarker = SectionMarkerStyle(rawValue: userDefaults.integer(forKey: Self.sectionMarkerStyleDefaultsKey)) {
@@ -1873,6 +2123,7 @@ public final class RideEngine: ObservableObject {
         lastTickDate = Date()
         updateDerivedState()
         resetSkyFlightIfActive()
+        resetKelpSwimIfActive()
         syncAudioCueBaseline()
         softErgController.resetForSegment(targetWatts: targetWatts)
         syncSoftErgPublishedState()
@@ -2040,6 +2291,7 @@ public final class RideEngine: ObservableObject {
         activityRecorder.writeRecoveryCheckpoint(cp, sync: true)
         updateDerivedState()
         resetSkyFlightIfActive()
+        resetKelpSwimIfActive()
         if isLegacyPrePhysicsCheckpoint {
             activityRecorder.rebaseAltitude(to: currentElevationMeters)
         }
@@ -2086,7 +2338,9 @@ public final class RideEngine: ObservableObject {
         }
         lastTickDate = Date()
         resetSkyBankTimeline()
+        resetKelpBankTimeline()
         skyFlightController.resetCadenceSmoothing()
+        kelpSwimController.resetCadenceSmoothing()
         updateDerivedState()
     }
 
@@ -2114,6 +2368,7 @@ public final class RideEngine: ObservableObject {
                     cadenceRPM = 0
                 }
                 skyFlightController.resetCadenceSmoothing()
+                kelpSwimController.resetCadenceSmoothing()
                 let now = Date()
                 recordActivityTick(now: now, dt: 0.001, isActive: false)
                 flushRecoveryCheckpoint(now: now, sync: false)
@@ -2124,6 +2379,7 @@ public final class RideEngine: ObservableObject {
         }
         lastTickDate = Date()
         resetSkyBankTimeline()
+        resetKelpBankTimeline()
         updateDerivedState()
     }
 
@@ -2156,6 +2412,7 @@ public final class RideEngine: ObservableObject {
         recomputeElevationGain(upTo: min(elapsed, currentWorkout.totalDuration))
         updateDerivedState()
         snapSkyWorkoutCueIfActive()
+        snapKelpWorkoutCueIfActive()
         syncAudioCueBaseline()
         softErgController.resetForSegment(targetWatts: targetWatts)
         syncSoftErgPublishedState()
@@ -2311,6 +2568,7 @@ public final class RideEngine: ObservableObject {
 
         updateDerivedState()
         refreshSkyWorkoutCueLookaheadIfActive()
+        refreshKelpWorkoutCueLookaheadIfActive()
         // Rebase recorder altitude baseline so rebuilding geometry mid-ride never logs fictitious FIT ascent.
         // Open-3D Sky Islands is keyed solely by workout ID, so physics-profile edits preserve live flight position & bank.
         activityRecorder.rebaseAltitude(to: currentElevationMeters)
@@ -2419,8 +2677,11 @@ public final class RideEngine: ObservableObject {
 
         let effectiveCadence = effectivelyPaused ? 0.0 : cadenceRPM
         let skyWorldTime = activeSkyWorldTime
+        let kelpWorldTime = activeKelpWorldTime
         let snapshotSkyFlight: SkyFlightRenderState
         let snapshotSkyWorkoutCue: SkyWorkoutCueState
+        let snapshotKelpSwim: KelpSwimRenderState
+        let snapshotKelpWorkoutCue: SkyWorkoutCueState
         if visualStyle == .skyIslands {
             let field = ensureSkyIslandsField()
             let skyStart = max(lastTickDate, skyFlightResumedAt ?? lastTickDate)
@@ -2487,9 +2748,76 @@ public final class RideEngine: ObservableObject {
             }
             preview.setBankTrimNotch(activeAtPreview)
             snapshotSkyFlight = preview.makeRenderState()
+            snapshotKelpSwim = .default
+            snapshotKelpWorkoutCue = .default
+        } else if visualStyle == .kelpWorld {
+            let field = ensureKelpOceanField()
+            let kelpStart = max(lastTickDate, kelpSwimResumedAt ?? lastTickDate)
+            let kelpDtSinceTick = effectivelyPaused ? 0.0 : max(0, min(0.25, now.timeIntervalSince(kelpStart)))
+            let liveExtended: Bool = (ergControlMode == .softERG)
+                ? (liveDistance >= course.workoutEndDistance && course.workoutEndDistance > 1.0)
+                : (liveElapsed >= currentWorkout.totalDuration && currentWorkout.totalDuration > 0)
+            let cueRefSpeed: Double = (ergControlMode == .softERG)
+                ? max(CyclingPhysics.minimumSpeedMS, liveRoadSpeedMS > 0.5 ? liveRoadSpeedMS : s.speed)
+                : max(CyclingPhysics.minimumSpeedMS, effectiveSpeedMS > 0.5 ? effectiveSpeedMS : s.speed)
+            var cuePreview = kelpWorkoutCueController
+            snapshotKelpWorkoutCue = cuePreview.step(
+                dt: Float(kelpDtSinceTick * speedMultiplier),
+                isPaused: effectivelyPaused,
+                course: course,
+                elapsed: liveElapsed,
+                distance: liveDistance,
+                ergControlMode: ergControlMode,
+                effectiveSpeedMS: cueRefSpeed,
+                ftp: ftp,
+                intensityBias: intensityBias,
+                isExtendedRide: liveExtended
+            )
+            let previewSwimSpeed = KelpSwimController.kelpSwimSpeedMS(
+                roadSpeedMS: Float(effectiveSpeedMS),
+                workoutEffort: snapshotKelpWorkoutCue.workoutEffort,
+                transitionSwell: snapshotKelpWorkoutCue.transitionSwell
+            )
+            var preview = kelpSwimController
+            if !effectivelyPaused && kelpDtSinceTick > 0 {
+                stepKelpSwimWithTransitions(
+                    controller: &preview,
+                    startDate: kelpStart,
+                    endDate: kelpStart.addingTimeInterval(kelpDtSinceTick),
+                    totalScaledDt: Float(kelpDtSinceTick * speedMultiplier),
+                    baseForwardSpeedMS: previewSwimSpeed,
+                    isPaused: false,
+                    field: field,
+                    cadenceRPM: effectiveCadence,
+                    powerWatts: currentWatts,
+                    ftpWatts: ftp,
+                    preferredCadenceRPM: softErgPreferredCadence,
+                    standingThresholdRPM: standingCadenceThresholdRPM
+                )
+            }
+            var activeAtPreview = kelpBankNotchAtTickStart
+            if pendingKelpBankTransitions.isEmpty {
+                activeAtPreview = kelpBankTrimNotch
+            } else {
+                for transition in pendingKelpBankTransitions where transition.date <= now {
+                    activeAtPreview = transition.notch
+                }
+            }
+            preview.setBankTrimNotch(activeAtPreview)
+            snapshotKelpSwim = preview.makeRenderState()
+            snapshotSkyFlight = .default
+            snapshotSkyWorkoutCue = .default
         } else {
             snapshotSkyFlight = .default
             snapshotSkyWorkoutCue = .default
+            snapshotKelpSwim = .default
+            snapshotKelpWorkoutCue = .default
+        }
+        let snapshotVisualTime: Double
+        switch visualStyle {
+        case .skyIslands: snapshotVisualTime = skyWorldTime
+        case .kelpWorld: snapshotVisualTime = kelpWorldTime
+        case .forestValley, .alpineHigh, .riverValley: snapshotVisualTime = visualClock
         }
         return RideRenderSnapshot(
             elapsed: liveElapsed,
@@ -2504,7 +2832,7 @@ public final class RideEngine: ObservableObject {
             zone: currentZone,
             style: visualStyle,
             isPaused: effectivelyPaused,
-            visualTime: visualStyle == .skyIslands ? skyWorldTime : visualClock,
+            visualTime: snapshotVisualTime,
             wildlifeDensities: wildlifeDensities,
             sectionMarkerStyle: sectionMarkerStyle,
             ergControlMode: ergControlMode,
@@ -2516,6 +2844,9 @@ public final class RideEngine: ObservableObject {
             unitSystem: unitSystem,
             skyFlight: snapshotSkyFlight,
             skyWorkoutCue: snapshotSkyWorkoutCue,
+            kelpSwim: snapshotKelpSwim,
+            kelpWorkoutCue: snapshotKelpWorkoutCue,
+            kelpFaunaDensities: kelpFaunaDensities,
             skyCurrentsProminence: skyCurrentsProminence,
             standingCadenceThresholdRPM: standingCadenceThresholdRPM
         )
@@ -2525,6 +2856,7 @@ public final class RideEngine: ObservableObject {
         stopClock()
         lastTickDate = Date()
         resetSkyBankTimeline()
+        resetKelpBankTimeline()
         timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.clockTick()
@@ -2560,6 +2892,19 @@ public final class RideEngine: ObservableObject {
                 : now.addingTimeInterval(-dt)
         }
         let skyEndDate = skyStartDate.addingTimeInterval(skyDt)
+        let kelpStartDate: Date
+        let kelpDt: TimeInterval
+        if let resumedAt = kelpSwimResumedAt {
+            kelpDt = max(0, min(dt, now.timeIntervalSince(max(lastTickDate, resumedAt))))
+            kelpStartDate = now.addingTimeInterval(-kelpDt)
+            kelpSwimResumedAt = nil
+        } else {
+            kelpDt = dt
+            kelpStartDate = (now.timeIntervalSince(lastTickDate) >= dt - 1e-6)
+                ? lastTickDate
+                : now.addingTimeInterval(-dt)
+        }
+        let kelpEndDate = kelpStartDate.addingTimeInterval(kelpDt)
         lastTickDate = now
 
         // Stale BLE telemetry watchdog: if the trainer stops sending power/cadence packets for >= 4.5 s,
@@ -2584,6 +2929,7 @@ public final class RideEngine: ObservableObject {
             } else {
                 coastFactor = 0.0
                 skyFlightController.resetCadenceSmoothing()
+                kelpSwimController.resetCadenceSmoothing()
                 refreshPausedSkyCloudTelemetry()
                 recordActivityTick(now: now, dt: dt, isActive: false)
                 return
@@ -2592,6 +2938,7 @@ public final class RideEngine: ObservableObject {
         guard isPlaying else {
             coastFactor = 0.0
             skyFlightController.resetCadenceSmoothing()
+            kelpSwimController.resetCadenceSmoothing()
             refreshPausedSkyCloudTelemetry()
             recordActivityTick(now: now, dt: dt, isActive: false)
             return
@@ -2621,6 +2968,7 @@ public final class RideEngine: ObservableObject {
                     liveRoadSpeedMS = 0.0
                     softErgCoastStartSpeedMS = nil
                     skyFlightController.resetCadenceSmoothing()
+                    kelpSwimController.resetCadenceSmoothing()
                     refreshPausedSkyCloudTelemetry()
                     updateDerivedState()
                     recordActivityTick(now: now, dt: dt, isActive: false)
@@ -2771,6 +3119,53 @@ public final class RideEngine: ObservableObject {
                 workoutEffort: cueState.workoutEffort,
                 transitionSwell: cueState.transitionSwell
             )
+        } else if visualStyle == .kelpWorld {
+            let field = ensureKelpOceanField()
+            let scaledDt = Float(dt * speedMultiplier)
+            let swimDt = Float(kelpDt * speedMultiplier)
+            let distDelta = max(0.0, currentDistanceMeters - prevDistanceMeters)
+            let didAdvanceThisTick = distDelta > 1e-4
+            let baseRoadSpeedMS: Float
+            if !isEffectivelyPaused {
+                baseRoadSpeedMS = Float(currentSpeedKmh / 3.6)
+            } else if didAdvanceThisTick && scaledDt > 1e-5 {
+                baseRoadSpeedMS = Float(distDelta / Double(scaledDt))
+            } else {
+                baseRoadSpeedMS = 0.0
+            }
+            let kelpIsPaused = isEffectivelyPaused && !didAdvanceThisTick
+            let cueState = kelpWorkoutCueController.step(
+                dt: swimDt,
+                isPaused: kelpIsPaused,
+                course: course,
+                elapsed: elapsed,
+                distance: rideDistanceMeters,
+                ergControlMode: ergControlMode,
+                effectiveSpeedMS: skyWorkoutCueReferenceSpeedMS(),
+                ftp: ftp,
+                intensityBias: intensityBias,
+                isExtendedRide: isExtendedRide
+            )
+            kelpWorkoutCueState = cueState
+            let baseSwimSpeedMS = KelpSwimController.kelpSwimSpeedMS(
+                roadSpeedMS: baseRoadSpeedMS,
+                workoutEffort: cueState.workoutEffort,
+                transitionSwell: cueState.transitionSwell
+            )
+            stepKelpSwimWithTransitions(
+                controller: &kelpSwimController,
+                startDate: kelpStartDate,
+                endDate: kelpEndDate,
+                totalScaledDt: swimDt,
+                baseForwardSpeedMS: baseSwimSpeedMS,
+                isPaused: kelpIsPaused,
+                field: field,
+                cadenceRPM: kelpIsPaused ? 0.0 : cadenceRPM,
+                powerWatts: currentWatts,
+                ftpWatts: ftp,
+                preferredCadenceRPM: softErgPreferredCadence,
+                standingThresholdRPM: standingCadenceThresholdRPM
+            )
         }
         if !pendingSkyBankTransitions.isEmpty {
             var activeAtNow = skyBankNotchAtTickStart
@@ -2782,9 +3177,22 @@ public final class RideEngine: ObservableObject {
         } else {
             skyBankNotchAtTickStart = skyBankTrimNotch
         }
+        if !pendingKelpBankTransitions.isEmpty {
+            var activeAtNow = kelpBankNotchAtTickStart
+            for transition in pendingKelpBankTransitions where transition.date <= now {
+                activeAtNow = transition.notch
+            }
+            pendingKelpBankTransitions.removeAll { $0.date <= now }
+            kelpBankNotchAtTickStart = pendingKelpBankTransitions.isEmpty ? kelpBankTrimNotch : activeAtNow
+        } else {
+            kelpBankNotchAtTickStart = kelpBankTrimNotch
+        }
         if visualStyle == .skyIslands {
             skyFlightController.setBankTrimNotch(skyBankNotchAtTickStart)
             skyFlightState = skyFlightController.makeRenderState()
+        } else if visualStyle == .kelpWorld {
+            kelpSwimController.setBankTrimNotch(kelpBankNotchAtTickStart)
+            kelpSwimState = kelpSwimController.makeRenderState()
         }
         evaluateIntervalAudioCues(wasExtended: wasExtended, dt: dt, speedMultiplier: speedMultiplier)
         let isActivelyRecording: Bool
@@ -3068,7 +3476,7 @@ public final class RideEngine: ObservableObject {
             if seg.id + 1 < currentWorkout.intervals.count {
                 let next = currentWorkout.intervals[seg.id + 1]
                 let nextW = max(30, Int((next.startPowerFraction * ftp * intensityBias).rounded()))
-                if visualStyle == .skyIslands {
+                if visualStyle.usesFree3DNavigation {
                     let nextZone = PowerZone.from(ftpFraction: max(floorFrac, next.startPowerFraction * intensityBias))
                     nextIntervalSummary = "\(next.name) · \(nextW)W · \(nextZone.label)"
                 } else {
@@ -3101,7 +3509,7 @@ public final class RideEngine: ObservableObject {
             if info.index + 1 < currentWorkout.intervals.count {
                 let next = currentWorkout.intervals[info.index + 1]
                 let nextW = max(30, Int((next.startPowerFraction * ftp * intensityBias).rounded()))
-                if visualStyle == .skyIslands {
+                if visualStyle.usesFree3DNavigation {
                     let nextZone = PowerZone.from(ftpFraction: max(floorFrac, next.startPowerFraction * intensityBias))
                     nextIntervalSummary = "\(next.name) · \(nextW)W · \(nextZone.label)"
                 } else {

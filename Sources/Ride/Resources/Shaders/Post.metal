@@ -10,7 +10,7 @@ struct TAAParams {
     float4x4 riderReprojMatrix;  // camera-relative articulated rider/bike reprojection
     float2 texelSize;
     float blendFactor;           // 0.14 normal, 1.0 on history reset
-    float _pad;
+    float deformingRiderClip;    // 1.0 in Kelp World (tighter variance clip on flapping manta wings), 0.0 otherwise
 };
 
 struct BloomParams {
@@ -79,7 +79,8 @@ fragment float4 gtaoFragment(
 
     float3 P = reconstructCamRelFromDepth(in.uv, dC, p.invViewProjection);
     float viewDist = length(P);
-    if (viewDist > 195.0) {
+    float maxAODist = (int(round(p.projAndStyle.w)) == 4) ? 72.0 : 195.0;
+    if (viewDist > maxAODist) {
         return float4(1.0, viewDist, 0.0, 1.0);
     }
     float3 V = -P / max(viewDist, 1e-4);
@@ -182,7 +183,8 @@ fragment float4 gtaoBlurFragment(
     constexpr sampler ptSamp(coord::normalized, filter::nearest, address::clamp_to_edge);
     float2 center = rawAO.sample(ptSamp, in.uv).rg;
     float centerDist = center.y;
-    if (centerDist > 195.0) {
+    float maxAODist = (int(round(p.projAndStyle.w)) == 4) ? 72.0 : 195.0;
+    if (centerDist > maxAODist) {
         return float4(1.0, centerDist, 0.0, 1.0);
     }
 
@@ -233,15 +235,19 @@ fragment float4 ssLightingCompositeFragment(
     // Dedicated R8Unorm water mask (0.0 = solid/rider/sky, 0.5 = river, 1.0 = calm tarn)
     float wmRaw = waterMaskTex.sample(ptSamp, in.uv).r;
     float nonRiderEdge = smoothstep(0.88, 0.98, riderAlpha);
-    bool isSkyIslandsStyle = (int(round(p.projAndStyle.w)) == 3);
-    float waterMask = isSkyIslandsStyle ? 0.0 : (smoothstep(0.08, 0.45, wmRaw) * nonRiderEdge);
+    int ssStyle = int(round(p.projAndStyle.w));
+    bool isSkyIslandsStyle = (ssStyle == 3);
+    bool isKelpWorldStyle = (ssStyle == 4);
+    float waterMask = (isSkyIslandsStyle || isKelpWorldStyle) ? 0.0 : (smoothstep(0.08, 0.45, wmRaw) * nonRiderEdge);
     bool isRider = (riderAlpha < 0.90);
 
     float3 P = reconstructCamRelFromDepth(in.uv, dC, p.invViewProjection);
     float viewDist = length(P);
 
     // 1. Apply depth-aware bilateral upsampled GTAO on non-water geometry (eliminates silhouette dark halos!)
-    if (waterMask < 0.85 && viewDist < 195.0) {
+    //    In Kelp World, fade GTAO tightly over 28..72 m so mid/far Beer-Lambert underwater scatter stays clean and luminous.
+    float maxAODist = isKelpWorldStyle ? 72.0 : 195.0;
+    if (waterMask < 0.85 && viewDist < maxAODist) {
         float2 aoDim = float2(float(aoTex.get_width()), float(aoTex.get_height()));
         float2 aoInvDim = 1.0 / max(aoDim, float2(1.0));
         float2 aoCoord = in.uv * aoDim - 0.5;
@@ -268,7 +274,8 @@ fragment float4 ssLightingCompositeFragment(
         // Multi-bounce colored AO preserves natural saturation and avoids dirty grey shadows in sunlight
         float3 aCol = clamp(col * 0.45, float3(0.02), float3(0.85));
         float3 multiBounceAO = (ao + aCol * (1.0 - ao) * ao * 0.65);
-        float aoStrength = isRider ? 0.40 : 0.76;
+        float kelpDistFade = isKelpWorldStyle ? (1.0 - smoothstep(28.0, 72.0, viewDist)) : 1.0;
+        float aoStrength = (isRider ? 0.40 : 0.76) * kelpDistFade;
         float luma = dot(col, float3(0.2126, 0.7152, 0.0722));
         float sunProtect = 1.0 - smoothstep(0.45, 2.20, luma) * 0.32;
         float3 aoFactor = mix(float3(1.0), multiBounceAO, aoStrength * sunProtect * (1.0 - waterMask));
@@ -553,8 +560,10 @@ fragment float4 taaResolveFragment(
     }
     float3 mean = m1 * (1.0 / 9.0);
     float3 sigma = sqrt(max(m2 * (1.0 / 9.0) - mean * mean, float3(0.0)));
-    float3 aabbMin = min(currYCoCg, max(minC, mean - sigma * 1.35));
-    float3 aabbMax = max(currYCoCg, min(maxC, mean + sigma * 1.35));
+    bool tightenDeformingRider = (p.deformingRiderClip > 0.5) && isRiderPixel;
+    float sigmaScale = tightenDeformingRider ? 0.85 : 1.35;
+    float3 aabbMin = min(currYCoCg, max(minC, mean - sigma * sigmaScale));
+    float3 aabbMax = max(currYCoCg, min(maxC, mean + sigma * sigmaScale));
 
     float3 histYCoCg = clipToAABB(aabbMin, aabbMax, rgbToYCoCg(karisToTone(histRaw)));
 
@@ -562,6 +571,9 @@ fragment float4 taaResolveFragment(
     //    faster response on high-velocity foreground motion (near asphalt & rider) for zero smear.
     float pixelVel = length(velocity / max(p.texelSize, float2(1e-6)));
     float alpha = mix(p.blendFactor, min(0.38, p.blendFactor * 2.6), smoothstep(0.5, 18.0, pixelVel));
+    if (tightenDeformingRider) {
+        alpha = max(alpha, 0.38);
+    }
     float3 blendedYCoCg = mix(histYCoCg, currYCoCg, alpha);
     float3 blendedRGB = max(yCoCgToRGB(blendedYCoCg), float3(0.0));
     return float4(sanitizeHDR(karisFromTone(blendedRGB), 32.0), 1.0);
