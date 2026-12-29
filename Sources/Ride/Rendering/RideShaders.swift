@@ -31,7 +31,8 @@ public enum RideShaders {
         "SkyEffects", // waterfalls, thermals, jet streams and wing sails
         "KelpCommon", // underwater optics, Beer-Lambert scattering, caustics & KelpUniforms
         "KelpSky", // Snell's window overhead ocean surface & pelagic backdrop
-        "KelpWorld" // 4-biome underwater seabed, magma fissures & shadow vertex shader
+        "KelpWorld", // 4-biome underwater seabed, arches, chimneys, manta ray & shadow vertex shader
+        "KelpEffects" // translucent hydrothermal plumes, downwellings, jet currents, wingtip bubbles & workout forecast
     ].map { $0 + ".metal" }
 
     public static let source: String = {

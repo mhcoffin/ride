@@ -207,5 +207,123 @@ final class KelpWorldRenderTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(lowCam.camPos.y, camFloor + KelpOceanField.seabedChordMargin + 1.0)
         let rearStandoff = simd_dot(lowMantaPos - lowCam.camPos, fwd)
         XCTAssertGreaterThanOrEqual(rearStandoff, 5.19, "Chase camera must preserve >= 5.2 m rear standoff to clear whip tail")
+
+        // 3. Beneath an arch lintel & beside a volcanic chimney: camera must stay strictly outside all solid capsules/cones!
+        let arch = field.arches[0]
+        let underLintelPos = SIMD3<Float>(arch.centerXZ.x, arch.crownUndersideY - 3.5, arch.centerXZ.y)
+        let archCam = renderer.kelpRenderer.computeKelpChaseCamera(
+            mantaPosition: underLintelPos,
+            mantaForward: fwd, mantaRight: right,
+            bankAngle: 0.0, pitchAngle: 0.0,
+            field: field, frameDelta: nil
+        )
+        let archObs = field.evaluateSolidObstacleClearance(at: archCam.camPos, queryRadius: 0.80)
+        XCTAssertGreaterThanOrEqual(archObs.signedClearance, -0.05, "Chase camera under arch lintel must stay clear of solid arch rock")
+
+        let chimney = field.chimneys[0]
+        // Direct head-on behind-chimney test (camera lands dead-center inside chimney shaft!)
+        let behindChimneyPos = SIMD3<Float>(chimney.baseXZ.x, chimney.baseY + chimney.height * 0.5, chimney.baseXZ.y - 3.8)
+        let chimCam = renderer.kelpRenderer.computeKelpChaseCamera(
+            mantaPosition: behindChimneyPos,
+            mantaForward: fwd, mantaRight: right,
+            bankAngle: 0.0, pitchAngle: 0.0,
+            field: field, frameDelta: nil
+        )
+        let chimObs = field.evaluateSolidObstacleClearance(at: chimCam.camPos, queryRadius: 0.85)
+        XCTAssertGreaterThanOrEqual(chimObs.signedClearance, -0.02, "Chase camera directly behind volcanic chimney must exit cleanly (got \(chimObs.signedClearance))")
+        let chimRearStandoff = simd_dot(behindChimneyPos - chimCam.camPos, fwd)
+        XCTAssertGreaterThanOrEqual(chimRearStandoff, 5.19, "Chimney-deflected chase camera must preserve >= 5.2 m whip-tail standoff")
+
+        // 4. 60 fps arch-exit smoothness: camera eases smoothly out of lintel duck without a single-frame +2 m snap!
+        _ = renderer.kelpRenderer.computeKelpChaseCamera(
+            mantaPosition: underLintelPos,
+            mantaForward: fwd, mantaRight: right,
+            bankAngle: 0.0, pitchAngle: 0.0,
+            field: field, frameDelta: nil
+        )
+        var prevCamY = archCam.camPos.y
+        for i in 1...40 {
+            let p = SIMD3<Float>(arch.centerXZ.x, arch.crownUndersideY - 3.5, arch.centerXZ.y - Float(i) * 0.5)
+            let c = renderer.kelpRenderer.computeKelpChaseCamera(
+                mantaPosition: p,
+                mantaForward: fwd, mantaRight: right,
+                bankAngle: 0.0, pitchAngle: 0.0,
+                field: field, frameDelta: 1.0 / 60.0
+            )
+            XCTAssertLessThan(abs(c.camPos.y - prevCamY), 0.45, "60 fps arch-exit chase camera must ease smoothly without vertical pop")
+            prevCamY = c.camPos.y
+        }
+    }
+
+    func testKelpPhase2MantaArchChimneyCurrentsAndDeformingWingTAARender() throws {
+        guard let renderer = MetalRideRenderer(engine: nil, loadCustomAssets: false) else {
+            throw XCTSkip("Metal GPU unavailable in this test environment")
+        }
+        let course = CourseGenerator.generate(from: .arcadeShowcase)
+        let field = KelpOceanField.generate(for: course)
+        let sample = course.sample(atDistance: 40.0)
+        let cue = SkyWorkoutCueState.evaluate(
+            course: course,
+            elapsed: 110.0,
+            distance: sample.distance,
+            ergControlMode: .strictERG,
+            effectiveSpeedMS: 9.0,
+            ftp: 260,
+            intensityBias: 1.0,
+            isExtendedRide: false
+        )
+
+        // Frame manta ray gliding toward the opening-vista coral arch with active workout forecast & wingtip trails
+        var ctrl = KelpSwimController()
+        ctrl.reset(field: field, startXZ: SIMD2<Float>(0, -138.0), headingRadians: 0.0, initialY: -22.0)
+        ctrl.setBankTrimNotch(1)
+
+        var lastImg: NSImage?
+        for step in 0..<5 {
+            ctrl.step(dt: 0.05, baseForwardSpeedMS: 10.5, isPaused: false, field: field, cadenceRPM: 92, powerWatts: 250, ftpWatts: 260)
+            let snap = RideRenderSnapshot(
+                elapsed: 110.0 + Double(step) * 0.05,
+                distance: sample.distance + Double(step) * 0.5,
+                physicalElevation: sample.physicalElevation,
+                grade: sample.grade,
+                speedMS: 10.5,
+                targetWatts: 250,
+                actualWatts: 250,
+                ftp: 260,
+                cadenceRPM: 92,
+                zone: .vo2Max,
+                style: .kelpWorld,
+                isPaused: false,
+                visualTime: 8.0 + Double(step) * 0.05,
+                renderPerformance: .high,
+                kelpSwim: ctrl.makeRenderState(),
+                kelpWorkoutCue: cue
+            )
+            lastImg = try XCTUnwrap(
+                renderer.renderSnapshot(course: course, snapshot: snap, width: 640, height: 360, enableTAA: true),
+                "Phase 2 Kelp World TAA frame \(step) must render cleanly"
+            )
+        }
+        let stats = try XCTUnwrap(sampleStats(from: try XCTUnwrap(lastImg)))
+        XCTAssertGreaterThan(stats.nonZeroFrac, 0.92)
+        XCTAssertGreaterThan(stats.meanB, stats.meanR * 1.05)
+
+        // Forecast ribbon continuity across `t = 2π / 3.4` (~1.847996 s) with TAA disabled (zero phase-wrap brightness snap!)
+        let wrapT = (Double.pi * 2.0) / 3.4
+        func renderRibbonAt(_ t: Double) throws -> NSImage {
+            let snap = RideRenderSnapshot(
+                elapsed: 110.0, distance: sample.distance, physicalElevation: sample.physicalElevation,
+                grade: sample.grade, speedMS: 10.5, targetWatts: 250, actualWatts: 250, ftp: 260, cadenceRPM: 92,
+                zone: .vo2Max, style: .kelpWorld, isPaused: false, visualTime: t,
+                renderPerformance: .high, kelpSwim: ctrl.makeRenderState(), kelpWorkoutCue: cue
+            )
+            return try XCTUnwrap(renderer.renderSnapshot(course: course, snapshot: snap, width: 320, height: 180, enableTAA: false))
+        }
+        let r0 = try renderRibbonAt(wrapT - 0.003)
+        let r1 = try renderRibbonAt(wrapT - 0.001)
+        let r2 = try renderRibbonAt(wrapT + 0.001)
+        let baseDiff = try XCTUnwrap(meanAbsRGBDiff(r0, r1))
+        let crossDiff = try XCTUnwrap(meanAbsRGBDiff(r1, r2))
+        XCTAssertLessThan(crossDiff, max(0.08, baseDiff * 3.0), "Forecast ribbon crest phase must stay continuous across t = 2π/3.4 (base=\(baseDiff), cross=\(crossDiff))")
     }
 }

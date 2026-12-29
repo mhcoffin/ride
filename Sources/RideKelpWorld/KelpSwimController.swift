@@ -264,18 +264,30 @@ package struct KelpSwimController: Sendable {
         shearIntensity = 0.0
         shearDirection = 0.0
 
-        let spawnXZ = KelpOceanField.wrapXZ(startXZ)
+        var spawnXZ = KelpOceanField.wrapXZ(startXZ)
         let fwd3 = Self.forwardVector(forHeading: headingRadians)
         let right3 = Self.rightVector(forHeading: headingRadians)
         let fwd2 = SIMD2<Float>(fwd3.x, fwd3.z)
         let right2 = SIMD2<Float>(right3.x, right3.z)
 
         let vHalf = Self.verticalHalfExtent(bankAngle: 0.0, pitchAngle: 0.0)
-        let floorY = field.conservativeFloorY(atWorldXZ: spawnXZ, wingRadius: Self.mantaClearanceWingRadius, forwardXZ: fwd2, rightXZ: right2)
+        var floorY = field.conservativeFloorY(atWorldXZ: spawnXZ, wingRadius: Self.mantaClearanceWingRadius, forwardXZ: fwd2, rightXZ: right2)
         let minAllowedY = max(KelpOceanField.abyssFloorY, floorY + vHalf + 0.5)
         let maxAllowedY = Self.maxSwimY(bankAngle: 0.0, pitchAngle: 0.0)
         let desiredY = initialY.isFinite ? initialY : KelpOceanField.defaultSpawnY
-        let clampedY = max(minAllowedY, min(maxAllowedY, desiredY))
+        var clampedY = max(minAllowedY, min(maxAllowedY, desiredY))
+
+        // Guarantee spawn is strictly clear of freestanding arches and volcanic chimneys
+        for _ in 0..<6 {
+            let pos = SIMD3<Float>(spawnXZ.x, clampedY, spawnXZ.y)
+            let obs = field.evaluateSolidObstacleClearance(at: pos, queryRadius: Self.mantaClearanceWingRadius + 0.6)
+            guard obs.signedClearance < 0.25 else { break }
+            let push = obs.outwardNormal * (0.45 - obs.signedClearance)
+            spawnXZ = KelpOceanField.wrapXZ(spawnXZ + SIMD2<Float>(push.x, push.z))
+            floorY = field.conservativeFloorY(atWorldXZ: spawnXZ, wingRadius: Self.mantaClearanceWingRadius, forwardXZ: fwd2, rightXZ: right2)
+            let minY = max(KelpOceanField.abyssFloorY, floorY + vHalf + 0.5)
+            clampedY = max(minY, min(maxAllowedY, clampedY + push.y))
+        }
 
         worldPosition = SIMD3<Float>(spawnXZ.x, clampedY, spawnXZ.y)
         lastSeabedClearanceMeters = max(0.0, clampedY - floorY)
@@ -364,6 +376,13 @@ package struct KelpSwimController: Sendable {
         preferredCadenceRPM: Double,
         standingThresholdRPM: Double
     ) {
+        // 0. Ocean Jet Currents: accelerate visual swim speed smoothly without altering ERG or workout timers
+        let jetEval = field.evaluateJetCurrent(at: worldPosition)
+        let jetRate: Float = jetEval.speedMultiplier > currentSpeedMultiplier ? 2.8 : 1.35
+        currentSpeedMultiplier += (jetEval.speedMultiplier - currentSpeedMultiplier) * (1.0 - exp(-clampedDt * jetRate))
+        currentIntensity += (jetEval.intensity - currentIntensity) * (1.0 - exp(-clampedDt * 4.0))
+        if jetEval.intensity < 1e-4 && currentIntensity < 1e-4 { currentIntensity = 0.0 }
+
         let effectiveSpeed = baseForwardSpeedMS * currentSpeedMultiplier
 
         // 1. Cascaded 1st-order filter + 2nd-order critically-damped roll spring (silky S-curve bank onset, zero overshoot)
@@ -407,13 +426,16 @@ package struct KelpSwimController: Sendable {
         let fwd2 = SIMD2<Float>(fwd.x, fwd.z)
         let right2 = SIMD2<Float>(right.x, right.z)
         let moveDist = effectiveSpeed * clampedDt
-        let nextXZ = KelpOceanField.wrapXZ(SIMD2<Float>(
+        var nextXZ = KelpOceanField.wrapXZ(SIMD2<Float>(
             worldPosition.x + fwd.x * moveDist,
             worldPosition.z + fwd.z * moveDist
         ))
         swimDistanceMeters += Double(moveDist)
 
-        // 3. Hydrodynamically scaled cadence climb/dive drive
+        // 3. Hydrothermal updrafts + cold downwellings + hydrodynamically scaled cadence climb/dive drive
+        let vertCurrentEval = field.evaluateVerticalCurrent(at: worldPosition)
+        activeVerticalCurrent = vertCurrentEval.activeKind
+
         let cadenceClimbMS: Float
         if let rawCadence = cadenceRPM, rawCadence.isFinite {
             let clampedCadence = max(0.0, min(200.0, rawCadence))
@@ -435,8 +457,12 @@ package struct KelpSwimController: Sendable {
             cadenceClimbMS = 0.0
         }
 
-        // 4. Seabed floor + forward slope lookahead + dynamic surface ceiling cushions
+        // 4. Seabed floor + forward slope lookahead + arch tunnel awareness + dynamic surface ceiling
         let vHalf = Self.verticalHalfExtent(bankAngle: bankAngle, pitchAngle: pitchAngle)
+        let obsAtCand = field.evaluateSolidObstacleClearance(
+            at: SIMD3<Float>(nextXZ.x, worldPosition.y, nextXZ.y),
+            queryRadius: Self.mantaClearanceWingRadius
+        )
         let curFloorY = field.conservativeFloorY(
             atWorldXZ: nextXZ,
             wingRadius: Self.mantaClearanceWingRadius,
@@ -460,66 +486,164 @@ package struct KelpSwimController: Sendable {
         }
 
         let hardFloorY = max(KelpOceanField.abyssFloorY, curFloorY + vHalf + 0.35)
-        let maxAllowedY = Self.maxSwimY(bankAngle: bankAngle, pitchAngle: pitchAngle)
+        let surfaceMaxY = Self.maxSwimY(bankAngle: bankAngle, pitchAngle: pitchAngle)
+        let archCeilLimitY: Float = obsAtCand.archCeilingY.map { $0 - vHalf - 0.55 } ?? surfaceMaxY
+        let effectiveMaxY = min(surfaceMaxY, archCeilLimitY)
         let heightAboveFloor = worldPosition.y - hardFloorY
-        let distBelowSurface = maxAllowedY - worldPosition.y
+        let distBelowCeiling = effectiveMaxY - worldPosition.y
 
-        var targetVertVel: Float = cadenceClimbMS
-        // Soft top-5m buoyancy cushion approaching the wave surface
-        if distBelowSurface < 5.0 && targetVertVel > 0.0 {
-            let ceilFrac = max(0.0, min(1.0, distBelowSurface / 5.0))
+        var targetVertVel: Float = vertCurrentEval.verticalSpeedMS + cadenceClimbMS
+        if distBelowCeiling < 5.0 && targetVertVel > 0.0 {
+            let ceilFrac = max(0.0, min(1.0, distBelowCeiling / 5.0))
             targetVertVel *= ceilFrac * ceilFrac
         }
-        // Soft ground-effect cushion approaching seabed
-        if heightAboveFloor < 5.5 && targetVertVel < 0.0 {
-            let floorFrac = max(0.0, min(1.0, heightAboveFloor / 5.5))
+        // Reduce ground-effect cushion inside arch tunnels so floor lift never pushes manta upward into an arch lintel
+        let floorCushionBand: Float = obsAtCand.insideArchTunnel ? 2.5 : 5.5
+        if heightAboveFloor < floorCushionBand && targetVertVel < 0.0 {
+            let floorFrac = max(0.0, min(1.0, heightAboveFloor / floorCushionBand))
             targetVertVel *= floorFrac * floorFrac
         }
-        // Smooth ridge-lift over rising reef slopes ahead
+        // Smooth ridge-lift over rising reef slopes ahead (capped cleanly below any overhead arch lintel)
         let aheadClearance = (worldPosition.y - vHalf) - aheadFloorY
         var shearPeak: Float = 0.0
-        if aheadClearance < 4.5 && effectiveSpeed > 0.5 {
+        var shearSigned: Float = 0.0
+        if aheadClearance < 4.5 && effectiveSpeed > 0.5 && !obsAtCand.insideArchTunnel {
             let neededClimb = max(0.0, (aheadFloorY + vHalf + 1.8) - worldPosition.y)
             let timeToContact = max(0.7, lookDistNearest / max(3.0, effectiveSpeed))
             let liftRate = min(6.0, neededClimb / timeToContact)
             if liftRate > targetVertVel {
                 targetVertVel = liftRate
             }
-            shearPeak = max(0.0, min(1.0, (4.5 - max(0.0, aheadClearance)) / 4.5)) * 0.45
+            shearPeak = max(shearPeak, max(0.0, min(1.0, (4.5 - max(0.0, aheadClearance)) / 4.5)) * 0.45)
         }
         if abs(targetVertVel) < 0.03 {
             targetVertVel = 0.0
         }
 
-        let vertResponse: Float = abs(cadenceClimbMS) > 0.05 ? 3.2 : 2.2
+        let hasVertDrive = abs(cadenceClimbMS) > 0.05 || abs(vertCurrentEval.verticalSpeedMS) > 0.1
+        let vertResponse: Float = hasVertDrive ? 3.2 : 2.2
         verticalVelocity += (targetVertVel - verticalVelocity) * (1.0 - exp(-clampedDt * vertResponse))
 
         var nextY = worldPosition.y + verticalVelocity * clampedDt
-        // Priority constraint resolution: surface ceiling vs seabed floor (guaranteed feasible: seabed <= -12 m)
-        if nextY < hardFloorY {
-            nextY = hardFloorY
+
+        // 5. Hydrodynamic Solid-Obstacle Deflection (freestanding reef arch pillars/lintels + volcanic chimneys)
+        //    Includes soft boundary shear (10 m envelope) + hard swept/multi-probe clearance for wingspan AND whip tail!
+        let softMargin: Float = 10.0
+        let obsSoft = field.evaluateSolidObstacleClearance(
+            at: SIMD3<Float>(nextXZ.x, nextY, nextXZ.y),
+            queryRadius: Self.mantaClearanceWingRadius
+        )
+        if obsSoft.signedClearance < softMargin {
+            let prox = max(0.0, min(1.0, (softMargin - max(0.0, obsSoft.signedClearance)) / softMargin))
+            let smoothProx = prox * prox * (3.0 - 2.0 * prox)
+            let outN = obsSoft.outwardNormal
+            let horizN = SIMD2<Float>(outN.x, outN.z)
+            let horizLen = simd_length(horizN)
+            if obsSoft.isOverheadLintel && outN.y < -0.35 {
+                // Smooth downward glide-under deflection beneath an overhead arch lintel
+                if verticalVelocity > -1.5 {
+                    let downPush = -(2.8 + effectiveSpeed * 0.35) * smoothProx
+                    verticalVelocity += (downPush - verticalVelocity) * (1.0 - exp(-clampedDt * 8.0))
+                    nextY = min(nextY, worldPosition.y + verticalVelocity * clampedDt)
+                }
+                shearPeak = max(shearPeak, smoothProx * 0.75)
+            } else if horizLen > 0.25 {
+                let pushDir = horizN / horizLen
+                let pushSign: Float = simd_dot(pushDir, right2) >= 0.0 ? 1.0 : -1.0
+                var pushV = pushDir * ((6.5 + effectiveSpeed * 1.10) * smoothProx)
+                // Bound opposing back-push so head-on chimney/pillar approach slides smoothly around without freezing!
+                let back = simd_dot(pushV, fwd2)
+                let backCap = -0.60 * effectiveSpeed
+                if back < backCap {
+                    pushV += fwd2 * (backCap - back)
+                }
+                nextXZ = KelpOceanField.wrapXZ(nextXZ + pushV * clampedDt)
+                let headOn = -simd_dot(fwd2, pushDir)
+                if headOn > 0.02 && effectiveSpeed > 0.5 {
+                    headingRadians = Self.normalizeAngle(headingRadians + pushSign * (0.48 + 0.55 * headOn) * smoothProx * clampedDt)
+                }
+                if smoothProx > shearPeak {
+                    shearPeak = smoothProx
+                    shearSigned = pushSign * smoothProx
+                }
+            }
+        }
+
+        // Hard multi-probe + pitched whip-tail projection (continuous 3D capsule SDF prevents any wingtip/tail intrusion with zero boundary snap!)
+        let hardQueryRadius = max(Self.mantaClearanceWingRadius + 0.20, vHalf + 0.25)
+        let postDeflectFwd = Self.forwardVector(forHeading: headingRadians)
+        let postDeflectFwd2 = SIMD2<Float>(postDeflectFwd.x, postDeflectFwd.z)
+        let cosPitch = cos(pitchAngle)
+        let sinPitch = sin(pitchAngle)
+        for _ in 0..<3 {
+            let centerPos = SIMD3<Float>(nextXZ.x, nextY, nextXZ.y)
+            let obsCenter = field.evaluateSolidObstacleClearance(at: centerPos, queryRadius: hardQueryRadius)
+            if obsCenter.signedClearance < 0.0 {
+                let corr = obsCenter.outwardNormal * (-obsCenter.signedClearance + 0.08)
+                nextXZ = KelpOceanField.wrapXZ(nextXZ + SIMD2<Float>(corr.x, corr.z))
+                nextY += corr.y
+                if obsCenter.outwardNormal.y < -0.35 {
+                    verticalVelocity = min(0.0, verticalVelocity)
+                } else if obsCenter.outwardNormal.y > 0.35 {
+                    verticalVelocity = max(0.0, verticalVelocity)
+                }
+                shearPeak = max(shearPeak, 0.85)
+                continue
+            }
+            // Trailing whip-tail probes along pitched aft axis (mid-tail 2.4 m and tip 4.2 m aft, radius 0.68 m)
+            var hitTail = false
+            for aftDist: Float in [2.4, 4.2] {
+                let tailXZ = KelpOceanField.wrapXZ(nextXZ - postDeflectFwd2 * (aftDist * cosPitch))
+                let tailY = nextY - aftDist * sinPitch
+                let obsTail = field.evaluateSolidObstacleClearance(
+                    at: SIMD3<Float>(tailXZ.x, tailY, tailXZ.y),
+                    queryRadius: 0.68
+                )
+                if obsTail.signedClearance < 0.0 {
+                    let corr = obsTail.outwardNormal * (-obsTail.signedClearance + 0.06)
+                    nextXZ = KelpOceanField.wrapXZ(nextXZ + SIMD2<Float>(corr.x, corr.z))
+                    nextY += corr.y
+                    hitTail = true
+                    break
+                }
+            }
+            if hitTail { continue }
+            break
+        }
+
+        // Priority constraint resolution: vertical bounds (re-sampled at final `nextXZ`).
+        // Arch lintel clearance is already enforced continuously by the 3D capsule projection above;
+        // positional clamping applies strictly to the sea surface ceiling and seabed floor so entering
+        // an arch footprint never causes a discontinuous downward snap!
+        let finalCurFwd = Self.forwardVector(forHeading: headingRadians)
+        let finalCurRight = Self.rightVector(forHeading: headingRadians)
+        let finalFloorY = field.conservativeFloorY(
+            atWorldXZ: nextXZ,
+            wingRadius: Self.mantaClearanceWingRadius,
+            forwardXZ: SIMD2<Float>(finalCurFwd.x, finalCurFwd.z),
+            rightXZ: SIMD2<Float>(finalCurRight.x, finalCurRight.z)
+        )
+        let prePitchHardFloorY = max(KelpOceanField.abyssFloorY, finalFloorY + vHalf + 0.35)
+        if nextY < prePitchHardFloorY {
+            nextY = prePitchHardFloorY
             verticalVelocity = max(0.0, verticalVelocity)
             shearPeak = max(shearPeak, 0.35)
         }
-        if nextY > maxAllowedY {
-            nextY = maxAllowedY
+        if nextY > surfaceMaxY {
+            nextY = surfaceMaxY
             verticalVelocity = min(0.0, verticalVelocity)
         }
-        // Re-check floor in extreme shallow corner cases
-        if nextY < hardFloorY {
-            nextY = hardFloorY
-        }
 
-        // Smooth pitch angle driven by flight path angle
+        // Smooth pitch angle driven by swim path angle
         let desiredPitch: Float = effectiveSpeed > 0.5
             ? max(-0.34, min(0.36, atan2(verticalVelocity, max(3.5, effectiveSpeed))))
             : 0.0
         pitchAngle += (desiredPitch - pitchAngle) * (1.0 - exp(-clampedDt * 4.5))
 
-        // Re-enforce dynamic surface ceiling AND seabed floor after pitch update so clearance invariants stay exact
+        // Re-enforce dynamic surface ceiling AND seabed floor after pitch update
         let finalVHalf = Self.verticalHalfExtent(bankAngle: bankAngle, pitchAngle: pitchAngle)
         let finalMaxY = KelpOceanField.surfaceWaveMinY - finalVHalf
-        let finalHardFloorY = max(KelpOceanField.abyssFloorY, curFloorY + finalVHalf + 0.35)
+        let finalHardFloorY = max(KelpOceanField.abyssFloorY, finalFloorY + finalVHalf + 0.35)
         if nextY > finalMaxY {
             nextY = finalMaxY
             verticalVelocity = min(0.0, verticalVelocity)
@@ -532,10 +656,10 @@ package struct KelpSwimController: Sendable {
         let shearAlpha = 1.0 - exp(-clampedDt * 6.0)
         shearIntensity += (shearPeak - shearIntensity) * shearAlpha
         if shearIntensity < 1e-4 && shearPeak < 1e-4 { shearIntensity = 0.0 }
-        shearDirection += (0.0 - shearDirection) * shearAlpha
-        if abs(shearDirection) < 1e-4 { shearDirection = 0.0 }
+        shearDirection += (shearSigned - shearDirection) * shearAlpha
+        if abs(shearDirection) < 1e-4 && abs(shearSigned) < 1e-4 { shearDirection = 0.0 }
 
         worldPosition = SIMD3<Float>(nextXZ.x, nextY, nextXZ.y)
-        lastSeabedClearanceMeters = max(0.0, nextY - curFloorY)
+        lastSeabedClearanceMeters = max(0.0, nextY - finalFloorY)
     }
 }

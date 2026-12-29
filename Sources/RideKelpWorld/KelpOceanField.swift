@@ -80,6 +80,11 @@ package struct KelpOceanField: Sendable {
     package static let seabedChordMargin: Float = 0.75
 
     package let seed: UInt64
+    package let arches: [KelpReefArch]
+    package let chimneys: [KelpVolcanicChimney]
+    package let verticalCurrents: [KelpVerticalCurrent]
+    package let jetCurrents: [KelpJetCurrent]
+    private let archDepressions: [KelpArchChannelDepression]
     private let p1: Float
     private let p2: Float
     private let p3: Float
@@ -88,10 +93,43 @@ package struct KelpOceanField: Sendable {
     package init(seed: UInt64) {
         self.seed = seed
         let twoPi: Float = .pi * 2.0
-        self.p1 = Float(seed & 0xFFFF) / 65535.0 * twoPi
-        self.p2 = Float((seed >> 16) & 0xFFFF) / 65535.0 * twoPi
-        self.p3 = Float((seed >> 32) & 0xFFFF) / 65535.0 * twoPi
-        self.p4 = Float((seed >> 48) & 0xFFFF) / 65535.0 * twoPi
+        let p1 = Float(seed & 0xFFFF) / 65535.0 * twoPi
+        let p2 = Float((seed >> 16) & 0xFFFF) / 65535.0 * twoPi
+        let p3 = Float((seed >> 32) & 0xFFFF) / 65535.0 * twoPi
+        let p4 = Float((seed >> 48) & 0xFFFF) / 65535.0 * twoPi
+        self.p1 = p1
+        self.p2 = p2
+        self.p3 = p3
+        self.p4 = p4
+
+        // Pass 1: plan freestanding reef arch channel depressions against the base periodic seabed
+        let archSpecs = KelpFeaturesPlanner.planChannelDepressions(
+            seed: seed,
+            baseSeabed: { xz in
+                Self.rawSeabedHeightAndMasks(atWorldXZ: xz, p1: p1, p2: p2, p3: p3, p4: p4, depressions: []).y
+            },
+            biomeWeights: { xz in
+                Self.computeBiomeWeights(atWorldXZ: xz, p1: p1, p2: p2, p3: p3, p4: p4)
+            }
+        )
+        let deps = archSpecs.map(\.depression)
+        self.archDepressions = deps
+
+        // Pass 2: finalize arches, chimneys, hydrothermal updrafts, downwellings, and ocean jet currents
+        let built = KelpFeaturesPlanner.buildFeatures(
+            seed: seed,
+            archSpecs: archSpecs,
+            finalSeabed: { xz in
+                Self.rawSeabedHeightAndMasks(atWorldXZ: xz, p1: p1, p2: p2, p3: p3, p4: p4, depressions: deps).y
+            },
+            biomeWeights: { xz in
+                Self.computeBiomeWeights(atWorldXZ: xz, p1: p1, p2: p2, p3: p3, p4: p4)
+            }
+        )
+        self.arches = built.arches
+        self.chimneys = built.chimneys
+        self.verticalCurrents = built.verticalCurrents
+        self.jetCurrents = built.jetCurrents
     }
 
     /// Deterministic FNV-1a seed derived solely from `course.workout.id` (invariant to FTP/weight edits).
@@ -191,6 +229,16 @@ package struct KelpOceanField: Sendable {
 
     /// Evaluates smoothly normalized 4-biome weights at `(worldX, worldZ)` (100% `3200 m` periodic).
     package func biomeWeights(atWorldXZ xz: SIMD2<Float>) -> KelpBiomeWeights {
+        Self.computeBiomeWeights(atWorldXZ: xz, p1: p1, p2: p2, p3: p3, p4: p4)
+    }
+
+    private static func computeBiomeWeights(
+        atWorldXZ xz: SIMD2<Float>,
+        p1: Float,
+        p2: Float,
+        p3: Float,
+        p4: Float
+    ) -> KelpBiomeWeights {
         let wx = Self.wrapCoord(xz.x)
         let wz = Self.wrapCoord(xz.y)
         let k0: Float = (.pi * 2.0) / Self.worldExtent
@@ -334,7 +382,149 @@ package struct KelpOceanField: Sendable {
         return maxY + Self.seabedChordMargin
     }
 
+    /// Evaluates total vertical water current velocity (m/s) and dominant vertical current sign (`+1` vent, `-1` downwelling, `0` none).
+    package func evaluateVerticalCurrent(at worldPos: SIMD3<Float>) -> (verticalSpeedMS: Float, activeKind: Int) {
+        var total: Float = 0.0
+        var strongestMag: Float = 0.0
+        var dominantKind = 0
+        for vc in verticalCurrents {
+            let v = vc.verticalVelocity(at: worldPos)
+            if abs(v) > 1e-4 {
+                total += v
+                if abs(v) > strongestMag {
+                    strongestMag = abs(v)
+                    dominantKind = vc.kind
+                }
+            }
+        }
+        return (total, strongestMag > 0.25 ? dominantKind : 0)
+    }
+
+    /// Evaluates ocean jet current boost multiplier (`1.0` nominal, up to `~1.75`) and normalized intensity `[0...1]`.
+    package func evaluateJetCurrent(at worldPos: SIMD3<Float>) -> (speedMultiplier: Float, intensity: Float) {
+        var bestIntensity: Float = 0.0
+        var bestBoost: Float = 0.0
+        for jet in jetCurrents {
+            let eval = jet.evaluateBoost(in: self, at: worldPos)
+            if eval.boost > bestBoost {
+                bestBoost = eval.boost
+            }
+            if eval.intensity > bestIntensity {
+                bestIntensity = eval.intensity
+            }
+        }
+        return (1.0 + bestBoost, bestIntensity)
+    }
+
+    /// Evaluates signed clearance to all non-seabed solid obstacles (freestanding reef arches + volcanic chimneys)
+    /// for a sphere of `queryRadius` centered at `worldPos`.
+    package func evaluateSolidObstacleClearance(at worldPos: SIMD3<Float>, queryRadius: Float) -> KelpObstacleClearance {
+        var bestSigned: Float = 1e6
+        var bestNormal = SIMD3<Float>(0, 1, 0)
+        var bestIsLintel = false
+        var insideTunnel = false
+        var archCeilingY: Float? = nil
+
+        let posXZ = SIMD2<Float>(worldPos.x, worldPos.z)
+
+        for arch in arches {
+            let relXZ = Self.wrapDeltaXZ(from: arch.centerXZ, to: posXZ)
+            let broadR = arch.boundingRadius + queryRadius + 24.0
+            if simd_length_squared(relXZ) > broadR * broadR { continue }
+
+            if arch.isInsideTunnelFootprint(atWorldXZ: posXZ) && worldPos.y < arch.crownUndersideY {
+                insideTunnel = true
+                let ceilY = arch.crownUndersideY
+                archCeilingY = archCeilingY.map { min($0, ceilY) } ?? ceilY
+            }
+
+            let res = arch.signedClearanceAndNormal(at: worldPos)
+            let signed = res.signedDist - queryRadius
+            if signed < bestSigned {
+                bestSigned = signed
+                bestNormal = res.normal
+                bestIsLintel = res.isLintel
+            }
+        }
+
+        for chimney in chimneys {
+            let relXZ = Self.wrapDeltaXZ(from: chimney.baseXZ, to: posXZ)
+            let broadR = chimney.baseRadius + queryRadius + 24.0
+            if simd_length_squared(relXZ) > broadR * broadR { continue }
+            if worldPos.y > chimney.topY + queryRadius + 16.0 { continue }
+
+            let res = chimney.signedClearanceAndNormal(at: worldPos)
+            let signed = res.signedDist - queryRadius
+            if signed < bestSigned {
+                bestSigned = signed
+                bestNormal = res.normal
+                bestIsLintel = false
+            }
+        }
+
+        return KelpObstacleClearance(
+            signedClearance: bestSigned,
+            outwardNormal: bestNormal,
+            isOverheadLintel: bestIsLintel,
+            insideArchTunnel: insideTunnel,
+            archCeilingY: archCeilingY
+        )
+    }
+
+    /// Toroidal sphere sweep from `start` to `end` against ALL solid ocean geometry (rendered seabed + chord margin,
+    /// arch pillars/lintels, volcanic chimneys, and wave-crest ceiling `surfaceLimitY`).
+    /// Returns the farthest unobstructed fraction `t in [0...1]` along `start -> end` plus any blocking normal.
+    package func sphereSweepObstacles(
+        from start: SIMD3<Float>,
+        to end: SIMD3<Float>,
+        sphereRadius: Float,
+        surfaceLimitY: Float = -0.85,
+        steps: Int = 10
+    ) -> (clearFraction: Float, hitNormal: SIMD3<Float>?, minFloorY: Float) {
+        let delta = Self.wrapDelta3D(from: start, to: end)
+        let nSteps = max(2, steps)
+        var maxFloorSeen: Float = -1e6
+        var lastClearT: Float = 0.0
+        for i in 1...nSteps {
+            let t = Float(i) / Float(nSteps)
+            let p = Self.wrapPosition(start + delta * t)
+            let pXZ = SIMD2<Float>(p.x, p.z)
+            let floorY = max(renderedNearSeabedHeight(atWorldXZ: pXZ), seabedHeight(atWorldXZ: pXZ)) + Self.seabedChordMargin
+            maxFloorSeen = max(maxFloorSeen, floorY)
+
+            if p.y < floorY + sphereRadius {
+                return (lastClearT, SIMD3<Float>(0, 1, 0), maxFloorSeen)
+            }
+            if p.y > surfaceLimitY {
+                return (lastClearT, SIMD3<Float>(0, -1, 0), maxFloorSeen)
+            }
+            let obs = evaluateSolidObstacleClearance(at: p, queryRadius: sphereRadius)
+            if obs.signedClearance < 0.0 {
+                return (lastClearT, obs.outwardNormal, maxFloorSeen)
+            }
+            lastClearT = t
+        }
+        return (1.0, nil, maxFloorSeen)
+    }
+
     private func seabedHeightAndMasks(atWorldXZ xz: SIMD2<Float>) -> (
+        y: Float,
+        weights: KelpBiomeWeights,
+        sandMask: Float,
+        rockMask: Float,
+        fissureGlow: Float
+    ) {
+        Self.rawSeabedHeightAndMasks(atWorldXZ: xz, p1: p1, p2: p2, p3: p3, p4: p4, depressions: archDepressions)
+    }
+
+    private static func rawSeabedHeightAndMasks(
+        atWorldXZ xz: SIMD2<Float>,
+        p1: Float,
+        p2: Float,
+        p3: Float,
+        p4: Float,
+        depressions: [KelpArchChannelDepression]
+    ) -> (
         y: Float,
         weights: KelpBiomeWeights,
         sandMask: Float,
@@ -347,7 +537,7 @@ package struct KelpOceanField: Sendable {
         let ax = wx * k0
         let az = wz * k0
 
-        let w = biomeWeights(atWorldXZ: SIMD2<Float>(wx, wz))
+        let w = computeBiomeWeights(atWorldXZ: SIMD2<Float>(wx, wz), p1: p1, p2: p2, p3: p3, p4: p4)
 
         // Multi-scale strictly periodic seabed undulations (integer harmonics of 2π / 3200 m)
         let macroA = sin(ax * 5.0 + az * 4.0 + p1) * cos(ax * 4.0 - az * 6.0 + p2)
@@ -384,12 +574,31 @@ package struct KelpOceanField: Sendable {
         let mSpawn = 1.0 - Self.smoothstep(28.0, 72.0, dSpawn)
         y = y * (1.0 - mSpawn * 0.65) + min(y, -40.0) * (mSpawn * 0.65)
 
+        // Smooth periodic authored channel depressions beneath freestanding coral/limestone reef arches
+        var archSandBoost: Float = 0.0
+        for dep in depressions {
+            let rel = Self.wrapDeltaXZ(from: dep.centerXZ, to: SIMD2<Float>(wx, wz))
+            let maxCheck = max(dep.halfLength, dep.halfWidth) + 26.0
+            if simd_length_squared(rel) > maxCheck * maxCheck { continue }
+            let along = abs(simd_dot(rel, dep.forwardXZ))
+            let across = abs(simd_dot(rel, dep.spanRightXZ))
+            let envL = 1.0 - Self.smoothstep(dep.halfLength * 0.78, dep.halfLength + 18.0, along)
+            let envW = 1.0 - Self.smoothstep(dep.halfWidth * 0.92, dep.halfWidth + 16.0, across)
+            let mask = envL * envW
+            if mask > 0.001 {
+                let targetY = min(y, dep.targetFloorY)
+                y = y * (1.0 - mask) + targetY * mask
+                archSandBoost = max(archSandBoost, mask * 0.65)
+            }
+        }
+
         // Clamp strictly within safe underwater range
         y = max(Self.abyssFloorY + 4.0, min(-12.0, y))
 
         let sandBase = w.kelp * (0.48 + 0.30 * (0.5 + 0.5 * medWave))
             + w.coral * (0.58 + 0.28 * (0.5 - 0.5 * macroA))
             + w.pelagic * 0.32
+            + archSandBoost
         let sandMask = max(0.0, min(1.0, sandBase * (1.0 - riftCanyon * 0.85)))
         let rockMask = max(0.0, min(1.0, (1.0 - sandMask * 0.80) * (0.45 + 0.55 * w.vent + 0.25 * w.coral)))
         // Smoothly ramp volcanic magma fissure glow deeper than -76 m (full strength below -98 m)
