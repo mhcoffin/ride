@@ -38,13 +38,13 @@ final class KelpSceneryTests: XCTestCase {
 
         // Abundant wildlife distributed across the 3200x3200 m basin even at default 0.60 Balanced density
         let pop = KelpFaunaSimulator.generatePopulation(for: field)
-        XCTAssertGreaterThanOrEqual(pop.fishSchools.count, 160, "Ocean should host abundant vibrant reef & kelp fish schools")
-        XCTAssertGreaterThanOrEqual(pop.sharks.count, 40)
-        XCTAssertGreaterThanOrEqual(pop.whales.count, 12)
-        XCTAssertGreaterThanOrEqual(pop.octopuses.count, 60)
-        XCTAssertGreaterThanOrEqual(pop.squidShoals.count, 28)
+        XCTAssertGreaterThanOrEqual(pop.fishSchools.count, 1450, "Ocean should host abundant vibrant reef & kelp fish schools")
+        XCTAssertGreaterThanOrEqual(pop.sharks.count, 100)
+        XCTAssertGreaterThanOrEqual(pop.whales.count, 20)
+        XCTAssertGreaterThanOrEqual(pop.octopuses.count, 90)
+        XCTAssertGreaterThanOrEqual(pop.squidShoals.count, 60)
 
-        // Verify coprime-interleaved fish school prefix covers all 4 quadrants of the basin at default 0.60 density!
+        // Verify coprime-interleaved fish school prefix covers all 4 quadrants richly at default 60% density!
         let activeSchools = Int((Double(pop.fishSchools.count) * 0.60).rounded())
         var quadCounts = [0, 0, 0, 0]
         for idx in 0..<min(activeSchools, pop.fishSchools.count) {
@@ -53,8 +53,28 @@ final class KelpSceneryTests: XCTestCase {
             quadCounts[q] += 1
         }
         for q in 0..<4 {
-            XCTAssertGreaterThanOrEqual(quadCounts[q], 12, "Quadrant \(q) must stay populated with fish schools at default 60% density")
+            XCTAssertGreaterThanOrEqual(quadCounts[q], 180, "Quadrant \(q) must stay densely populated with fish schools at default 60% density")
         }
+
+        // Verify cruising random mid-basin positions at default 60% density consistently sees abundant nearby schools!
+        var fishScratch: [KelpFaunaInstance] = []
+        let probeSpots: [SIMD3<Float>] = [
+            SIMD3<Float>(0, -22, -60),
+            SIMD3<Float>(480, -20, -420),
+            SIMD3<Float>(-620, -24, 510),
+            SIMD3<Float>(740, -22, 680)
+        ]
+        var totalNearbyFish = 0
+        for spot in probeSpots {
+            let slices = KelpFaunaSimulator.evaluate(
+                field: field, population: pop, densities: .default,
+                visualTime: 8.5, camPos: spot, mantaPos: spot, into: &fishScratch
+            )
+            let fishCount = slices.first(where: { $0.species == .fishSchool })?.instanceCount ?? 0
+            XCTAssertGreaterThanOrEqual(fishCount, 240, "Cruising at \(spot) must see rich nearby schooling fish at default 60% density (got \(fishCount))")
+            totalNearbyFish += fishCount
+        }
+        XCTAssertGreaterThan(totalNearbyFish / probeSpots.count, 400, "Average nearby fish count while cruising should be genuinely abundant")
     }
 
     func testBenthicBaseGroundingKelpObstacleClearanceAndAnemoneFlexContinuity() throws {

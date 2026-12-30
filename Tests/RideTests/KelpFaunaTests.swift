@@ -136,7 +136,7 @@ final class KelpFaunaTests: XCTestCase {
         XCTAssertEqual(scratchA, scratchB)
         XCTAssertGreaterThan(scratchA.count, 50)
 
-        // 3. Streaming cull & smooth distance fade invariants (`340..420 m` swimmers, `208..246 m` octopuses)
+        // 3. Streaming cull & smooth distance fade invariants (`340..420 m` large swimmers, `165..215 m` fish schools, `208..246 m` octopuses)
         for inst in scratchA {
             let sp = KelpFaunaSpecies(rawValue: Int(round(inst.speciesAndParams.x)))!
             let d = simd_length(SIMD3<Float>(inst.posAndScale.x, inst.posAndScale.y, inst.posAndScale.z) - testCam)
@@ -144,6 +144,9 @@ final class KelpFaunaTests: XCTestCase {
             if sp == .octopus {
                 XCTAssertLessThanOrEqual(d, KelpFaunaSimulator.octopusCullDist + 0.5)
                 if d > KelpFaunaSimulator.octopusFadeStart + 2.0 { XCTAssertLessThan(alpha, 1.0) }
+            } else if sp == .fishSchool {
+                XCTAssertLessThanOrEqual(d, KelpFaunaSimulator.fishSchoolCullDist + 0.5)
+                if d > KelpFaunaSimulator.fishSchoolFadeStart + 2.0 { XCTAssertLessThan(alpha, 1.0) }
             } else {
                 XCTAssertLessThanOrEqual(d, KelpFaunaSimulator.swimmerCullDist + 0.5)
                 if d > KelpFaunaSimulator.swimmerFadeStart + 2.0 { XCTAssertLessThan(alpha, 1.0) }

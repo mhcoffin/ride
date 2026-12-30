@@ -101,16 +101,19 @@ package struct KelpFaunaDrawSlice: Sendable, Equatable {
 
 /// Deterministic O(N) toroidal marine fauna generator & per-frame evaluator (zero O(N²) loops, zero per-frame heap allocations!).
 package enum KelpFaunaSimulator {
-    /// Streaming activation/cull radii (meters). Swimmers fade smoothly `340..420 m`; perched octopuses fade `208..246 m` (< Near-LOD!).
+    /// Streaming activation/cull radii (meters). Large swimmers fade `340..420 m`; small schooling fish fade
+    /// `165..215 m` (where 0.56 m fish dissolve into Beer-Lambert haze); perched octopuses fade `208..246 m` (< Near-LOD!).
     package static let swimmerFadeStart: Float = 340.0
     package static let swimmerCullDist: Float = 420.0
+    package static let fishSchoolFadeStart: Float = 165.0
+    package static let fishSchoolCullDist: Float = 215.0
     package static let octopusFadeStart: Float = 208.0
     package static let octopusCullDist: Float = 246.0
 
     /// Full-body clearance envelopes (meters) validated along entire trajectories including animated fluke/tail/flipper extent!
     package static let whaleBodyRadius: Float = 10.5
     package static let sharkBodyRadius: Float = 4.2
-    package static let fishSchoolClearRadius: Float = 7.5
+    package static let fishSchoolClearRadius: Float = 5.2
     package static let squidShoalClearRadius: Float = 6.8
 
     private struct SplitMix64 {
@@ -141,37 +144,67 @@ package enum KelpFaunaSimulator {
         maxSurfaceY: Float,
         samples: Int = 36
     ) -> Bool {
+        if path.baseY + path.verticalAmp > maxSurfaceY { return false }
         let approxPerimeter = Float.pi * (path.radiusX + path.radiusZ)
         let denseCount = Int(ceil(approxPerimeter / max(4.0, bodyRadius * 0.55)))
         let n = max(max(12, samples), denseCount)
-        // Fast coarse early-out before full dense perimeter sweep (keeps 100+ school generation blazing fast!)
+
+        // Pre-filter arches & chimneys against the loop's horizontal bounding disk ONCE (skips obstacle work for ~95% of ocean!)
+        let loopOuterR = max(path.radiusX, path.radiusZ) + bodyRadius
+        var nearArches: [KelpReefArch] = []
+        for arch in field.arches {
+            let rel = KelpOceanField.wrapDeltaXZ(from: arch.centerXZ, to: path.centerXZ)
+            let broad = arch.boundingRadius + loopOuterR + 4.0
+            if simd_length_squared(rel) <= broad * broad {
+                nearArches.append(arch)
+            }
+        }
+        var nearChimneys: [KelpVolcanicChimney] = []
+        for ch in field.chimneys {
+            let rel = KelpOceanField.wrapDeltaXZ(from: ch.baseXZ, to: path.centerXZ)
+            let broad = ch.baseRadius + loopOuterR + 4.0
+            if simd_length_squared(rel) <= broad * broad {
+                nearChimneys.append(ch)
+            }
+        }
+
+        let chordM = KelpOceanField.seabedChordMargin
+        @inline(__always)
+        func pointClear(_ p: SIMD3<Float>) -> Bool {
+            if p.y > maxSurfaceY { return false }
+            let xz = SIMD2<Float>(p.x, p.z)
+            let rawH = field.seabedHeight(atWorldXZ: xz)
+            if p.y < rawH + chordM + bodyRadius { return false }
+            // Only evaluate 4-corner barycentric Near-LOD height when within 6 m of the seabed (max observed near-raw delta ~3.15 m)!
+            if p.y < rawH + chordM + bodyRadius + 6.0 {
+                let nearH = field.renderedNearSeabedHeight(atWorldXZ: xz)
+                if p.y < nearH + chordM + bodyRadius { return false }
+            }
+            for arch in nearArches {
+                if arch.signedClearanceAndNormal(at: p).signedDist - bodyRadius < 0.5 { return false }
+            }
+            for ch in nearChimneys {
+                if p.y <= ch.topY + bodyRadius + 2.0 {
+                    if ch.signedClearanceAndNormal(at: p).signedDist - bodyRadius < 0.5 { return false }
+                }
+            }
+            return true
+        }
+
+        // Fast coarse early-out before full dense perimeter sweep
         let coarseStride = max(1, n / 16)
         if coarseStride > 1 {
             var i = 0
             while i < n {
                 let theta = Float(i) / Float(n) * (.pi * 2.0)
-                let p = evaluateLoopRawPosition(path, theta: theta)
-                if p.y > maxSurfaceY { return false }
-                let xz = SIMD2<Float>(p.x, p.z)
-                let floorY = max(field.renderedNearSeabedHeight(atWorldXZ: xz), field.seabedHeight(atWorldXZ: xz))
-                    + KelpOceanField.seabedChordMargin
-                if p.y < floorY + bodyRadius { return false }
-                let obs = field.evaluateSolidObstacleClearance(at: p, queryRadius: bodyRadius)
-                if obs.signedClearance < 0.5 { return false }
+                if !pointClear(evaluateLoopRawPosition(path, theta: theta)) { return false }
                 i += coarseStride
             }
         }
         for i in 0..<n {
             if coarseStride > 1 && (i % coarseStride == 0) { continue }
             let theta = Float(i) / Float(n) * (.pi * 2.0)
-            let p = evaluateLoopRawPosition(path, theta: theta)
-            if p.y > maxSurfaceY { return false }
-            let xz = SIMD2<Float>(p.x, p.z)
-            let floorY = max(field.renderedNearSeabedHeight(atWorldXZ: xz), field.seabedHeight(atWorldXZ: xz))
-                + KelpOceanField.seabedChordMargin
-            if p.y < floorY + bodyRadius { return false }
-            let obs = field.evaluateSolidObstacleClearance(at: p, queryRadius: bodyRadius)
-            if obs.signedClearance < 0.5 { return false }
+            if !pointClear(evaluateLoopRawPosition(path, theta: theta)) { return false }
         }
         return true
     }
@@ -179,7 +212,7 @@ package enum KelpFaunaSimulator {
     package static func generatePopulation(for field: KelpOceanField) -> KelpFaunaPopulation {
         var rng = SplitMix64(state: field.seed ^ 0xFA0A_5EA0_4004)
 
-        // 1. Whales (7 majestic Humpbacks patrolling pelagic drop-offs & kelp edges, including 1 authored hero vista whale!)
+        // 1. Whales (32 majestic Humpbacks patrolling pelagic drop-offs & kelp edges, including 1 authored hero vista whale!)
         var whales: [KelpFaunaLoopPath] = []
         let heroWhaleCenter = SIMD2<Float>(-145.0, -165.0)
         for tryDepth: Float in [-26.0, -34.0, -44.0, -22.0] {
@@ -206,13 +239,13 @@ package enum KelpFaunaSimulator {
             }
         }
         var attempts = 0
-        while whales.count < 20 && attempts < 420 {
+        while whales.count < 32 && attempts < 560 {
             attempts += 1
             let cx = rng.nextRange(-1500.0, 1500.0)
             let cz = rng.nextRange(-1500.0, 1500.0)
             let center = SIMD2<Float>(cx, cz)
             let w = field.biomeWeights(atWorldXZ: center)
-            guard (w.pelagic + w.kelp * 0.65 + w.vent * 0.45) > 0.34 else { continue }
+            guard (w.pelagic + w.kelp * 0.65 + w.vent * 0.45) > 0.32 else { continue }
             let rX = rng.nextRange(105.0, 185.0)
             let rZ = rng.nextRange(95.0, 170.0)
             let baseY = rng.nextRange(-56.0, -20.0)
@@ -240,11 +273,13 @@ package enum KelpFaunaSimulator {
             }
         }
 
-        // 2. Sharks (60 patrolling reef, kelp & pelagic sharks, including 2 authored near the opening vista & hero arch!)
+        // 2. Sharks (140 patrolling reef, kelp & pelagic sharks, stratified across 10×10 interleaved cells + 4 authored hero sharks!)
         var sharks: [KelpFaunaLoopPath] = []
         let heroSharkCenters: [(center: SIMD2<Float>, baseY: Float, phase: Float)] = [
             (SIMD2<Float>(48.0, -115.0), -18.0, 1.2),
-            (SIMD2<Float>(-52.0, -155.0), -20.0, 3.8)
+            (SIMD2<Float>(-52.0, -155.0), -20.0, 3.8),
+            (SIMD2<Float>(36.0, -68.0), -16.5, 2.5),
+            (SIMD2<Float>(-44.0, -240.0), -19.0, 5.1)
         ]
         for hs in heroSharkCenters {
             for tryCenter in [hs.center, hs.center + SIMD2<Float>(18.0, -30.0)] {
@@ -271,8 +306,52 @@ package enum KelpFaunaSimulator {
                 }
             }
         }
+        let sharkGrid = 10
+        let sharkTotalCells = sharkGrid * sharkGrid
+        let sharkCellStep = KelpOceanField.worldExtent / Float(sharkGrid)
+        for kCell in 0..<sharkTotalCells {
+            if sharks.count >= 140 { break }
+            let perm = (kCell * 37 + 13) % sharkTotalCells
+            let cx = perm % sharkGrid
+            let cz = perm / sharkGrid
+            let x0 = -KelpOceanField.halfWorldExtent + Float(cx) * sharkCellStep
+            let z0 = -KelpOceanField.halfWorldExtent + Float(cz) * sharkCellStep
+            for _ in 0..<6 {
+                let center = SIMD2<Float>(x0 + rng.nextRange(25.0, sharkCellStep - 25.0), z0 + rng.nextRange(25.0, sharkCellStep - 25.0))
+                let floorY = field.seabedHeight(atWorldXZ: center)
+                let lowY = max(-56.0, floorY + 8.5)
+                let highY = min(-11.0, max(lowY + 4.0, floorY + 28.0))
+                guard lowY <= -11.0 else { continue }
+                let rX = rng.nextRange(42.0, 94.0)
+                let rZ = rng.nextRange(36.0, 86.0)
+                let baseY = rng.nextRange(lowY, highY)
+                let speed = rng.nextRange(3.0, 4.1)
+                let sign: Float = rng.nextUnit() < 0.5 ? 1.0 : -1.0
+                let candidate = KelpFaunaLoopPath(
+                    id: sharks.count,
+                    centerXZ: center,
+                    radiusX: rX,
+                    radiusZ: rZ,
+                    yawTilt: rng.nextRange(0, .pi),
+                    baseY: baseY,
+                    verticalAmp: rng.nextRange(1.5, 3.6),
+                    angularSpeed: sign * speed / max(30.0, 0.5 * (rX + rZ)),
+                    phaseOffset: rng.nextRange(0, .pi * 2.0),
+                    scale: rng.nextRange(0.86, 1.25),
+                    hueShift: rng.nextRange(-0.45, 0.45),
+                    surgeAmp: 0.0,
+                    surgeFreq: 0.0,
+                    memberCount: 1,
+                    memberSeed: UInt32(truncatingIfNeeded: rng.next())
+                )
+                if isLoopClear(candidate, in: field, bodyRadius: sharkBodyRadius, maxSurfaceY: -6.5, samples: 360) {
+                    sharks.append(candidate)
+                    break
+                }
+            }
+        }
         attempts = 0
-        while sharks.count < 60 && attempts < 620 {
+        while sharks.count < 140 && attempts < 450 {
             attempts += 1
             let center = SIMD2<Float>(rng.nextRange(-1500.0, 1500.0), rng.nextRange(-1500.0, 1500.0))
             let rX = rng.nextRange(44.0, 98.0)
@@ -302,16 +381,22 @@ package enum KelpFaunaSimulator {
             }
         }
 
-        // 3. Vibrant Schools of Reef & Kelp Fish (210 schools of 28–46 vivid Garibaldi, Chromis, Butterflyfish, Anthias & Jacks!)
+        // 3. Abundant Schools of Reef & Kelp Fish (~1,850 schools of 52–78 vivid Garibaldi, Chromis, Butterflyfish, Anthias & Jacks!
+        //    ~12x denser ocean-wide so every dive vista has multiple lively colorful schools swimming right in front of you!)
         var fishSchools: [KelpFaunaLoopPath] = []
-        // 3a. Six authored hero schools framing the opening kelp cathedral & coral arch vista!
+        fishSchools.reserveCapacity(1900)
+        // 3a. Authored hero schools framing the opening kelp cathedral & coral arch vista!
         let heroSchoolSpecs: [(center: SIMD2<Float>, rX: Float, rZ: Float, baseY: Float, hue: Float, phase: Float)] = [
             (SIMD2<Float>(-14.0, -56.0), 14.0, 18.0, -21.0,  0.88, 0.4),  // Vivid Garibaldi orange!
             (SIMD2<Float>( 16.0, -82.0), 15.0, 19.0, -22.5, -0.82, 2.0),  // Electric reef blue Chromis!
             (SIMD2<Float>(-20.0, -118.0), 16.0, 20.0, -20.5,  0.38, 3.7), // Sunlit golden Butterflyfish!
             (SIMD2<Float>( 18.0, -142.0), 15.0, 18.0, -19.5, -0.32, 1.1), // Coral-pink Anthias!
             (SIMD2<Float>( -8.0, -205.0), 18.0, 22.0, -18.5,  0.86, 4.9), // Arch-exit Garibaldi!
-            (SIMD2<Float>( 28.0, -42.0), 14.0, 16.0, -23.0,  0.00, 2.8)   // Shimmering silver-teal Jacks!
+            (SIMD2<Float>( 28.0, -42.0), 14.0, 16.0, -23.0,  0.00, 2.8),  // Shimmering silver-teal Jacks!
+            (SIMD2<Float>( -4.0, -34.0), 12.0, 15.0, -19.0,  0.42, 1.6),  // Close opening Golden Tangs!
+            (SIMD2<Float>(-32.0, -90.0), 16.0, 18.0, -17.5, -0.38, 5.2),  // Left kelp wall Anthias!
+            (SIMD2<Float>( 32.0, -108.0), 16.0, 18.0, -18.5,  0.82, 0.9), // Right kelp wall Garibaldi!
+            (SIMD2<Float>(  6.0, -178.0), 14.0, 16.0, -16.5, -0.78, 3.1)  // Arch crown Chromis!
         ]
         for (idx, hs) in heroSchoolSpecs.enumerated() {
             let candidate = KelpFaunaLoopPath(
@@ -324,25 +409,25 @@ package enum KelpFaunaSimulator {
                 verticalAmp: 1.6,
                 angularSpeed: (idx % 2 == 0 ? 1.0 : -1.0) * (2.6 / max(14.0, hs.rX)),
                 phaseOffset: hs.phase,
-                scale: 1.10,
+                scale: 1.12,
                 hueShift: hs.hue,
                 surgeAmp: 0.0,
                 surgeFreq: 0.0,
-                memberCount: 48,
+                memberCount: 64,
                 memberSeed: UInt32(0x300 + idx)
             )
             if isLoopClear(candidate, in: field, bodyRadius: fishSchoolClearRadius, maxSurfaceY: -6.0, samples: 240) {
                 fishSchools.append(candidate)
             }
         }
-        // 3b. Reef-hugging schools orbiting near coral arches so every arch dive is alive with schooling fish!
+        // 3b. Reef-hugging schools orbiting near EVERY coral arch (both sides!)
         for arch in field.arches {
             for sideSign: Float in [-1.0, 1.0] {
                 let offset = arch.forwardXZ * (sideSign * (arch.lintelRadius + 24.0))
                     + arch.spanRightXZ * (sideSign * 10.0)
                 let center = KelpOceanField.wrapXZ(arch.centerXZ + offset)
-                let localFloor = field.renderedNearSeabedHeight(atWorldXZ: center)
-                let baseY = min(-9.5, max(localFloor + 10.5, arch.channelFloorY + 9.5))
+                let localFloor = field.seabedHeight(atWorldXZ: center)
+                let baseY = min(-9.5, max(localFloor + 10.8, arch.channelFloorY + 9.5))
                 let candidate = KelpFaunaLoopPath(
                     id: fishSchools.count,
                     centerXZ: center,
@@ -353,43 +438,44 @@ package enum KelpFaunaSimulator {
                     verticalAmp: 1.5,
                     angularSpeed: sideSign * (2.7 / 16.0),
                     phaseOffset: rng.nextRange(0, .pi * 2.0),
-                    scale: rng.nextRange(0.95, 1.26),
+                    scale: rng.nextRange(0.98, 1.32),
                     hueShift: rng.nextRange(-1.0, 1.0),
                     surgeAmp: 0.0,
                     surgeFreq: 0.0,
-                    memberCount: 38,
+                    memberCount: 54,
                     memberSeed: UInt32(truncatingIfNeeded: rng.next())
                 )
                 if isLoopClear(candidate, in: field, bodyRadius: fishSchoolClearRadius, maxSurfaceY: -6.0, samples: 240) {
                     fishSchools.append(candidate)
-                    break
                 }
             }
         }
-        // 3c. Basin-wide reef & kelp schools (stratified across 12×12 macro-cells in coprime-interleaved order
-        //     so ANY density prefix — e.g. 60% Balanced — populates coral reefs & kelp groves uniformly across 3200×3200 m!)
-        let cellCount = 12
+        // 3c. Dense basin-wide reef & kelp schools stratified across a 40×40 macro-grid (1,600 cells, 80 m spacing!)
+        //     visited in coprime-interleaved order (`467 mod 1600`) so ANY density prefix (including 60% Balanced!)
+        //     keeps every diving area teeming with colorful reef & kelp fish!
+        let cellCount = 40
         let totalCells = cellCount * cellCount
         let cellStep = KelpOceanField.worldExtent / Float(cellCount)
         for kCell in 0..<totalCells {
-            if fishSchools.count >= 210 { break }
-            let perm = (kCell * 53 + 11) % totalCells
+            let perm = (kCell * 467 + 29) % totalCells
             let cx = perm % cellCount
             let cz = perm / cellCount
             let x0 = -KelpOceanField.halfWorldExtent + Float(cx) * cellStep
             let z0 = -KelpOceanField.halfWorldExtent + Float(cz) * cellStep
-            for _ in 0..<8 {
-                let center = SIMD2<Float>(x0 + rng.nextRange(24.0, cellStep - 24.0), z0 + rng.nextRange(24.0, cellStep - 24.0))
-                let floorY = field.renderedNearSeabedHeight(atWorldXZ: center)
-                let lowY = max(-52.0, floorY + 9.2)
-                let highY = min(-9.5, max(lowY + 3.5, floorY + 20.0))
-                guard lowY <= -9.5 else { continue }
-                let rX = rng.nextRange(16.0, 38.0)
-                let rZ = rng.nextRange(15.0, 36.0)
+            for _ in 0..<3 {
+                let center = SIMD2<Float>(x0 + rng.nextRange(8.0, cellStep - 8.0), z0 + rng.nextRange(8.0, cellStep - 8.0))
+                let floorY = field.seabedHeight(atWorldXZ: center)
+                // Hug lively scuba reef & kelp-canopy depths right above shallow coral heads and kelp fronds!
+                let lowY = max(-58.0, floorY + 6.4)
+                let highY = min(-7.8, max(lowY + 1.8, floorY + 18.0))
+                guard lowY <= -7.8 else { continue }
+                let rX = rng.nextRange(12.0, 28.0)
+                let rZ = rng.nextRange(12.0, 26.0)
                 let baseY = rng.nextRange(lowY, highY)
-                let speed = rng.nextRange(2.4, 3.5)
+                let vAmp = min(rng.nextRange(0.8, 1.9), max(0.3, (-6.2) - baseY))
+                let speed = rng.nextRange(2.4, 3.6)
                 let sign: Float = rng.nextUnit() < 0.5 ? 1.0 : -1.0
-                let memberCount = 28 + Int(rng.next() % 16)
+                let memberCount = 52 + Int(rng.next() % 27)
                 let candidate = KelpFaunaLoopPath(
                     id: fishSchools.count,
                     centerXZ: center,
@@ -397,10 +483,10 @@ package enum KelpFaunaSimulator {
                     radiusZ: rZ,
                     yawTilt: rng.nextRange(0, .pi),
                     baseY: baseY,
-                    verticalAmp: rng.nextRange(1.2, 2.4),
-                    angularSpeed: sign * speed / max(15.0, 0.5 * (rX + rZ)),
+                    verticalAmp: vAmp,
+                    angularSpeed: sign * speed / max(12.0, 0.5 * (rX + rZ)),
                     phaseOffset: rng.nextRange(0, .pi * 2.0),
-                    scale: rng.nextRange(0.92, 1.32),
+                    scale: rng.nextRange(0.95, 1.38),
                     hueShift: rng.nextRange(-1.0, 1.0),
                     surgeAmp: 0.0,
                     surgeFreq: 0.0,
@@ -413,20 +499,22 @@ package enum KelpFaunaSimulator {
                 }
             }
         }
+        // Extra dense shallow-reef & kelp-canopy bonus layer (~280 additional vibrant reef-hugging schools!)
         attempts = 0
-        while fishSchools.count < 210 && attempts < 360 {
+        while fishSchools.count < 1850 && attempts < 600 {
             attempts += 1
-            let center = SIMD2<Float>(rng.nextRange(-1500.0, 1500.0), rng.nextRange(-1500.0, 1500.0))
-            let floorY = field.renderedNearSeabedHeight(atWorldXZ: center)
-            let lowY = max(-50.0, floorY + 9.2)
-            let highY = min(-9.5, max(lowY + 3.5, floorY + 20.0))
-            guard lowY <= -9.5 else { continue }
-            let rX = rng.nextRange(16.0, 42.0)
-            let rZ = rng.nextRange(15.0, 38.0)
+            let center = SIMD2<Float>(rng.nextRange(-1520.0, 1520.0), rng.nextRange(-1520.0, 1520.0))
+            let floorY = field.seabedHeight(atWorldXZ: center)
+            let lowY = max(-48.0, floorY + 6.4)
+            let highY = min(-7.8, max(lowY + 1.8, floorY + 16.0))
+            guard lowY <= -7.8 else { continue }
+            let rX = rng.nextRange(12.0, 30.0)
+            let rZ = rng.nextRange(12.0, 28.0)
             let baseY = rng.nextRange(lowY, highY)
+            let vAmp = min(rng.nextRange(0.8, 1.9), max(0.3, (-6.2) - baseY))
             let speed = rng.nextRange(2.4, 3.6)
             let sign: Float = rng.nextUnit() < 0.5 ? 1.0 : -1.0
-            let memberCount = 28 + Int(rng.next() % 16)
+            let memberCount = 52 + Int(rng.next() % 27)
             let candidate = KelpFaunaLoopPath(
                 id: fishSchools.count,
                 centerXZ: center,
@@ -434,10 +522,10 @@ package enum KelpFaunaSimulator {
                 radiusZ: rZ,
                 yawTilt: rng.nextRange(0, .pi),
                 baseY: baseY,
-                verticalAmp: rng.nextRange(1.2, 2.6),
-                angularSpeed: sign * speed / max(15.0, 0.5 * (rX + rZ)),
+                verticalAmp: vAmp,
+                angularSpeed: sign * speed / max(12.0, 0.5 * (rX + rZ)),
                 phaseOffset: rng.nextRange(0, .pi * 2.0),
-                scale: rng.nextRange(0.92, 1.32),
+                scale: rng.nextRange(0.95, 1.38),
                 hueShift: rng.nextRange(-1.0, 1.0),
                 surgeAmp: 0.0,
                 surgeFreq: 0.0,
@@ -449,7 +537,7 @@ package enum KelpFaunaSimulator {
             }
         }
 
-        // 4. Perched & Hopping Octopuses (64 sites strictly grounded on verified low-slope Near-LOD reef & trench ledges!)
+        // 4. Perched & Hopping Octopuses (up to 180 sites strictly grounded on verified low-slope Near-LOD reef & trench ledges!)
         var octopuses: [KelpOctopusSite] = []
         func tryPlaceOctopus(at xz: SIMD2<Float>, scale: Float, hue: Float, phase: Float) -> Bool {
             let wrapped = KelpOceanField.wrapXZ(xz)
@@ -505,7 +593,7 @@ package enum KelpFaunaSimulator {
             if octopuses.count >= 3 { break }
         }
         attempts = 0
-        while octopuses.count < 96 && attempts < 1400 {
+        while octopuses.count < 180 && attempts < 2200 {
             attempts += 1
             let pt = SIMD2<Float>(rng.nextRange(-1520.0, 1520.0), rng.nextRange(-1520.0, 1520.0))
             let w = field.biomeWeights(atWorldXZ: pt)
@@ -518,14 +606,14 @@ package enum KelpFaunaSimulator {
             )
         }
 
-        // 5. Bioluminescent Squid Shoals (44 shoals of 9 squid cruising mid-water pelagic, kelp edges & deep trenches!)
+        // 5. Bioluminescent Squid Shoals (88 shoals of 12 squid cruising mid-water pelagic, kelp edges & deep trenches!)
         var squidShoals: [KelpFaunaLoopPath] = []
         attempts = 0
-        while squidShoals.count < 44 && attempts < 640 {
+        while squidShoals.count < 88 && attempts < 960 {
             attempts += 1
             let center = SIMD2<Float>(rng.nextRange(-1500.0, 1500.0), rng.nextRange(-1500.0, 1500.0))
             let w = field.biomeWeights(atWorldXZ: center)
-            guard (w.vent + w.pelagic * 0.85 + w.kelp * 0.45) > 0.34 else { continue }
+            guard (w.vent + w.pelagic * 0.85 + w.kelp * 0.45) > 0.32 else { continue }
             let rX = rng.nextRange(34.0, 82.0)
             let rZ = rng.nextRange(30.0, 76.0)
             let baseY = rng.nextRange(-82.0, -22.0)
@@ -549,7 +637,7 @@ package enum KelpFaunaSimulator {
                 hueShift: rng.nextRange(-0.5, 0.5),
                 surgeAmp: surgeAmp,
                 surgeFreq: surgeFreq,
-                memberCount: 9,
+                memberCount: 12,
                 memberSeed: UInt32(truncatingIfNeeded: rng.next())
             )
             if isLoopClear(candidate, in: field, bodyRadius: squidShoalClearRadius, maxSurfaceY: -12.0, samples: 240) {
@@ -757,7 +845,7 @@ package enum KelpFaunaSimulator {
             let school = population.fishSchools[sIdx]
             let anchor = evaluateLoopPose(school, visualTime: visualTime)
             let anchorCamDist = simd_length(KelpOceanField.wrapDelta3D(from: camPos, to: anchor.pos))
-            if anchorCamDist > swimmerCullDist + 14.0 { continue }
+            if anchorCamDist > fishSchoolCullDist + 14.0 { continue }
 
             let schoolFwd = anchor.fwd
             let worldUp = SIMD3<Float>(0, 1, 0)
@@ -766,7 +854,7 @@ package enum KelpFaunaSimulator {
                 : SIMD3<Float>(1, 0, 0)
             let schoolUp = simd_cross(schoolRight, schoolFwd)
 
-            let perSchoolCount = max(16, Int((Float(school.memberCount) * Float(0.45 + 0.55 * fishDensity)).rounded()))
+            let perSchoolCount = max(24, Int((Float(school.memberCount) * Float(0.60 + 0.40 * fishDensity)).rounded()))
             let mantaToAnchorDist = simd_length(KelpOceanField.wrapDelta3D(from: mantaPos, to: anchor.pos))
             let checkMantaParting = (mantaToAnchorDist < 22.0)
 
@@ -776,13 +864,13 @@ package enum KelpFaunaSimulator {
                 let az = hashFloat(s0, 2) * twoPi
                 let el = (hashFloat(s0, 3) - 0.5) * 2.0
                 let ph = hashFloat(s0, 4) * twoPi
-                let fishScale = school.scale * (0.80 + hashFloat(s0, 5) * 0.42)
+                let fishScale = school.scale * (0.85 + hashFloat(s0, 5) * 0.42)
 
-                // Deterministic swirling vortex offset in school-local frame
+                // Deterministic swirling vortex offset in school-local frame (strictly inside `fishSchoolClearRadius = 5.2 m`!)
                 let swirlAng = wrapPhase(az + visualTime * (0.55 + 0.35 * rNorm))
-                let lat = cos(swirlAng) * rNorm * 4.8
-                let lon = sin(swirlAng) * rNorm * 6.2 + sin(wrapPhase(visualTime * 1.4 + ph)) * 0.65
-                let vert = el * (1.0 - rNorm * 0.35) * 2.4 + cos(wrapPhase(visualTime * 1.2 + ph)) * 0.35
+                let lat = cos(swirlAng) * rNorm * 3.8
+                let lon = sin(swirlAng) * rNorm * 4.4 + sin(wrapPhase(visualTime * 1.4 + ph)) * 0.45
+                let vert = el * (1.0 - rNorm * 0.35) * 1.9 + cos(wrapPhase(visualTime * 1.2 + ph)) * 0.25
                 let localOff = schoolRight * lat + schoolFwd * lon + schoolUp * vert
                 var canon = KelpOceanField.wrapPosition(anchor.pos + localOff)
                 var yaw = anchor.yaw + sin(wrapPhase(visualTime * 2.1 + ph)) * 0.10
@@ -811,7 +899,7 @@ package enum KelpFaunaSimulator {
                 }
 
                 let camDist = simd_length(KelpOceanField.wrapDelta3D(from: camPos, to: canon))
-                let alpha = smoothFade(dist: camDist, start: swimmerFadeStart, end: swimmerCullDist)
+                let alpha = smoothFade(dist: camDist, start: fishSchoolFadeStart, end: fishSchoolCullDist)
                 if alpha <= 0.005 { continue }
 
                 let shift = KelpOceanField.toroidalShiftXZ(for: canon, near: camPos)

@@ -698,7 +698,7 @@ final class KelpWorldRenderer {
             }
         }
 
-        // 3e. Marine fauna shadows (all species in Cascades 0 & 1; whales ONLY in Cascade 2!)
+        // 3e. Marine fauna shadows (fish in Cascade 0; sharks/octopuses/squid in Cascades 0 & 1; whales in Cascades 0–2!)
         faunaPass.encodeShadowCascade(
             encoder: encoder,
             cascadeIndex: cascadeIndex,

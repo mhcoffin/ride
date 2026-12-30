@@ -141,8 +141,9 @@ final class KelpWorldFaunaPass {
         encoder.setVertexBytes(&u, length: MemoryLayout<RideUniforms>.stride, index: 1)
 
         for slice in frameData.slices {
-            // Cascade 2: ONLY whales cast far shadows (exclude schooling fish, sharks, octopuses & squid per plan §7.3!)
+            // Cascade 2: ONLY whales cast far shadows; Cascade 1: exclude small schooling fish (crisp shadows up to 36 m in Cascade 0!)
             if cascadeIndex >= 2 && slice.species != .whale { continue }
+            if cascadeIndex >= 1 && slice.species == .fishSchool { continue }
             guard let range = speciesRanges[slice.species], range.vertexCount > 0 else { continue }
             let offset = slice.instanceStart * MemoryLayout<KelpFaunaInstance>.stride
             encoder.setVertexBuffer(instBuf, offset: offset, index: 2)
