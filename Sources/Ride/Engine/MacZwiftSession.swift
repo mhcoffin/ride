@@ -9,7 +9,13 @@ final class MacZwiftSession: ZwiftSession {
     private static let launcherID = "com.zwift.ZwiftLauncher"
     private let url = URL(fileURLWithPath: "/Applications/Zwift.app")
     private var launcher: NSRunningApplication?
+    // Watching a game exit does not grant permission to quit it.
     private var game: NSRunningApplication?
+    private var ownsGame = false
+    var gameExited: Bool {
+        if let game { return game.isTerminated }
+        return launcher?.isTerminated == true && processes.isEmpty
+    }
     private var launched: Date?
     private var opening = false
     private var quitting = false
@@ -86,15 +92,16 @@ final class MacZwiftSession: ZwiftSession {
         if let failure { return .failed(failure) }
         guard let launcher, let launched else { return .opening }
         let apps = processes
-        if game == nil, !launcher.isTerminated {
-            game = apps.first { Self.ownedGame($0, launcher: launcher) }
-        }
         let games = apps.filter(Self.isGame)
+        if game == nil, games.count == 1, let observed = games.first {
+            game = observed
+            ownsGame = !launcher.isTerminated && Self.ownedGame(observed, launcher: launcher)
+        }
         if apps.contains(where: { !$0.isEqual(launcher) && !Self.isGame($0) }) ||
             games.count > 1 || (game != nil && games.contains(where: { !$0.isEqual(game) })) {
             return .failed("Another Zwift instance appeared. Finish pairing and quit Zwift manually.")
         }
-        if !launcher.isTerminated && launcher.isActive && games.isEmpty,
+        if !launcher.isTerminated && launcher.isActive && game == nil && games.isEmpty,
            !pressed && button == nil && AXIsProcessTrusted() {
             let task = Task.detached { ZwiftLauncherButton.press(in: launcher) }
             button = task
@@ -108,12 +115,16 @@ final class MacZwiftSession: ZwiftSession {
             reader = Task {
                 let sampleTime = ContinuousClock.now
                 let current = await Task.detached {
-                    ZwiftConnectionLog.read(at: log, launched: launched, now: Date())
+                    ZwiftConnectionLog.inspect(at: log, launched: launched, now: Date())
                 }.value
                 guard !quitting else { return }
-                let sample = ContinuousClock.now - sampleTime < .seconds(3) ? current : nil
-                safeScreenAt = sample?.isPairingOrHome == true ? sampleTime : nil
-                observation = .waiting(sample)
+                safeScreenAt = nil
+                if ContinuousClock.now - sampleTime < .seconds(3) {
+                    if case .waiting(let sample) = current, sample?.isPairingOrHome == true {
+                        safeScreenAt = sampleTime
+                    }
+                    observation = current
+                }
                 reader = nil
             }
         }
@@ -144,7 +155,7 @@ final class MacZwiftSession: ZwiftSession {
         guard let launcher else { return }
         let games = processes.filter(Self.isGame)
         if let game, !game.isTerminated {
-            guard games.count == 1, games[0].isEqual(game),
+            guard ownsGame, games.count == 1, games[0].isEqual(game),
                   let safeScreenAt, ContinuousClock.now - safeScreenAt < .seconds(3) else { return }
             _ = game.terminate()
         } else if !games.isEmpty {

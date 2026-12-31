@@ -222,7 +222,7 @@ public struct ContentView: View {
             }
             .ignoresSafeArea()
         )
-        .modifier(ClickActivationOverlay(activation: activation))
+        .modifier(ClickActivationOverlay(controller: engine.clickController, activation: activation))
         .sheet(isPresented: $showSetupSheet, onDismiss: {
             if pendingOpenJerseyEditor {
                 pendingOpenJerseyEditor = false

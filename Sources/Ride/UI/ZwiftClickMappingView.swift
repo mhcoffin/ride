@@ -5,6 +5,7 @@ import SwiftUI
 struct ZwiftClickMappingCard: View {
     @ObservedObject var engine: RideEngine
     @ObservedObject var controller: ZwiftClickController
+    @State private var flashes: [ClickPod: ClickButtons] = [:]
     @AppStorage(ZwiftClickController.enabledKey) private var enabled = false
 
     var body: some View {
@@ -93,9 +94,11 @@ struct ZwiftClickMappingCard: View {
     }
 
     private func podStatusBadge(_ pod: ClickPod) -> some View {
-        let state = controller.status[pod] ?? "Searching…"
+        let direct = controller.status[pod]
+        let viaPeer = direct != "Connected" && controller.lastPress[pod] != nil
+        let state: String = viaPeer ? "Input seen" : (direct ?? "Searching…")
         let isConnected = (state == "Connected")
-        let isWaiting = (state == "Connecting…" || state == "Press a button")
+        let isWaiting = (viaPeer || state == "Connecting…" || state == "Press a button")
         let dotColor: Color = isConnected ? .green : (isWaiting ? .orange : .secondary.opacity(0.6))
         return HStack(spacing: 5) {
             Circle()
@@ -105,6 +108,7 @@ struct ZwiftClickMappingCard: View {
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(.secondary)
         }
+        .help(viaPeer ? "Ride received this side’s input. Direct link · \(direct ?? "Searching…")" : state)
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
         .background(.background.opacity(0.55), in: Capsule())
@@ -120,9 +124,14 @@ struct ZwiftClickMappingCard: View {
         isDPad: Bool
     ) -> some View {
         VStack(spacing: 8) {
-            Text(pod.title)
-                .font(.caption.weight(.bold))
-                .foregroundStyle(.secondary)
+            ClickInputLabel(pod: pod, press: controller.lastPress[pod])
+                .task(id: controller.lastPress[pod]) {
+                    flashes[pod] = nil
+                    guard let press = controller.lastPress[pod], press.highlightUntil > .now else { return }
+                    flashes[pod] = press.buttons
+                    do { try await Task.sleep(until: press.highlightUntil, clock: .continuous) } catch { return }
+                    flashes[pod] = nil
+                }
 
             // Top button callout
             calloutChip(for: top)
@@ -216,7 +225,7 @@ struct ZwiftClickMappingCard: View {
         isCircular: Bool,
         isPill: Bool = false
     ) -> some View {
-        let isPressed = controller.buttons.contains(button.flag)
+        let isPressed = controller.buttons.contains(button.flag) || flashes[button.pod]?.contains(button.flag) == true
         let action = engine.clickButtonMapping.action(for: button)
         let isAssigned = (action != .none)
         let cornerRadius: CGFloat = isCircular ? size.height / 2 : (isPill ? size.height / 2 : 7)
@@ -247,7 +256,7 @@ struct ZwiftClickMappingCard: View {
     }
 
     private func calloutChip(for button: ClickButton) -> some View {
-        let isPressed = controller.buttons.contains(button.flag)
+        let isPressed = controller.buttons.contains(button.flag) || flashes[button.pod]?.contains(button.flag) == true
         let action = engine.clickButtonMapping.action(for: button)
         let isAssigned = (action != .none)
 
@@ -328,44 +337,37 @@ struct ZwiftClickMappingCard: View {
         }
     }
 
+    private var linkReports: String {
+        ClickPod.allCases.compactMap { pod -> String? in
+            guard let mask = controller.podButtons[pod] else { return nil }
+            let hex = String(format: "0x%04X", mask.rawValue)
+            return "\(pod.title) link · \(hex)"
+        }.joined(separator: "\n")
+    }
+
     private var liveSignalFooter: some View {
-        let activePods: [(ClickPod, ClickButtons)] = ClickPod.allCases.compactMap { pod in
-            guard let mask = controller.podButtons[pod], !mask.isEmpty else { return nil }
-            return (pod, mask)
-        }
+        let combined = controller.buttons
         return HStack(spacing: 8) {
-            if !activePods.isEmpty {
-                let combined = controller.buttons
+            if !combined.isEmpty {
                 let hasUnknown = combined.unknownBits != 0
-                let podSummary = activePods.map { pod, mask -> String in
-                    let side = (pod == .left) ? "Left" : "Right"
-                    let hex = String(format: "0x%04X", mask.rawValue)
-                    let matched = ClickButton.allCases.filter { mask.contains($0.flag) }
-                    if matched.isEmpty {
-                        return "\(side): \(hex) (unknown bit)"
-                    }
-                    let names = matched.map(\.displayName).joined(separator: " + ")
-                    let extra = mask.unknownBits != 0
-                        ? String(format: " + unknown 0x%04X", mask.unknownBits)
-                        : ""
-                    return "\(side): \(names) [\(hex)]\(extra)"
-                }.joined(separator: " · ")
+                let names = ClickButton.allCases.filter { combined.contains($0.flag) }
+                    .map(\.displayName).joined(separator: " + ")
+                let hex = String(format: "0x%04X", combined.rawValue)
+                let extra = hasUnknown ? String(format: " + unknown 0x%04X", combined.unknownBits) : ""
+                let podSummary: String = names.isEmpty ? "Unknown buttons [\(hex)]" : "\(names) [\(hex)]\(extra)"
 
                 Circle()
                     .fill(hasUnknown ? Color.orange : Color.green)
                     .frame(width: 7, height: 7)
                 Text(podSummary)
+                    .help(linkReports)
                     .font(.caption.monospaced())
                     .foregroundStyle(hasUnknown ? .orange : .green)
             } else {
                 Image(systemName: "hand.tap")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Text(
-                    controller.status.count < 2
-                        ? "Click or right-click any button to assign an operation. Press a button on each pod to wake and verify."
-                        : "Click or right-click any button to assign an operation. Press physical buttons to verify."
-                )
+                Text("Click or right-click to assign. Press a button on each Click to check input. Either Click can relay a press.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             }
@@ -374,5 +376,24 @@ struct ZwiftClickMappingCard: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(.background.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+/// Show the last logical press even if the link that delivered it was the other pod.
+struct ClickInputLabel: View {
+    let pod: ClickPod
+    let press: ClickPress?
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(pod.title).fontWeight(.bold)
+            if let press {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                Text("Last \(press.label) · \(press.count)").monospacedDigit()
+            } else {
+                Text("Press a button").foregroundStyle(.secondary)
+            }
+        }
+        .font(.caption)
     }
 }

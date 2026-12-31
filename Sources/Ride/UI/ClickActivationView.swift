@@ -12,7 +12,7 @@ struct ClickActivationControls: View {
                 Toggle("Automatically at startup when due (20 hours)", isOn: $activation.automatic)
             }
             if canStart {
-                Text("Pair both Clicks in Zwift first and enable Background Pairing. Ride pauses Bluetooth, opens Zwift and checks its log for two distinct Clicks, assumed to be your pair.")
+                Text("Pair your Clicks in Zwift first and enable Background Pairing. Ride pauses Bluetooth, opens Zwift, waits for the Left Click connection and authentication handshake in Zwift’s log, then reconnects.")
             } else {
                 Text("Finish your ride or resolve ride recovery before activating.")
             }
@@ -24,6 +24,7 @@ struct ClickActivationControls: View {
 
 /// Shared by the main window (startup) and the settings sheet (manual).
 struct ClickActivationOverlay: ViewModifier {
+    let controller: ZwiftClickController
     @ObservedObject var activation: ClickActivation
 
     func body(content: Content) -> some View {
@@ -46,6 +47,9 @@ struct ClickActivationOverlay: ViewModifier {
                 .font(.headline)
             if let result = activation.result {
                 Text(result)
+                if activation.showInputCheck {
+                    ClickInputCheck(controller: controller)
+                }
                 Button("OK") { activation.dismissResult() }
                     .keyboardShortcut(.defaultAction)
             } else {
@@ -56,7 +60,7 @@ struct ClickActivationOverlay: ViewModifier {
                 if activation.closing {
                     Text("Ride will resume Bluetooth within 20 seconds.").font(.caption)
                 } else {
-                    Text("Ride’s Bluetooth is paused for up to four minutes. If detection fails, confirm both Clicks in Zwift, wait a few seconds, quit Zwift, then finish manually.")
+                    Text("Ride pauses Bluetooth for up to four minutes. If you’ve paired and quit Zwift and Ride is still waiting, choose Finish Manually.")
                         .font(.caption)
                     HStack {
                         Button("Cancel") { activation.cancel() }
@@ -70,5 +74,23 @@ struct ClickActivationOverlay: ViewModifier {
         .frame(width: 390, alignment: .leading)
         .padding(22)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+}
+
+private struct ClickInputCheck: View {
+    @ObservedObject var controller: ZwiftClickController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if controller.lastPress.count == ClickPod.allCases.count {
+                Label("Both Clicks responded in Ride", systemImage: "checkmark.circle.fill")
+                    .font(.headline)
+            } else {
+                Text("Press a button on each Click to test it in Ride.")
+            }
+            ForEach(ClickPod.allCases, id: \.self) { pod in
+                ClickInputLabel(pod: pod, press: controller.lastPress[pod])
+            }
+        }
     }
 }
