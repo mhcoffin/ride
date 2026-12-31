@@ -31,7 +31,7 @@ final class ClickActivation: ObservableObject {
     private var session: ZwiftSession?
     private var timer: Timer?
     private var deadline: ContinuousClock.Instant = .now
-    private var settling: (start: ContinuousClock.Instant, log: ZwiftConnectionLog)?
+    private var settling: (start: ContinuousClock.Instant, authAt: ContinuousClock.Instant?, started: Date, targets: [String: Int])?
     private var outcome: String?
     private var exitedAt: ContinuousClock.Instant?
     private var logStatus = ""
@@ -90,7 +90,7 @@ final class ClickActivation: ObservableObject {
         running = true
         session = candidate
         deadline = now + .seconds(240)
-        message = "Opening Zwift. Choose Let’s Go if prompted, then wake both Clicks on the pairing or home screen."
+        message = "Opening Zwift. Choose Let’s Go if prompted, then wake your Left Click on the pairing or home screen."
         suspend(true)
         candidate.launch()
     }
@@ -119,37 +119,78 @@ final class ClickActivation: ObservableObject {
         case .logUnavailable(let reason):
             settling = nil
             logStatus = reason
-            message = "\(reason) Pair both Clicks in Zwift, then quit Zwift to test them in Ride."
+            message = "\(reason) Wake your Left Click in Zwift, wait ~25 seconds, then quit Zwift to test both Clicks in Ride."
         case .failed(let problem):
             finish(problem, at: now)
             return
         case .waiting(let log):
-            if let log, log.clicks.count == 2 {
-                logStatus = "Ride saw two Clicks but couldn’t finish checking them."
-                if let settling, settling.log.started == log.started, settling.log.clicks == log.clicks {
-                    if now - settling.start >= .seconds(5) {
-                        defaults.set(date, forKey: Self.lastKey)
-                        finish("Zwift logged two Clicks.", at: now, checkInput: true)
-                        return
-                    }
+            if let log, log.hasActivationTarget {
+                let targets = log.targetConnections
+                let isLeft = !log.leftClicks.isEmpty
+                var current: (start: ContinuousClock.Instant, authAt: ContinuousClock.Instant?, started: Date, targets: [String: Int])
+                if let existing = settling, existing.started == log.started, existing.targets == targets {
+                    current = existing
                 } else {
-                    settling = (now, log)
-                    message = "Zwift logged two distinct Clicks. Waiting a few seconds for pairing to finish…"
+                    current = (start: now, authAt: nil, started: log.started, targets: targets)
+                }
+                if current.authAt == nil && log.hasAuthenticatedTarget {
+                    current.authAt = now
+                }
+                settling = current
+
+                let settled: Bool
+                if let authAt = current.authAt {
+                    logStatus = isLeft
+                        ? "Zwift authenticated the Left Click, but didn’t finish settling."
+                        : "Zwift authenticated the Clicks, but didn’t finish settling."
+                    message = isLeft
+                        ? "Zwift authenticated the Left Click. Finishing up…"
+                        : "Zwift completed Click authentication. Finishing up…"
+                    settled = now - authAt >= .seconds(3)
+                } else {
+                    logStatus = isLeft
+                        ? "Zwift connected to the Left Click, but didn’t finish the handshake wait."
+                        : "Ride saw two Clicks, but didn’t finish checking them."
+                    message = isLeft
+                        ? "Zwift connected to the Left Click. Waiting for the authentication handshake to finish…"
+                        : "Zwift logged two distinct Clicks. Waiting for pairing and handshake to finish…"
+                    let activeUntil = exitedAt ?? now
+                    settled = activeUntil - current.start >= .seconds(25)
+                }
+
+                if settled {
+                    defaults.set(date, forKey: Self.lastKey)
+                    let successText: String
+                    if current.authAt != nil {
+                        successText = isLeft ? "Zwift authenticated the Left Click." : "Zwift authenticated the Click pair."
+                    } else {
+                        successText = isLeft ? "Zwift connected to the Left Click." : "Zwift logged two Clicks."
+                    }
+                    finish(successText, at: now, checkInput: true)
+                    return
                 }
             } else {
                 settling = nil
                 if let log {
-                    switch log.clicks.count {
-                    case 0 where log.sawUnselectedClick:
+                    if log.clicks.isEmpty && log.sawUnselectedClick {
                         logStatus = "Zwift discovered a Click. No Click connection was confirmed in its log."
-                    case 0: logStatus = "No Click connections in Zwift’s log yet."
-                    case 1: logStatus = "Zwift’s log shows only one Click."
-                    default: logStatus = "Ride found \(log.clicks.count) distinct Clicks in Zwift’s log and expected two."
+                        message = "\(logStatus) Wake your Left Click or check Paired Devices in Zwift."
+                    } else if log.clicks.isEmpty {
+                        logStatus = "No Click connections in Zwift’s log yet."
+                        message = "\(logStatus) Wake your Left Click or check Paired Devices in Zwift."
+                    } else if !log.rightClicks.isEmpty && log.leftClicks.isEmpty {
+                        logStatus = "Zwift connected to the Right Click, not the Left Click."
+                        message = "\(logStatus) Wake the Left Click or check Paired Devices in Zwift."
+                    } else if log.clicks.count == 1 {
+                        logStatus = "Zwift’s log shows one Click without a Left/Right ID."
+                        message = "\(logStatus) Wake both Clicks or check Paired Devices in Zwift."
+                    } else {
+                        logStatus = "Ride found \(log.clicks.count) distinct Clicks in Zwift’s log without a Left/Right ID."
+                        message = "\(logStatus) Wake your Left Click or check Paired Devices in Zwift."
                     }
-                    message = "\(logStatus) Wake both Clicks or check Paired Devices in Zwift."
                 } else {
                     logStatus = "No current Zwift log detected."
-                    message = "Choose Let’s Go and handle any prompts in Zwift. Wake both Clicks at pairing or home. \(logStatus)"
+                    message = "Choose Let’s Go and handle any prompts in Zwift. Wake your Left Click at pairing or home. \(logStatus)"
                 }
             }
         }
@@ -157,7 +198,7 @@ final class ClickActivation: ObservableObject {
         // a final chance, even when the separate launcher is still running.
         if let exitedAt, !closing {
             let elapsed = now - exitedAt
-            if (settling == nil && elapsed >= .seconds(3)) || elapsed >= .seconds(10) {
+            if (settling?.authAt == nil && elapsed >= .seconds(3)) || elapsed >= .seconds(10) {
                 finish("Zwift closed. \(logStatus) The automatic schedule is unchanged.", at: now, checkInput: true)
             } else {
                 message = "Zwift closed. Checking the final log before reconnecting…"

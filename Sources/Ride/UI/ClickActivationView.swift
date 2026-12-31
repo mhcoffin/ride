@@ -12,7 +12,7 @@ struct ClickActivationControls: View {
                 Toggle("Automatically at startup when due (20 hours)", isOn: $activation.automatic)
             }
             if canStart {
-                Text("Pair both Clicks in Zwift first and enable Background Pairing. Ride pauses Bluetooth, opens Zwift and checks its log for two distinct Clicks, assumed to be your pair.")
+                Text("Pair your Clicks in Zwift first and enable Background Pairing. Ride pauses Bluetooth, opens Zwift, waits for the Left Click connection and authentication handshake in Zwift’s log, then reconnects.")
             } else {
                 Text("Finish your ride or resolve ride recovery before activating.")
             }
