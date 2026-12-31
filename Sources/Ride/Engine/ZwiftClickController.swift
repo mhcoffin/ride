@@ -345,6 +345,18 @@ public struct ClickActionFeedback: Equatable, Sendable {
     }
 }
 
+/// A keypad report can arrive over either link, or both. Attribute buttons by
+/// their physical layout and keep taps visible even across a same-frame release.
+struct ClickPress: Equatable {
+    let buttons: ClickButtons
+    let count: Int
+    let highlightUntil: ContinuousClock.Instant = .now + .milliseconds(350)
+
+    var label: String {
+        ClickButton.allCases.filter { buttons.contains($0.flag) }.map(\.capLabel).joined(separator: " + ")
+    }
+}
+
 /// Independent of FTMS so Click controls also work in Desk Simulator.
 @MainActor
 final class ZwiftClickController: NSObject, ObservableObject, @preconcurrency CBCentralManagerDelegate, @preconcurrency CBPeripheralDelegate {
@@ -355,6 +367,7 @@ final class ZwiftClickController: NSObject, ObservableObject, @preconcurrency CB
     private static let reply = CBUUID(string: "00000004-19CA-4651-86E5-FA29DCDD09D1")
 
     @Published private(set) var buttons: ClickButtons = []
+    @Published private(set) var lastPress: [ClickPod: ClickPress] = [:]
     @Published private(set) var podButtons: [ClickPod: ClickButtons] = [:]
     @Published private(set) var status: [ClickPod: String] = [:]
     @Published private(set) var bluetoothMessage: String?
@@ -399,6 +412,7 @@ final class ZwiftClickController: NSObject, ObservableObject, @preconcurrency CB
         timedOut.removeAll()
         suppressedDiscreteButtons = []
         podButtons = [:]
+        lastPress = [:]
         buttons = []
     }
 
@@ -533,6 +547,7 @@ final class ZwiftClickController: NSObject, ObservableObject, @preconcurrency CB
             }
         } else {
             timedOut[side] = nil
+            lastPress[side] = nil
         }
         // Paired controllers can mirror a press. A release from one pod must
         // never cancel a different button still held on the other pod.
@@ -565,8 +580,19 @@ final class ZwiftClickController: NSObject, ObservableObject, @preconcurrency CB
             podButtons = nextPodButtons
         }
         let next = held.values.reduce(ClickButtons()) { $0.union($1) }
-        if buttons != next {
-            buttons = next
+        if held.isEmpty { lastPress = [:] }
+        guard buttons != next else { return }
+        let pressed = next.subtracting(buttons).subtracting(suppressedDiscreteButtons)
+        if !pressed.isEmpty {
+            var bySide: [ClickPod: ClickButtons] = [:]
+            for button in ClickButton.allCases where pressed.contains(button.flag) {
+                bySide[button.pod, default: []].insert(button.flag)
+            }
+            for (pod, mask) in bySide {
+                let count = (lastPress[pod]?.count ?? 0) + 1
+                lastPress[pod] = ClickPress(buttons: mask, count: count)
+            }
         }
+        buttons = next
     }
 }

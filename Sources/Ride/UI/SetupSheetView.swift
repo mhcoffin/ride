@@ -119,7 +119,7 @@ public struct SetupSheetView: View {
             }
         }
         .frame(width: preferredSize.width, height: preferredSize.height)
-        .modifier(ClickActivationOverlay(activation: engine.clickActivation))
+        .modifier(ClickActivationOverlay(controller: engine.clickController, activation: engine.clickActivation))
         .confirmationDialog(
             workoutPendingDeletion.map { "Delete “\($0.name)”?" } ?? "Delete Workout?",
             isPresented: Binding(

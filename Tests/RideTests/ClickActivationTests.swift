@@ -2,11 +2,21 @@ import XCTest
 @testable import Ride
 @testable import RideWorld
 
+private extension ZwiftConnectionLog {
+    static func read(at url: URL, launched: Date, now: Date, zone: TimeZone) -> Self? {
+        if case .waiting(let sample) = inspect(at: url, launched: launched, now: now, zone: zone) {
+            return sample
+        }
+        return nil
+    }
+}
+
 @MainActor
 private final class FakeZwift: ZwiftSession {
     var problem: String?
     var progress: ZwiftProgress = .opening
     var hasClosed = false
+    var gameExited = false
     var actions: [String] = []
     func preflight() -> String? { problem }
     func launch() { actions.append("launch") }
@@ -71,6 +81,50 @@ final class ClickActivationTests: XCTestCase {
             XCTAssertNil(try read("\(bad)\n\(body)\n"))
         }
         XCTAssertEqual(try read("\(header)\(second)\n")?.clicks, ["CD34"])
+    }
+
+    func testLogDiagnosticsAndPaddedDesktopFormats() throws {
+        let file = try directory().appending(path: "Log.txt")
+        let launch = ISO8601DateFormatter().date(from: "2026-12-03T09:00:00Z")!
+        let now = launch.addingTimeInterval(12)
+        func inspect(_ text: String? = nil) throws -> ZwiftProgress {
+            if let text {
+                try text.write(to: file, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: file.path)
+            }
+            return ZwiftConnectionLog.inspect(at: file, launched: launch, now: now, zone: TimeZone(secondsFromGMT: 0)!)
+        }
+        guard case .logUnavailable(let missing) = try inspect() else { return XCTFail("Missing log") }
+        XCTAssertTrue(missing.contains("Log.txt"))
+        guard case .logUnavailable(let malformed) = try inspect("unknown header\n") else {
+            return XCTFail("Unknown format")
+        }
+        XCTAssertTrue(malformed.contains("header"))
+        let discovered = """
+        [09:00:01] Log Time: 09:00:01 2026-12-03
+        [09:00:02] "Zwift Click ABCD" adding component type: 23 (BLE)
+        [09:00:02]              Non-Selected: Zwift Click ABCD (0x01234567) [BLE]
+        [09:00:03] [BLE] Unpair "Zwift Click ABCD", address = 00000000-0000-0000-0000-000000000000 (unpaired)
+
+        """
+        guard case .waiting(let discovery?) = try inspect(discovered) else { return XCTFail("Mac discovery") }
+        XCTAssertTrue(discovery.sawUnselectedClick)
+        XCTAssertTrue(discovery.clicks.isEmpty)
+        let log = """
+        Zwift startup
+        [09:00:01] Log Time: 09:00:01 2026-12-03
+        [09:00:02] [ZwiftProtocol] Comms established with Zwift Click DEAF.
+        [ 9:00:03] INFO LEVEL: Log Time: 09:00:03 2026-12-03
+        [ 9:00:04]  INFO LEVEL:  [ZwiftProtocol]   Comms established with Zwift Click ABCD.
+        [ 9:00:05] Comms established with Zwift Click 1234
+        [ 9:00:06] ERROR LEVEL: Comms established with Zwift Click 7890.
+        [ 9:00:07] [BLE] Selected Zwift Click 5678.
+        [ 9:00:08] [GameState] ZSF_LOAD -> ZSF_PAIRING_SCREEN
+
+        """
+        guard case .waiting(let sample?) = try inspect(log) else { return XCTFail("Current log") }
+        XCTAssertEqual(sample.clicks, ["ABCD", "1234"])
+        XCTAssertTrue(sample.isPairingOrHome)
     }
 
     func testLogReadsLocalWallTimeAfterBothDaylightSavingChanges() throws {
@@ -166,6 +220,74 @@ final class ClickActivationTests: XCTestCase {
         XCTAssertTrue(helper.due(at: date.addingTimeInterval(-1)))
         let next = ClickActivation(defaults: defaults, eligible: { true }, suspend: { _ in })
         XCTAssertFalse(next.due(at: date))
+    }
+
+    @MainActor
+    func testQuitWithoutPairRestoresBluetoothAndOffersInputTest() {
+        for progress in [ZwiftProgress.opening, .logUnavailable("Log access denied"), .waiting(nil),
+                         .waiting(ZwiftConnectionLog(started: date, clicks: ["AAAA"]))] {
+            var pauses: [Bool] = []
+            let helper = ClickActivation(defaults: isolatedDefaults(), eligible: { true }, suspend: { pauses.append($0) })
+            let zwift = FakeZwift()
+            zwift.progress = progress
+            helper.begin(zwift, at: now)
+            helper.advance(at: now + .seconds(30), date: date)
+            XCTAssertEqual(pauses, [true])
+            zwift.gameExited = true
+            zwift.hasClosed = true
+            helper.advance(at: now + .seconds(31), date: date)
+            helper.advance(at: now + .seconds(34), date: date)
+            XCTAssertEqual(pauses, [true, false])
+            XCTAssertTrue(helper.showInputCheck)
+            XCTAssertTrue(helper.due(at: date))
+            XCTAssertFalse(helper.running)
+            if case .logUnavailable(let reason) = progress { XCTAssertTrue(helper.result?.contains(reason) == true) }
+        }
+    }
+
+    @MainActor
+    func testLauncherHandoffResetsExitGraceAndQuitAfterManualFinishClosesLauncherOnce() {
+        let helper = ClickActivation(defaults: isolatedDefaults(), eligible: { true }, suspend: { _ in })
+        let zwift = FakeZwift()
+        helper.begin(zwift, at: now)
+        zwift.gameExited = true
+        helper.advance(at: now, date: date)
+        zwift.gameExited = false
+        zwift.progress = .waiting(ZwiftConnectionLog(started: date))
+        helper.advance(at: now + .seconds(2), date: date)
+        helper.advance(at: now + .seconds(6), date: date)
+        XCTAssertFalse(helper.closing)
+        XCTAssertTrue(helper.message.contains("No Click connections"))
+        helper.finishManually(at: now + .seconds(7))
+        XCTAssertEqual(zwift.actions, ["launch", "quit"])
+        zwift.gameExited = true
+        helper.advance(at: now + .seconds(8), date: date)
+        helper.advance(at: now + .seconds(9), date: date)
+        XCTAssertEqual(zwift.actions, ["launch", "quit", "quit"])
+        zwift.hasClosed = true
+        helper.advance(at: now + .seconds(10), date: date)
+        XCTAssertFalse(helper.running)
+        XCTAssertTrue(helper.due(at: date))
+    }
+
+    @MainActor
+    func testFinalLogFlushAfterQuitCanStillConfirmBothClicks() {
+        let helper = ClickActivation(defaults: isolatedDefaults(), eligible: { true }, suspend: { _ in })
+        let zwift = FakeZwift()
+        helper.begin(zwift, at: now)
+        zwift.gameExited = true
+        zwift.progress = .waiting(nil)
+        helper.advance(at: now, date: date)
+        zwift.progress = .waiting(ZwiftConnectionLog(started: date, clicks: ["AAAA", "BBBB"]))
+        helper.advance(at: now + .seconds(2), date: date)
+        helper.advance(at: now + .seconds(4), date: date)
+        XCTAssertTrue(helper.running)
+        XCTAssertTrue(helper.due(at: date))
+        zwift.hasClosed = true
+        helper.advance(at: now + .seconds(7), date: date)
+        XCTAssertFalse(helper.running)
+        XCTAssertFalse(helper.due(at: date))
+        XCTAssertTrue(helper.showInputCheck)
     }
 
     @MainActor

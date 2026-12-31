@@ -125,6 +125,35 @@ final class ZwiftClickTests: XCTestCase {
     }
 
     @MainActor
+    func testSetupRemembersQuickRelayedTapsByPhysicalSideWithoutExtendingHolds() {
+        let click = ZwiftClickController()
+        click.updateButtons(.minus, for: .right)
+        click.updateButtons([], for: .right)
+        XCTAssertEqual(click.buttons, [])
+        XCTAssertTrue(click.podButtons.isEmpty)
+        XCTAssertEqual(click.lastPress[.left]?.label, "−")
+        XCTAssertNil(click.lastPress[.right])
+
+        click.updateButtons([.dpadLeft, .plus], for: .right)
+        click.updateButtons([.dpadLeft, .plus], for: .left)
+        click.updateButtons([], for: .left)
+        click.updateButtons([], for: .right)
+        XCTAssertEqual(click.lastPress[.left]?.label, "←")
+        XCTAssertEqual(click.lastPress[.left]?.count, 2)
+        XCTAssertEqual(click.lastPress[.right]?.label, "+")
+        XCTAssertEqual(click.lastPress[.right]?.count, 1)
+        click.updateButtons(ClickButtons(rawValue: 0x400), for: .right)
+        XCTAssertEqual(click.lastPress[.right]?.count, 1)
+        click.updateButtons(nil, for: .left)
+        XCTAssertNil(click.lastPress[.left])
+        XCTAssertEqual(click.lastPress[.right]?.count, 1)
+        click.updateButtons(.minus, for: .right)
+        XCTAssertEqual(click.lastPress[.left]?.count, 1)
+        click.updateButtons(nil, for: .right)
+        XCTAssertTrue(click.lastPress.isEmpty)
+    }
+
+    @MainActor
     func testCameraCombinesKeyboardAndClickWithoutChangingTrainer() {
         let defaults = makeIsolatedDefaults()
         let engine = makeIsolatedEngine(persistTrainerMode: false, userDefaults: defaults)

@@ -1,9 +1,10 @@
 import Foundation
 import Combine
 
-enum ZwiftProgress {
+enum ZwiftProgress: Sendable {
     case opening
     case waiting(ZwiftConnectionLog?)
+    case logUnavailable(String)
     case failed(String)
 }
 
@@ -14,6 +15,7 @@ protocol ZwiftSession: AnyObject {
     func poll() -> ZwiftProgress
     func requestQuit()
     var hasClosed: Bool { get }
+    var gameExited: Bool { get }
 }
 
 /// One operation per Ride engine, shared across windows. The production timer only
@@ -31,6 +33,9 @@ final class ClickActivation: ObservableObject {
     private var deadline: ContinuousClock.Instant = .now
     private var settling: (start: ContinuousClock.Instant, log: ZwiftConnectionLog)?
     private var outcome: String?
+    private var exitedAt: ContinuousClock.Instant?
+    private var logStatus = ""
+    private(set) var showInputCheck = false
     @Published private(set) var message = ""
     @Published private(set) var running = false
     @Published private(set) var closing = false
@@ -74,11 +79,14 @@ final class ClickActivation: ObservableObject {
 
     func begin(_ candidate: ZwiftSession, at now: ContinuousClock.Instant) {
         guard canStart else { return }
+        showInputCheck = false
         if let problem = candidate.preflight() {
             result = problem
             return
         }
         result = nil
+        logStatus = "Ride couldn’t read Zwift’s current log."
+        exitedAt = nil
         running = true
         session = candidate
         deadline = now + .seconds(240)
@@ -90,38 +98,69 @@ final class ClickActivation: ObservableObject {
     func advance(at now: ContinuousClock.Instant, date: Date) {
         guard let session else { return }
         if closing {
+            // An unowned game can outlive our first quit request. Once it exits,
+            // give our own launcher one chance to close too.
+            if exitedAt == nil && session.gameExited && !session.hasClosed {
+                exitedAt = now
+                session.requestQuit()
+            }
             if session.hasClosed || now >= deadline { restore() }
             return
         }
         guard now < deadline else {
-            finish("Timed out without confirming both Clicks. Check pairing in Zwift.", at: now)
+            finish("Timed out. \(logStatus)", at: now, checkInput: true)
             return
         }
-        switch session.poll() {
+        let progress = session.poll()
+        // The launcher can disappear briefly before the game registers.
+        exitedAt = session.gameExited ? (exitedAt ?? now) : nil
+        switch progress {
         case .opening: break
-        case .failed(let problem): finish(problem, at: now)
+        case .logUnavailable(let reason):
+            settling = nil
+            logStatus = reason
+            message = "\(reason) Pair both Clicks in Zwift, then quit Zwift to test them in Ride."
+        case .failed(let problem):
+            finish(problem, at: now)
+            return
         case .waiting(let log):
-            guard let log, log.clicks.count == 2 else {
-                settling = nil
-                if log == nil {
-                    message = "Choose Let’s Go and handle any prompts in Zwift. Wake both Clicks at pairing or home. No current log detected yet."
-                } else if log?.clicks.count == 1 {
-                    message = "One Click connected. Wake the other Click or check Paired Devices in Zwift."
-                } else if let log, log.clicks.count > 2 {
-                    message = "More than two Clicks detected. Check the pair manually in Zwift."
+            if let log, log.clicks.count == 2 {
+                logStatus = "Ride saw two Clicks but couldn’t finish checking them."
+                if let settling, settling.log.started == log.started, settling.log.clicks == log.clicks {
+                    if now - settling.start >= .seconds(5) {
+                        defaults.set(date, forKey: Self.lastKey)
+                        finish("Zwift logged two Clicks.", at: now, checkInput: true)
+                        return
+                    }
                 } else {
-                    message = "Wake both Clicks on Zwift’s pairing or home screen. Stay there until Ride finishes."
-                }
-                return
-            }
-            if let settling, settling.log.started == log.started, settling.log.clicks == log.clicks {
-                if now - settling.start >= .seconds(5) {
-                    defaults.set(date, forKey: Self.lastKey)
-                    finish("Zwift logged two Clicks. Check both L and R in Ride and press a button on each.", at: now)
+                    settling = (now, log)
+                    message = "Zwift logged two distinct Clicks. Waiting a few seconds for pairing to finish…"
                 }
             } else {
-                settling = (now, log)
-                message = "Zwift logged two distinct Clicks. Waiting a few seconds for pairing to finish…"
+                settling = nil
+                if let log {
+                    switch log.clicks.count {
+                    case 0 where log.sawUnselectedClick:
+                        logStatus = "Zwift discovered a Click. No Click connection was confirmed in its log."
+                    case 0: logStatus = "No Click connections in Zwift’s log yet."
+                    case 1: logStatus = "Zwift’s log shows only one Click."
+                    default: logStatus = "Ride found \(log.clicks.count) distinct Clicks in Zwift’s log and expected two."
+                    }
+                    message = "\(logStatus) Wake both Clicks or check Paired Devices in Zwift."
+                } else {
+                    logStatus = "No current Zwift log detected."
+                    message = "Choose Let’s Go and handle any prompts in Zwift. Wake both Clicks at pairing or home. \(logStatus)"
+                }
+            }
+        }
+        // A user can quit the game before the log is flushed. Give the reader
+        // a final chance, even when the separate launcher is still running.
+        if let exitedAt, !closing {
+            let elapsed = now - exitedAt
+            if (settling == nil && elapsed >= .seconds(3)) || elapsed >= .seconds(10) {
+                finish("Zwift closed. \(logStatus) The automatic schedule is unchanged.", at: now, checkInput: true)
+            } else {
+                message = "Zwift closed. Checking the final log before reconnecting…"
             }
         }
     }
@@ -131,11 +170,12 @@ final class ClickActivation: ObservableObject {
     }
 
     func finishManually(at now: ContinuousClock.Instant = .now) {
-        finish("Finished manually. Ride couldn’t verify the pair, so the automatic schedule is unchanged.", at: now)
+        finish("\(logStatus) Finished manually. The automatic schedule is unchanged.", at: now, checkInput: true)
     }
 
-    private func finish(_ text: String, at now: ContinuousClock.Instant) {
+    private func finish(_ text: String, at now: ContinuousClock.Instant, checkInput: Bool = false) {
         guard let session, !closing else { return }
+        showInputCheck = checkInput
         closing = true
         outcome = text
         message = "Waiting for Zwift to quit. Close it yourself if it stays open."
