@@ -26,9 +26,10 @@ public enum RiverValleyMeshBuilder {
 
         let samples = course.samples
         NatureMeshBuilder.buildNaturalRoad(samples: samples, into: &worldVerts)
-        let terrainMesh = buildSmoothTerrain(course: course, terrain: terrain)
         NatureMeshBuilder.buildNaturalRoadsidePosts(samples: samples, into: &worldVerts)
         NatureMeshBuilder.buildNaturalGates(gates: course.gates, into: &worldVerts)
+        RiverValleyTrailPlan.narrowGeometry(&worldVerts, course: course)
+        let terrainMesh = buildSmoothTerrain(course: course, terrain: terrain)
 
         var conifers: [NatureInstance] = []
         var broadleaves: [NatureInstance] = []
@@ -54,7 +55,7 @@ public enum RiverValleyMeshBuilder {
             groundCover: &groundCover
         )
         terrain.populateRiverBoulders(into: &boulders)
-        let waterMesh = terrain.buildIndexedWaterMesh(boulders: boulders)
+        let waterMesh = terrain.buildIndexedWaterMesh(boulders: boulders, terrainMesh: terrainMesh)
 
         let fallbackSearchMargin = max(Float(48.0), terrain.longitudinalSpacing * 2.5)
 
@@ -71,6 +72,18 @@ public enum RiverValleyMeshBuilder {
             lupines: &lupines,
             wildflowers: &wildflowers
         )
+
+        // Lateral placement can move a patch along the valley during a tight
+        // traverse. Its station must identify the terrain actually underneath.
+        for index in wildflowers.indices {
+            wildflowers[index].params.w = terrain.approximateCourseDistance(at: -wildflowers[index].positionAndScale.z)
+        }
+        for index in lupines.indices {
+            lupines[index].params.w = terrain.approximateCourseDistance(at: -lupines[index].positionAndScale.z)
+        }
+
+        wildflowers.sort { $0.params.w < $1.params.w }
+        lupines.sort { $0.params.w < $1.params.w }
 
         let perchSites = WildlifeSystem.extractPerchSites(
             course: course,
@@ -111,7 +124,8 @@ public enum RiverValleyMeshBuilder {
             obstacleFootprints: obstacleFootprints,
             treeFootprints: treeFootprints
         )
-        let wildlife = WildlifeSystem.populate(course: course, query: wildlifeQuery, terrainMesh: terrainMesh)
+        let populatedWildlife = WildlifeSystem.populate(course: course, query: wildlifeQuery, terrainMesh: terrainMesh)
+        let wildlife = RiverValleyTrailPlan.narrowPostPerches(populatedWildlife, course: course)
 
         let data = NatureCourseData(
             worldVertices: worldVerts,
@@ -150,7 +164,8 @@ public enum RiverValleyMeshBuilder {
             worldXZ: xz,
             courseDist: courseDist,
             sideHint: sideHint,
-            latHint: latHint
+            latHint: latHint,
+            searchMargin: fallbackMargin
         ) {
             return (SIMD3<Float>(pt.position.x, hit.y, pt.position.z), hit.slope, true)
         }
@@ -165,7 +180,8 @@ public enum RiverValleyMeshBuilder {
         worldXZ: SIMD2<Float>,
         courseDist: Float,
         sideHint: Float?,
-        latHint: Float?
+        latHint: Float?,
+        searchMargin: Float
     ) -> (y: Float, slope: Float)? {
         guard let side = sideHint, let lat = latHint,
               mesh.ringCount >= 2, mesh.bandCount >= 2, mesh.indicesPerRingStrip >= 6 else {
@@ -204,8 +220,10 @@ public enum RiverValleyMeshBuilder {
 
         let sideIdx = side < 0 ? 0 : 1
         let quadsPerSide = mesh.bandCount - 1
-        let rMin = max(0, rCenter - 2)
-        let rMax = min(mesh.ringCount - 2, rCenter + 2)
+        let allowed = mesh.stripRange(minDist: courseDist - searchMargin, maxDist: courseDist + searchMargin)
+        let rMin = max(allowed.lowerBound, max(0, rCenter - 2))
+        let rMax = min(allowed.upperBound - 1, min(mesh.ringCount - 2, rCenter + 2))
+        guard rMin <= rMax else { return nil }
         let bMin = max(0, bCenter - 2)
         let bMax = min(quadsPerSide - 1, bCenter + 2)
 
@@ -347,6 +365,11 @@ public enum RiverValleyMeshBuilder {
 
                     let dJitter = d + Double(h2 - 0.5) * grassStep * 0.95
                     let s = abs(dJitter - d) > 0.35 ? course.sample(atDistance: max(0, min(totalDist, dJitter))) : baseSample
+                    // Traverses cover less valley area per metre of trail.
+                    // Keep off-path flora density proportional to that area,
+                    // rather than layering several copies over the same meadow.
+                    let areaDensity: Float = min(1, abs(s.tangent.z) / 0.88)
+                    if lat > 8 && hash21(Float(s.distance) * 0.17, lat + side * 173) > areaDensity { continue }
                     let effRight = RiverValleyTerrain.terrainLateralDir(sampleRight: s.right, lat: lat)
                     let pt = terrain.evaluate(sample: s, side: side, lateralDist: lat, lateralDir: effRight)
                     if pt.isUnderwater || pt.wetness > 0.38 { continue }
@@ -385,7 +408,7 @@ public enum RiverValleyMeshBuilder {
 
                     let lat: Float
                     if slot == 0 {
-                        lat = 5.65 + h1 * 4.55
+                        lat = 3.25 + h1 * 4.55
                     } else if slot < 3 {
                         lat = 9.5 + pow(h1, 1.15) * 20.0
                     } else {
@@ -394,6 +417,11 @@ public enum RiverValleyMeshBuilder {
 
                     let dJitter = d + Double(h2 - 0.5) * coverStep * 0.85
                     let s = abs(dJitter - d) > 0.4 ? course.sample(atDistance: max(0, min(totalDist, dJitter))) : baseSample
+                    // Traverses cover less valley area per metre of trail.
+                    // Keep off-path flora density proportional to that area,
+                    // rather than layering several copies over the same meadow.
+                    let areaDensity: Float = min(1, abs(s.tangent.z) / 0.88)
+                    if lat > 8 && hash21(Float(s.distance) * 0.17, lat + side * 173) > areaDensity { continue }
                     let effRight = RiverValleyTerrain.terrainLateralDir(sampleRight: s.right, lat: lat)
                     let pt = terrain.evaluate(sample: s, side: side, lateralDist: lat, lateralDir: effRight)
                     if pt.isUnderwater || pt.wetness > 0.42 { continue }
@@ -403,7 +431,10 @@ public enum RiverValleyMeshBuilder {
                     if localRelH > 26.0 || grounded.slope > 0.68 { continue }
 
                     let bankBoost: Float = grounded.slope > 0.24 ? 1.14 : 1.0
-                    let scale = (0.76 + h3 * 0.62) * bankBoost
+                    // Low verge plants leave the narrower shoulder clear and avoid
+                    // oversized overlapping cards immediately beside the rider.
+                    let vergeScale: Float = slot == 0 ? 0.65 : 1.0
+                    let scale = (0.76 + h3 * 0.62) * bankBoost * vergeScale
                     groundCover.append(NatureInstance(
                         position: grounded.position + SIMD3<Float>(0, -0.09 - grounded.slope * 0.20, 0),
                         scale: scale,
@@ -447,6 +478,11 @@ public enum RiverValleyMeshBuilder {
 
                     let dJitter = d + Double(h2 - 0.5) * shrubStep * 0.8
                     let s = course.sample(atDistance: max(0, min(totalDist, dJitter)))
+                    // Traverses cover less valley area per metre of trail.
+                    // Keep off-path flora density proportional to that area,
+                    // rather than layering several copies over the same meadow.
+                    let areaDensity: Float = min(1, abs(s.tangent.z) / 0.88)
+                    if lat > 8 && hash21(Float(s.distance) * 0.17, lat + side * 173) > areaDensity { continue }
                     let effRight = RiverValleyTerrain.terrainLateralDir(sampleRight: s.right, lat: lat)
                     let pt = terrain.evaluate(sample: s, side: side, lateralDist: lat, lateralDir: effRight)
                     if pt.isUnderwater || pt.wetness > 0.44 { continue }
@@ -547,6 +583,11 @@ public enum RiverValleyMeshBuilder {
                     let lat = band.minLat + hLat * (band.maxLat - band.minLat)
                     let dJit = max(0, min(totalDist, d + Double((hJit - 0.5) * 11.5)))
                     let s = course.sample(atDistance: dJit)
+                    // Traverses cover less valley area per metre of trail.
+                    // Keep off-path flora density proportional to that area,
+                    // rather than layering several copies over the same meadow.
+                    let areaDensity: Float = min(1, abs(s.tangent.z) / 0.88)
+                    if lat > 8 && hash21(Float(s.distance) * 0.17, lat + side * 173) > areaDensity { continue }
                     let effRight = RiverValleyTerrain.terrainLateralDir(sampleRight: s.right, lat: lat)
                     let pt = terrain.evaluate(sample: s, side: side, lateralDist: lat, lateralDir: effRight)
 

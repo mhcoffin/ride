@@ -1121,7 +1121,7 @@ vertex WildlifeOut wildlifeVertex(
     wPos += u.modelMatrix[3].xyz;
     float vDist = length(wPos - u.cameraPos.xyz);
     bool isSkyWorld = (int(round(u.forwardDir.w)) == 3);
-    float aheadDist = inst.motionParams.w - u.rideParams.x;
+    float aheadDist = int(round(u.forwardDir.w)) == 2 ? vDist : (inst.motionParams.w - u.rideParams.x);
     float distFade = isSkyWorld
         ? (1.0 - smoothstep(720.0, 960.0, vDist))
         : (1.0 - smoothstep(460.0, 650.0, aheadDist));

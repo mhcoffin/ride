@@ -224,6 +224,7 @@ extension RiverValleyTerrain {
         var x: Double = Double(valleyCenterX(at: 0) + targetXRel[0])
         var z: Double = 0.0
         var heading: Double = 0.0
+        let complexityScale: Double = max(1, max(baseCourse.totalDistance / 90_000, Double(baseCourse.segments.count) / 512))
 
         for i in 0..<n {
             adaptedPositions[i] = SIMD3<Float>(Float(x), trailYVis[i], Float(z))
@@ -234,27 +235,9 @@ extension RiverValleyTerrain {
                 let dyPhys = samples[i + 1].physicalElevation - samples[i].physicalElevation
                 let horizDs = sqrt(max(0.01, ds * ds - dyPhys * dyPhys))
 
-                let lookStepCount = max(1, Int(round(56.0 / max(1.0, ds))))
-                let lookIdx = min(n - 1, i + lookStepCount)
-                let lookDist = max(25.0, samples[lookIdx].distance - samples[i].distance)
-                let approxLookU = Float(-z + lookDist * 0.94)
-                let desiredX = Double(valleyCenterX(at: approxLookU) + targetXRel[lookIdx])
-
-                let dxNeed = desiredX - x
-                let rawHeading = asin(max(-0.72, min(0.72, dxNeed / max(28.0, lookDist))))
-
-                let maxDeltaH = 0.0058 * ds
-                let deltaH = max(-maxDeltaH, min(maxDeltaH, rawHeading - heading))
-                heading = max(-0.84, min(0.84, heading + deltaH))
-
-                // Soft riverbank steering guard keeps the trail centerline near or right of rightHillFootX
-                // so the 5.65 m left road shoulder stays well clear of the rightmost river bank (<= 19.0 m).
-                let nextX = x + sin(heading) * horizDs
-                let nextZ = z - cos(heading) * horizDs
-                let nextRel = Float(nextX) - valleyCenterX(at: Float(-nextZ))
-                if nextRel < rightHillFootX - 1.0 && heading < 0.10 {
-                    heading = min(0.84, heading + min(0.014 * ds, 0.16 - heading))
-                }
+                heading = RiverValleyTrailPlan.heading(
+                    distance: samples[i].distance, step: horizDs, x: x, u: -z,
+                    targetOffset: targetXRel[i], previous: heading, complexityScale: complexityScale)
 
                 x += sin(heading) * horizDs
                 z -= cos(heading) * horizDs
@@ -464,7 +447,17 @@ extension RiverValleyTerrain {
             for k in 1...stepCount {
                 let u = startU + Float(k) * du
                 let relX = RiverValleyWatershed.laneOffset(spec: spec, anchorOffset: anchorRelX, at: u)
-                upPos[k] = SIMD2<Float>(valleyCenterX(at: u) + relX, -u)
+                // Smooth the slope classification spatially: short workout
+                // transitions must not pinch an 80 m meadow bend into a tight kink.
+                let weights: [Float] = [1, 4, 6, 4, 1]
+                var slope: Float = 0
+                for index in -2...2 {
+                    let q = u + Float(index) * 120
+                    let local: Float = max(0, (evalFloorY(q + 360) - evalFloorY(q - 360)) / 720)
+                    slope += local * weights[index + 2] / 16
+                }
+                let meander = RiverValleyTrailPlan.streamMeander(u: u, start: startU, end: spec.uEnd, slope: slope)
+                upPos[k] = SIMD2<Float>(valleyCenterX(at: u) + relX + meander, -u)
                 upU[k] = u
                 upCourseD[k] = evalCourseD(u)
 

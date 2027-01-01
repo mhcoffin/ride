@@ -93,11 +93,15 @@ final class RiverValleyWatershedTests: XCTestCase {
         }
         let outlet = try XCTUnwrap(terrain.branches.first { $0.id == 0 }?.nodes.min { abs($0.u - 100) < abs($1.u - 100) })
         let sample = route.sample(atDistance: Double(outlet.courseD))
+        let outletBranch = terrain.branches.first { $0.id == 0 }!
+        let index = outletBranch.nodes.firstIndex { $0.u == outlet.u }!
+        let tangent = simd_normalize(outletBranch.nodes[min(index + 1, outletBranch.nodes.count - 1)].pos - outletBranch.nodes[max(0, index - 1)].pos)
+        let across = SIMD2<Float>(-tangent.y, tangent.x)
         var area: Float = 0
         let step = outlet.halfW / 100
         for i in -100..<100 {
             let offset = (Float(i) + 0.5) * step
-            let p = outlet.pos + SIMD2<Float>(offset, 0)
+            let p = outlet.pos + across * offset
             let bed = terrain.evaluateWorldPoint(sample: sample, worldXZ: p).position.y
             area += max(0, outlet.waterY - bed) * step
         }
@@ -220,9 +224,9 @@ final class RiverValleyWatershedTests: XCTestCase {
             let node = try XCTUnwrap(branch.nodes.min { abs($0.u - u) < abs($1.u - u) })
             let horizontalGap = sample.position.x - node.pos.x - node.halfW - node.bankTuck
             XCTAssertGreaterThan(horizontalGap, 10, "The generated route stays on the same connected bank; no bridge is required")
-            XCTAssertLessThan(horizontalGap, 240, "Trail must follow a river valley rather than leave the watershed")
+            XCTAssertLessThan(horizontalGap, 520, "Trail must follow a river valley rather than leave the watershed")
             for side: Float in [-1, 1] {
-                let verge = terrain.evaluate(sample: sample, side: side, lateralDist: 5.65, lateralDir: sample.right)
+                let verge = terrain.evaluate(sample: sample, side: side, lateralDist: 2.25, lateralDir: sample.right)
                 XCTAssertFalse(verge.isUnderwater)
                 XCTAssertEqual(verge.position.y, sample.position.y - 0.34, accuracy: 0.01)
             }

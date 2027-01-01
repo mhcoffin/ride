@@ -3354,11 +3354,22 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             groundSim = skyIslandsGroundSimulator
         }
 
+        func sceneRange(behind: Float, ahead: Float) -> ClosedRange<Float> {
+            if snapshot.style == .riverValley {
+                let halfY: Float = tan(fovDeg * .pi / 360)
+                let halfAngle: Float = atan(halfY * sqrt(1 + aspect * aspect))
+                return RiverValleyDrawWindows.visibleRange(course: course, u: -riderSample.position.z,
+                    radius: ahead + 16, minimumBehind: behind,
+                    forward: cam.forward, coneHalfAngle: halfAngle)
+            }
+            return (riderDist - behind)...(riderDist + ahead)
+        }
         // Update visible dynamic corvid flocks & terrain-walking ground wildlife once per frame before shadow & main passes
         var dynamicFlocksForFrame: [WildlifeSpecies: (buffer: MTLBuffer, count: Int, rigBuffer: MTLBuffer?)] = [:]
         if !isKelpWorld && snapshot.wildlifeDensities.anyEnabled {
-            let flockMinDist = riderDist - 120.0 - Float(abs(camYaw) > 0.0005 ? 50.0 : 0.0)
-            let flockMaxDist = riderDist + 680.0
+            let flockRange = sceneRange(behind: 120 + Float(abs(camYaw) > 0.0005 ? 50 : 0), ahead: 680)
+            let flockMinDist = flockRange.lowerBound
+            let flockMaxDist = flockRange.upperBound
             for species in WildlifeSpecies.allCases where species.isDynamicFlock {
                 guard snapshot.wildlifeDensities[species] > 0.005,
                       let plans = buffers.flockPlans[species], !plans.isEmpty else { continue }
@@ -3804,6 +3815,17 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
         }
         // When glancing sideways, expand behind-rider course draw windows so side-edge trees/shrubs/terrain stay lush!
         let glanceBackExtra: Float = min(1.0, abs(camYaw) / 0.75) * 95.0
+        let terrainDraw = sceneRange(behind: 110 + glanceBackExtra, ahead: 1240)
+        let waterDraw = sceneRange(behind: 140 + glanceBackExtra, ahead: 1240)
+        let coniferDraw = sceneRange(behind: 35 + glanceBackExtra, ahead: 700)
+        let birchDraw = sceneRange(behind: 35 + glanceBackExtra, ahead: 685)
+        let boulderDraw = sceneRange(behind: 30 + glanceBackExtra, ahead: 480)
+        let shrubDraw = sceneRange(behind: 24 + glanceBackExtra * 0.65, ahead: 360)
+        let coverDraw = sceneRange(behind: 18 + glanceBackExtra * 0.45, ahead: 270)
+        let fernDraw = sceneRange(behind: 20 + glanceBackExtra * 0.45, ahead: 245)
+        let grassDraw = sceneRange(behind: 14 + glanceBackExtra * 0.35, ahead: 178)
+        let wildlifeDraw = sceneRange(behind: 90 + glanceBackExtra * 0.5, ahead: 680)
+        let flowerDraw = sceneRange(behind: 18 + glanceBackExtra * 0.45, ahead: 258)
         let visibleSkyIslands: [VisibleSkyIsland] = isSkyIslands
             ? collectVisibleSkyIslands(referencePos: camPos, maxDist: 2400.0, frustum: skyFrustum)
             : []
@@ -3828,8 +3850,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 indexBuffer: buffers.roadIndexBuffer,
                 ringDistances: buffers.roadRingDistances,
                 indicesPerRingStrip: buffers.roadIndicesPerRingStrip,
-                minDist: riderDist - 110 - glanceBackExtra,
-                maxDist: riderDist + 1240
+                minDist: terrainDraw.lowerBound,
+                maxDist: terrainDraw.upperBound
             )
             drawIndexedMeshWindow(
                 encoder: encoder,
@@ -3837,8 +3859,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 indexBuffer: buffers.terrainIndexBuffer,
                 ringDistances: buffers.terrainRingDistances,
                 indicesPerRingStrip: buffers.terrainIndicesPerRingStrip,
-                minDist: riderDist - 110 - glanceBackExtra,
-                maxDist: riderDist + 1240
+                minDist: terrainDraw.lowerBound,
+                maxDist: terrainDraw.upperBound
             )
             drawWaterChunksWindow(
                 encoder: encoder,
@@ -3847,8 +3869,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 obstacleBuffer: buffers.waterObstacleBuffer,
                 dynamicWaders: dynamicWaderScratch,
                 chunks: buffers.waterChunks,
-                minDist: riderDist - 140 - glanceBackExtra,
-                maxDist: riderDist + 1240
+                minDist: waterDraw.lowerBound,
+                maxDist: waterDraw.upperBound
             )
         }
         encoder.setFragmentBuffer(emptyWaterObstacleBuffer, offset: 0, index: 1)
@@ -3958,7 +3980,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 fallbackMesh: coniferMeshBuffer, fallbackCount: coniferMeshCount,
                 instanceBuffer: nil, distances: [],
                 variantMeshes: coniferVariantMeshes, variantInstances: buffers.coniferVariantBuffers,
-                minDist: riderDist - 35 - glanceBackExtra, maxDist: riderDist + 700,
+                minDist: coniferDraw.lowerBound, maxDist: coniferDraw.upperBound,
                 isShadowPass: false,
                 restorePipeline: scenePipelines.nature,
                 pbrScenePipeline: scenePipelines.pbrNature
@@ -3968,7 +3990,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 fallbackMesh: broadleafMeshBuffer, fallbackCount: broadleafMeshCount,
                 instanceBuffer: nil, distances: [],
                 variantMeshes: broadleafVariantMeshes, variantInstances: buffers.broadleafVariantBuffers,
-                minDist: riderDist - 35 - glanceBackExtra, maxDist: riderDist + 700,
+                minDist: coniferDraw.lowerBound, maxDist: coniferDraw.upperBound,
                 isShadowPass: false,
                 restorePipeline: scenePipelines.nature,
                 pbrScenePipeline: scenePipelines.pbrNature
@@ -3978,7 +4000,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 fallbackMesh: birchMeshBuffer, fallbackCount: birchMeshCount,
                 instanceBuffer: nil, distances: [],
                 variantMeshes: birchVariantMeshes, variantInstances: buffers.birchVariantBuffers,
-                minDist: riderDist - 35 - glanceBackExtra, maxDist: riderDist + 685,
+                minDist: birchDraw.lowerBound, maxDist: birchDraw.upperBound,
                 isShadowPass: false,
                 restorePipeline: scenePipelines.nature,
                 pbrScenePipeline: scenePipelines.pbrNature
@@ -3987,7 +4009,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 encoder: encoder, slot: .boulder,
                 fallbackMesh: boulderMeshBuffer, fallbackCount: boulderMeshCount,
                 instanceBuffer: buffers.boulderInstBuffer, distances: buffers.boulderDistances,
-                minDist: riderDist - 30 - glanceBackExtra, maxDist: riderDist + 480,
+                minDist: boulderDraw.lowerBound, maxDist: boulderDraw.upperBound,
                 isShadowPass: false,
                 restorePipeline: scenePipelines.nature,
                 pbrScenePipeline: scenePipelines.pbrNature,
@@ -3998,7 +4020,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 encoder: encoder, slot: .shrub,
                 fallbackMesh: shrubMeshBuffer, fallbackCount: shrubMeshCount,
                 instanceBuffer: buffers.shrubInstBuffer, distances: buffers.shrubDistances,
-                minDist: riderDist - 24 - glanceBackExtra * 0.65, maxDist: riderDist + 360,
+                minDist: shrubDraw.lowerBound, maxDist: shrubDraw.upperBound,
                 isShadowPass: false,
                 restorePipeline: scenePipelines.nature,
                 pbrScenePipeline: scenePipelines.pbrNature,
@@ -4011,14 +4033,14 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 meshVertexCount: groundCoverMeshCount,
                 instanceBuffer: buffers.groundCoverInstBuffer,
                 distances: buffers.groundCoverDistances,
-                minDist: riderDist - 18 - glanceBackExtra * 0.45,
-                maxDist: riderDist + 270
+                minDist: coverDraw.lowerBound,
+                maxDist: coverDraw.upperBound
             )
             drawNatureSlot(
                 encoder: encoder, slot: .fern,
                 fallbackMesh: fernMeshBuffer, fallbackCount: fernMeshCount,
                 instanceBuffer: buffers.fernInstBuffer, distances: buffers.fernDistances,
-                minDist: riderDist - 20 - glanceBackExtra * 0.45, maxDist: riderDist + 245,
+                minDist: fernDraw.lowerBound, maxDist: fernDraw.upperBound,
                 isShadowPass: false,
                 restorePipeline: scenePipelines.nature,
                 pbrScenePipeline: scenePipelines.pbrNature,
@@ -4031,8 +4053,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 meshVertexCount: grassMeshCount,
                 instanceBuffer: buffers.grassInstBuffer,
                 distances: buffers.grassDistances,
-                minDist: riderDist - 14 - glanceBackExtra * 0.35,
-                maxDist: riderDist + 178
+                minDist: grassDraw.lowerBound,
+                maxDist: grassDraw.upperBound
             )
             drawInstancedWindow(
                 encoder: encoder,
@@ -4040,8 +4062,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 meshVertexCount: lupineMeshCount,
                 instanceBuffer: buffers.lupineInstBuffer,
                 distances: buffers.lupineDistances,
-                minDist: riderDist - 18 - glanceBackExtra * 0.45,
-                maxDist: riderDist + 258
+                minDist: flowerDraw.lowerBound,
+                maxDist: flowerDraw.upperBound
             )
             drawInstancedWindow(
                 encoder: encoder,
@@ -4049,8 +4071,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                 meshVertexCount: wildflowerMeshCount,
                 instanceBuffer: buffers.wildflowerInstBuffer,
                 distances: buffers.wildflowerDistances,
-                minDist: riderDist - 18 - glanceBackExtra * 0.45,
-                maxDist: riderDist + 258
+                minDist: flowerDraw.lowerBound,
+                maxDist: flowerDraw.upperBound
             )
         }
 
@@ -4080,8 +4102,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
                     dynamicFlocks: dynamicFlocksForFrame,
                     uniforms: uniforms,
                     densities: snapshot.wildlifeDensities,
-                    minDist: riderDist - 90 - glanceBackExtra * 0.5,
-                    maxDist: riderDist + 680,
+                    minDist: wildlifeDraw.lowerBound,
+                    maxDist: wildlifeDraw.upperBound,
                     isShadowPass: false,
                     scenePipelines: scenePipelines
                 )

@@ -5,6 +5,22 @@ import simd
 /// around its channel, collapsing onto its parent below a fork. Thus distant
 /// tributaries get real connected terrain without a uniform 48 km dense grid.
 enum RiverValleyTerrainLayout {
+    static func bankSamples(samples: [CourseSample], terrain: RiverValleyTerrain) -> [[SIMD2<Float>]] {
+        var result: [[SIMD2<Float>]] = []
+        for branch in terrain.branches {
+            var row: [SIMD2<Float>] = []
+            row.reserveCapacity(samples.count)
+            for sample in samples {
+                let u = -sample.position.z
+                if u >= branch.nodes.last!.u && u <= branch.nodes.first!.u,
+                   let point = channel(at: u, branch: branch) { row.append(SIMD2<Float>(point.x, point.width)) }
+                else { row.append(SIMD2<Float>(.nan, 0)) }
+            }
+            result.append(row)
+        }
+        return result
+    }
+
     static func leftRows(samples: [CourseSample], terrain: RiverValleyTerrain) -> [Double: [SIMD2<Float>]] {
         let byID = Dictionary(uniqueKeysWithValues: terrain.branches.map { ($0.id, $0) })
         let specs = RiverValleyWatershed.specs(continuationEnd: RiverValleyWatershed.rangeDistance)
@@ -18,7 +34,7 @@ enum RiverValleyTerrainLayout {
         for sample in samples {
             let u = -sample.position.z
             let axis = RiverValleyTerrain.valleyCenterX(at: u)
-            let shoulder = sample.position - sample.right * 10
+            let shoulder = sample.position - sample.right * RiverValleyTerrain.terrainLateralOffsets[3]
             let anchor = min(shoulder.x - 1.5, axis + 21.5)
             var columns: [Float] = []
             columns.reserveCapacity(90)
@@ -98,7 +114,9 @@ enum RiverValleyTerrainLayout {
         }
         let a = nodes[lo], b = nodes[hi]
         let t = (a.u - u) / max(0.001, a.u - b.u)
-        return (a.pos.x + (b.pos.x - a.pos.x) * t, a.halfW + (b.halfW - a.halfW) * t)
+        let delta = b.pos - a.pos
+        let projection = simd_length(delta) / max(0.001, abs(delta.y))
+        return (a.pos.x + (b.pos.x - a.pos.x) * t, (a.halfW + (b.halfW - a.halfW) * t) * projection)
     }
 }
 

@@ -122,7 +122,7 @@ fragment SceneFragOut worldFragment(
             float pbrRough = clamp(pbrGravel.roughness, 0.45, 0.96);
             float spec = pow(max(0.0, dot(gravelN, halfVec)), mix(28.0, 12.0, pbrRough))
                        * (0.018 + 0.032 * trackMask + (1.0 - pbrRough) * 0.025) * (1.0 - bankT) * shadow;
-            float contactAO = bikeContactAO(roadU, 4.6, distAlongRoad, u.rideParams.x, u.wildlifeParams.z, u.wildlifeParams.w);
+            float contactAO = bikeContactAO(roadU, style == 2 ? 1.5 : 4.6, distAlongRoad, u.rideParams.x, u.wildlifeParams.z, u.wildlifeParams.w);
             float3 roadLin = srgbToLinear(roadAlbedo);
             // Preserve dual compacted tire tracks & warm sunlit tone while blending crisp real gravel aggregate
             float3 gravelTint = mix(float3(0.92, 0.88, 0.80), float3(1.12, 1.08, 0.98), looseness) * mix(1.0, 0.78, trackMask * 0.65);
@@ -168,7 +168,7 @@ fragment SceneFragOut worldFragment(
             }
 
             // Soft gravelly earth transition right at road shoulder seam (5.4..6.9m)
-            float vergeSoil = 1.0 - smoothstep(5.4, 6.9, distFromRoad);
+            float vergeSoil = 1.0 - smoothstep(style == 2 ? 2.0 : 5.4, style == 2 ? 3.2 : 6.9, distFromRoad);
             float3 soilCol = float3(0.34, 0.32, 0.24) * (0.86 + 0.28 * fineBlade);
             float3 albedo = mix(meadow, soilCol, vergeSoil * 0.42);
 

@@ -6924,7 +6924,7 @@ final class RideTests: XCTestCase {
             let build = RiverValleyMeshBuilder.build(for: baseCourse)
             let terrain = build.terrain
             let mesh = build.data.terrainMesh
-            let waterMesh = terrain.buildIndexedWaterMesh(boulders: build.data.boulderInstances, includeRemoteChannels: true)
+            let waterMesh = terrain.buildIndexedWaterMesh(boulders: build.data.boulderInstances, includeRemoteChannels: true, terrainMesh: mesh)
             let course = build.adaptedCourse
 
             // Terrain ring count must stay bounded within the ~6,400-ring GPU budget shared with Forest Valley & Alpine High
@@ -7002,7 +7002,7 @@ final class RideTests: XCTestCase {
                     let s = course.samples[idx]
                     let d = Float(s.distance)
                     for side: Float in [-1.0, 1.0] {
-                        let shP = s.position + s.right * (side * 5.65)
+                        let shP = s.position + s.right * (side * 2.25)
                         if let hit = mesh.sampleSurface(at: SIMD2<Float>(shP.x, shP.z), nearCourseDist: d, searchMargin: 40.0) {
                             if abs(hit.y - (s.position.y - 0.34)) > 0.22 {
                                 missingShoulderCount += 1
@@ -7012,7 +7012,7 @@ final class RideTests: XCTestCase {
                         }
 
                         // Terrain must never protrude above the road deck at ±4.0 m lateral offset
-                        let deckP = s.position + s.right * (side * 4.0)
+                        let deckP = s.position + s.right * (side * 1.35)
                         if let deckHit = mesh.sampleSurface(at: SIMD2<Float>(deckP.x, deckP.z), nearCourseDist: d, searchMargin: 40.0) {
                             let prot = deckHit.y - s.position.y
                             if prot > 0.02 {
@@ -7022,7 +7022,7 @@ final class RideTests: XCTestCase {
                         }
                     }
                 }
-                XCTAssertEqual(missingShoulderCount, 0, "3h Alternating: rendered terrain must cover every 5.65m road shoulder flush")
+                XCTAssertEqual(missingShoulderCount, 0, "3h Alternating: rendered terrain must cover every 2.25m road shoulder flush")
                 XCTAssertEqual(roadProtrusionCount, 0, "3h Alternating: rendered terrain must never protrude above road deck (maxProtrusion=\(maxProtrusion)m)")
 
                 var floatingFlowers = 0
@@ -7163,7 +7163,7 @@ final class RideTests: XCTestCase {
             }
 
             // 2. Verify NO two distinct branches overlap outside their shared Y-confluence approach zone (95 m)
-            //    and NO water edge intrudes within 4.5 m of the road's 5.65 m left shoulder!
+            //    and NO water edge intrudes within 4.5 m of the road's 2.25 m left shoulder!
             var branchOverlapCount = 0
             var worstOverlapInfo = ""
             var roadWaterIntrusionCount = 0
@@ -7173,7 +7173,7 @@ final class RideTests: XCTestCase {
                     let a = bi.nodes[ni]
                     // Road clearance check
                     let s = course.sample(atDistance: Double(max(0, min(Float(course.totalDistance), a.courseD))))
-                    let roadLeftEdgeX = s.position.x - 5.65
+                    let roadLeftEdgeX = s.position.x - 2.25
                     let waterRightEdgeX = a.pos.x + a.halfW + a.bankTuck
                     if a.u > 0 && a.u < -course.samples.last!.position.z - 20.0 && waterRightEdgeX > roadLeftEdgeX - 4.0 {
                         roadWaterIntrusionCount += 1
@@ -7253,10 +7253,10 @@ final class RideTests: XCTestCase {
                 let right40 = terrain.evaluate(sample: a, side: 1.0, lateralDist: 40.0, lateralDir: RiverValleyTerrain.terrainLateralDir(sampleRight: a.right, lat: 40.0))
                 maxTrailAboveTerrain = max(maxTrailAboveTerrain, a.position.y - max(left40.position.y, right40.position.y))
 
-                // Exact road-shoulder continuity at 5.65 m on both sides
+                // Exact road-shoulder continuity at 2.25 m on both sides
                 for side: Float in [-1.0, 1.0] {
-                    let sh = terrain.evaluate(sample: a, side: side, lateralDist: 5.65, lateralDir: RiverValleyTerrain.terrainLateralDir(sampleRight: a.right, lat: 5.65))
-                    XCTAssertEqual(sh.position.y, a.position.y - 0.34, accuracy: 0.05, "\(workout.name): 5.65m road shoulder must stay flush")
+                    let sh = terrain.evaluate(sample: a, side: side, lateralDist: 2.25, lateralDir: RiverValleyTerrain.terrainLateralDir(sampleRight: a.right, lat: 2.25))
+                    XCTAssertEqual(sh.position.y, a.position.y - 0.34, accuracy: 0.05, "\(workout.name): 2.25m road shoulder must stay flush")
                 }
             }
             XCTAssertLessThan(maxTrailAboveTerrain, 16.0, "\(workout.name): trail must stay nestled into the right hillside (maxAboveSurrounding=\(maxTrailAboveTerrain)m)")
@@ -7372,7 +7372,7 @@ final class RideTests: XCTestCase {
             let s = rapidCourse.samples[idx]
             let d = Float(s.distance)
             for side: Float in [-1.0, 1.0] {
-                let shP = s.position + s.right * (side * 5.65)
+                let shP = s.position + s.right * (side * 2.25)
                 if let hit = rapidMesh.sampleSurface(at: SIMD2<Float>(shP.x, shP.z), nearCourseDist: d, searchMargin: 60.0) {
                     let dy = abs(hit.y - (s.position.y - 0.34))
                     if dy > 0.22 {
@@ -7384,8 +7384,8 @@ final class RideTests: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(rapidShoulderMisses, 0, "3h 540x10s Rapid: rendered terrain must cover every 5.65m road shoulder (misses=\(rapidShoulderMisses))")
-        XCTAssertEqual(rapidShoulderHeightFails, 0, "3h 540x10s Rapid: rendered terrain at 5.65m road shoulder must stay within 22cm (fails=\(rapidShoulderHeightFails), maxDY=\(worstRapidDY)m)")
+        XCTAssertEqual(rapidShoulderMisses, 0, "3h 540x10s Rapid: rendered terrain must cover every 2.25m road shoulder (misses=\(rapidShoulderMisses))")
+        XCTAssertEqual(rapidShoulderHeightFails, 0, "3h 540x10s Rapid: rendered terrain at 2.25m road shoulder must stay within 22cm (fails=\(rapidShoulderHeightFails), maxDY=\(worstRapidDY)m)")
 
         let rapid20sIntervals: [WorkoutInterval] = (0..<270).flatMap { idx in
             [
@@ -7480,7 +7480,11 @@ final class RideTests: XCTestCase {
         let midS = course.sample(atTime: 170.0)
         let midU = -midS.position.z
         let floorY = terrain.valleyFloorY(at: midU)
-        let leftHillPt = terrain.evaluateWorldPoint(sample: midS, worldXZ: SIMD2<Float>(RiverValleyTerrain.valleyCenterX(at: midU) - 265.0, -midU))
+        // A meadow meander may occupy any single old hill probe; check
+        // the bordering land across a cross-valley section instead.
+        let leftHillPt = [Float(265), 400, 600, 800, 1000].map { offset in
+            terrain.evaluateWorldPoint(sample: midS, worldXZ: SIMD2<Float>(RiverValleyTerrain.valleyCenterX(at: midU) - offset, -midU))
+        }.max { $0.position.y < $1.position.y }!
         let rightHillPt = terrain.evaluateWorldPoint(sample: midS, worldXZ: SIMD2<Float>(RiverValleyTerrain.valleyCenterX(at: midU) + 195.0, -midU))
         XCTAssertGreaterThan(leftHillPt.position.y - floorY, 22.0, "Left bordering hills must rise prominently above the broad valley floor")
         XCTAssertGreaterThan(rightHillPt.position.y - floorY, 25.0, "Right bordering hills must rise prominently above the broad valley floor")

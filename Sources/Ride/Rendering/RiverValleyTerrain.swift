@@ -92,7 +92,7 @@ public final class RiverValleyTerrain: @unchecked Sendable {
 
     /// 99 lateral bands: near-road seams and a sparse, channel-aware catchment grid.
     public static let terrainLateralOffsets: [Float] = {
-        var offs: [Float] = [4.95, 5.65, 7.2, 10.0]
+        var offs: [Float] = [0.0, 2.25, 3.5, 6.0]
         let extraCount = 95
         for i in 1...extraCount {
             let offset: Float
@@ -150,6 +150,8 @@ public final class RiverValleyTerrain: @unchecked Sendable {
             sampleFloorY[i] = valleyFloorY(at: -samples[i].position.z)
         }
 
+        let bankSamples = RiverValleyTerrainLayout.bankSamples(samples: samples, terrain: self)
+
         // 1. Build guaranteed base skeleton of sample indices (<= ~1,800 uniform base rings + confluence protection),
         //    leaving ~4,400 rings for error-priority refinement (prioritizing road shoulder tolerances over wider bank margins).
         let baseSpan = max(18.0, totalDist / 1800.0)
@@ -199,16 +201,28 @@ public final class RiverValleyTerrain: @unchecked Sendable {
             let fA = sampleFloorY[a], fB = sampleFloorY[b]
             var bestScore: Float = 0.0
             var bestIdx = (a + b) >> 1
+            let roadPatch = RiverValleyRoadChord.patch(a: sA, b: sB, terrain: self)
             for m in (a + 1)..<b {
                 let sM = samples[m]
                 let frac = Float((sM.distance - dA) / spanD)
                 let linRoadY = sA.position.y + (sB.position.y - sA.position.y) * frac
                 let linRoadX = sA.position.x + (sB.position.x - sA.position.x) * frac
+                let linRoadZ = sA.position.z + (sB.position.z - sA.position.z) * frac
                 let linFloorY = fA + (fB - fA) * frac
-                let errRoadY = abs(sM.position.y - linRoadY) / 0.05
-                let errRoadX = abs(sM.position.x - linRoadX) / 0.12
-                let errFloorY = abs(sampleFloorY[m] - linFloorY) / 0.45
-                let score = max(errRoadY, max(errRoadX, errFloorY))
+                let roadYDelta = max(abs(sM.position.y - linRoadY), RiverValleyRoadChord.error(patch: roadPatch, sample: sM))
+                let errRoadY: Float = roadYDelta > 0.10 ? 1000 + roadYDelta / 0.05 : roadYDelta / 0.05
+                let errRoadX: Float = hypot(sM.position.x - linRoadX, sM.position.z - linRoadZ) / 0.08
+                let errFloorY = abs(sampleFloorY[m] - linFloorY) / 0.15
+                var riverError: Float = 0
+                let uFraction = (sM.position.z - sA.position.z) / min(-0.001, sB.position.z - sA.position.z)
+                for bank in bankSamples {
+                    let aa = bank[a], bb = bank[b], mm = bank[m]
+                    if aa.x.isFinite && bb.x.isFinite && mm.x.isFinite {
+                        let error = abs(mm - (aa + (bb - aa) * uFraction))
+                        riverError = max(riverError, max(error.x / 0.30, error.y / 0.20))
+                    }
+                }
+                let score = max(riverError, max(errRoadY, max(errRoadX, errFloorY)))
                 if score > bestScore {
                     bestScore = score
                     bestIdx = m
@@ -393,13 +407,16 @@ public final class RiverValleyTerrain: @unchecked Sendable {
         return 0.5 * (lo + hi)
     }
 
-    /// Blends lateral direction from local road right (crisp road-shoulder seam) to global valley +X (zero ring folding).
+    /// Offset per logical lateral metre: exact at the seam, then a bounded local-normal displacement plus global X.
     @inline(__always)
     public static func terrainLateralDir(sampleRight: SIMD3<Float>, lat: Float) -> SIMD3<Float> {
-        let blend = smoothstep(14.0, 44.0, lat)
-        let v = sampleRight * (1.0 - blend) + SIMD3<Float>(1, 0, 0) * blend
-        let lenSq = simd_length_squared(v)
-        return lenSq > 1e-6 ? (v / sqrt(lenSq)) : SIMD3<Float>(1, 0, 0)
+        guard lat > 2.25 else { return sampleRight }
+        // Saturate the local normal displacement at 6 m; put all remaining
+        // distance along global X. Both lateral derivatives stay positive,
+        // unlike normalized direction interpolation during opposing traverses.
+        let local: Float = 2.25 + 3.75 * (1 - exp(-(lat - 2.25) / 3.75))
+        let displacement = sampleRight * local + SIMD3<Float>(1, 0, 0) * (lat - local)
+        return displacement / lat
     }
 
     /// Evaluates the valley floor baseline elevation `Y_valley(u)` at any valley progress `u = -z`.
@@ -449,7 +466,7 @@ public final class RiverValleyTerrain: @unchecked Sendable {
             worldXZ: SIMD2<Float>(p3.x, p3.z),
             roadY: sample.position.y,
             roadX: sample.position.x,
-            absRoadLat: abs(lateralDist),
+            absRoadLat: hypot(p3.x - sample.position.x, p3.z - sample.position.z),
             drama: clamp(sample.mountainScale, 0.72, 1.32)
         )
     }
@@ -583,9 +600,10 @@ public final class RiverValleyTerrain: @unchecked Sendable {
             let start = bucketOffsets[bIdx]
             let end = bucketOffsets[bIdx + 1]
             if start < end {
-                // Track best (lowest) channel surface per distinct branchID (at most 11 branches -> tiny stack loop)
+                // Track the nearest channel segment per distinct branchID (at most 11 branches -> tiny stack loop)
                 var bestBranchIDs = [Int]()
                 var bestBranchYs = [Float]()
+                var bestBranchDistances = [Float]()
                 bestBranchIDs.reserveCapacity(4)
                 bestBranchYs.reserveCapacity(4)
 
@@ -629,12 +647,20 @@ public final class RiverValleyTerrain: @unchecked Sendable {
                         channelY = tuckEdgeY + (meadowRimY - tuckEdgeY) * sOut
                     }
 
-                    let clampedChanY = min(macroY, channelY)
+                    // On the low side of a curved/diagonal reach, a small
+                    // alluvial berm must contain the local water plane. Fade
+                    // the fill back into unmodified ground at the bank limit.
+                    let bankFill = 1 - smoothstep(hw + bankShoulder, maxReach, dist)
+                    let clampedChanY = min(macroY, channelY) + max(0, channelY - macroY) * bankFill
                     if let existingIdx = bestBranchIDs.firstIndex(of: seg.branchID) {
-                        bestBranchYs[existingIdx] = min(bestBranchYs[existingIdx], clampedChanY)
+                        if dist < bestBranchDistances[existingIdx] {
+                            bestBranchYs[existingIdx] = clampedChanY
+                            bestBranchDistances[existingIdx] = dist
+                        }
                     } else {
                         bestBranchIDs.append(seg.branchID)
                         bestBranchYs.append(clampedChanY)
+                        bestBranchDistances.append(dist)
                     }
 
                     let bankWet = 1.0 - smoothstep(hw * 0.88, hw + min(3.8, seg.bankTuck * 2.2), dist)
@@ -660,7 +686,7 @@ public final class RiverValleyTerrain: @unchecked Sendable {
         }
 
         // 3. Multi-Scale Nyquist-Bandlimited Slope Detail (faded cleanly near road & inside river channels!)
-        let roadDetailFade = smoothstep(6.2, 16.0, absRoadLat)
+        let roadDetailFade = smoothstep(2.7, 12.0, absRoadLat)
         let dryMask = 1.0 - clamp(inChannelCarve * 1.45, 0.0, 1.0)
         let baseRelH = carvedY - vFloorY
         let slopeDetail = TerrainDetailNoise.evaluateSlopeDetail(
@@ -679,29 +705,31 @@ public final class RiverValleyTerrain: @unchecked Sendable {
         sediment = clamp(sediment + slopeDetail.screeBoost * 0.35, 0.0, 1.0)
 
         // 4. Cut-and-Fill Trail Benching:
-        //    - Unconditional exact road-shoulder lock for absRoadLat <= 5.70 m (guaranteed zero shoulder gap!).
-        //    - Gentle uphill cut-slope blend on the right (5.65..34 m) so right hills stay lush green & wooded.
+        //    - Unconditional exact road-shoulder lock for absRoadLat <= 2.30 m (guaranteed zero shoulder gap!).
+        //    - Gentle uphill cut-slope blend on the right (2.25 m outward, widened for deep cuts) so right hills stay lush green & wooded.
         //    - Valley-facing rim clearance on the left so local hillside bumps never block panoramic river overlooks.
         let roadTargetY = roadY - 0.34
         let isValleySide = p.x < roadX
-        if absRoadLat <= 5.70 {
+        if absRoadLat <= 2.30 {
             finalY = roadTargetY
             wetness = 0.0
         } else {
-            let blendOuter: Float = isValleySide ? 18.0 : 34.0
-            let roadBlend = 1.0 - smoothstep(5.65, blendOuter, absRoadLat)
+            let cutDepth: Float = max(0, macroY - roadTargetY)
+            let blendOuter: Float = (isValleySide ? 18.0 : 34.0) + min(140, abs(macroY - roadTargetY) * 2.4)
+            let roadBlend = 1.0 - smoothstep(2.25, blendOuter, absRoadLat)
             if roadBlend > 0.001 {
                 let safeBlend = roadBlend * (1.0 - clamp(wetness * 1.35, 0.0, 1.0))
                 finalY = finalY + (roadTargetY - finalY) * safeBlend
                 if absRoadLat < 6.4 {
-                    wetness *= smoothstep(5.65, 6.8, absRoadLat)
+                    wetness *= smoothstep(2.25, 6.8, absRoadLat)
                 }
             }
             if isValleySide && absRoadLat < 68.0 {
-                let rimClearance = smoothstep(5.65, 22.0, absRoadLat) * 1.4
+                let rimClearance = smoothstep(2.25, 22.0, absRoadLat) * 1.4
                 let rimCap = roadTargetY - rimClearance
                 if finalY > rimCap {
-                    let capFade = 1.0 - smoothstep(38.0, 68.0, absRoadLat)
+                    let deepCutRelease: Float = 1 - smoothstep(8, 28, cutDepth)
+                    let capFade = (1.0 - smoothstep(38.0, 68.0, absRoadLat)) * deepCutRelease
                     finalY = finalY + (rimCap - finalY) * capFade
                 }
             }
@@ -727,7 +755,7 @@ public final class RiverValleyTerrain: @unchecked Sendable {
 
     // MARK: - Step 3: Indexed Water Surface Mesh (Wide Smooth Pools, Narrow Rapids & 3D Waterfalls!)
 
-    public func buildIndexedWaterMesh(boulders: [NatureInstance] = [], includeRemoteChannels: Bool = false) -> IndexedWaterMesh {
+    public func buildIndexedWaterMesh(boulders: [NatureInstance] = [], includeRemoteChannels: Bool = false, terrainMesh: IndexedTerrainMesh? = nil) -> IndexedWaterMesh {
         var vertices: [RideVertex] = []
         var indices: [UInt32] = []
         var chunks: [WaterMeshChunk] = []
@@ -851,6 +879,14 @@ public final class RiverValleyTerrain: @unchecked Sendable {
                     )
                 }
 
+                func evalTangent(_ t: Float) -> SIMD2<Float> {
+                    let linear = -pPrev + b.pos
+                    let quadratic = (2 * pPrev - 5 * a.pos + 4 * b.pos - pNext) * (2 * t)
+                    let cubic = (-pPrev + 3 * a.pos - 3 * b.pos + pNext) * (3 * t * t)
+                    let derivative = linear + quadratic + cubic
+                    return simd_length_squared(derivative) > 0.000001 ? simd_normalize(derivative) : tang
+                }
+
                 let nearConfluence = confluences.contains {
                     simd_length(0.5 * (a.pos + b.pos) - $0.position) < 92.0
                 }
@@ -902,7 +938,7 @@ public final class RiverValleyTerrain: @unchecked Sendable {
                                 bankTuck: bt,
                                 downstreamDist: distD,
                                 slope: key.slope,
-                                tang: tang,
+                                tang: evalTangent(key.t),
                                 courseD: cD,
                                 fallIntensity: key.fall,
                                 boilIntensity: key.boil,
@@ -910,7 +946,7 @@ public final class RiverValleyTerrain: @unchecked Sendable {
                             ))
                         }
                         if isFinalLeg {
-                            stations.append(Station(pos: b.pos, waterY: b.waterY, halfW: b.halfW, bankTuck: b.bankTuck, downstreamDist: b.downstreamDist, slope: poolSlope, tang: tang, courseD: b.courseD, fallIntensity: 0.0, boilIntensity: 0.0, isOverlap: false))
+                            stations.append(Station(pos: b.pos, waterY: b.waterY, halfW: b.halfW, bankTuck: b.bankTuck, downstreamDist: b.downstreamDist, slope: poolSlope, tang: evalTangent(1), courseD: b.courseD, fallIntensity: 0.0, boilIntensity: 0.0, isOverlap: false))
                         }
                         continue
                     }
@@ -935,7 +971,7 @@ public final class RiverValleyTerrain: @unchecked Sendable {
                         bankTuck: bt,
                         downstreamDist: distD,
                         slope: localSlope,
-                        tang: tang,
+                        tang: evalTangent(t),
                         courseD: cD,
                         fallIntensity: 0.0,
                         boilIntensity: 0.0,
@@ -985,10 +1021,9 @@ public final class RiverValleyTerrain: @unchecked Sendable {
 
             for i in 0..<stations.count {
                 let st = stations[i]
-                let prevP = stations[max(0, i - 1)].pos
-                let nextP = stations[min(stations.count - 1, i + 1)].pos
-                let tangRaw = nextP - prevP
-                let tang = simd_length_squared(tangRaw) > 1e-6 ? simd_normalize(tangRaw) : st.tang
+                // Rapids have unequal station spacing. Use the exact spline
+                // derivative rather than a spacing-biased neighbour chord.
+                let tang = st.tang
                 let across = SIMD2<Float>(-tang.y, tang.x)
 
                 let prevY = stations[max(0, i - 1)].waterY
@@ -1026,7 +1061,30 @@ public final class RiverValleyTerrain: @unchecked Sendable {
                     let lipBend: Float = (st.fallIntensity > 0.25 || st.boilIntensity > 0.25)
                         ? (uLat * diagSkew + ((1.0 - uLat * uLat) * 0.26 + sin(uLat * 2.4 + chainSeed * 1.7 + Float(i) * 0.8) * 0.14) * safeSkewCap * 0.55)
                         : 0.0
-                    let p2 = st.pos + across * (uLat * w) + tang * lipBend
+                    let physicalU: Float = abs(uLat) == 0.5 ? (uLat < 0 ? -st.halfW / w : st.halfW / w) : uLat
+                    var p2 = st.pos + across * (physicalU * w) + tang * lipBend
+                    if abs(uLat) > 0.99 {
+                        // Curved reaches and width changes can put an outer lip
+                        // inside an adjacent segment's wider carve. Extend only
+                        // the buried mesh skirt to the actual dry bank.
+                        let outward = across * (uLat < 0 ? -1 : 1)
+                        func bankHeight(_ point: SIMD2<Float>) -> Float {
+                            let d = approximateCourseDistance(at: -point.y)
+                            if let hit = terrainMesh?.sampleSurface(at: point, nearCourseDist: d, searchMargin: 80) { return hit.y }
+                            return evaluateWorldPoint(sample: adaptedCourse.sample(atDistance: Double(d)), worldXZ: point).position.y
+                        }
+                        var ground = bankHeight(p2)
+                        for _ in 0..<8 {
+                            if ground >= st.waterY + 0.15 { break }
+                            let candidate: SIMD2<Float> = p2 + outward * 1.5
+                            let candidateGround = bankHeight(candidate)
+                            // Do not chase a dry rim downstream into lower ground,
+                            // turning an otherwise buried skirt into a water wall.
+                            if candidateGround < ground { break }
+                            p2 = candidate
+                            ground = candidateGround
+                        }
+                    }
                     var minConfDist: Float = .greatestFiniteMagnitude
                     for conf in confluences {
                         minConfDist = min(minConfDist, simd_length(p2 - conf.position))
@@ -1041,8 +1099,19 @@ public final class RiverValleyTerrain: @unchecked Sendable {
                         yVal = min(yVal, prevRingMinY.nextDown)
                     }
                     curRingMinY = min(curRingMinY, yVal)
+                    // The outer strip is a hidden skirt beyond bankfull, not
+                    // flowing water. Fit it below the actual rendered dry bank;
+                    // keep its height out of the downstream water-plane guard.
+                    if abs(uLat) > 0.99 {
+                        let ground = terrainMesh?.sampleSurface(at: p2, nearCourseDist: approximateCourseDistance(at: -p2.y), searchMargin: 80)
+                        let fallback = evaluateWorldPoint(sample: adaptedCourse.sample(atDistance: Double(approximateCourseDistance(at: -p2.y))), worldXZ: p2)
+                        // An outer band entering another junction arm is open
+                        // flowing water, rather than a buried dry-bank skirt.
+                        let joinedWater = confSync > 0.01 && fallback.isUnderwater
+                        if !joinedWater { yVal = min(yVal, (ground?.y ?? fallback.position.y) - 0.15) }
+                    }
 
-                    var bankUV = uLat * uvScale
+                    var bankUV: Float = abs(uLat) == 0.5 ? (uLat < 0 ? -1 : 1) : uLat * uvScale
                     if abs(bankUV) > 0.48 {
                         let mouthOpen = confluenceMouthOpenFactor(at: p2)
                         if mouthOpen > 0.001 {
@@ -1130,8 +1199,8 @@ public final class RiverValleyTerrain: @unchecked Sendable {
                 let distD = max(0.0, p0.downstreamDist + step.along)
                 for uLat in lateralU {
                     let p2 = center + pAcross * (uLat * halfSpan)
-                    // Track exact valleyFloorY(-p2.y) submerged 1.5 cm beneath the trunk & sibling ribbons so every
-                    // point around the confluence stays 100% height-continuous with zero floating step!
+                    // Keep the pool on the same geographic water surface as
+                    // the trunk and sibling arms, submerged by 1.5 cm.
                     let yVal = valleyFloorY(at: -p2.y) - 0.015
                     vertices.append(RideVertex(
                         position: SIMD3<Float>(p2.x, yVal, p2.y),

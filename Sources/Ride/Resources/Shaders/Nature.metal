@@ -32,10 +32,10 @@ vertex NatureOut natureVertex(
     float3 worldPos = canonPos + tileShift;
     float t = u.cameraPos.w;
 
-    // Smooth distance-based fade: 3D Euclidean distance in open-world Sky Islands, course-ahead distance in corridor worlds
+    // River traverses need physical-distance fading as well as geographic draw windows.
     bool isSkyWorld = (int(round(u.forwardDir.w)) == 3);
     float skyDist = length(worldPos - u.cameraPos.xyz);
-    float aheadDist = inst.params.w - u.rideParams.x;
+    float aheadDist = int(round(u.forwardDir.w)) == 2 ? skyDist : inst.params.w - u.rideParams.x;
     bool isShrubStem = (matID == 6 && in.extra.w > 1.5);
     float distFade = 1.0;
     if (matID == 11) {
@@ -197,6 +197,8 @@ fragment SceneFragOut natureFragment(
     float3 dPdyN = dfdy(in.worldPos);
     float2 dUVdxN = dfdx(in.uv);
     float2 dUVdyN = dfdy(in.uv);
+    // Skip fully dissolved River foliage before its lighting and texture work.
+    if (style == 2 && in.distFade <= 0.004) { discard_fragment(); }
 
     float3 n = normalize(in.worldNormal);
     float3 sunD = normalize(u.sunDir.xyz);
