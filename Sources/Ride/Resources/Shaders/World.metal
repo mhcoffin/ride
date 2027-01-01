@@ -26,20 +26,37 @@ fragment SceneFragOut worldFragment(
     float3 localZoneCol = in.color.rgb;
     float distAlongRoad = in.uv.y;
     float roadU = in.uv.x;
-    if (style == 2 && matID == 1 && abs(roadU) < 1.9) {
-        float2 edgeWP = in.worldPos.xz;
-        float edgeNoise = (vnoise2(edgeWP * 0.75) - 0.5) * 0.52
-                        + (vnoise2(edgeWP * 3.7) - 0.5) * 0.18;
-        // Dirt and meadow share every vertex; fine irregularities define the edge.
-        if (abs(roadU) < 1.5 + edgeNoise) {
-            matID = 0;
-            roadU /= 1.5;
-        }
-    }
+    // Uniform derivatives also filter the tiny edge incursions in the distance.
     float3 dPdxW = dfdx(in.worldPos);
     float3 dPdyW = dfdy(in.worldPos);
     float2 dUVdxW = dfdx(in.uv);
     float2 dUVdyW = dfdy(in.uv);
+    if (style == 2 && matID == 1 && abs(roadU) < 2.0) {
+        float2 edgeWP = in.worldPos.xz;
+        float3 edgeDP = abs(dPdxW) + abs(dPdyW);
+        float footprint = max(edgeDP.x, edgeDP.z);
+        float mediumFade = 1.0 - smoothstep(0.05, 0.18, footprint);
+        float edgeNoise = (vnoise2(edgeWP * 0.75) - 0.5) * 0.52
+                        + (vnoise2(edgeWP * 3.7) - 0.5) * 0.18 * mediumFade;
+        float edge = 1.5 + edgeNoise;
+        // Centimetre-scale gravel flecks and grass incursions break the cutout
+        // silhouette only along its margin; no broad blurry transition strip.
+        if (abs(abs(roadU) - edge) < 0.14) {
+            float fineFade = 1.0 - smoothstep(0.012, 0.065, footprint);
+            if (fineFade > 0.0) {
+                edge += (vnoise2(edgeWP * 18.0) - 0.5) * 0.18 * fineFade;
+                float microFade = 1.0 - smoothstep(0.005, 0.020, footprint);
+                if (microFade > 0.0) {
+                    edge += (vnoise2(edgeWP * 65.0) - 0.5) * 0.08 * microFade;
+                }
+            }
+        }
+        // Dirt and meadow share every vertex; noise changes only the material.
+        if (abs(roadU) < edge) {
+            matID = 0;
+            roadU /= 1.5;
+        }
+    }
 
     float3 col = float3(0.5);
 
