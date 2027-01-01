@@ -7004,18 +7004,18 @@ final class RideTests: XCTestCase {
                     for side: Float in [-1.0, 1.0] {
                         let shP = s.position + s.right * (side * 2.25)
                         if let hit = mesh.sampleSurface(at: SIMD2<Float>(shP.x, shP.z), nearCourseDist: d, searchMargin: 40.0) {
-                            if abs(hit.y - (s.position.y - 0.34)) > 0.22 {
+                            if abs(hit.y - (s.position.y - RiverValleyTrailPlan.groundClearance)) > 0.22 {
                                 missingShoulderCount += 1
                             }
                         } else {
                             missingShoulderCount += 1
                         }
 
-                        // Terrain must never protrude above the road deck at ±4.0 m lateral offset
+                        // Dirt now shares the terrain: bound wheel contact error at ±1.35 m.
                         let deckP = s.position + s.right * (side * 1.35)
                         if let deckHit = mesh.sampleSurface(at: SIMD2<Float>(deckP.x, deckP.z), nearCourseDist: d, searchMargin: 40.0) {
                             let prot = deckHit.y - s.position.y
-                            if prot > 0.02 {
+                            if prot > 0.18 {
                                 roadProtrusionCount += 1
                                 maxProtrusion = max(maxProtrusion, prot)
                             }
@@ -7023,7 +7023,7 @@ final class RideTests: XCTestCase {
                     }
                 }
                 XCTAssertEqual(missingShoulderCount, 0, "3h Alternating: rendered terrain must cover every 2.25m road shoulder flush")
-                XCTAssertEqual(roadProtrusionCount, 0, "3h Alternating: rendered terrain must never protrude above road deck (maxProtrusion=\(maxProtrusion)m)")
+                XCTAssertEqual(roadProtrusionCount, 0, "3h Alternating: shared dirt surface must keep bounded wheel contact error (maxProtrusion=\(maxProtrusion)m)")
 
                 var floatingFlowers = 0
                 for inst in build.data.wildflowerInstances {
@@ -7256,7 +7256,7 @@ final class RideTests: XCTestCase {
                 // Exact road-shoulder continuity at 2.25 m on both sides
                 for side: Float in [-1.0, 1.0] {
                     let sh = terrain.evaluate(sample: a, side: side, lateralDist: 2.25, lateralDir: RiverValleyTerrain.terrainLateralDir(sampleRight: a.right, lat: 2.25))
-                    XCTAssertEqual(sh.position.y, a.position.y - 0.34, accuracy: 0.05, "\(workout.name): 2.25m road shoulder must stay flush")
+                    XCTAssertEqual(sh.position.y, a.position.y - RiverValleyTrailPlan.groundClearance, accuracy: 0.05, "\(workout.name): 2.25m road shoulder must stay flush")
                 }
             }
             XCTAssertLessThan(maxTrailAboveTerrain, 16.0, "\(workout.name): trail must stay nestled into the right hillside (maxAboveSurrounding=\(maxTrailAboveTerrain)m)")
@@ -7374,7 +7374,7 @@ final class RideTests: XCTestCase {
             for side: Float in [-1.0, 1.0] {
                 let shP = s.position + s.right * (side * 2.25)
                 if let hit = rapidMesh.sampleSurface(at: SIMD2<Float>(shP.x, shP.z), nearCourseDist: d, searchMargin: 60.0) {
-                    let dy = abs(hit.y - (s.position.y - 0.34))
+                    let dy = abs(hit.y - (s.position.y - RiverValleyTrailPlan.groundClearance))
                     if dy > 0.22 {
                         rapidShoulderHeightFails += 1
                         worstRapidDY = max(worstRapidDY, dy)

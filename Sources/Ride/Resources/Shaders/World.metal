@@ -26,6 +26,16 @@ fragment SceneFragOut worldFragment(
     float3 localZoneCol = in.color.rgb;
     float distAlongRoad = in.uv.y;
     float roadU = in.uv.x;
+    if (style == 2 && matID == 1 && abs(roadU) < 1.9) {
+        float2 edgeWP = in.worldPos.xz;
+        float edgeNoise = (vnoise2(edgeWP * 0.75) - 0.5) * 0.52
+                        + (vnoise2(edgeWP * 3.7) - 0.5) * 0.18;
+        // Dirt and meadow share every vertex; fine irregularities define the edge.
+        if (abs(roadU) < 1.5 + edgeNoise) {
+            matID = 0;
+            roadU /= 1.5;
+        }
+    }
     float3 dPdxW = dfdx(in.worldPos);
     float3 dPdyW = dfdy(in.worldPos);
     float2 dUVdxW = dfdx(in.uv);
@@ -89,40 +99,41 @@ fragment SceneFragOut worldFragment(
             float rollStriation = (vnoise2(float2(roadU * 26.0, distAlongRoad * 0.45)) - 0.5) * 0.055 * trackMask;
             baseGravel -= rollStriation;
 
-            // Very subtle natural gravel-edge transition into earthy mossy verge & grass
-            float vergeJitter = (fbm2(wp * 0.75) - 0.5) * (style == 2 ? 0.42 : 0.16);
-            if (style == 2) { vergeJitter += (macroTone - 0.5) * 0.28; }
-            float uEdge = abs(roadU) + vergeJitter;
-            float3 earthBank = float3(0.35, 0.31, 0.23) + (medGravel - 0.5) * 0.08;
-            float3 vergeGrass = mix(float3(0.19, 0.39, 0.13), float3(0.29, 0.46, 0.15), macroTone);
-            float bankT = smoothstep(style == 2 ? 0.82 : 0.88, style == 2 ? 1.22 : 1.12, uEdge);
-            float grassT = smoothstep(style == 2 ? 0.88 : 0.95, style == 2 ? 1.30 : 1.22, uEdge) * (0.68 + 0.32 * medGravel);
-            if (style == 2) {
-                vergeGrass = mix(float3(0.16, 0.36, 0.12), float3(0.30, 0.41, 0.15), macroTone);
+            // Forest retains its turf shoulder; River dirt directly meets meadow.
+            float bankT = 0.0;
+            float3 roadAlbedo = baseGravel;
+            if (style != 2) {
+                float vergeJitter = (fbm2(wp * 0.75) - 0.5) * 0.16;
+                float uEdge = abs(roadU) + vergeJitter;
+                float3 earthBank = float3(0.35, 0.31, 0.23) + (medGravel - 0.5) * 0.08;
+                float3 vergeGrass = mix(float3(0.19, 0.39, 0.13), float3(0.29, 0.46, 0.15), macroTone);
+                bankT = smoothstep(0.88, 1.12, uEdge);
+                float grassT = smoothstep(0.95, 1.22, uEdge) * (0.68 + 0.32 * medGravel);
+                float3 shoulderCol = mix(earthBank, vergeGrass, grassT);
+                roadAlbedo = mix(baseGravel, shoulderCol, bankT);
             }
-            float3 shoulderCol = mix(earthBank, vergeGrass, grassT);
-            float3 roadAlbedo = mix(baseGravel, shoulderCol, bankT);
 
             // Subtle gravel surface micro-bump normal so sunlight models the aggregate & track contour
             float bEps = 0.09;
-            float gC = vnoise2(wp * 11.5) * 0.55 + medGravel * 0.45;
-            float gX = vnoise2((wp + float2(bEps, 0.0)) * 11.5) * 0.55 + fbm2((wp + float2(bEps, 0.0)) * 1.45) * 0.45;
-            float gZ = vnoise2((wp + float2(0.0, bEps)) * 11.5) * 0.55 + fbm2((wp + float2(0.0, bEps)) * 1.45) * 0.45;
+            float2 gravelGradient = float2(0.0);
+            // River uses the photographic normal map below; avoid duplicating
+            // its aggregate relief with three procedural multi-octave samples.
+            if (style != 2) {
+                float gC = vnoise2(wp * 11.5) * 0.55 + medGravel * 0.45;
+                float gX = vnoise2((wp + float2(bEps, 0.0)) * 11.5) * 0.55 + fbm2((wp + float2(bEps, 0.0)) * 1.45) * 0.45;
+                float gZ = vnoise2((wp + float2(0.0, bEps)) * 11.5) * 0.55 + fbm2((wp + float2(0.0, bEps)) * 1.45) * 0.45;
+                gravelGradient = float2(gC - gX, gC - gZ);
+            }
             // Photographic 1K mipmapped crushed-gravel PBR detail (dual-octave anti-tiled)
             float gravelScale = 0.52;
             WorldPBRSample pbrGravel = sampleWorldPBRNoTile(
                 worldAlbedoArray, worldNormalArray, worldArmArray, W_MAT_GRAVEL,
-                wp * gravelScale, dPdxW.xz * gravelScale, dPdyW.xz * gravelScale, macroTone
+                wp * gravelScale, dPdxW.xz * gravelScale, dPdyW.xz * gravelScale, style == 2 ? 0.0 : macroTone
             );
             float gravelTexW = (1.0 - bankT * 0.85);
             float bumpStrength = mix(0.24, 0.52, looseness) * (1.0 - bankT * 0.5);
-            float3 gravelN = normalize(n + float3((gC - gX) * bumpStrength, 0.0, (gC - gZ) * bumpStrength));
+            float3 gravelN = normalize(n + float3(gravelGradient.x * bumpStrength, 0.0, gravelGradient.y * bumpStrength));
             gravelN = perturbHorizontalNormal(gravelN, pbrGravel.normalTS, mix(0.46, 0.82, looseness) * gravelTexW);
-            if (style == 2) {
-                // Turf conceals the sharp gravel-bank lighting crease.
-                gravelN = normalize(mix(gravelN, float3(0, 1, 0), grassT * 0.72));
-            }
-
             // Gentle dappled sunlight + soft roadside shadows + real directional tree/rider shadows
             float treeEdgeShade = smoothstep(0.55, 1.02, abs(roadU)) * (0.14 * fbm2(wp * 0.18));
             float ndl = max(0.0, dot(gravelN, sunD)) * sunVis * (1.0 - treeEdgeShade);
@@ -149,8 +160,11 @@ fragment SceneFragOut worldFragment(
 
             float macroPatch = fbm2(wp * 0.028);
             float fineBlade  = fbm2(wp * 2.4);
-            float fwWP       = max(0.001, max(fwidth(wp.x), fwidth(wp.y)));
-            float fw3        = max(0.002, length(fwidth(in.worldPos)));
+            // Use derivatives from uniform control flow: dirt and turf can
+            // occupy different lanes of one quad at their irregular boundary.
+            float3 absDP = abs(dPdxW) + abs(dPdyW);
+            float fwWP       = max(0.001, max(absDP.x, absDP.z));
+            float fw3        = max(0.002, length(absDP));
 
             // Multi-scale terrain normal relief: angular fractured granite crags & tilted strata on distant peaks + near-field turf
             float rockHint = clamp(max(smoothstep(0.84, 0.48, n.y), smoothstep(14.0, 34.0, relH) * (0.45 + 0.55 * ridge)), 0.0, 1.0) * (1.0 - wetness * 0.65);
@@ -176,14 +190,18 @@ fragment SceneFragOut worldFragment(
             }
 
             // Soft gravelly earth transition right at road shoulder seam (5.4..6.9m)
-            float vergeSoil = 1.0 - smoothstep(style == 2 ? 2.0 : 5.4, style == 2 ? 3.2 : 6.9, distFromRoad);
+            float vergeSoil = style == 2 ? 0.0 : 1.0 - smoothstep(5.4, 6.9, distFromRoad);
             float3 soilCol = float3(0.34, 0.32, 0.24) * (0.86 + 0.28 * fineBlade);
             float3 albedo = mix(meadow, soilCol, vergeSoil * 0.42);
 
             // 2. Organic river cobble bars, mossy wet banks & multicolored river stones (zero straight concrete curb!)
             float bankBreakup = (fbm2(wp * 0.28 + float2(4.7, -3.1)) - 0.5) * 0.42 + (fbm2(wp * 0.95) - 0.5) * 0.18;
             float cobbleMask = smoothstep(0.24, 0.72, wetness + bankBreakup * (1.0 - smoothstep(0.68, 0.96, wetness)));
-            float3 dryCobble = evalRiverCobbleBed(wp, fwWP, false);
+            // Dry meadow cannot use bank cobbles or high-elevation scree.
+            // Avoid evaluating that expensive detail beneath the flush trail.
+            bool needsCobble = style != 2 || cobbleMask > 0.0 || (relH > 17.5 && sediment > 0.0);
+            float3 dryCobble = float3(0.0);
+            if (needsCobble) { dryCobble = evalRiverCobbleBed(wp, fwWP, false); }
             float wetFactor = smoothstep(0.32, 0.84, wetness + bankBreakup * 0.18);
             float3 wetCobble = dryCobble * float3(0.62, 0.64, 0.60);
             float3 bankStone = mix(dryCobble, wetCobble, wetFactor);

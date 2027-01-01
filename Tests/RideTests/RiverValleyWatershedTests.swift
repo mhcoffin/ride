@@ -228,7 +228,7 @@ final class RiverValleyWatershedTests: XCTestCase {
             for side: Float in [-1, 1] {
                 let verge = terrain.evaluate(sample: sample, side: side, lateralDist: 2.25, lateralDir: sample.right)
                 XCTAssertFalse(verge.isUnderwater)
-                XCTAssertEqual(verge.position.y, sample.position.y - 0.34, accuracy: 0.01)
+                XCTAssertEqual(verge.position.y, sample.position.y - RiverValleyTrailPlan.groundClearance, accuracy: 0.01)
             }
         }
         XCTAssertEqual(followed, selected)

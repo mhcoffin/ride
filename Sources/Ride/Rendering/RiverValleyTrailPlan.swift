@@ -11,13 +11,7 @@ enum RiverValleyTrailPlan {
 
     static var halfWidth: Float { 1.5 }
     static var shoulder: Float { 2.25 }
-
-    static func edgeHalfWidth(distance: Float, side: Float) -> Float {
-        // Centimetre-scale, continuous wear along each edge; the riding surface
-        // stays nominally 3 m wide and the outer shoulder seam stays connected.
-        return halfWidth + sin(distance * 0.045 + side * 1.7) * 0.07
-            + sin(distance * 0.17 - side * 0.8) * 0.03
-    }
+    static var groundClearance: Float { 0.025 }
 
     static func heading(distance: Double, step: Double, x: Double, u: Double,
                         targetOffset: Float, previous: Double, complexityScale: Double) -> Double {
@@ -79,6 +73,9 @@ enum RiverValleyTrailPlan {
     }
 
     static func narrowGeometry(_ vertices: inout [RideVertex], course: Course) {
+        // Dirt and meadow share the terrain triangles. Keeping the generic road
+        // overlay here would reintroduce a raised berm and a smooth mesh edge.
+        vertices.removeAll { $0.extra.x == RideMaterialID.road.rawValue }
         for index in vertices.indices {
             var vertex = vertices[index]
             let material = vertex.extra.x
@@ -86,10 +83,7 @@ enum RiverValleyTrailPlan {
             let lateral = simd_dot(vertex.position - sample.position, sample.right)
             let sign: Float = lateral < 0 ? -1 : 1
             let newLateral: Float
-            if material == RideMaterialID.road.rawValue {
-                newLateral = abs(lateral) > 5 ? sign * shoulder : lateral * edgeHalfWidth(distance: vertex.uv.y, side: sign) / 4.45
-                if abs(lateral) > 5 { vertex.normal = simd_normalize(sample.up + sample.right * (sign * 0.34 / 0.75)) }
-            } else if material == RideMaterialID.propBollard.rawValue {
+            if material == RideMaterialID.propBollard.rawValue {
                 newLateral = lateral + sign * (2.05 - 5.18)
             } else if material == RideMaterialID.gate.rawValue {
                 newLateral = vertex.extra.w < 0.5 ? lateral + sign * (2.4 - 5.35) : lateral * 2.4 / 5.35

@@ -31,7 +31,7 @@ enum RiverValleyRoadChord {
                     let heights = [height(at: point, a: a, b: b, c: c), height(at: point, a: a, b: c, c: d),
                                    height(at: point, a: a, b: b, c: d), height(at: point, a: b, b: c, c: d)]
                     for y in heights.compactMap({ $0 }) {
-                        let error = abs(y - (sample.position.y - 0.34))
+                        let error = abs(y - (sample.position.y - RiverValleyTrailPlan.groundClearance))
                         found = max(found ?? 0, error)
                     }
                 }

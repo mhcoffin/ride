@@ -22,10 +22,8 @@ public enum RiverValleyMeshBuilder {
         let course = terrain.adaptedCourse
 
         var worldVerts: [RideVertex] = []
-        worldVerts.reserveCapacity(course.samples.count * 48)
 
         let samples = course.samples
-        NatureMeshBuilder.buildNaturalRoad(samples: samples, into: &worldVerts)
         NatureMeshBuilder.buildNaturalRoadsidePosts(samples: samples, into: &worldVerts)
         NatureMeshBuilder.buildNaturalGates(gates: course.gates, into: &worldVerts)
         RiverValleyTrailPlan.narrowGeometry(&worldVerts, course: course)
@@ -353,7 +351,7 @@ public enum RiverValleyMeshBuilder {
                     let lat: Float
                     let bandScale: Float
                     if slot == 0 {
-                        lat = 2.20 + h1 * 0.95
+                        lat = 1.90 + h1 * 0.95
                         bandScale = 0.55
                     } else if slot < 3 {
                         lat = 3.20 + h1 * 3.55

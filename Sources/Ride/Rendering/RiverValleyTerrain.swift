@@ -708,14 +708,14 @@ public final class RiverValleyTerrain: @unchecked Sendable {
         //    - Unconditional exact road-shoulder lock for absRoadLat <= 2.30 m (guaranteed zero shoulder gap!).
         //    - Gentle uphill cut-slope blend on the right (2.25 m outward, widened for deep cuts) so right hills stay lush green & wooded.
         //    - Valley-facing rim clearance on the left so local hillside bumps never block panoramic river overlooks.
-        let roadTargetY = roadY - 0.34
+        let roadTargetY = roadY - RiverValleyTrailPlan.groundClearance
         let isValleySide = p.x < roadX
         if absRoadLat <= 2.30 {
             finalY = roadTargetY
             wetness = 0.0
         } else {
-            let cutDepth: Float = max(0, macroY - roadTargetY)
-            let blendOuter: Float = (isValleySide ? 18.0 : 34.0) + min(140, abs(macroY - roadTargetY) * 2.4)
+            let cutDepth: Float = max(0, macroY - (roadY - 0.34))
+            let blendOuter: Float = (isValleySide ? 18.0 : 34.0) + min(140, abs(macroY - (roadY - 0.34)) * 2.4)
             let roadBlend = 1.0 - smoothstep(2.25, blendOuter, absRoadLat)
             if roadBlend > 0.001 {
                 let safeBlend = roadBlend * (1.0 - clamp(wetness * 1.35, 0.0, 1.0))
@@ -726,7 +726,9 @@ public final class RiverValleyTerrain: @unchecked Sendable {
             }
             if isValleySide && absRoadLat < 68.0 {
                 let rimClearance = smoothstep(2.25, 22.0, absRoadLat) * 1.4
-                let rimCap = roadTargetY - rimClearance
+                let rimDrop = RiverValleyTrailPlan.groundClearance
+                    + (0.34 - RiverValleyTrailPlan.groundClearance) * smoothstep(2.25, 22.0, absRoadLat)
+                let rimCap = roadY - rimDrop - rimClearance
                 if finalY > rimCap {
                     let deepCutRelease: Float = 1 - smoothstep(8, 28, cutDepth)
                     let capFade = (1.0 - smoothstep(38.0, 68.0, absRoadLat)) * deepCutRelease

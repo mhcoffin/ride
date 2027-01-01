@@ -34,7 +34,7 @@ final class RiverValleyTrailTests: XCTestCase {
             for side: Float in [-1, 1] {
                 let edge = terrain.evaluate(sample: b, side: side, lateralDist: 2.25, lateralDir: b.right)
                 XCTAssertFalse(edge.isUnderwater)
-                XCTAssertEqual(edge.position.y, b.position.y - 0.34, accuracy: 0.005)
+                XCTAssertEqual(edge.position.y, b.position.y - RiverValleyTrailPlan.groundClearance, accuracy: 0.005)
             }
         }
         XCTAssertGreaterThan(headings.max()! - headings.min()!, 2.5, "Opposing traverses need genuine >143 degree hairpin turns")
@@ -47,25 +47,19 @@ final class RiverValleyTrailTests: XCTestCase {
         var road: [RideVertex] = []
         NatureMeshBuilder.buildNaturalRoad(samples: route.samples, into: &road)
         RiverValleyTrailPlan.narrowGeometry(&road, course: route)
-        for vertex in road {
-            let sample = route.sample(atDistance: Double(vertex.uv.y))
-            let lateral = abs(simd_dot(vertex.position - sample.position, sample.right))
-            let side: Float = vertex.uv.x < 0 ? -1 : 1
-            let expected: Float = abs(vertex.uv.x) > 1.1 ? 2.25 : RiverValleyTrailPlan.edgeHalfWidth(distance: vertex.uv.y, side: side)
-            XCTAssertEqual(lateral, expected, accuracy: 0.015)
-        }
-        var narrowest: Float = 10
-        var widest: Float = 0
-        for d in stride(from: Float(0), through: 500, by: 1) {
-            for side: Float in [-1, 1] {
-                let width = RiverValleyTrailPlan.edgeHalfWidth(distance: d, side: side)
-                narrowest = min(narrowest, width)
-                widest = max(widest, width)
+        XCTAssertTrue(road.isEmpty, "Dirt must use the terrain surface, with no separate raised deck/shoulder overlay")
+        let mesh = RiverValleyMeshBuilder.buildSmoothTerrain(course: route, terrain: terrain)
+        for d in stride(from: 20.0, through: 500, by: 5) {
+            let sample = route.sample(atDistance: d)
+            var heights: [Float] = []
+            for lateral: Float in [-2.25, -1.5, 0, 1.5, 2.25] {
+                let p = sample.position + sample.right * lateral
+                let hit = try XCTUnwrap(mesh.sampleSurface(at: SIMD2<Float>(p.x, p.z), nearCourseDist: Float(d), searchMargin: 30))
+                heights.append(hit.y)
+                XCTAssertEqual(hit.y, sample.position.y - RiverValleyTrailPlan.groundClearance, accuracy: 0.02)
             }
+            XCTAssertLessThan(heights.max()! - heights.min()!, 0.02, "Shared dirt/meadow cross-section stays level without a berm")
         }
-        XCTAssertGreaterThan(widest - narrowest, 0.15)
-        XCTAssertGreaterThanOrEqual(narrowest, 1.4)
-        XCTAssertLessThanOrEqual(widest, 1.6)
         var amplitude: Float = 0
         for u in stride(from: Float(200), through: 2000, by: 5) {
             amplitude = max(amplitude, -RiverValleyTrailPlan.streamMeander(u: u, start: 0, end: 2500, slope: 0.001))
@@ -139,7 +133,7 @@ final class RiverValleyTrailTests: XCTestCase {
             let point = SIMD2<Float>(camera.camPos.x, camera.camPos.z)
             let ground = mesh.sampleSurface(at: point, nearCourseDist: Float(distance), searchMargin: 50)
             let nearest = route.samples.min { simd_distance_squared(SIMD2<Float>($0.position.x, $0.position.z), point) < simd_distance_squared(SIMD2<Float>($1.position.x, $1.position.z), point) }!
-            if ground == nil { XCTAssertLessThan(simd_distance(point, SIMD2<Float>(nearest.position.x, nearest.position.z)), 2.25, "Only the road deck may cover the central terrain opening") }
+            if ground == nil { XCTAssertLessThan(simd_distance(point, SIMD2<Float>(nearest.position.x, nearest.position.z)), 2.25, "Camera must remain inside the local terrain coverage") }
             XCTAssertGreaterThan(camera.camPos.y - (ground?.y ?? nearest.position.y), 0.6, "Camera must clear cut slopes and the inside of every bend")
         }
         let renderer = try XCTUnwrap(MetalRideRenderer(engine: nil))
