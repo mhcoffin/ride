@@ -691,7 +691,7 @@ fragment SceneFragOut natureFragment(
         ? skyIslandsAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, skyWeather)
         : (isAlpine
             ? alpineAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD)
-            : naturalAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, style == 2));
+            : naturalAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, style == 2, u.riverFloorProfile, u.cameraPos.w, in.clipPos.xy));
     SceneFragOut out;
     out.color = float4(col, alpha);
     out.waterMask = 0.0;

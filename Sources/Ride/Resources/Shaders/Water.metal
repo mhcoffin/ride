@@ -53,6 +53,7 @@ float3 evalMountainStreamWater(
     float halfW,
     float fallIn,
     float boilIn,
+    float meanVelocity,
     float fwW,
     float t,
     float3 viewDir,
@@ -196,7 +197,8 @@ float3 evalMountainStreamWater(
     //    Spatially CONSTANT cycle frequency `cyc` guarantees phase NEVER drifts or breaks down into noise
     //    across waterfall-to-pool transitions even 3+ hours into a ride! Speed varies cleanly via flowDir/advSpan.
     float centerVel = 1.0 - bankU * bankU * 0.46;
-    float poolSpeed = mix(0.65, 2.45, energy * (1.0 - 0.50 * poolMask)) * (0.65 + 0.45 * centerVel) * (1.0 - 0.62 * rockEddyMask);
+    float baseSpeed = meanVelocity > 0.0 ? meanVelocity : mix(0.65, 2.45, energy * (1.0 - 0.50 * poolMask));
+    float poolSpeed = baseSpeed * (0.65 + 0.45 * centerVel) * (1.0 - 0.62 * rockEddyMask);
     float eddyCurl  = (fbm2(float2(uDefl * 0.28, sDefl * 0.14)) - 0.5) * mix(0.95, 2.35, energy);
 
     const float cyc = 0.36;

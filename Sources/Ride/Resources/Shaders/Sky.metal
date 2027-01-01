@@ -35,6 +35,9 @@ fragment SceneFragOut skyFragment(SkyOut in [[stage_in]], constant RideUniforms&
         float sunDot = max(0.0, dot(rayDir, sunD));
         float discScale = mix(14.0, 4.2, pow(clamp(skyWeather, 0.0, 1.0), 0.88));
         col += mix(float3(1.00, 0.98, 0.90), float3(0.86, 0.91, 1.00), skyWeather) * smoothstep(0.9988, 0.9997, sunDot) * discScale;
+    } else if (isRiverValley) {
+        float ign = fract(52.9829189 * fract(dot(in.clipPos.xy, float2(0.06711056, 0.00583715))));
+        col = evalRiverValleySkyBackdrop(rayDir, u.cameraPos.xyz, sunD, t, ign, u.riverFloorProfile);
     } else {
         // 1. Physical Rayleigh + Mie + Ozone Sky Dome
         col = evalPhysicalSkyBase(rayDir, sunD, isAlpine);

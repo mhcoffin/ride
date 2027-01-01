@@ -782,8 +782,8 @@ final class RideTests: XCTestCase {
     }
 
     func testCascadedShadowMapSpecsAndTexelSnapping() {
-        // 1. Verify exact Swift <-> MSL uniform layout parity (7 float4x4 = 448B, 12 float4 = 192B, total 640B)
-        XCTAssertEqual(MemoryLayout<RideUniforms>.stride, 640)
+        // 1. Verify Swift <-> MSL layout: original 640B plus 272B river floor profile.
+        XCTAssertEqual(MemoryLayout<RideUniforms>.stride, 912)
         XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.shadowCascadeParams), 448)
         XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.cameraPos), 464)
         XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.wildlifeLegIK), 576)
@@ -6842,7 +6842,7 @@ final class RideTests: XCTestCase {
             XCTAssertEqual(downstreamStreams.count, 1, "\(workout.name): downstream of final merger must be 1 single broad river")
             XCTAssertTrue(downstreamStreams[0].isTrunk)
 
-            let upperU = max(finalMerger.u + 400.0, -terrain.adaptedCourse.sample(atDistance: terrain.adaptedCourse.workoutEndDistance * 0.88).position.z)
+            let upperU = RiverValleyWatershed.rangeDistance - 100 // Geographic headwaters, independent of workout length
             let upperStreams = terrain.branches.filter { branch in
                 guard let firstU = branch.nodes.first?.u, let lastU = branch.nodes.last?.u else { return false }
                 return lastU <= upperU && firstU >= upperU
@@ -6882,7 +6882,7 @@ final class RideTests: XCTestCase {
                 XCTAssertLessThan(abs(mouthB.waterY - parentHead.waterY), 0.05)
             }
 
-            XCTAssertGreaterThan(terrain.waterfallDropCount, 0, "\(workout.name) must generate waterfalls even on pure climb/recovery profiles")
+            XCTAssertGreaterThan(terrain.waterfallDropCount, 0, "\(workout.name) must include waterfalls in the complete catchment, including beyond a short course")
         }
 
         let showcaseTerrain = RiverValleyTerrain.generate(for: CourseGenerator.generate(from: .arcadeShowcase))
@@ -6924,7 +6924,7 @@ final class RideTests: XCTestCase {
             let build = RiverValleyMeshBuilder.build(for: baseCourse)
             let terrain = build.terrain
             let mesh = build.data.terrainMesh
-            let waterMesh = build.data.waterMesh
+            let waterMesh = terrain.buildIndexedWaterMesh(boulders: build.data.boulderInstances, includeRemoteChannels: true)
             let course = build.adaptedCourse
 
             // Terrain ring count must stay bounded within the ~6,400-ring GPU budget shared with Forest Valley & Alpine High
@@ -6943,7 +6943,7 @@ final class RideTests: XCTestCase {
             // Water mesh has 5 vertices per ring: [-1.0, -0.5, 0.0, 0.5, 1.0]
             // Check EVERY water ring exhaustively on 3h 45% Recovery as well as normal workouts!
             let ringCount = waterMesh.vertices.count / 5
-            let ringStep = (workout.name == "3h 45% Recovery" || ringCount <= 6000) ? 1 : max(1, ringCount / 2200)
+            let ringStep = 1 // The complete basin extends beyond short workouts; do not undersample the playable reach.
             for r in stride(from: 0, to: ringCount, by: ringStep) {
                 let cVert = waterMesh.vertices[r * 5 + 2]
                 let cXZ = SIMD2<Float>(cVert.position.x, cVert.position.z)
@@ -9144,7 +9144,7 @@ final class RideTests: XCTestCase {
     /// Real full-course fleeing ride-by through one world with solved rig bones: neither body centers nor solved
     /// head/neck/tail extremities clip into tree trunks.
     private func verifyFleeingRideBys(worldName: String, worldData: NatureCourseData) throws {
-        let course = LargeAnimalFixtures.course
+        let course: Course = worldName == "RiverValley" ? LargeAnimalFixtures.valleyCourse : LargeAnimalFixtures.course
         let brachRigChecks = LargeAnimalFixtures.brachRigChecks
         let tricRigChecks = LargeAnimalFixtures.tricRigChecks
         let worldQuery = try XCTUnwrap(worldData.wildlife.terrainQuery)
@@ -11757,7 +11757,9 @@ private enum LargeAnimalFixtures {
     static let course = RideTests.makePinnedGeometryFixtureCourse(from: .arcadeShowcase)
     static let alpine = AlpineHighMeshBuilder.buildCourseData(course: course)
     static let forest = NatureMeshBuilder.buildCourseData(course: course)
-    static let valley = RiverValleyMeshBuilder.buildCourseData(course: course)
+    static let valleyBuild: RiverValleyCourseBuild = RiverValleyMeshBuilder.build(for: course)
+    static let valley: NatureCourseData = valleyBuild.data
+    static let valleyCourse: Course = valleyBuild.adaptedCourse
 
     static let flatMeadow = CourseGenerator.generate(from: Workout(
         name: "Flat Meadow",

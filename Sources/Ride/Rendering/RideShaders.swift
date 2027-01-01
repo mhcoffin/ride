@@ -10,6 +10,7 @@ public enum RideShaders {
     static let fileNames = [
         "Common", // uniforms, vertex layouts, hashes and noise
         "Ground", // rock, snow and meadow detail
+        "RiverValleyAtmosphere", // fixed 48 km watershed destination
         "Atmosphere", // physical sky, cumulus, distant ranges, image-based lighting
         "Water", // riverbed, streams and tarns
         "Fog", // Forest Valley, River Valley and Alpine High aerial perspective

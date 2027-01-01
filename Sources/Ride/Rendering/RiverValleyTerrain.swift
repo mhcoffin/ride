@@ -90,27 +90,25 @@ public final class RiverValleyTerrain: @unchecked Sendable {
     public let longitudinalSpacing: Float
     public let waterfallDropCount: Int
 
-    /// 76 lateral terrain bands:
-    /// - Indices `0...3` (`4.95, 5.65, 7.2, 10.0 m`): exact road-shoulder & verge seam on both sides.
-    /// - Right side (`side > 0`): indices `4...75` expand smoothly across the rolling right-hand bordering hills to `380 m`.
-    /// - Left side (`side < 0`): indices `4...8` transition smoothly onto the valley axis (`xRel = +21.5 m`),
-    ///   indices `9...69` lock onto fixed valley-aligned columns every `2.55 m` across the entire river corridor
-    ///   (`xRel = +18.95 .. -134.05 m`, zero road-swing lateral shear!), and indices `70...75` cover the left hills to `-345 m`.
+    /// 99 lateral bands: near-road seams and a sparse, channel-aware catchment grid.
     public static let terrainLateralOffsets: [Float] = {
         var offs: [Float] = [4.95, 5.65, 7.2, 10.0]
-        let extraCount = 72
+        let extraCount = 95
         for i in 1...extraCount {
-            let t = Float(i) / Float(extraCount)
-            offs.append(10.0 + pow(t, 1.38) * 370.0)
+            let offset: Float
+            if i <= 40 {
+                offset = 10 + 70 * pow(Float(i) / 40, 1.2)
+            } else if i <= 70 {
+                offset = 80 + Float(i - 40) / 30 * 320
+            } else {
+                offset = 400 + pow(Float(i - 70) / Float(extraCount - 70), 1.3) * 3_100
+            }
+            offs.append(offset)
         }
         return offs
     }()
 
-    public static let leftHillXRelOffsets: [Float] = [-142.0, -158.0, -184.0, -222.0, -276.0, -345.0]
-    public static let valleyCorridorStartXRel: Float = 21.5
-    public static let valleyCorridorStepX: Float = 2.55
-
-    /// Maps a terrain offset value from `terrainLateralOffsets` back to its band index `0..<76`.
+    /// Maps a terrain offset value from `terrainLateralOffsets` back to its band index `0..<99`.
     @inline(__always)
     public static func terrainBandIndex(forLat lat: Float) -> Int {
         let offs = terrainLateralOffsets
@@ -122,44 +120,16 @@ public final class RiverValleyTerrain: @unchecked Sendable {
         return lo
     }
 
-    /// Computes the fold-free, valley-aligned left-side (`side < 0`) world XZ position for band `b` at ring sample `s`.
-    @inline(__always)
-    public static func leftBandWorldXZ(sample s: CourseSample, bandIndex b: Int) -> SIMD2<Float> {
-        if b <= 3 {
-            let lat = terrainLateralOffsets[max(0, b)]
-            let p = s.position - s.right * lat
-            return SIMD2<Float>(p.x, p.z)
-        }
-        let u = -s.position.z
-        let vCenterX = valleyCenterX(at: u)
-        let p3 = s.position - s.right * terrainLateralOffsets[3]
-        let anchorX = min(p3.x - 1.5, vCenterX + valleyCorridorStartXRel)
-        if b <= 8 {
-            let t = Float(b - 3) / 5.0
-            let x = p3.x + (anchorX - p3.x) * t
-            let z = p3.z + (s.position.z - p3.z) * t
-            return SIMD2<Float>(x, z)
-        }
-        if b <= 69 {
-            let x = anchorX - Float(b - 8) * valleyCorridorStepX
-            return SIMD2<Float>(x, s.position.z)
-        }
-        let hillIdx = min(leftHillXRelOffsets.count - 1, b - 70)
-        let hillShift = min(Float(0.0), anchorX - (vCenterX + valleyCorridorStartXRel))
-        let x = vCenterX + leftHillXRelOffsets[hillIdx] + hillShift
-        return SIMD2<Float>(x, s.position.z)
-    }
-
     /// Adaptive error-priority longitudinal ring distances bounded strictly within `<= 6,400` rings (matching Forest
     /// Valley & Alpine High GPU budgets): crisp `<= 5.5 m` uniform rings on normal rides, and on multi-hour rides
     /// a guaranteed base skeleton (`<= 3,400` rings + `<= 5.5 m` confluence rings) refined greedily at the largest
     /// road vertical/lateral and valley-floor chord errors until every span is within tolerance or the 6,400-ring cap is reached.
-    public func terrainRingDistances(for course: Course) -> [Double] {
+    func baseTerrainRingDistances(for course: Course) -> [Double] {
         let totalDist = course.totalDistance
         let samples = course.samples
         guard samples.count >= 2, totalDist > 1.0 else { return [] }
 
-        let maxRingBudget = 6400
+        let maxRingBudget = 6380
         let uniformSpacing = Double(max(Float(3.0), Float(totalDist) / 5600.0))
         if uniformSpacing <= 5.5 && Int(ceil(totalDist / uniformSpacing)) + 2 <= maxRingBudget {
             var ringD: [Double] = []
@@ -353,7 +323,7 @@ public final class RiverValleyTerrain: @unchecked Sendable {
     private let bucketOffsets: [Int]
     private let bucketIndices: [Int]
 
-    private init(
+    init(
         adaptedCourse: Course,
         branches: [StreamBranch],
         confluences: [RiverValleyConfluence],
@@ -390,13 +360,13 @@ public final class RiverValleyTerrain: @unchecked Sendable {
     /// Gentle organic sweeping center of the broad valley along progress `u = -z` toward the mountain range.
     @inline(__always)
     public static func valleyCenterX(at u: Float) -> Float {
-        sin(u * 0.00135 + 0.30) * 36.0 + sin(u * 0.00052 - 0.85) * 22.0
+        RiverValleyWatershed.routeAxisX(at: u)
     }
 
     /// Lateral edge where the right-hand rolling wooded hills begin rising above the valley meadow floor.
-    /// Leaves a generous dry grassy meadow buffer between the rightmost stream (`outer water edge <= 19 m`)
-    /// and the trail's left shoulder (`>= 28.35 m`).
-    public static let rightHillFootX: Float = 34.0
+    /// A dry alluvial bench between the river and wooded hills leaves connected
+    /// habitat for the existing large-animal encounters and a clear trail bank.
+    public static let rightHillFootX: Float = 58.0
 
     /// Natural rolling wooded right-hand hillside height above `valleyFloorY` as a function of `s = max(0, xRel - rightHillFootX)`.
     /// Gently sloped (`~0.22..0.41`) so lush Forest Valley woodland, meadows, wildflowers & sunlight cover the hillsides
@@ -466,715 +436,6 @@ public final class RiverValleyTerrain: @unchecked Sendable {
         return courseDGrid[i0] + (courseDGrid[i1] - courseDGrid[i0]) * frac
     }
 
-    /// Smoothly alternating geological valley-floor character along progress `u`:
-    /// `0` = broad gentle alluvial meadow flat (wide smooth flow), `1` = steep bedrock cascade sill (narrow rapids & waterfalls).
-    private static func geologicalReachSteepness(at u: Float, phaseShift: Float = 0.0) -> Float {
-        let up = u + phaseShift
-        let waveA = 0.5 + 0.5 * sin(up * 0.0108 - 1.15)
-        let waveB = 0.5 + 0.5 * sin(up * 0.0043 + 0.55)
-        let sillPulse = pow(waveA, 2.2) * (0.60 + 0.40 * waveB)
-        return clamp(smoothstep(0.16, 0.72, sillPulse), 0.0, 1.0)
-    }
-
-    // MARK: - Step 1: Generate Complete River Valley Course, Hydrology & Terrain
-
-    public static func generate(for baseCourse: Course) -> RiverValleyTerrain {
-        let samples = baseCourse.samples
-        let n = samples.count
-        let totalDist = Float(max(40.0, baseCourse.totalDistance))
-        // Crisp <= 5.5 m rings on normal rides; bounded within <= 6,400 rings on multi-hour rides
-        let baseRingSpacing = max(Float(3.0), totalDist / 5200.0)
-
-        guard n >= 2 else {
-            return RiverValleyTerrain(
-                adaptedCourse: baseCourse,
-                branches: [],
-                confluences: [],
-                segments: [],
-                longitudinalSpacing: baseRingSpacing,
-                waterfallDropCount: 0,
-                uOrigin: 0,
-                uStep: 12.0,
-                floorYGrid: [0],
-                courseDGrid: [0],
-                bucketOrigin: -120,
-                bucketCount: 0,
-                bucketOffsets: [0],
-                bucketIndices: []
-            )
-        }
-
-        // -------------------------------------------------------------------------
-        // 1A. Coupled Monotonic Valley Floor & Scenic Hillside Trail Elevation
-        //     Guarantees for EVERY workout (from 3h recovery to 1h threshold climb):
-        //       - Valley floor rises strictly monotonically with alternating wide smooth
-        //         meadow flats (0.006..0.014) and steep rapid/waterfall sills (0.065..0.105).
-        //       - Trail height above valley floor H[i] stays strictly inside [4.4 m, 60.0 m],
-        //         so the trail ALWAYS sits flush on the rolling right hillside (never floating
-        //         hundreds of meters above terrain!) while visibly climbing right into the hills
-        //         on climbs and sweeping left back toward the river on descents.
-        //       - Physical elevation, grade, distance, speed, and segments remain 100% exact.
-        // -------------------------------------------------------------------------
-        let hMin: Float = 4.4
-        let hMax: Float = 62.0
-        let minValleySlope: Float = 0.0040
-        let maxValleySlope: Float = 0.115
-        let workoutEndDist = Float(baseCourse.workoutEndDistance)
-
-        var dists = [Float](repeating: 0, count: n)
-        var endWorkoutIdx = n - 1
-        for i in 0..<n {
-            dists[i] = Float(samples[i].distance)
-            if dists[i] <= workoutEndDist {
-                endWorkoutIdx = i
-            }
-        }
-        let finishSample = baseCourse.sample(atDistance: baseCourse.workoutEndDistance)
-        let finishGrade = Float(finishSample.grade)
-        var maxPostFinishNegGrade: Float = max(0.0, -finishGrade)
-        for i in endWorkoutIdx..<n {
-            maxPostFinishNegGrade = max(maxPostFinishNegGrade, max(0.0, -Float(samples[i].grade)))
-        }
-        let endsDescending = finishGrade < -1e-4
-
-        // Compute exact hillside descent height needed to sustain a genuine visual downhill glide across the
-        // ENTIRE playable post-finish continuation (`Course.maxSafeRideTime`, up to +120 s after Finish),
-        // starting 15 m before Finish so the Finish boundary has zero upward smoothing kink.
-        let playableEndDist = Float(baseCourse.sample(atTime: baseCourse.maxSafeRideTime).distance)
-        let glideStartDist: Float = endsDescending ? max(0.0, workoutEndDist - 15.0) : workoutEndDist
-        let postFinishPlayableDist = max(0.0, playableEndDist - glideStartDist)
-        let postFinishVisDropSlope: Float = endsDescending
-            ? min(0.0040, max(0.0022, maxPostFinishNegGrade * 0.14))
-            : 0.0
-        let requiredPostFinishDrop = (minValleySlope + postFinishVisDropSlope) * postFinishPlayableDist
-        let preFinishDescentFloor: Float = endsDescending
-            ? min(hMax - 12.0, hMin + requiredPostFinishDrop + 3.5)
-            : hMin
-
-        // Exact backward attainability pass: uses the actual local geological sill slope (plus climb-assist margin)
-        // so that even short climbs landing directly on steep waterfall sills never over-credit attainable height!
-        var requiredFloor = [Float](repeating: hMin, count: n)
-        if endsDescending {
-            requiredFloor[endWorkoutIdx] = preFinishDescentFloor
-            for i in stride(from: endWorkoutIdx - 1, through: 0, by: -1) {
-                let ds = max(0.05, dists[i + 1] - dists[i])
-                let visG = Float(samples[i].grade * CourseGenerator.visualVerticalExaggeration)
-                let rawSteep = geologicalReachSteepness(at: dists[i] * 0.94)
-                let maxLocalVSlope = min(maxValleySlope, 0.0062 + 0.009 * rawSteep + 0.072 * pow(rawSteep, 1.65) + 0.030)
-                let attainableGain = max(Float(0.0), (visG - maxLocalVSlope) * ds * 0.50)
-                requiredFloor[i] = clamp(requiredFloor[i + 1] - attainableGain, hMin, preFinishDescentFloor)
-            }
-        }
-
-        // Check whether the workout starts immediately descending so we begin higher on the hillside bench
-        // and visibly glide down toward the river during opening recovery/warmup intervals.
-        let openingProbeDist = min(totalDist, 900.0)
-        var openingMinDelta: Float = 0.0
-        var accumProbe: Float = 0.0
-        for i in 0..<(n - 1) where dists[i] < openingProbeDist {
-            let ds = max(0.05, dists[i + 1] - dists[i])
-            let visG = Float(samples[i].grade * CourseGenerator.visualVerticalExaggeration)
-            accumProbe += (visG - 0.012) * ds
-            openingMinDelta = min(openingMinDelta, accumProbe)
-        }
-        let rawStartH = clamp(5.8 + min(26.0, max(0.0, -openingMinDelta * 0.45)), 5.8, 30.0)
-        let startH: Float = (requiredFloor[0] > hMin + 0.5)
-            ? min(hMax - 8.0, max(requiredFloor[0] + 4.0, rawStartH))
-            : rawStartH
-
-        var valleyY = [Float](repeating: 0, count: n)
-        var trailH = [Float](repeating: startH, count: n)
-        var trailYVis = [Float](repeating: 0, count: n)
-
-        valleyY[0] = samples[0].position.y - startH
-        trailYVis[0] = samples[0].position.y
-
-        for i in 0..<(n - 1) {
-            let ds = max(0.05, dists[i + 1] - dists[i])
-            let rawGrade = Float(samples[i].grade)
-            let visGrade = rawGrade * Float(CourseGenerator.visualVerticalExaggeration)
-            let isPostFinishGlide = endsDescending && dists[i] >= glideStartDist && rawGrade < -1e-4
-
-            // Reserve exact attainable hillside descent floor before the post-finish glide, then release to hMin.
-            let activeLowerFloor: Float = isPostFinishGlide ? hMin : requiredFloor[min(endWorkoutIdx, i)]
-
-            // Geological valley-floor character: broad smooth meadow flats vs steep cascade/waterfall sills.
-            // Suppress sill spikes during post-finish cooldown continuation AND when actively descending high above
-            // the local floor cushion, while preserving full rapid/waterfall sills on steady recovery rides!
-            let rawSteepChar = geologicalReachSteepness(at: dists[i] * 0.94)
-            let descentCalm: Float
-            if isPostFinishGlide {
-                descentCalm = 0.0
-            } else if rawGrade < -0.008 && trailH[i] > activeLowerFloor + 2.5 {
-                descentCalm = 1.0 - smoothstep(0.008, 0.025, -rawGrade) * smoothstep(activeLowerFloor + 2.5, activeLowerFloor + 10.0, trailH[i])
-            } else {
-                descentCalm = 1.0
-            }
-            let steepChar = rawSteepChar * descentCalm
-            let baseValleySlope: Float = isPostFinishGlide
-                ? minValleySlope
-                : (0.0062 + 0.009 * steepChar + 0.072 * pow(steepChar, 1.65))
-
-            // When the trail climbs high onto the right hills (H > 30 m), let the valley floor gently steepen
-            // in sympathy so sustained climbs keep the broad valley & streams in close panoramic view below.
-            let climbAssist: Float = (visGrade > baseValleySlope && trailH[i] > 30.0)
-                ? min(0.055, ((trailH[i] - 30.0) / 28.0) * max(0.0, visGrade - baseValleySlope) * 0.55)
-                : 0.0
-            let vSlope = clamp(baseValleySlope + climbAssist, minValleySlope, maxValleySlope)
-
-            // Desired visual height change relative to valley floor:
-            //   - Steep uphill climb (visGrade > vSlope) -> dH > 0 -> climbs up & right into hills!
-            //   - Downhill descent  (visGrade < vSlope) -> dH < 0 -> sweeps down & left toward river!
-            let rawDH = (visGrade - vSlope) * ds
-            let effDH: Float
-            if rawDH > 0 {
-                let headRoom = clamp((hMax - trailH[i]) / 22.0, 0.0, 1.0)
-                let softCap = headRoom * headRoom * (3.0 - 2.0 * headRoom)
-                effDH = rawDH * softCap
-            } else if isPostFinishGlide {
-                // Controlled steady visual glide across the entire 120 s playable post-finish continuation
-                // using the exact budgeted `postFinishVisDropSlope` so even sharp finish ramps never exhaust reserve!
-                let glideDH = -(vSlope + postFinishVisDropSlope) * ds
-                let floorFade = smoothstep(hMin, hMin + 2.5, trailH[i])
-                effDH = max(rawDH, glideDH) * floorFade
-            } else {
-                let roomAboveFloor = max(0.0, trailH[i] - activeLowerFloor)
-                let footRoom = clamp(roomAboveFloor / 34.0, 0.0, 1.0)
-                let softFloor = footRoom * (0.35 + 0.65 * footRoom)
-                effDH = rawDH * softFloor
-            }
-
-            let nextH = clamp(trailH[i] + effDH, hMin, hMax)
-            let nextValleyY = valleyY[i] + ds * vSlope
-            valleyY[i + 1] = nextValleyY
-            trailH[i + 1] = nextH
-            trailYVis[i + 1] = nextValleyY + nextH
-        }
-
-        // Smooth trailYVis lightly (3-sample window) so slope transitions into/out of elastic bounds are C1 smooth,
-        // preserving exact monotonic descent during descending post-finish continuation.
-        var smoothTrailY = trailYVis
-        for i in 1..<(n - 1) {
-            if endsDescending && dists[i] >= glideStartDist && Float(samples[i].grade) < -1e-4 {
-                continue
-            }
-            let avg = (trailYVis[i - 1] + 2.0 * trailYVis[i] + trailYVis[i + 1]) * 0.25
-            smoothTrailY[i] = max(valleyY[i] + hMin, min(valleyY[i] + hMax, avg))
-        }
-        trailYVis = smoothTrailY
-        for i in 0..<n {
-            trailH[i] = max(hMin, trailYVis[i] - valleyY[i])
-        }
-
-        // -------------------------------------------------------------------------
-        // 1B. Build Adapted Cycling Trail Path (Meanders Right Up Hills on Climbs,
-        //     Back Left Toward Valley Center & River on Descents!)
-        // -------------------------------------------------------------------------
-        var targetXRel = [Float](repeating: rightHillFootX, count: n)
-        for i in 0..<n {
-            let hillOff = rightHillOffset(forHeight: trailH[i])
-            let contourWiggle = sin(dists[i] * 0.0085 + 0.7) * 3.0 + cos(dists[i] * 0.0036 - 0.5) * 2.2
-            targetXRel[i] = max(rightHillFootX, rightHillFootX + hillOff + contourWiggle)
-        }
-
-        var adaptedPositions = [SIMD3<Float>](repeating: .zero, count: n)
-        var sampleU = [Float](repeating: 0, count: n)
-
-        var x: Double = Double(valleyCenterX(at: 0) + targetXRel[0])
-        var z: Double = 0.0
-        var heading: Double = 0.0
-
-        for i in 0..<n {
-            adaptedPositions[i] = SIMD3<Float>(Float(x), trailYVis[i], Float(z))
-            sampleU[i] = Float(-z)
-
-            if i < n - 1 {
-                let ds = max(0.05, samples[i + 1].distance - samples[i].distance)
-                let dyPhys = samples[i + 1].physicalElevation - samples[i].physicalElevation
-                let horizDs = sqrt(max(0.01, ds * ds - dyPhys * dyPhys))
-
-                let lookStepCount = max(1, Int(round(56.0 / max(1.0, ds))))
-                let lookIdx = min(n - 1, i + lookStepCount)
-                let lookDist = max(25.0, samples[lookIdx].distance - samples[i].distance)
-                let approxLookU = Float(-z + lookDist * 0.94)
-                let desiredX = Double(valleyCenterX(at: approxLookU) + targetXRel[lookIdx])
-
-                let dxNeed = desiredX - x
-                let rawHeading = asin(max(-0.52, min(0.52, dxNeed / max(28.0, lookDist))))
-
-                let maxDeltaH = 0.0058 * ds
-                let deltaH = max(-maxDeltaH, min(maxDeltaH, rawHeading - heading))
-                heading = max(-0.55, min(0.55, heading + deltaH))
-
-                // Soft riverbank steering guard keeps the trail centerline near or right of rightHillFootX (34 m)
-                // so the 5.65 m left road shoulder stays well clear of the rightmost river bank (<= 19.0 m).
-                let nextX = x + sin(heading) * horizDs
-                let nextZ = z - cos(heading) * horizDs
-                let nextRel = Float(nextX) - valleyCenterX(at: Float(-nextZ))
-                if nextRel < rightHillFootX - 1.0 && heading < 0.10 {
-                    heading = min(0.55, heading + min(0.014 * ds, 0.16 - heading))
-                }
-
-                x += sin(heading) * horizDs
-                z -= cos(heading) * horizDs
-            }
-        }
-
-        let worldUp = SIMD3<Float>(0, 1, 0)
-        var adaptedSamples: [CourseSample] = []
-        adaptedSamples.reserveCapacity(n)
-        for i in 0..<n {
-            let base = samples[i]
-            let prev = adaptedPositions[max(0, i - 1)]
-            let next = adaptedPositions[min(n - 1, i + 1)]
-            var tan = next - prev
-            if simd_length_squared(tan) < 1e-6 {
-                tan = SIMD3<Float>(0, 0, -1)
-            } else {
-                tan = simd_normalize(tan)
-            }
-            var rightVec = simd_cross(tan, worldUp)
-            if simd_length_squared(rightVec) < 1e-6 {
-                rightVec = SIMD3<Float>(1, 0, 0)
-            } else {
-                rightVec = simd_normalize(rightVec)
-            }
-            let upVec = simd_normalize(simd_cross(rightVec, tan))
-
-            adaptedSamples.append(CourseSample(
-                time: base.time,
-                distance: base.distance,
-                physicalElevation: base.physicalElevation,
-                position: adaptedPositions[i],
-                tangent: tan,
-                right: rightVec,
-                up: upVec,
-                grade: base.grade,
-                speed: base.speed,
-                powerFraction: base.powerFraction,
-                zone: base.zone,
-                mountainScale: base.mountainScale
-            ))
-        }
-
-        let adaptedCoursePreGates = Course(
-            workout: baseCourse.workout,
-            sampleStep: baseCourse.sampleStep,
-            samples: adaptedSamples,
-            gates: baseCourse.gates,
-            segments: baseCourse.segments,
-            totalDistance: baseCourse.totalDistance,
-            workoutEndDistance: baseCourse.workoutEndDistance,
-            maxSampleTime: baseCourse.maxSampleTime,
-            horizonRunoffTime: baseCourse.horizonRunoffTime,
-            totalElevationGain: baseCourse.totalElevationGain,
-            minElevation: baseCourse.minElevation,
-            maxElevation: baseCourse.maxElevation
-        )
-        let adaptedGates: [CourseGate] = baseCourse.gates.map { g in
-            let s = adaptedCoursePreGates.sample(atDistance: g.distance)
-            return CourseGate(
-                id: g.id,
-                time: g.time,
-                distance: g.distance,
-                position: s.position,
-                tangent: s.tangent,
-                right: s.right,
-                label: g.label,
-                zone: g.zone,
-                nextZone: g.nextZone,
-                isSummit: g.isSummit,
-                isFinish: g.isFinish,
-                targetPowerFraction: g.targetPowerFraction,
-                nextStartPowerFraction: g.nextStartPowerFraction,
-                nextEndPowerFraction: g.nextEndPowerFraction,
-                nextDuration: g.nextDuration,
-                nextSegmentDistance: g.nextSegmentDistance
-            )
-        }
-        let adaptedCourse = Course(
-            workout: baseCourse.workout,
-            sampleStep: baseCourse.sampleStep,
-            samples: adaptedSamples,
-            gates: adaptedGates,
-            segments: baseCourse.segments,
-            totalDistance: baseCourse.totalDistance,
-            workoutEndDistance: baseCourse.workoutEndDistance,
-            maxSampleTime: baseCourse.maxSampleTime,
-            horizonRunoffTime: baseCourse.horizonRunoffTime,
-            totalElevationGain: baseCourse.totalElevationGain,
-            minElevation: baseCourse.minElevation,
-            maxElevation: baseCourse.maxElevation
-        )
-
-        // -------------------------------------------------------------------------
-        // 1C. Resample Valley Floor Elevation & Course Distance onto Uniform u-Grid
-        // -------------------------------------------------------------------------
-        let uOrigin: Float = -120.0
-        let uStep: Float = 12.0
-        let maxSampleU = sampleU.last ?? 100.0
-        let uEndGrid = maxSampleU + 240.0
-        let gridCount = max(4, Int(ceil((uEndGrid - uOrigin) / uStep)) + 1)
-
-        var floorYGrid = [Float](repeating: 0, count: gridCount)
-        var courseDGrid = [Float](repeating: 0, count: gridCount)
-        var cursor = 0
-        for g in 0..<gridCount {
-            let u = uOrigin + Float(g) * uStep
-            if u <= sampleU[0] {
-                let s0 = max(minValleySlope, (valleyY[min(n - 1, 1)] - valleyY[0]) / max(0.5, sampleU[min(n - 1, 1)] - sampleU[0]))
-                floorYGrid[g] = valleyY[0] + (u - sampleU[0]) * s0
-                courseDGrid[g] = max(0, dists[0] + (u - sampleU[0]))
-            } else if u >= maxSampleU {
-                let lastIdx = n - 1
-                let prevIdx = max(0, lastIdx - 1)
-                let sEnd = max(minValleySlope, (valleyY[lastIdx] - valleyY[prevIdx]) / max(0.5, sampleU[lastIdx] - sampleU[prevIdx]))
-                floorYGrid[g] = valleyY[lastIdx] + (u - maxSampleU) * sEnd
-                courseDGrid[g] = dists[lastIdx] + (u - maxSampleU)
-            } else {
-                while cursor + 1 < n && sampleU[cursor + 1] < u {
-                    cursor += 1
-                }
-                let nextIdx = min(n - 1, cursor + 1)
-                let span = max(1e-4, sampleU[nextIdx] - sampleU[cursor])
-                let f = clamp((u - sampleU[cursor]) / span, 0.0, 1.0)
-                floorYGrid[g] = valleyY[cursor] + (valleyY[nextIdx] - valleyY[cursor]) * f
-                courseDGrid[g] = dists[cursor] + (dists[nextIdx] - dists[cursor]) * f
-            }
-        }
-        for g in 1..<gridCount {
-            let minY = floorYGrid[g - 1] + uStep * (minValleySlope * 0.85)
-            if floorYGrid[g] < minY {
-                floorYGrid[g] = minY
-            }
-        }
-
-        func evalFloorY(_ u: Float) -> Float {
-            let exact = (u - uOrigin) / uStep
-            if exact <= 0 { return floorYGrid[0] + (u - uOrigin) * minValleySlope }
-            let m = gridCount - 1
-            if exact >= Float(m) { return floorYGrid[m] + (u - (uOrigin + Float(m) * uStep)) * 0.015 }
-            let i0 = Int(floor(exact))
-            let i1 = min(m, i0 + 1)
-            let f = exact - Float(i0)
-            return floorYGrid[i0] + (floorYGrid[i1] - floorYGrid[i0]) * f
-        }
-
-        func evalCourseD(_ u: Float) -> Float {
-            let exact = (u - uOrigin) / uStep
-            let m = gridCount - 1
-            if exact <= 0 { return courseDGrid[0] }
-            if exact >= Float(m) { return courseDGrid[m] }
-            let i0 = Int(floor(exact))
-            let i1 = min(m, i0 + 1)
-            let f = exact - Float(i0)
-            return courseDGrid[i0] + (courseDGrid[i1] - courseDGrid[i0]) * f
-        }
-
-        // -------------------------------------------------------------------------
-        // 1D. Build Non-Overlapping Dendritic Merging Multi-Stream River Network!
-        //     - Cyclist starts downstream of final merger (u = 0 < uMerge1) beside ONE broad river.
-        //     - Every branch stays strictly within its own disjoint lateral corridor (zero inter-branch
-        //       overlap outside Y-confluences, and >= 7 m dry meadow buffer from the trail shoulder!).
-        //     - Every stream's waterY tracks evalFloorY(u) directly (strictly below the valley meadow
-        //       floor at evalFloorY(u) + 2.3 m, NEVER lagging into buried slot canyons or floating above banks!).
-        // -------------------------------------------------------------------------
-        let workoutEndSample = adaptedCourse.sample(atDistance: adaptedCourse.workoutEndDistance)
-        let workoutEndU = max(600.0, -workoutEndSample.position.z)
-        let riverEndU = maxSampleU + 160.0
-
-        let uMerge1 = clamp(workoutEndU * 0.12, 260.0, 820.0)
-        let uMerge2 = clamp(workoutEndU * 0.29, uMerge1 + 300.0, max(uMerge1 + 340.0, workoutEndU * 0.42))
-        let uMerge3 = clamp(workoutEndU * 0.48, uMerge2 + 300.0, max(uMerge2 + 340.0, workoutEndU * 0.62))
-        let uMerge4 = clamp(workoutEndU * 0.69, uMerge3 + 300.0, max(uMerge3 + 340.0, workoutEndU * 0.84))
-        let hasMerge5 = workoutEndU > 8500.0
-        let uMerge5 = hasMerge5 ? clamp(workoutEndU * 0.86, uMerge4 + 360.0, workoutEndU * 0.94) : (riverEndU + 100.0)
-
-        struct BranchSpec {
-            let id: Int
-            let uStart: Float
-            let uEnd: Float
-            let discharge: Float
-            let baseLaneX: Float
-            let minLaneX: Float
-            let maxLaneX: Float
-            let maxHalfW: Float
-            let meanderAmp: Float
-            let meanderFreq: Float
-            let phase: Float
-            let parentID: Int?
-            let isTrunk: Bool
-        }
-
-        // Strictly disjoint lateral corridors across the ~175 m broad valley floor (xRel in [-142 .. +19]):
-        // Every adjacent pair of active branches has >= 2.6 m dry meadow gap even at max meander + maxHalfW + 2.4 m bankTuck!
-        var specs: [BranchSpec] = [
-            // Trunk (downstream of final merger): ONE broad majestic river (right edge <= 2 + 13.0 + 2.4 = 17.4 m)
-            BranchSpec(id: 0, uStart: -96.0,   uEnd: uMerge1, discharge: 1.00, baseLaneX:  -4.0, minLaneX:  -10.0, maxLaneX:  2.0, maxHalfW: 13.0, meanderAmp: 4.5, meanderFreq: 0.0082, phase: 0.4, parentID: nil, isTrunk: true),
-            // Major Branch A (east/near side: [-10.9 .. +17.9])
-            BranchSpec(id: 1, uStart: uMerge1, uEnd: uMerge2, discharge: 0.56, baseLaneX:   3.5, minLaneX:    1.0, maxLaneX:  6.0, maxHalfW:  9.5, meanderAmp: 2.4, meanderFreq: 0.0092, phase: 1.2, parentID: 0,   isTrunk: false),
-            // Major Branch B (west/left side: [-79.2 .. -46.8], >= 35 m clear of Branch A!)
-            BranchSpec(id: 2, uStart: uMerge1, uEnd: uMerge3, discharge: 0.44, baseLaneX: -63.0, minLaneX:  -68.0, maxLaneX: -58.0, maxHalfW: 8.8, meanderAmp: 4.8, meanderFreq: 0.0076, phase: 2.8, parentID: 0,   isTrunk: false),
-            // Sub-branch A1 (near stream: [-5.8 .. +18.8])
-            BranchSpec(id: 3, uStart: uMerge2, uEnd: uMerge4, discharge: 0.33, baseLaneX:   6.5, minLaneX:    4.0, maxLaneX:  9.0, maxHalfW:  7.4, meanderAmp: 2.4, meanderFreq: 0.0108, phase: 0.9, parentID: 1,   isTrunk: false),
-            // Sub-branch A2 (mid-valley stream: [-43.4 .. -22.6], >= 16 m clear of A1 and >= 3.4 m clear of B!)
-            BranchSpec(id: 4, uStart: uMerge2, uEnd: riverEndU, discharge: 0.23, baseLaneX: -33.0, minLaneX: -35.0, maxLaneX: -31.0, maxHalfW: 6.0, meanderAmp: 2.0, meanderFreq: 0.0100, phase: 3.6, parentID: 1, isTrunk: false),
-            // Sub-branch B1 (mid-left stream: [-80.4 .. -57.6], >= 14 m clear of A2!)
-            BranchSpec(id: 5, uStart: uMerge3, uEnd: hasMerge5 ? uMerge5 : riverEndU, discharge: 0.24, baseLaneX: -69.0, minLaneX: -72.0, maxLaneX: -66.0, maxHalfW: 6.0, meanderAmp: 2.8, meanderFreq: 0.0090, phase: 4.5, parentID: 2, isTrunk: false),
-            // Sub-branch B2 (far-left foothill stream: [-130.2 .. -105.8], >= 25 m clear of B1!)
-            BranchSpec(id: 6, uStart: uMerge3, uEnd: riverEndU, discharge: 0.20, baseLaneX: -118.0, minLaneX: -122.0, maxLaneX: -114.0, maxHalfW: 5.8, meanderAmp: 3.8, meanderFreq: 0.0086, phase: 5.4, parentID: 2, isTrunk: false),
-            // Headwater Fork A1a (upper near stream: [+0.7 .. +18.8])
-            BranchSpec(id: 7, uStart: uMerge4, uEnd: riverEndU, discharge: 0.19, baseLaneX:   9.8, minLaneX:    8.5, maxLaneX: 11.0, maxHalfW:  5.4, meanderAmp: 1.2, meanderFreq: 0.0124, phase: 2.1, parentID: 3, isTrunk: false),
-            // Headwater Fork A1b (upper inner stream: [-20.0 .. -3.5], >= 4.2 m clear of A1a and >= 2.6 m clear of A2!)
-            BranchSpec(id: 8, uStart: uMerge4, uEnd: riverEndU, discharge: 0.14, baseLaneX: -11.8, minLaneX:  -13.0, maxLaneX: -10.5, maxHalfW: 4.6, meanderAmp: 1.2, meanderFreq: 0.0130, phase: 0.3, parentID: 3, isTrunk: false)
-        ]
-        if hasMerge5 {
-            // Split B1 into B1a [-71.0..-53.0] and B1b [-99.0..-81.0] (both strictly clear of A2 <= -43.4 and B2 >= -105.8!)
-            specs.append(BranchSpec(id: 9,  uStart: uMerge5, uEnd: riverEndU, discharge: 0.13, baseLaneX: -62.0, minLaneX: -64.0, maxLaneX: -60.0, maxHalfW: 4.6, meanderAmp: 1.8, meanderFreq: 0.0114, phase: 1.7, parentID: 5, isTrunk: false))
-            specs.append(BranchSpec(id: 10, uStart: uMerge5, uEnd: riverEndU, discharge: 0.11, baseLaneX: -90.0, minLaneX: -92.0, maxLaneX: -88.0, maxHalfW: 4.6, meanderAmp: 1.8, meanderFreq: 0.0118, phase: 3.9, parentID: 5, isTrunk: false))
-        }
-
-        var branchHeadAnchor: [Int: (pos: SIMD2<Float>, waterY: Float, u: Float, courseD: Float)] = [:]
-        var builtBranches: [StreamBranch] = []
-        var confluences: [RiverValleyConfluence] = []
-        var segments: [RiverValleyChannelSegment] = []
-        var totalWaterfallDrops = 0
-
-        let nodeSpacing: Float = 12.0
-
-        for spec in specs {
-            guard spec.uEnd > spec.uStart + 24.0 else { continue }
-            let spanU = spec.uEnd - spec.uStart
-            let stepCount = max(3, Int(ceil(spanU / nodeSpacing)))
-            let du = spanU / Float(stepCount)
-
-            let anchor = spec.parentID.flatMap { branchHeadAnchor[$0] }
-            let startU = anchor?.u ?? spec.uStart
-            let startPos: SIMD2<Float>
-            let startWaterY: Float
-            if let anchor {
-                startPos = anchor.pos
-                startWaterY = anchor.waterY
-            } else {
-                let xRel0 = clamp(spec.baseLaneX + sin(startU * spec.meanderFreq + spec.phase) * spec.meanderAmp, spec.minLaneX, spec.maxLaneX)
-                startPos = SIMD2<Float>(valleyCenterX(at: startU) + xRel0, -startU)
-                startWaterY = evalFloorY(startU)
-            }
-
-            var upPos = [SIMD2<Float>](repeating: .zero, count: stepCount + 1)
-            var upU = [Float](repeating: 0, count: stepCount + 1)
-            var upWaterY = [Float](repeating: 0, count: stepCount + 1)
-            var upCourseD = [Float](repeating: 0, count: stepCount + 1)
-
-            upPos[0] = startPos
-            upU[0] = startU
-            upWaterY[0] = startWaterY
-            upCourseD[0] = evalCourseD(startU)
-
-            let anchorRelX = startPos.x - valleyCenterX(at: startU)
-            // Sweep smoothly out of the Y-confluence into the branch's disjoint lane over ~95 m
-            let blendLen: Float = min(95.0, spanU * 0.36)
-
-            for k in 1...stepCount {
-                let u = startU + Float(k) * du
-                let distFromMouth = u - startU
-                let laneT = smoothstep(0.0, max(28.0, blendLen), distFromMouth)
-                let rawRelX = spec.baseLaneX
-                    + sin(u * spec.meanderFreq + spec.phase) * spec.meanderAmp
-                    + sin(u * spec.meanderFreq * 2.13 - spec.phase * 1.4) * (spec.meanderAmp * 0.28)
-                let clampedLaneRelX = clamp(rawRelX, spec.minLaneX, spec.maxLaneX)
-                let relX = anchorRelX + (clampedLaneRelX - anchorRelX) * laneT
-
-                upPos[k] = SIMD2<Float>(valleyCenterX(at: u) + relX, -u)
-                upU[k] = u
-                upCourseD[k] = evalCourseD(u)
-
-                // Track valleyFloorY directly so water NEVER lags behind into buried slot canyons and
-                // NEVER rises above the surrounding valley meadow floor (which sits >= evalFloorY + 2.0 m)!
-                let baseY = evalFloorY(u)
-                let duStep = max(0.5, u - upU[k - 1])
-                let minRise = duStep * 0.0032
-                upWaterY[k] = max(upWaterY[k - 1] + minRise, baseY)
-            }
-
-            let headPos = upPos[stepCount]
-            let headWaterY = upWaterY[stepCount]
-            let headU = upU[stepCount]
-            branchHeadAnchor[spec.id] = (pos: headPos, waterY: headWaterY, u: headU, courseD: upCourseD[stepCount])
-
-            var nodes: [StreamNode] = []
-            nodes.reserveCapacity(stepCount + 1)
-            var cumDownDist: Float = 0.0
-            var branchHasWaterfall = false
-
-            for revIdx in 0...stepCount {
-                let k = stepCount - revIdx
-                let pos = upPos[k]
-                let wY = upWaterY[k]
-                let u = upU[k]
-                let cD = upCourseD[k]
-                if revIdx > 0 {
-                    cumDownDist += simd_length(pos - upPos[k + 1])
-                }
-
-                let kUp = min(stepCount, k + 1)
-                let kDn = max(0, k - 1)
-                let spanHoriz = max(1.0, simd_length(upPos[kUp] - upPos[kDn]))
-                let localSlope = max(0.004, (upWaterY[kUp] - upWaterY[kDn]) / spanHoriz)
-
-                // Leopold-Maddock hydraulic geometry clamped cleanly within each lane's non-overlapping maxHalfW:
-                //   - Broad smooth reaches (low slope) -> wide glassy flow
-                //   - Steep cascade reaches (high slope) -> narrower rapid chutes & waterfalls
-                let baseW = 2.4 + 7.4 * pow(spec.discharge, 0.52)
-                let slopeScale = clamp(pow(0.022 / max(0.005, localSlope), 0.28), 0.58, 1.42)
-                let breath = 1.0 + 0.07 * sin(u * 0.029 + Float(spec.id) * 2.1)
-                // Keep halfW >= 3.4 m so 3.2 m lateral terrain bands always land >= 2 vertices strictly inside every riverbed!
-                var halfW = clamp(baseW * slopeScale * breath, 3.4, spec.maxHalfW)
-
-                if spec.parentID != nil && k <= 2 {
-                    halfW = min(halfW, baseW * 1.05)
-                }
-
-                // Generous 2.4 m bank tuck guarantees the interpolated 3.2 m terrain triangles rise strictly ABOVE
-                // waterY before the outer ribbon edge everywhere (zero floating water edges!).
-                let bankTuck: Float = 2.4
-                // Scour deeper plunge pools on steep cascade/waterfall reaches so dropped waterfall boil stations stay 100% exposed
-                let plungeScour: Float = smoothstep(0.042, 0.078, localSlope) * 0.95
-                let bedDepth: Float = 1.25 + 0.75 * pow(spec.discharge, 0.45) + plungeScour
-                let bedY = wY - bedDepth
-
-                if localSlope >= 0.052 {
-                    branchHasWaterfall = true
-                }
-
-                nodes.append(StreamNode(
-                    pos: pos,
-                    u: u,
-                    bedY: bedY,
-                    waterY: wY,
-                    halfW: halfW,
-                    bankTuck: bankTuck,
-                    downstreamDist: cumDownDist,
-                    courseD: cD,
-                    slope: localSlope,
-                    discharge: spec.discharge
-                ))
-            }
-
-            for idx in 0..<(nodes.count - 1) {
-                let a = nodes[idx]
-                let b = nodes[idx + 1]
-                let segLen = max(1.0, simd_length(b.pos - a.pos))
-                let segSlope = max(0.004, (a.waterY - b.waterY) / segLen)
-                segments.append(RiverValleyChannelSegment(
-                    p0: a.pos, p1: b.pos,
-                    bedY0: a.bedY, bedY1: b.bedY,
-                    waterY0: a.waterY, waterY1: b.waterY,
-                    halfWidth0: a.halfW, halfWidth1: b.halfW,
-                    bankTuck: 0.5 * (a.bankTuck + b.bankTuck),
-                    bankSpan: 9.0 + a.halfW * 0.75,
-                    uMid: 0.5 * (a.u + b.u),
-                    courseDistMid: 0.5 * (a.courseD + b.courseD),
-                    branchID: spec.id,
-                    discharge: spec.discharge,
-                    slope: segSlope,
-                    downstreamDist0: a.downstreamDist,
-                    downstreamDist1: b.downstreamDist
-                ))
-            }
-
-            builtBranches.append(StreamBranch(
-                id: spec.id,
-                discharge: spec.discharge,
-                nodes: nodes,
-                hasWaterfall: branchHasWaterfall,
-                isTrunk: spec.isTrunk
-            ))
-        }
-
-        var childrenByParent: [Int: [Int]] = [:]
-        for spec in specs {
-            if let pid = spec.parentID {
-                childrenByParent[pid, default: []].append(spec.id)
-            }
-        }
-        for (pid, kids) in childrenByParent where kids.count >= 2 {
-            if let anchor = branchHeadAnchor[pid] {
-                confluences.append(RiverValleyConfluence(
-                    u: anchor.u,
-                    position: anchor.pos,
-                    waterY: anchor.waterY,
-                    courseDistance: anchor.courseD,
-                    downstreamBranchID: pid,
-                    upstreamBranchIDs: (kids[0], kids[1])
-                ))
-            }
-        }
-        confluences.sort { $0.u < $1.u }
-
-        for branch in builtBranches {
-            for i in 0..<(branch.nodes.count - 1) {
-                let a = branch.nodes[i]
-                let b = branch.nodes[i + 1]
-                let segLen = max(1.0, simd_length(b.pos - a.pos))
-                let segDrop = a.waterY - b.waterY
-                let segSlope = segDrop / segLen
-                let nearConf = confluences.contains { simd_length(0.5 * (a.pos + b.pos) - $0.position) < 92.0 }
-                if !nearConf && segSlope >= 0.052 && segDrop >= 0.62 {
-                    let hType = hash21(Float(branch.id + 1) * 23.1 + Float(i) * 9.7, 17.3)
-                    if hType < 0.56 {
-                        totalWaterfallDrops += 1
-                    }
-                }
-            }
-        }
-
-        // -------------------------------------------------------------------------
-        // 1E. Build O(1) Spatial Bucket Index by Valley Progress `u`
-        // -------------------------------------------------------------------------
-        let bucketOrigin: Float = uOrigin - 40.0
-        let bucketSize: Float = 36.0
-        let bucketCount = max(1, Int(ceil((uEndGrid + 80.0 - bucketOrigin) / bucketSize)) + 1)
-        var tempBuckets = [[Int]](repeating: [], count: bucketCount)
-
-        for (segIdx, seg) in segments.enumerated() {
-            let u0 = -seg.p0.y
-            let u1 = -seg.p1.y
-            let margin = seg.bankSpan + max(seg.halfWidth0, seg.halfWidth1) + 8.0
-            let b0 = max(0, min(bucketCount - 1, Int(floor((min(u0, u1) - margin - bucketOrigin) / bucketSize))))
-            let b1 = max(0, min(bucketCount - 1, Int(floor((max(u0, u1) + margin - bucketOrigin) / bucketSize))))
-            for b in b0...b1 {
-                tempBuckets[b].append(segIdx)
-            }
-        }
-
-        var bucketOffsets = [Int](repeating: 0, count: bucketCount + 1)
-        var bucketIndices: [Int] = []
-        bucketIndices.reserveCapacity(segments.count * 3)
-        for b in 0..<bucketCount {
-            bucketOffsets[b] = bucketIndices.count
-            bucketIndices.append(contentsOf: tempBuckets[b])
-        }
-        bucketOffsets[bucketCount] = bucketIndices.count
-
-        return RiverValleyTerrain(
-            adaptedCourse: adaptedCourse,
-            branches: builtBranches,
-            confluences: confluences,
-            segments: segments,
-            longitudinalSpacing: baseRingSpacing,
-            waterfallDropCount: totalWaterfallDrops,
-            uOrigin: uOrigin,
-            uStep: uStep,
-            floorYGrid: floorYGrid,
-            courseDGrid: courseDGrid,
-            bucketOrigin: bucketOrigin,
-            bucketCount: bucketCount,
-            bucketOffsets: bucketOffsets,
-            bucketIndices: bucketIndices
-        )
-    }
-
     // MARK: - Step 2: Continuous Broad-Valley + Rolling Bordering-Hills Terrain Evaluation
 
     public func evaluate(
@@ -1242,7 +503,9 @@ public final class RiverValleyTerrain: @unchecked Sendable {
         if xRel > rightFloorEdge {
             // Rolling wooded right-hand bordering hills (meets meadow at exact vFloorY + 3.80 with zero step!)
             let s = xRel - rightFloorEdge
-            let baseHill = Self.rightHillBaseHeight(forOffset: s)
+            let nearHill = Self.rightHillBaseHeight(forOffset: min(s, 200))
+            let tail = max(0, Self.rightHillBaseHeight(forOffset: s) - Self.rightHillBaseHeight(forOffset: 200))
+            let baseHill: Float = nearHill + 1_000 * (1 - exp(-tail / 1_000))
             let edgeNoiseMask = smoothstep(0.0, 14.0, s)
             let hillMask = smoothstep(8.0, 75.0, s)
             let upperMask = smoothstep(145.0, 320.0, s)
@@ -1272,6 +535,29 @@ public final class RiverValleyTerrain: @unchecked Sendable {
             hillFactor = 0.0
         }
 
+        // Add broad, bounded relief instead of multiplying an unbounded ramp.
+        // Keep the woodland bench usable, with progressively steeper flanks.
+        let progress = RiverValleyWatershed.mountainProgress(at: u)
+        let broadRidge = fbm(x: p.x * 0.00065 + 1.7, y: p.y * 0.00065 - 3.2)
+        let flankDistance = max(0, abs(xRel) - 70)
+        let regionalRise: Float = progress * flankDistance * 0.13 * (0.82 + 0.18 * broadRidge)
+        macroY += 450 * (1 - exp(-regionalRise / 450)) * hillFactor
+        if xRel < -145, bucketCount > 0 {
+            let bucket = max(0, min(bucketCount - 1, Int(floor((u - bucketOrigin) / bucketSize))))
+            var nearest = abs(xRel)
+            for index in bucketOffsets[bucket]..<bucketOffsets[bucket + 1] {
+                let segment = segments[bucketIndices[index]]
+                nearest = min(nearest, pointToSegmentDistance(p, segment.p0, segment.p1).0)
+            }
+            let rise = max(0, nearest - 45)
+            let basinSlope: Float = 0.13 + 0.18 * progress
+            let remoteRise: Float = 1_200 * (1 - exp(-rise * basinSlope / 1_200))
+            let ridgeModulation: Float = 0.82 + 0.18 * broadRidge
+            let remoteValleyY = vFloorY + 2.6 + remoteRise * ridgeModulation
+            let blend = smoothstep(145, 345, -xRel)
+            macroY += (remoteValleyY - macroY) * blend
+        }
+
         // 2. Carve Merging Valley River & Stream Channels
         //    - Use exact `min` within each branch (idempotent, zero duplicate-segment bank sag!)
         //    - Use `smoothMin` ONLY between distinct branches at Y-confluences!
@@ -1285,6 +571,12 @@ public final class RiverValleyTerrain: @unchecked Sendable {
         var waterDepth: Float = 0.0
         var maxWaterSurfaceY: Float = -Float.greatestFiniteMagnitude
         var inChannelCarve: Float = 0.0
+
+        var junctionSync: Float = 0
+        for junction in confluences {
+            let distance = simd_length(p - junction.position)
+            junctionSync = max(junctionSync, 1 - smoothstep(74, 92, distance))
+        }
 
         if bucketCount > 0 {
             let bIdx = max(0, min(bucketCount - 1, Int(floor((u - bucketOrigin) / bucketSize))))
@@ -1304,8 +596,11 @@ public final class RiverValleyTerrain: @unchecked Sendable {
                     let maxReach = hw + seg.bankSpan
                     if dist >= maxReach { continue }
 
-                    let segBedY = seg.bedY0 + (seg.bedY1 - seg.bedY0) * t
-                    let segWaterY = seg.waterY0 + (seg.waterY1 - seg.waterY0) * t
+                    let rawWaterY = seg.waterY0 + (seg.waterY1 - seg.waterY0) * t
+                    // All arms of a junction share the same local water plane,
+                    // including the rounded segment caps used for carving.
+                    let segWaterY = rawWaterY + (vFloorY - rawWaterY) * junctionSync
+                    let segBedY = seg.bedY0 + (seg.bedY1 - seg.bedY0) * t + (segWaterY - rawWaterY)
                     let meadowRimY = max(macroY, segWaterY + 2.15)
                     let tuckEdgeY = min(meadowRimY, segWaterY + 1.75)
 
@@ -1432,7 +727,7 @@ public final class RiverValleyTerrain: @unchecked Sendable {
 
     // MARK: - Step 3: Indexed Water Surface Mesh (Wide Smooth Pools, Narrow Rapids & 3D Waterfalls!)
 
-    public func buildIndexedWaterMesh(boulders: [NatureInstance] = []) -> IndexedWaterMesh {
+    public func buildIndexedWaterMesh(boulders: [NatureInstance] = [], includeRemoteChannels: Bool = false) -> IndexedWaterMesh {
         var vertices: [RideVertex] = []
         var indices: [UInt32] = []
         var chunks: [WaterMeshChunk] = []
@@ -1522,8 +817,11 @@ public final class RiverValleyTerrain: @unchecked Sendable {
             confluenceByUpstreamBranch[conf.upstreamBranchIDs.1] = conf
         }
 
+        let renderEndU = -(adaptedCourse.samples.last?.position.z ?? 0) + 160
         for branch in branches {
-            let nodes = branch.nodes
+            // The model spans the complete catchment; detailed water is needed
+            // only beside the built course and its horizon continuation.
+            let nodes = branch.nodes.filter { $0.u <= renderEndU && (includeRemoteChannels || RiverValleyWatershed.isWithinDetailedReach($0.pos)) }
             guard nodes.count >= 2 else { continue }
             let chainSeed = Float(branch.id + 1)
 
@@ -1711,7 +1009,12 @@ public final class RiverValleyTerrain: @unchecked Sendable {
                 let tiltSlope = clamp(dropSlope * 1.15, 0.025, 1.55)
                 let surfNorm = simd_normalize(SIMD3<Float>(tang.x * tiltSlope, 1.0, tang.y * tiltSlope))
                 let extra = SIMD4<Float>(waterMat, energy, st.halfW, 0.0)
-                let vColor = SIMD4<Float>(st.fallIntensity, st.boilIntensity, 0.0, max(st.fallIntensity, st.boilIntensity * 0.5))
+                let parentID = confluenceByUpstreamBranch[branch.id]?.downstreamBranchID
+                let parentDischarge = parentID.flatMap { branchByID[$0]?.discharge } ?? branch.discharge
+                let flowDischarge = st.isOverlap ? parentDischarge : branch.discharge
+                let hydraulic = RiverValleyWatershed.hydraulicGeometry(discharge: flowDischarge, slope: st.slope, maxHalfW: st.halfW)
+                let meanVelocity = flowDischarge * RiverValleyWatershed.outletDischarge / RiverValleyWatershed.flowArea(halfWidth: st.halfW, depth: hydraulic.depth)
+                let vColor = SIMD4<Float>(st.fallIntensity, st.boilIntensity, meanVelocity, max(st.fallIntensity, st.boilIntensity * 0.5))
 
                 var curRingMinY: Float = .greatestFiniteMagnitude
                 let gapPrev2D = i > 0 ? simd_length(st.pos - stations[i - 1].pos) : simd_length(stations[min(stations.count - 1, i + 1)].pos - st.pos)
@@ -1735,7 +1038,7 @@ public final class RiverValleyTerrain: @unchecked Sendable {
                     let syncedY = valleyFloorY(at: -p2.y) - (st.isOverlap ? 0.035 : 0.0)
                     var yVal = ribbonY + (syncedY - ribbonY) * confSync
                     if i > 0 && confSync < 0.01 {
-                        yVal = min(yVal, prevRingMinY - 0.002)
+                        yVal = min(yVal, prevRingMinY.nextDown)
                     }
                     curRingMinY = min(curRingMinY, yVal)
 
@@ -1795,7 +1098,7 @@ public final class RiverValleyTerrain: @unchecked Sendable {
 
         // Emit a rounded junction pool cap at every Y-confluence matching the downstream trunk's round-cap
         // riverbed carve radius (`p0.halfW + p0.bankTuck`) so 100% of the confluence bed stays covered by water triangles.
-        for conf in confluences {
+        for conf in confluences where conf.u <= renderEndU && (includeRemoteChannels || RiverValleyWatershed.isWithinDetailedReach(conf.position)) {
             guard let parent = branchByID[conf.downstreamBranchID], parent.nodes.count >= 2 else { continue }
             let p0 = parent.nodes[0]
             let p1 = parent.nodes[1]
@@ -1819,7 +1122,7 @@ public final class RiverValleyTerrain: @unchecked Sendable {
             let tiltSlope = clamp(p0.slope * 1.15, 0.025, 1.55)
             let surfNorm = simd_normalize(SIMD3<Float>(pTang.x * tiltSlope, 1.0, pTang.y * tiltSlope))
             let extra = SIMD4<Float>(waterMat, slopeEnergy, p0.halfW, 0.0)
-            let vColor = SIMD4<Float>(0, 0, 0, 0)
+            let vColor = SIMD4<Float>(0, 0, RiverValleyWatershed.velocity(of: p0), 0)
 
             for step in capSteps {
                 let center = p0.pos + pTang * step.along
@@ -1878,6 +1181,7 @@ public final class RiverValleyTerrain: @unchecked Sendable {
 
             for i in stride(from: 1, to: nodes.count - 1, by: longCourseScale) {
                 let node = nodes[i]
+                guard node.courseD <= totalDist + 30, RiverValleyWatershed.isWithinDetailedReach(node.pos) else { continue }
                 let clampedD = clamp(node.courseD, 0, totalDist)
 
                 let nearConf = confluences.contains { simd_length(node.pos - $0.position) < 22.0 }
@@ -1950,7 +1254,9 @@ public final class RiverValleyTerrain: @unchecked Sendable {
         var channels: [WildlifeWaterChannel] = []
         channels.reserveCapacity(branches.count)
         for branch in branches where branch.nodes.count >= 3 {
-            let nodes = branch.nodes.map {
+            let relevantNodes = branch.nodes.filter { $0.courseD <= Float(adaptedCourse.totalDistance) + 60 && RiverValleyWatershed.isWithinDetailedReach($0.pos) }
+            guard relevantNodes.count >= 3 else { continue }
+            let nodes = relevantNodes.map {
                 WildlifeWaterNode(
                     position: $0.pos,
                     waterY: $0.waterY,

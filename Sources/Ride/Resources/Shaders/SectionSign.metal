@@ -80,7 +80,7 @@ fragment SceneFragOut sectionSignFragment(
     } else if (isAlpine) {
         col = alpineAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD);
     } else {
-        col = naturalAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, style == 2);
+        col = naturalAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, style == 2, u.riverFloorProfile, u.cameraPos.w, in.clipPos.xy);
     }
     SceneFragOut out;
     out.color = float4(col, 1.0);

@@ -185,33 +185,13 @@ public enum RiverValleyMeshBuilder {
         let verts = mesh.vertices
         let bCenter: Int
         if side < 0 && mesh.bandCount >= 76 {
-            let u = -pz
-            let vCenterX = RiverValleyTerrain.valleyCenterX(at: u)
-            let xRel = px - vCenterX
             let row0 = rCenter * mesh.bandCount
-            let p3X = verts[row0 + 3].position.x
-            let anchorX = verts[row0 + 8].position.x
-            if lat <= 11.5 && px >= p3X - 1.0 {
-                if lat < 5.65 { bCenter = 0 }
-                else if lat < 7.2 { bCenter = 1 }
-                else if lat < 10.0 { bCenter = 2 }
-                else { bCenter = 3 }
-            } else if px > anchorX {
-                let span = max(1.0, p3X - anchorX)
-                let t = max(0.0, min(1.0, (p3X - px) / span))
-                bCenter = 3 + Int(floor(t * 5.0))
-            } else {
-                let valleyDist = anchorX - px
-                let idx = 8 + Int(floor(valleyDist / RiverValleyTerrain.valleyCorridorStepX))
-                if idx <= 69 {
-                    bCenter = max(8, idx)
-                } else {
-                    let leftHills = RiverValleyTerrain.leftHillXRelOffsets
-                    var lhIdx = 0
-                    while lhIdx < leftHills.count - 1 && xRel < leftHills[lhIdx + 1] { lhIdx += 1 }
-                    bCenter = min(mesh.bandCount - 2, 70 + lhIdx)
-                }
+            var bLo = 0, bHi = mesh.bandCount - 1
+            while bLo < bHi {
+                let mid = (bLo + bHi) >> 1
+                if verts[row0 + mid].position.x > px { bLo = mid + 1 } else { bHi = mid }
             }
+            bCenter = max(0, min(mesh.bandCount - 2, bLo - 1))
         } else {
             let offs = RiverValleyTerrain.terrainLateralOffsets
             var bLo = 0, bHi = min(offs.count, mesh.bandCount) - 1
@@ -294,6 +274,7 @@ public enum RiverValleyMeshBuilder {
         guard ringSamples.count >= 2 else { return .empty }
 
         let offsets = RiverValleyTerrain.terrainLateralOffsets
+        let leftRows = RiverValleyTerrainLayout.leftRows(samples: ringSamples, terrain: terrain)
         return IndexedTerrainMesh.build(ringSamples: ringSamples, offsets: offsets) { s, side, lat in
             let pt: RiverValleyTerrainSample
             if side < 0 {
@@ -301,7 +282,7 @@ public enum RiverValleyMeshBuilder {
                 if bIdx <= 3 {
                     pt = terrain.evaluate(sample: s, side: -1.0, lateralDist: lat, lateralDir: s.right)
                 } else {
-                    let worldXZ = RiverValleyTerrain.leftBandWorldXZ(sample: s, bandIndex: bIdx)
+                    let worldXZ = leftRows[s.distance]![bIdx]
                     pt = terrain.evaluateWorldPoint(sample: s, worldXZ: worldXZ)
                 }
             } else {
@@ -573,6 +554,11 @@ public enum RiverValleyMeshBuilder {
 
                     let grounded = sampleRenderedSurface(for: pt, courseDist: Float(s.distance), terrainMesh: terrainMesh, sideHint: side, latHint: lat, fallbackMargin: fallbackSearchMargin)
                     guard grounded.hitMesh, grounded.slope <= 0.58 else { continue }
+
+                    // Keep a connected, dry alluvial meadow beside the trail.
+                    // Large animals need room to walk between the broader river
+                    // and wooded hills without reducing their encounter density.
+                    if side < 0 && lat > 20 && lat < 62 && grounded.slope < 0.30 { continue }
 
                     if side < 0 && bandIdx == 0 && (s.position.y - grounded.position.y) > 4.5 && hSkip < 0.84 {
                         continue

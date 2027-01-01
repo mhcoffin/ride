@@ -1,5 +1,5 @@
 // Linear HDR atmospheric perspective & seamless dissolve into physical sky + multi-km alpine backdrop (Forest & River Valley)
-float3 naturalAtmosphericFog(float3 col, float viewDist, float3 worldPos, float3 cameraPos, float3 sunDir, bool isRiverValley = false) {
+float3 naturalAtmosphericFog(float3 col, float viewDist, float3 worldPos, float3 cameraPos, float3 sunDir, bool isRiverValley, constant RiverValleyFloorProfile& profile, float visualTime = 0.0, float2 pixel = float2(0.0)) {
     float3 rayDir = normalize(worldPos - cameraPos);
     float sunAmt = max(0.0, dot(rayDir, sunDir));
     float3 coolMist = float3(0.410, 0.575, 0.755);
@@ -8,15 +8,18 @@ float3 naturalAtmosphericFog(float3 col, float viewDist, float3 worldPos, float3
 
     // Gentle valley height fog + crisp aerial perspective
     float heightFade = exp(-max(0.0, worldPos.y - cameraPos.y + 8.0) * 0.013);
-    float fogDensity = 0.00165 * (0.72 + 0.40 * heightFade);
+    float fogDensity = (isRiverValley ? 0.00065 : 0.00165) * (0.72 + 0.40 * heightFade);
     float fog = 1.0 - exp(-pow(viewDist * fogDensity, 1.38));
     float3 fogged = mix(col, fogColor, clamp(fog, 0.0, 0.84));
 
     // Smoothly dissolve into exact physical sky + distant multi-km alpine ranges before farZ (1150m) -> ZERO pop-in!
-    float horizonDissolve = smoothstep(760.0, 1110.0, viewDist);
+    float horizonDissolve = smoothstep(isRiverValley ? 900.0 : 760.0, 1110.0, viewDist);
     if (horizonDissolve > 0.001) {
+        float ign = fract(52.9829189 * fract(dot(pixel, float2(0.06711056, 0.00583715))));
         float3 exactSky = evalForestSkyBase(rayDir, sunDir);
-        float3 backdrop = evalDistantAlpineRanges(exactSky, rayDir, cameraPos, sunDir, false, isRiverValley);
+        float3 backdrop = isRiverValley
+            ? evalRiverValleySkyBackdrop(rayDir, cameraPos, sunDir, visualTime, ign, profile)
+            : evalDistantAlpineRanges(exactSky, rayDir, cameraPos, sunDir, false, false);
         return mix(fogged, backdrop, horizonDissolve);
     }
     return fogged;

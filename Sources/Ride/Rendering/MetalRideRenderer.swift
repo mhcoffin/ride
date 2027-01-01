@@ -26,6 +26,7 @@ struct RideUniforms {
     var wildlifeGaitParams: SIMD4<Float>        // x = walkDuty, y = runDuty, z = runStrideBoost, w = swingAmp
     var skyWorkoutParams: SIMD4<Float> = .zero  // x = workoutEffort [0..1], y = transitionSwell [0..1], z = recoveryCalm [0..1], w = wispPhaseOffset
     var skyWeatherFront: SIMD4<Float> = .zero   // x = aheadWeatherEffort [0..1], y = frontDistanceMeters, z = frontBandMeters, w = frontIntensity [0..1]
+    var riverFloorProfile = RiverValleyFloorProfile()
 }
 
 struct ShadowCascadeSpec {
@@ -656,6 +657,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
     private var forestValleyBuffers = NatureWorldBuffers()
     private var alpineHighBuffers = NatureWorldBuffers()
     private var riverValleyBuffers = NatureWorldBuffers()
+    private var riverValleyBackdrop: RiverValleyBackdrop?
     private var skyIslandsBuffers = NatureWorldBuffers()
     private var skyIslandsField: SkyIslandsField?
     private var skyOutcrops = SkyIslandOutcrops()
@@ -1486,6 +1488,7 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
 
     private func uploadRiverValleyCourse(_ course: Course, version: Int, snapshotKey: String? = nil) {
         let built = RiverValleyMeshBuilder.build(for: course)
+        riverValleyBackdrop = RiverValleyBackdrop(terrain: built.terrain)
         var buffers = makeNatureWorldBuffers(from: built.data, version: version)
         buffers.adaptedCourse = built.adaptedCourse
         buffers.snapshotCourseKey = snapshotKey
@@ -3118,7 +3121,8 @@ public final class MetalRideRenderer: NSObject, MTKViewDelegate {
             wildlifeLegIK: .zero,
             wildlifeGaitParams: .zero,
             skyWorkoutParams: SIMD4<Float>(skyEffort, skySwell, skyCalm, skyWispOffset),
-            skyWeatherFront: skyWeatherFrontVec
+            skyWeatherFront: skyWeatherFrontVec,
+            riverFloorProfile: riverValleyBackdrop?.profile ?? RiverValleyFloorProfile()
         )
 
         // Build articulated cyclist + bicycle geometry (or full Gossamer human-powered airplane in Sky Islands!)

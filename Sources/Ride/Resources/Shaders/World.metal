@@ -14,6 +14,9 @@ fragment SceneFragOut worldFragment(
 ) {
     int style = int(round(u.forwardDir.w));
     int matID = int(round(in.extra.x));
+    // Let the shared sky pass draw pixels beyond the Euclidean dissolve edge.
+    // The far plane alone clips only forward depth and leaves giant side wedges.
+    if (style == 2 && in.viewDist >= 1110.0) { discard_fragment(); }
     float relH = in.extra.y;
     float emissive = in.extra.w;
     float t = u.cameraPos.w;
@@ -280,7 +283,7 @@ fragment SceneFragOut worldFragment(
             float fallIn = clamp(in.color.r, 0.0, 1.0);
             float boilIn = clamp(in.color.g, 0.0, 1.0);
             col = evalMountainStreamWater(
-                in.worldPos, n, roadU, distAlongRoad, clamp(relH, 0.08, 1.0), halfW, fallIn, boilIn,
+                in.worldPos, n, roadU, distAlongRoad, clamp(relH, 0.08, 1.0), halfW, fallIn, boilIn, in.color.b,
                 fwW, t, viewDir, sunD, sunLight, shadow, sunVis, false,
                 waterObstacles, waterObsRange.x, waterObsRange.y,
                 dynamicWaders, waterObsRange.z
@@ -308,7 +311,7 @@ fragment SceneFragOut worldFragment(
             col = evalCyclistPBR(in, n, viewDir, sunD, sunLight, shadow, dapple, activeZoneCol, u, customJerseyTex, false);
         }
 
-        col = naturalAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, style == 2);
+        col = naturalAtmosphericFog(col, in.viewDist, in.worldPos, u.cameraPos.xyz, sunD, style == 2, u.riverFloorProfile, u.cameraPos.w, in.clipPos.xy);
     }
 
     // ===========================================================
@@ -1241,7 +1244,7 @@ fragment SceneFragOut worldFragment(
                 float fallIn = clamp(in.color.r, 0.0, 1.0);
                 float boilIn = clamp(in.color.g, 0.0, 1.0);
                 col = evalMountainStreamWater(
-                    in.worldPos, n, roadU, distAlongRoad, clamp(relH, 0.14, 1.0), halfW, fallIn, boilIn,
+                    in.worldPos, n, roadU, distAlongRoad, clamp(relH, 0.14, 1.0), halfW, fallIn, boilIn, 0.0,
                     fwW, t, viewDir, sunD, sunLight, shadow, sunVis, true,
                     waterObstacles, waterObsRange.x, waterObsRange.y,
                     dynamicWaders, waterObsRange.z

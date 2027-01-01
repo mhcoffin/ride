@@ -1,6 +1,12 @@
 #include <metal_stdlib>
 using namespace metal;
 
+struct RiverValleyFloorProfile {
+    float4 originAndStep;
+    // Same contiguous scalars as Swift's four column-major float4x4 values.
+    float heights[64];
+};
+
 struct RideUniforms {
     float4x4 viewProjection;
     float4x4 invViewProjection;
@@ -21,6 +27,7 @@ struct RideUniforms {
     float4 wildlifeGaitParams; // x = walkDuty, y = runDuty, z = runStrideBoost, w = swingAmp
     float4 skyWorkoutParams; // x = workoutEffort [0..1], y = transitionSwell [0..1], z = recoveryCalm [0..1], w = wispPhaseOffset
     float4 skyWeatherFront;  // x = aheadWeatherEffort [0..1], y = frontDistanceMeters, z = frontBandMeters, w = frontIntensity [0..1]
+    RiverValleyFloorProfile riverFloorProfile;
 };
 
 struct VertexIn {

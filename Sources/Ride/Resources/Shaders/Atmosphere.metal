@@ -161,7 +161,8 @@ float3 evalVolumetricSkyClouds(
     float3 sunD,
     float t,
     float ign,
-    bool isAlpine
+    bool isAlpine,
+    int marchSteps = 24
 ) {
     float h = rayDir.y;
     if (h <= 0.008) { return skyCol; }
@@ -203,9 +204,8 @@ float3 evalVolumetricSkyClouds(
     float tEnd = min(tRawEnd, tStart + 8500.0);
     if (tEnd <= tStart + 120.0) { return col; }
 
-    const int STEPS = 24;
     float totalLen = tEnd - tStart;
-    float stepLen = totalLen / float(STEPS);
+    float stepLen = totalLen / float(marchSteps);
 
     float phase = mix(hgPhase(cosTheta, 0.70), hgPhase(cosTheta, -0.25), 0.38);
     float phaseGain = 0.74 + phase * 1.40;
@@ -225,7 +225,7 @@ float3 evalVolumetricSkyClouds(
     float3 rayOrigin = float3(camPos.x, 0.0, camPos.z);
     const float sigmaExt = 0.00185;
 
-    for (int i = 0; i < STEPS; i++) {
+    for (int i = 0; i < marchSteps; i++) {
         float3 pos = rayOrigin + rayDir * marchDist;
         // Fast 4-tap 2D coverage check skips empty blue sky BEFORE any 3D Worley noise!
         float cov = evalCloudCoverage(pos.xz, t, isAlpine);
@@ -515,4 +515,21 @@ float3 evalSpecularIBL(float3 reflDir, float roughness, float3 sunD, bool isAlpi
     float3 envUpper = mix(sharpSky, broadEnv, smoothstep(0.08, 0.88, r));
     float belowMask = 1.0 - smoothstep(-0.14 - r * 0.15, 0.04 + r * 0.15, dir.y);
     return mix(envUpper, groundCol, belowMask);
+}
+
+// Shared by fully dissolved River Valley geometry and the sky pass, so clouds,
+// sunlight and the range agree at the mesh boundary pixel for pixel.
+float3 evalRiverValleySkyBackdrop(float3 rayDir, float3 camera, float3 sun, float time, float ign, constant RiverValleyFloorProfile& profile) {
+    float3 col = evalPhysicalSkyBase(rayDir, sun, false);
+    float sunDot = max(0.0, dot(rayDir, sun));
+    col += float3(1.00, 0.92, 0.76) * smoothstep(0.9991, 0.99975, sunDot) * 10.5;
+    float rangeHit = riverValleyRangeIntersection(rayDir, camera, profile);
+    if (rangeHit > 0.0) {
+        // Opaque ridges hide the cloud layer. Atmospheric scattering in front
+        // of them uses clear sky radiance, not clouds behind the mountain.
+        return shadeRiverValleyRange(col, rayDir, camera, sun, rangeHit, profile);
+    }
+    // Retain the same density, lighting and world-aligned cloud shadows with
+    // a 12-step march, reserving GPU time for the watershed intersection.
+    return evalVolumetricSkyClouds(col, rayDir, camera, sun, time, ign, false, 12);
 }

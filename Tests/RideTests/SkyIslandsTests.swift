@@ -1590,7 +1590,7 @@ final class SkyIslandsTests: XCTestCase {
         defer { corruptBoolReload.freeze() }
         XCTAssertEqual(corruptBoolReload.skyCurrentsProminence, 1.0, accuracy: 1e-9)
 
-        XCTAssertEqual(MemoryLayout<RideUniforms>.stride, 640)
+        XCTAssertEqual(MemoryLayout<RideUniforms>.stride, 912)
         XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.shadowCascadeParams), 448)
         XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.skyWorkoutParams), 608)
         XCTAssertEqual(MemoryLayout<RideUniforms>.offset(of: \.skyWeatherFront), 624)
