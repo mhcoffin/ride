@@ -50,9 +50,22 @@ final class RiverValleyTrailTests: XCTestCase {
         for vertex in road {
             let sample = route.sample(atDistance: Double(vertex.uv.y))
             let lateral = abs(simd_dot(vertex.position - sample.position, sample.right))
-            let expected: Float = abs(vertex.uv.x) > 1.1 ? 2.25 : 1.5
+            let side: Float = vertex.uv.x < 0 ? -1 : 1
+            let expected: Float = abs(vertex.uv.x) > 1.1 ? 2.25 : RiverValleyTrailPlan.edgeHalfWidth(distance: vertex.uv.y, side: side)
             XCTAssertEqual(lateral, expected, accuracy: 0.015)
         }
+        var narrowest: Float = 10
+        var widest: Float = 0
+        for d in stride(from: Float(0), through: 500, by: 1) {
+            for side: Float in [-1, 1] {
+                let width = RiverValleyTrailPlan.edgeHalfWidth(distance: d, side: side)
+                narrowest = min(narrowest, width)
+                widest = max(widest, width)
+            }
+        }
+        XCTAssertGreaterThan(widest - narrowest, 0.15)
+        XCTAssertGreaterThanOrEqual(narrowest, 1.4)
+        XCTAssertLessThanOrEqual(widest, 1.6)
         var amplitude: Float = 0
         for u in stride(from: Float(200), through: 2000, by: 5) {
             amplitude = max(amplitude, -RiverValleyTrailPlan.streamMeander(u: u, start: 0, end: 2500, slope: 0.001))

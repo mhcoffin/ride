@@ -352,9 +352,12 @@ public enum RiverValleyMeshBuilder {
 
                     let lat: Float
                     let bandScale: Float
-                    if slot < 3 {
-                        lat = 5.30 + h1 * 3.55
-                        bandScale = 0.84
+                    if slot == 0 {
+                        lat = 2.20 + h1 * 0.95
+                        bandScale = 0.55
+                    } else if slot < 3 {
+                        lat = 3.20 + h1 * 3.55
+                        bandScale = 0.72
                     } else if slot < 6 {
                         lat = 8.4 + pow(h1, 1.12) * 14.5
                         bandScale = 1.04

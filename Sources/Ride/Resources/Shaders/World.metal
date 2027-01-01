@@ -90,12 +90,16 @@ fragment SceneFragOut worldFragment(
             baseGravel -= rollStriation;
 
             // Very subtle natural gravel-edge transition into earthy mossy verge & grass
-            float vergeJitter = (fbm2(wp * 0.75) - 0.5) * 0.16;
+            float vergeJitter = (fbm2(wp * 0.75) - 0.5) * (style == 2 ? 0.42 : 0.16);
+            if (style == 2) { vergeJitter += (macroTone - 0.5) * 0.28; }
             float uEdge = abs(roadU) + vergeJitter;
             float3 earthBank = float3(0.35, 0.31, 0.23) + (medGravel - 0.5) * 0.08;
             float3 vergeGrass = mix(float3(0.19, 0.39, 0.13), float3(0.29, 0.46, 0.15), macroTone);
-            float bankT = smoothstep(0.88, 1.12, uEdge);
-            float grassT = smoothstep(0.95, 1.22, uEdge) * (0.68 + 0.32 * medGravel);
+            float bankT = smoothstep(style == 2 ? 0.82 : 0.88, style == 2 ? 1.22 : 1.12, uEdge);
+            float grassT = smoothstep(style == 2 ? 0.88 : 0.95, style == 2 ? 1.30 : 1.22, uEdge) * (0.68 + 0.32 * medGravel);
+            if (style == 2) {
+                vergeGrass = mix(float3(0.16, 0.36, 0.12), float3(0.30, 0.41, 0.15), macroTone);
+            }
             float3 shoulderCol = mix(earthBank, vergeGrass, grassT);
             float3 roadAlbedo = mix(baseGravel, shoulderCol, bankT);
 
@@ -114,6 +118,10 @@ fragment SceneFragOut worldFragment(
             float bumpStrength = mix(0.24, 0.52, looseness) * (1.0 - bankT * 0.5);
             float3 gravelN = normalize(n + float3((gC - gX) * bumpStrength, 0.0, (gC - gZ) * bumpStrength));
             gravelN = perturbHorizontalNormal(gravelN, pbrGravel.normalTS, mix(0.46, 0.82, looseness) * gravelTexW);
+            if (style == 2) {
+                // Turf conceals the sharp gravel-bank lighting crease.
+                gravelN = normalize(mix(gravelN, float3(0, 1, 0), grassT * 0.72));
+            }
 
             // Gentle dappled sunlight + soft roadside shadows + real directional tree/rider shadows
             float treeEdgeShade = smoothstep(0.55, 1.02, abs(roadU)) * (0.14 * fbm2(wp * 0.18));
@@ -159,7 +167,7 @@ fragment SceneFragOut worldFragment(
             float3 meadow = evalMeadowTurfDetail(wp, bumpN, relH, wetness, gully, sediment, macroPatch, distFromRoad, fwWP, false, turfN, turfAO);
 
             // Subtle wildflower speckles in gentle valley meadows away from river water
-            if (distFromRoad < 32.0 && relH < 10.0 && wetness < 0.25 && n.y > 0.86) {
+            if (style != 2 && distFromRoad < 32.0 && relH < 10.0 && wetness < 0.25 && n.y > 0.86) {
                 float flw = hash12(floor(wp * 2.2));
                 if (flw > 0.966) {
                     float3 petal = (flw > 0.986) ? float3(0.96, 0.84, 0.26) : float3(0.95, 0.95, 0.90);

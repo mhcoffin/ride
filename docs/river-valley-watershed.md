@@ -54,3 +54,11 @@ When refinement saturates, rendered bench height error above 10 cm takes priorit
 Refinement measures the actual near-road terrain triangles at each candidate span, including both shoulder positions and their geographic interpolation, rather than relying solely on arc-length height chords. Exact five-hour 10-second and six-hour 15-second interval regressions retain strict coverage, height and deck-clearance checks.
 
 Very long or interval-dense routes lengthen the small steering sweeps and space repeated hairpin runs farther apart: the repetition scale is the greater of distance/90 km and segment count/512 (minimum one). The first hairpin run, turn radius, watershed geography and effort/metrics stay unchanged. Refinement bounds both terrain-quad diagonals and prioritizes spans whose actual shoulders leave the near-road patch. This keeps finite terrain detail focused on visible trail support.
+
+## Trail-edge visual cleanup
+
+River Valley no longer paints whole 45 cm terrain cells white/yellow as fake flower speckles; actual instanced flowers remain. The nominal 3 m gravel track varies continuously by at most 10 cm per edge, independently on each side, while its outer 2.25 m shoulder seam and vertical clearance remain fixed. A broader mottled gravel/grass transition, pasture palette and soft turf lighting break up the uniform green lip. Other worlds retain their prior shading.
+
+Small verge grasses now begin near the narrowed shoulder instead of retaining the old five-metre roadside setback. Their count is unchanged and their near-edge scale is reduced, keeping the riding surface clear.
+
+The established 34 cm shoulder drop remains for terrain-clearance safety, so a faint outer bank line can still be visible from side angles; this cleanup softens its appearance rather than removing the embankment.
